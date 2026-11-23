@@ -3,7 +3,7 @@
 A local dashboard that sends each prompt to the best AI model you have access to. A small decision model reads the prompt, weighs each model's strengths, cost and remaining quota, and picks one. If that model fails or hits a limit, the prompt moves to the next best.
 
 - **Routes across subscriptions and APIs:** GitHub Copilot, Gemini, two Claude accounts, the Claude, Gemini and DeepSeek APIs, and cheap open models through OpenRouter.
-- **Tracks usage limits:** a local ledger counts requests, tokens and dollars per account, and low quota lowers a model's score. Real provider limit errors pause that account automatically.
+- **Tracks usage limits:** reads real usage from GitHub Copilot (AI credits this month) and Claude subscriptions (percent of the 5-hour and weekly limits). Other accounts use a local ledger of requests, tokens and dollars. Low quota lowers a model's score, an exhausted account is skipped, and real provider limit errors pause that account automatically.
 - **Injects MCP prompts:** connects to your prompt library over MCP. Type `/prompt-name key=value` or use the Prompts button.
 - **Handles more than text:** routes images, PDFs and audio to models that can read them, and image requests to an image model.
 - **Protects private prompts:** text that looks like a key, password or ID stays on backends marked `trust: high`.
@@ -68,7 +68,7 @@ The right panel shows why a model was chosen, the runner-up scores, each account
 
 Everything personal is in [`config/switchboard.yaml`](config/switchboard.yaml):
 
-- `accounts`: limits per window (`minute`, `hour`, `5h`, `day`, `week`, `month`) in requests, tokens or USD.
+- `accounts`: `liveUsage` to read real usage from the provider, and estimated limits per window (`minute`, `hour`, `5h`, `day`, `week`, `month`) in requests, tokens or USD.
 - `backends`: model, adapter, trust level, price and 0-10 skill scores per task.
 - `router.decisionBackends`: which models make the routing decision, in order.
 - `mcpServers`: any stdio MCP servers. The default expects `prompt-library-mcp` in the folder beside this repo.
@@ -77,15 +77,25 @@ To add a model from an OpenAI-compatible host, add a backend with `adapter: open
 
 ### What the limits can and cannot see
 
-Vendors do not publish a live quota for subscriptions, so the limits in the config are estimates you can tune. The ledger only counts calls made through this app. Usage in other apps is invisible until the provider returns a limit error, and then the account is paused until its reset.
+Accounts with `liveUsage` show the provider's own numbers, including usage from other apps, checked at most once a minute:
+
+- **`copilot`** reads the AI credits used this month with the GitHub sign-in the Copilot CLI uses: `COPILOT_GITHUB_TOKEN`, `GH_TOKEN` or `GITHUB_TOKEN` if set, otherwise `gh auth token`. GitHub reports only the billing source selected under "Usage billed to" in your Copilot settings. If you have more than one source, switch it there when one runs out, and the dashboard follows on its next check.
+- **`claude`** reads the percent used of the 5-hour and weekly limits with the Claude Code sign-in in `configDir`, or `~/.claude` when that is empty. On macOS the default sign-in is read from the keychain. The dashboard never refreshes this sign-in; Claude Code does that whenever it runs, so if it has been idle for a while the panel asks you to run `claude` once.
+
+Both read endpoints that GitHub's and Claude's own apps use. They are not documented APIs, so if one changes or a sign-in is missing, the panel says why and falls back to the estimates.
+
+Every other account, and any `liveUsage` account whose provider can't be read, uses the limits in the config. Those are estimates you can tune, and the ledger only counts calls made through this app. Usage in other apps is invisible until the provider returns a limit error, and then the account is paused until its reset.
+
+Paid overage is never used automatically: an account at its included allowance is skipped even if the provider would bill extra usage.
 
 ## How routing works
 
 1. Detect private content and required input types.
-2. Drop backends that are missing, paused, out of quota, untrusted for this prompt, or unable to do the task.
-3. Score the rest on skill, remaining quota, cost, speed and your priority.
-4. Ask the decision model to choose from that list. An invalid answer falls back to the top score.
-5. Run the choice and fail over on limits, auth errors and outages.
+2. Read live usage for accounts that have it, if the last check is over a minute old.
+3. Drop backends that are missing, paused, out of quota, untrusted for this prompt, or unable to do the task.
+4. Score the rest on skill, remaining quota, cost, speed and your priority.
+5. Ask the decision model to choose from that list. An invalid answer falls back to the top score.
+6. Run the choice and fail over on limits, auth errors and outages.
 
 A refusal is shown rather than retried on another provider, and a reply that fails midway is not spliced with another model's output.
 
@@ -97,7 +107,7 @@ The server binds to `127.0.0.1` and rejects other hosts and cross-site requests,
 ssh -L 4319:localhost:4319 your-vps
 ```
 
-CLI backends run with tools disabled in an empty folder, so a routed prompt can only produce text. API keys are removed from their environment, which also stops a subscription CLI from silently billing an API key. Prompt text is not stored in the usage database.
+CLI backends run with tools disabled in an empty folder, so a routed prompt can only produce text. API keys are removed from their environment, which also stops a subscription CLI from silently billing an API key. Prompt text is not stored in the usage database. Live usage checks send the GitHub token only to `api.github.com` and the Claude Code sign-in only to `api.anthropic.com`, and neither appears in the dashboard's API.
 
 ## Develop
 
