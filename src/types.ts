@@ -28,11 +28,22 @@ export interface LimitRule {
   usd?: number;
 }
 
+export type LiveUsageSource = "copilot" | "claude";
+
+/** Where to read an account's real usage from its provider, instead of estimating it. */
+export interface LiveUsageConfig {
+  source: LiveUsageSource;
+  /** Claude only: the CLAUDE_CONFIG_DIR folder whose sign-in to read. Empty means ~/.claude. */
+  configDir?: string;
+}
+
 export interface Account {
   id: string;
   label: string;
   kind: "subscription" | "api" | "free";
+  /** Estimates the ledger checks. Used only while live usage is off or unreadable. */
   limits: LimitRule[];
+  liveUsage?: LiveUsageConfig;
 }
 
 export interface Backend {
@@ -135,7 +146,8 @@ export class BackendError extends Error {
 
 export interface LimitUsage {
   window: LimitWindow;
-  metric: "requests" | "tokens" | "usd";
+  /** credits and percent come only from providers; the ledger counts requests, tokens and usd. */
+  metric: "requests" | "tokens" | "usd" | "credits" | "percent";
   used: number;
   limit: number;
   remaining: number;
@@ -149,6 +161,15 @@ export interface AccountHeadroom {
   limits: LimitUsage[];
   cooldownUntil: number | null;
   cooldownReason: string | null;
+}
+
+/** Headroom with where its limits came from: the provider, or the config estimates. */
+export interface AccountUsage extends AccountHeadroom {
+  source: "provider" | "estimate";
+  /** When the provider's numbers were last read successfully. */
+  checkedAt: number | null;
+  /** Why live usage could not be read, when the account has it configured. */
+  liveError: string | null;
 }
 
 export interface Candidate {
