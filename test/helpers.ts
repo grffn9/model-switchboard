@@ -1,3 +1,6 @@
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import type {
   Account,
   Adapter,
@@ -66,6 +69,42 @@ export function replies(text: string): Script {
   return async function* () {
     yield { type: "text", text };
   };
+}
+
+const antFolders: string[] = [];
+
+/**
+ * Makes a config folder laid out the way `ant auth login` leaves it, for ANTHROPIC_CONFIG_DIR.
+ * `loggedOut` profiles keep their config but lose their tokens.
+ */
+export function antFolder(
+  profiles: string[] = ["default"],
+  options: { active?: string; loggedOut?: string[]; token?: string } = {},
+): string {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "switchboard-ant-"));
+  antFolders.push(dir);
+  mkdirSync(path.join(dir, "configs"));
+  mkdirSync(path.join(dir, "credentials"));
+  for (const profile of profiles) {
+    const config = { version: "1.0", authentication: { type: "user_oauth", client_id: "test" } };
+    writeFileSync(path.join(dir, "configs", `${profile}.json`), JSON.stringify(config));
+    if (options.loggedOut?.includes(profile)) continue;
+    const credentials = {
+      version: "1.0",
+      type: "oauth_token",
+      access_token: options.token ?? "sign-in-token",
+      expires_at: Math.floor(Date.now() / 1000) + 3600,
+    };
+    writeFileSync(path.join(dir, "credentials", `${profile}.json`), JSON.stringify(credentials), {
+      mode: 0o600,
+    });
+  }
+  if (options.active) writeFileSync(path.join(dir, "active_config"), `${options.active}\n`);
+  return dir;
+}
+
+export function removeAntFolders(): void {
+  for (const dir of antFolders.splice(0)) rmSync(dir, { recursive: true, force: true });
 }
 
 export function fails(error: Error): Script {

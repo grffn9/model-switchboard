@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import path from "node:path";
-import { test } from "node:test";
+import { afterEach, test } from "node:test";
 import { checkBackend } from "../src/availability.ts";
 import { ConfigError, parseConfig } from "../src/config.ts";
+import { antFolder, removeAntFolders } from "./helpers.ts";
+
+afterEach(removeAntFolders);
 
 const shipped = readFileSync(
   path.resolve(import.meta.dirname, "..", "config", "switchboard.yaml"),
@@ -64,6 +67,25 @@ test("backends without their key or CLI are unavailable", () => {
   );
   assert.equal(checkBackend(backend("claude-pro-sonnet"), {}, () => true).available, false);
   assert.equal(checkBackend(backend("copilot-gpt"), {}, () => true).available, true);
+});
+
+test("Claude API backends need either a key or an ant sign-in", () => {
+  const opus = parseConfig(shipped, {}).backends.find((entry) => entry.id === "claude-api-opus")!;
+  assert.deepEqual(checkBackend(opus, {}), {
+    available: false,
+    reason: 'Set ANTHROPIC_API_KEY or run "ant auth login"',
+  });
+  assert.equal(checkBackend(opus, { ANTHROPIC_API_KEY: "sk-key" }).available, true);
+  assert.equal(checkBackend(opus, { ANTHROPIC_CONFIG_DIR: antFolder() }).available, true);
+});
+
+test("only Claude API backends may leave out apiKeyEnv", () => {
+  const source = (adapter: string) =>
+    `accounts: { a: { label: A } }\nbackends:\n  - { id: x, account: a, adapter: ${adapter}, model: m, baseUrl: "https://example.test", skills: {} }`;
+  const claude = parseConfig(source("anthropic"), {}).backends[0]!;
+  assert.deepEqual(claude.requiresEnv, []);
+  assert.throws(() => parseConfig(source("openai"), {}), /needs apiKeyEnv/);
+  assert.throws(() => parseConfig(source("gemini"), {}), /needs apiKeyEnv/);
 });
 
 test("invalid configs fail with a clear message", () => {
