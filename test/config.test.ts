@@ -107,3 +107,27 @@ test("invalid configs fail with a clear message", () => {
     /window/,
   );
 });
+
+test("accounts can read live usage from their provider", () => {
+  const source = (usage: string) =>
+    `accounts: { a: { label: A, liveUsage: ${usage} } }\nbackends:\n  - { id: x, account: a, adapter: agy, model: m, skills: {} }`;
+  const usage = (text: string, env = {}) =>
+    parseConfig(source(text), env).accounts.get("a")?.liveUsage;
+  assert.deepEqual(usage("{ source: copilot }"), { source: "copilot" });
+  assert.deepEqual(usage('{ source: claude, configDir: "${DIR}" }', { DIR: "profiles/max" }), {
+    source: "claude",
+    configDir: "profiles/max",
+  });
+  assert.deepEqual(usage('{ source: claude, configDir: "${DIR}" }'), { source: "claude" });
+  assert.throws(() => usage("{ source: openai }"), /liveUsage.source must be copilot or claude/);
+});
+
+test("the shipped config reads live usage for Copilot and the Claude subscriptions", () => {
+  const accounts = parseConfig(shipped, { CLAUDE_PRO_CONFIG_DIR: "profiles/pro" }).accounts;
+  assert.deepEqual(accounts.get("ghcp-pro")?.liveUsage, { source: "copilot" });
+  assert.deepEqual(accounts.get("claude-max")?.liveUsage, { source: "claude" });
+  assert.deepEqual(accounts.get("claude-pro")?.liveUsage, {
+    source: "claude",
+    configDir: "profiles/pro",
+  });
+});

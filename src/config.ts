@@ -8,6 +8,7 @@ import type {
   Backend,
   Config,
   LimitRule,
+  LiveUsageConfig,
   McpServerConfig,
   Task,
 } from "./types.ts";
@@ -87,6 +88,17 @@ function parseLimit(value: unknown, where: string): LimitRule {
   return rule;
 }
 
+function parseLiveUsage(value: unknown, where: string): LiveUsageConfig | undefined {
+  if (value === undefined) return undefined;
+  const raw = asRecord(value, where);
+  if (raw.source !== "copilot" && raw.source !== "claude") {
+    throw new ConfigError(`${where}.source must be copilot or claude`);
+  }
+  // An empty folder, such as an unset ${VAR}, means the default Claude Code sign-in.
+  const configDir = raw.configDir === undefined ? "" : String(raw.configDir).trim();
+  return configDir ? { source: raw.source, configDir } : { source: raw.source };
+}
+
 function parseAccounts(value: unknown): Map<string, Account> {
   const accounts = new Map<string, Account>();
   for (const [id, entry] of Object.entries(asRecord(value, "accounts"))) {
@@ -95,14 +107,17 @@ function parseAccounts(value: unknown): Map<string, Account> {
     if (kind !== "subscription" && kind !== "api" && kind !== "free") {
       throw new ConfigError(`accounts.${id}.kind must be subscription, api or free`);
     }
-    accounts.set(id, {
+    const account: Account = {
       id,
       label: text(raw.label ?? id, `accounts.${id}.label`),
       kind,
       limits: asList(raw.limits, `accounts.${id}.limits`).map((limit, index) =>
         parseLimit(limit, `accounts.${id}.limits[${index}]`),
       ),
-    });
+    };
+    const liveUsage = parseLiveUsage(raw.liveUsage, `accounts.${id}.liveUsage`);
+    if (liveUsage) account.liveUsage = liveUsage;
+    accounts.set(id, account);
   }
   return accounts;
 }
