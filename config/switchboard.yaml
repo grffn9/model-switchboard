@@ -129,6 +129,7 @@ backends:
     env: { CLAUDE_CONFIG_DIR: "${CLAUDE_PRO_CONFIG_DIR}" }
     skills: { chat: 8, code: 9, reasoning: 8, writing: 9, summarize: 8 }
 
+  # Claude API backends use apiKeyEnv when it is set, otherwise your "ant auth login" sign-in.
   - id: claude-api-opus
     label: Claude API · Opus 5.5
     account: claude-api
