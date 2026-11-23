@@ -9,17 +9,26 @@ import {
   flatten,
 } from "../src/adapters/cli.ts";
 import type { SpawnFn } from "../src/adapters/cli.ts";
+import { anthropicAdapter } from "../src/adapters/anthropic.ts";
 import { geminiAdapter } from "../src/adapters/gemini.ts";
 import { errorFromStatus, parseRetryAfter, readSse } from "../src/adapters/http.ts";
 import { openaiAdapter } from "../src/adapters/openai.ts";
 import { BackendError } from "../src/types.ts";
 import type { Adapter, Backend, GenerateInput, OutputEvent } from "../src/types.ts";
-import { makeBackend } from "./helpers.ts";
+import { antFolder, makeBackend, removeAntFolders } from "./helpers.ts";
 
 const realFetch = globalThis.fetch;
+// The Anthropic SDK reads these from process.env, so tests point them at a temporary sign-in.
+const SIGN_IN_ENV = ["ANTHROPIC_CONFIG_DIR", "ANTHROPIC_PROFILE"] as const;
+const savedSignInEnv = SIGN_IN_ENV.map((name) => process.env[name]);
 afterEach(() => {
   globalThis.fetch = realFetch;
   delete process.env.TEST_KEY;
+  SIGN_IN_ENV.forEach((name, index) => {
+    if (savedSignInEnv[index] === undefined) delete process.env[name];
+    else process.env[name] = savedSignInEnv[index];
+  });
+  removeAntFolders();
 });
 
 const input = (overrides: Partial<GenerateInput> = {}): GenerateInput => ({
@@ -271,4 +280,103 @@ test("Gemini safety blocks are refusals", async () => {
     drain(geminiAdapter, backend),
     (error: BackendError) => error.kind === "refused",
   );
+});
+
+const CLAUDE_STREAM = [
+  {
+    type: "message_start",
+    message: {
+      id: "msg_1",
+      type: "message",
+      role: "assistant",
+      model: "claude-haiku-5-5",
+      content: [],
+      stop_reason: null,
+      stop_sequence: null,
+      usage: { input_tokens: 3, output_tokens: 1 },
+    },
+  },
+  { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+  { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "Hi" } },
+  { type: "content_block_stop", index: 0 },
+  {
+    type: "message_delta",
+    delta: { stop_reason: "end_turn", stop_sequence: null },
+    usage: { output_tokens: 2 },
+  },
+  { type: "message_stop" },
+]
+  .map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`)
+  .join("");
+
+/** Stands in for the Claude API and records the headers of each request. */
+function fakeClaudeApi(status = 200): Headers[] {
+  const seen: Headers[] = [];
+  globalThis.fetch = (async (url: RequestInfo | URL, init?: RequestInit) => {
+    seen.push(url instanceof Request ? url.headers : new Headers(init?.headers));
+    if (status !== 200) {
+      return new Response(
+        '{"type":"error","error":{"type":"authentication_error","message":"invalid token"}}',
+        { status, headers: { "content-type": "application/json" } },
+      );
+    }
+    return new Response(CLAUDE_STREAM, { headers: { "content-type": "text/event-stream" } });
+  }) as typeof fetch;
+  return seen;
+}
+
+const claudeBackend = makeBackend({
+  id: "claude",
+  adapter: "anthropic",
+  model: "claude-haiku-5-5",
+  apiKeyEnv: "TEST_KEY",
+});
+
+test("Claude adapter sends the API key when one is set, even if signed in", async () => {
+  process.env.TEST_KEY = "sk-test";
+  process.env.ANTHROPIC_CONFIG_DIR = antFolder();
+  delete process.env.ANTHROPIC_PROFILE;
+  const seen = fakeClaudeApi();
+
+  const events = await drain(anthropicAdapter, claudeBackend);
+  assert.equal(textOf(events), "Hi");
+  assert.deepEqual(events.at(-1), { type: "usage", inputTokens: 3, outputTokens: 2 });
+  // SDK 1.x sends API keys as a bearer token; only the sign-in adds the OAuth beta.
+  assert.equal(seen[0]?.get("authorization"), "Bearer sk-test");
+  assert.doesNotMatch(seen[0]?.get("anthropic-beta") ?? "", /oauth/);
+});
+
+test("Claude adapter uses the ant sign-in when no key is set", async () => {
+  process.env.ANTHROPIC_CONFIG_DIR = antFolder(["default"], { token: "signed-in" });
+  delete process.env.ANTHROPIC_PROFILE;
+  const seen = fakeClaudeApi();
+
+  const events = await drain(anthropicAdapter, claudeBackend);
+  assert.equal(textOf(events), "Hi");
+  assert.equal(seen[0]?.get("authorization"), "Bearer signed-in");
+  assert.match(seen[0]?.get("anthropic-beta") ?? "", /oauth-2025-04-20/);
+});
+
+test("Claude adapter asks for a fresh ant login when the sign-in is rejected", async () => {
+  process.env.ANTHROPIC_CONFIG_DIR = antFolder();
+  delete process.env.ANTHROPIC_PROFILE;
+  fakeClaudeApi(401);
+
+  await assert.rejects(
+    drain(anthropicAdapter, claudeBackend),
+    (error: BackendError) => error.kind === "auth" && /ant auth login/.test(error.message),
+  );
+});
+
+test("Claude adapter refuses to run with no key and no sign-in", async () => {
+  process.env.ANTHROPIC_CONFIG_DIR = antFolder([]);
+  delete process.env.ANTHROPIC_PROFILE;
+  const seen = fakeClaudeApi();
+
+  await assert.rejects(
+    drain(anthropicAdapter, claudeBackend),
+    (error: BackendError) =>
+      error.kind === "auth" && error.message === 'Set TEST_KEY or run "ant auth login"',
+  );
+  assert.equal(seen.length, 0);
 });

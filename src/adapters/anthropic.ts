@@ -1,4 +1,6 @@
 import Anthropic from "@anthropic-ai/sdk";
+import { WorkloadIdentityError } from "@anthropic-ai/sdk/lib/credentials/types";
+import { claudeCredential } from "../claude-auth.ts";
 import { BackendError } from "../types.ts";
 import type { Adapter, Complexity, GenerateInput } from "../types.ts";
 import { parseRetryAfter } from "./http.ts";
@@ -57,7 +59,9 @@ function toBackendError(error: unknown): BackendError {
   }
   if (
     error instanceof Anthropic.AuthenticationError ||
-    error instanceof Anthropic.PermissionDeniedError
+    error instanceof Anthropic.PermissionDeniedError ||
+    // An `ant auth login` token that has expired and can no longer be refreshed.
+    error instanceof WorkloadIdentityError
   ) {
     return new BackendError("auth", error.message);
   }
@@ -74,9 +78,14 @@ function toBackendError(error: unknown): BackendError {
 }
 
 export const anthropicAdapter: Adapter = async function* (backend, input) {
-  const apiKey = backend.apiKeyEnv ? process.env[backend.apiKeyEnv] : undefined;
-  if (!apiKey) throw new BackendError("auth", `${backend.apiKeyEnv} is not set`);
-  const client = new Anthropic({ apiKey, maxRetries: 1 });
+  const credential = claudeCredential(backend);
+  if (credential.type === "none") throw new BackendError("auth", credential.reason);
+  // Naming the profile keeps the SDK from reading ANTHROPIC_API_KEY or another credential instead.
+  const client = new Anthropic(
+    credential.type === "api-key"
+      ? { apiKey: credential.apiKey, maxRetries: 1 }
+      : { profile: credential.profile, maxRetries: 1 },
+  );
 
   try {
     const stream = client.beta.messages.stream(
@@ -110,6 +119,13 @@ export const anthropicAdapter: Adapter = async function* (backend, input) {
       outputTokens: final.usage.output_tokens,
     };
   } catch (error) {
-    throw toBackendError(error);
+    const failure = toBackendError(error);
+    if (credential.type === "sign-in" && failure.kind === "auth") {
+      throw new BackendError(
+        "auth",
+        `${failure.message} (run "ant auth login --profile ${credential.profile}" to sign in again)`,
+      );
+    }
+    throw failure;
   }
 };
