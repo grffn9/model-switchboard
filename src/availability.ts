@@ -1,5 +1,6 @@
 import { statSync } from "node:fs";
 import path from "node:path";
+import { claudeCredential } from "./claude-auth.ts";
 import type { Backend } from "./types.ts";
 
 type Env = Record<string, string | undefined>;
@@ -37,6 +38,10 @@ export function checkBackend(
   const missing = backend.requiresEnv.filter((name) => !env[name]);
   if (missing.length) return { available: false, reason: `Set ${missing.join(", ")}` };
   if (!backend.model) return { available: false, reason: "No model configured" };
+  if (backend.adapter === "anthropic") {
+    const credential = claudeCredential(backend, env);
+    if (credential.type === "none") return { available: false, reason: credential.reason };
+  }
   if (backend.command && !hasCommand(backend.command)) {
     return { available: false, reason: `${backend.command} CLI not found` };
   }

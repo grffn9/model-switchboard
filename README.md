@@ -23,6 +23,15 @@ Add whichever keys you have to `.env`. A backend with a missing key or CLI shows
 
 CLI backends use the login you already have for `copilot`, `agy` and `claude`.
 
+### Claude API: key or `ant` sign-in
+
+The Claude API backends accept either credential:
+
+- **Sign in once** with the [`ant` CLI](https://github.com/anthropics/anthropic-cli): install it, then run `ant auth login`. The dashboard reads that sign-in through the Anthropic SDK, which refreshes it for you. To use a profile other than the active one, sign in with `ant auth login --profile <name>` and set `ANTHROPIC_PROFILE` in `.env`.
+- **Or set `ANTHROPIC_API_KEY`** in `.env`.
+
+A key that is set is used instead of the sign-in, as in the `ant` CLI and SDKs, so leave `ANTHROPIC_API_KEY` empty, and unset in your shell, to use the sign-in. When a sign-in expires, the Claude API account pauses for an hour and the error says to run `ant auth login` again.
+
 ### Two Claude accounts
 
 Each subscription needs its own Claude config folder. Your default login is used for Max. To add Pro in PowerShell:

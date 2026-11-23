@@ -131,12 +131,15 @@ function parseBackend(value: unknown, index: number, accounts: Map<string, Accou
     throw new ConfigError(`${where}.adapter must be one of ${ADAPTERS.join(", ")}`);
   }
   const apiKeyEnv = raw.apiKeyEnv === undefined ? undefined : text(raw.apiKeyEnv, where);
-  if (["openai", "gemini", "anthropic"].includes(adapter) && !apiKeyEnv) {
+  if ((adapter === "openai" || adapter === "gemini") && !apiKeyEnv) {
     throw new ConfigError(`${where} needs apiKeyEnv`);
   }
   if (adapter === "openai" && !raw.baseUrl) throw new ConfigError(`${where} needs baseUrl`);
   const requiresEnv = asList(raw.requiresEnv, `${where}.requiresEnv`).map(String);
-  if (apiKeyEnv && !requiresEnv.includes(apiKeyEnv)) requiresEnv.push(apiKeyEnv);
+  // Claude API backends can run on an `ant auth login` sign-in instead, checked at availability.
+  if (apiKeyEnv && adapter !== "anthropic" && !requiresEnv.includes(apiKeyEnv)) {
+    requiresEnv.push(apiKeyEnv);
+  }
   const price = raw.price === undefined ? {} : asRecord(raw.price, `${where}.price`);
   const trust = raw.trust ?? "high";
   if (trust !== "high" && trust !== "low") throw new ConfigError(`${where}.trust must be high/low`);
