@@ -4,10 +4,11 @@ import type { AddressInfo } from "node:net";
 import path from "node:path";
 import { after, before, test } from "node:test";
 import { Engine } from "../src/engine.ts";
+import { LiveUsage } from "../src/live-usage.ts";
 import { createServer, isAllowedRequest } from "../src/server.ts";
 import type { RunEvent } from "../src/types.ts";
 import { UsageLedger } from "../src/usage.ts";
-import { makeBackend, makeConfig, replies, scriptedAdapters } from "./helpers.ts";
+import { makeAccount, makeBackend, makeConfig, replies, scriptedAdapters } from "./helpers.ts";
 
 let server: http.Server;
 let ledger: UsageLedger;
@@ -114,4 +115,47 @@ test("status reports accounts, backends and recent calls", async () => {
   const status = JSON.parse(res.body) as { accounts: unknown[]; backends: { id: string }[] };
   assert.equal(status.accounts.length, 1);
   assert.equal(status.backends[0]?.id, "only");
+});
+
+test("status reads live usage before answering", async () => {
+  const liveLedger = new UsageLedger(":memory:");
+  const engine = new Engine({
+    config: makeConfig(
+      [makeBackend({ id: "only", skills: { chat: 8 } })],
+      [makeAccount("main", { liveUsage: { source: "copilot" } })],
+    ),
+    ledger: liveLedger,
+    adapters: scriptedAdapters({}).adapters,
+    liveUsage: new LiveUsage({
+      copilot: async () => [
+        {
+          window: "month",
+          metric: "credits",
+          used: 25,
+          limit: 100,
+          remaining: 0.75,
+          resetsAt: null,
+        },
+      ],
+    }),
+    env: {},
+  });
+  const liveServer = createServer(
+    engine,
+    undefined,
+    path.resolve(import.meta.dirname, "..", "public"),
+  );
+  await new Promise<void>((resolve) => liveServer.listen(0, "127.0.0.1", resolve));
+  try {
+    const { port: livePort } = liveServer.address() as AddressInfo;
+    const res = await fetch(`http://localhost:${livePort}/api/status`);
+    const status = (await res.json()) as {
+      accounts: { source: string; limits: { metric: string }[] }[];
+    };
+    assert.equal(status.accounts[0]?.source, "provider");
+    assert.equal(status.accounts[0]?.limits[0]?.metric, "credits");
+  } finally {
+    await new Promise((resolve) => liveServer.close(resolve));
+    liveLedger.close();
+  }
 });

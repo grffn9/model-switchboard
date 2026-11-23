@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { Engine } from "../src/engine.ts";
+import { LiveUsage, LiveUsageError } from "../src/live-usage.ts";
 import type { McpHub } from "../src/mcp.ts";
 import { BackendError } from "../src/types.ts";
-import type { Backend, Config, RunEvent, RunRequest } from "../src/types.ts";
+import type { Backend, Config, LimitUsage, RunEvent, RunRequest } from "../src/types.ts";
 import { UsageLedger } from "../src/usage.ts";
 import {
   fails,
@@ -21,10 +22,15 @@ const ask = (content: string, hints: RunRequest["hints"] = {}): RunRequest => ({
   hints,
 });
 
-function setup(config: Config, scripts: Record<string, Script>, mcp?: McpHub) {
+function setup(
+  config: Config,
+  scripts: Record<string, Script>,
+  mcp?: McpHub,
+  liveUsage?: LiveUsage,
+) {
   const ledger = new UsageLedger(":memory:");
   const { adapters, calls } = scriptedAdapters(scripts);
-  const engine = new Engine({ config, ledger, adapters, mcp, env: {}, now: () => NOW });
+  const engine = new Engine({ config, ledger, adapters, mcp, liveUsage, env: {}, now: () => NOW });
   return { engine, ledger, calls };
 }
 
@@ -253,4 +259,87 @@ test("bad requests return a clear error", async () => {
   const { engine } = setup(makeConfig(twoBackends()), {});
   const events = await collect(engine, { messages: [] });
   assert.match(eventOf(events, "error")?.message ?? "", /non-empty/);
+});
+
+const live = (readers: ConstructorParameters<typeof LiveUsage>[0]) =>
+  new LiveUsage(readers, { now: () => NOW });
+const creditsUsed = (used: number): LimitUsage[] => [
+  {
+    window: "month",
+    metric: "credits",
+    used,
+    limit: 100,
+    remaining: (100 - used) / 100,
+    resetsAt: null,
+  },
+];
+
+test("provider usage replaces the config estimates", async () => {
+  const account = makeAccount("main", {
+    liveUsage: { source: "copilot" },
+    limits: [{ window: "5h", requests: 10 }],
+  });
+  const liveUsage = live({ copilot: async () => creditsUsed(30) });
+  const { engine } = setup(makeConfig(twoBackends(), [account]), {}, undefined, liveUsage);
+  await engine.refreshUsage();
+  const [usage] = engine.status().accounts;
+  assert.equal(usage?.source, "provider");
+  assert.deepEqual(usage?.limits, creditsUsed(30));
+  assert.equal(usage?.headroom, 0.7);
+  assert.equal(usage?.checkedAt, NOW);
+  assert.equal(usage?.liveError, null);
+});
+
+test("an account the provider reports exhausted is not routed to or shown as ready", async () => {
+  const accounts = [makeAccount("a", { liveUsage: { source: "copilot" } }), makeAccount("b")];
+  const backends = [
+    makeBackend({ id: "best", account: "a", skills: { code: 10 } }),
+    makeBackend({ id: "next", account: "b", skills: { code: 6 } }),
+  ];
+  const liveUsage = live({ copilot: async () => creditsUsed(100) });
+  const { engine } = setup(makeConfig(backends, accounts), {}, undefined, liveUsage);
+  const decision = await engine.route(ask("Fix this bug"));
+  assert.equal(decision.backend, "next");
+  assert.equal(
+    decision.excluded.find((entry) => entry.id === "best")?.reason,
+    "Usage limit reached",
+  );
+  const best = engine.status().backends.find((backend) => backend.id === "best");
+  assert.equal(best?.available, true);
+  assert.equal(best?.ready, false);
+  assert.equal(best?.reason, "Usage limit reached");
+});
+
+test("when live usage cannot be read, the estimates apply and the reason is shown", async () => {
+  const account = makeAccount("main", {
+    liveUsage: { source: "copilot" },
+    limits: [{ window: "day", requests: 10 }],
+  });
+  const liveUsage = live({
+    copilot: async () => {
+      throw new LiveUsageError("Run gh auth login, or set GH_TOKEN, to read Copilot usage");
+    },
+  });
+  const { engine } = setup(makeConfig(twoBackends(), [account]), {}, undefined, liveUsage);
+  await engine.refreshUsage();
+  const [usage] = engine.status().accounts;
+  assert.equal(usage?.source, "estimate");
+  assert.equal(usage?.limits[0]?.metric, "requests");
+  assert.match(usage?.liveError ?? "", /gh auth login/);
+});
+
+test("live usage is only read for accounts with a backend that is set up", async () => {
+  let reads = 0;
+  const account = makeAccount("main", { liveUsage: { source: "claude" } });
+  const backend = makeBackend({ id: "pro", requiresEnv: ["CLAUDE_PRO_CONFIG_DIR"] });
+  const liveUsage = live({
+    claude: async () => {
+      reads += 1;
+      return [];
+    },
+  });
+  const { engine } = setup(makeConfig([backend], [account]), {}, undefined, liveUsage);
+  await engine.refreshUsage();
+  assert.equal(reads, 0);
+  assert.equal(engine.status().accounts[0]?.liveError, null);
 });

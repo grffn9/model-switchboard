@@ -2,6 +2,7 @@ import path from "node:path";
 import { defaultAdapters } from "./adapters/index.ts";
 import { ConfigError, loadConfig, REPO_ROOT } from "./config.ts";
 import { Engine } from "./engine.ts";
+import { defaultReaders, LiveUsage } from "./live-usage.ts";
 import { McpHub } from "./mcp.ts";
 import { createServer } from "./server.ts";
 import { UsageLedger } from "./usage.ts";
@@ -20,7 +21,10 @@ async function main(): Promise<void> {
   );
   const mcp = new McpHub(config.mcpServers, REPO_ROOT);
   await mcp.connectAll();
-  const engine = new Engine({ config, ledger, adapters: defaultAdapters(), mcp });
+  const liveUsage = new LiveUsage(defaultReaders());
+  const engine = new Engine({ config, ledger, adapters: defaultAdapters(), mcp, liveUsage });
+  // Read provider usage now, so the first page load does not wait on it.
+  void engine.refreshUsage();
   const server = createServer(engine, mcp, path.join(REPO_ROOT, "public"));
 
   server.on("error", (error: NodeJS.ErrnoException) => {
@@ -35,7 +39,7 @@ async function main(): Promise<void> {
     const status = engine.status();
     const ready = status.backends.filter((backend) => backend.available).length;
     console.log(`Model Switchboard: http://localhost:${port}`);
-    console.log(`Backends ready: ${ready}/${status.backends.length}`);
+    console.log(`Backends set up: ${ready}/${status.backends.length}`);
     for (const entry of status.mcp) {
       console.log(
         `MCP ${entry.name}: ${entry.connected ? `${entry.promptCount} prompts` : `offline (${entry.error})`}`,
