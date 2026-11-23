@@ -1,0 +1,256 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { Engine } from "../src/engine.ts";
+import type { McpHub } from "../src/mcp.ts";
+import { BackendError } from "../src/types.ts";
+import type { Backend, Config, RunEvent, RunRequest } from "../src/types.ts";
+import { UsageLedger } from "../src/usage.ts";
+import {
+  fails,
+  makeAccount,
+  makeBackend,
+  makeConfig,
+  replies,
+  scriptedAdapters,
+} from "./helpers.ts";
+import type { Script } from "./helpers.ts";
+
+const NOW = Date.UTC(2026, 10, 23, 12);
+const ask = (content: string, hints: RunRequest["hints"] = {}): RunRequest => ({
+  messages: [{ role: "user", content }],
+  hints,
+});
+
+function setup(config: Config, scripts: Record<string, Script>, mcp?: McpHub) {
+  const ledger = new UsageLedger(":memory:");
+  const { adapters, calls } = scriptedAdapters(scripts);
+  const engine = new Engine({ config, ledger, adapters, mcp, env: {}, now: () => NOW });
+  return { engine, ledger, calls };
+}
+
+async function collect(engine: Engine, request: RunRequest): Promise<RunEvent[]> {
+  const events: RunEvent[] = [];
+  for await (const event of engine.run(request, new AbortController().signal)) events.push(event);
+  return events;
+}
+
+const outputOf = (events: RunEvent[]) =>
+  events.map((event) => (event.type === "text" ? event.text : "")).join("");
+const eventOf = <T extends RunEvent["type"]>(events: RunEvent[], type: T) =>
+  events.find((event) => event.type === type) as Extract<RunEvent, { type: T }> | undefined;
+
+function twoBackends(): Backend[] {
+  return [
+    makeBackend({ id: "best", skills: { code: 10, chat: 9 } }),
+    makeBackend({ id: "next", skills: { code: 6, chat: 6 } }),
+  ];
+}
+
+test("the decision model's valid pick is used", async () => {
+  const backends = [...twoBackends(), makeBackend({ id: "router", skills: { chat: 1 } })];
+  const { engine, calls } = setup(makeConfig(backends, undefined, ["router"]), {
+    router: replies('{"task":"code","complexity":2,"backend":"next","reason":"good enough"}'),
+    next: replies("from next"),
+  });
+  const events = await collect(engine, ask("Fix this bug"));
+  const decision = eventOf(events, "decision")?.decision;
+  assert.equal(decision?.backend, "next");
+  assert.equal(decision?.decidedBy, "router");
+  assert.equal(outputOf(events), "from next");
+  assert.deepEqual(
+    calls.map((call) => call.backend),
+    ["router", "next"],
+  );
+});
+
+test("an unknown pick from the decision model falls back to the top score", async () => {
+  const backends = [...twoBackends(), makeBackend({ id: "router", skills: { chat: 1 } })];
+  const { engine } = setup(makeConfig(backends, undefined, ["router"]), {
+    router: replies('{"task":"code","complexity":2,"backend":"made-up","reason":"x"}'),
+    best: replies("from best"),
+  });
+  const events = await collect(engine, ask("Fix this bug"));
+  assert.equal(eventOf(events, "decision")?.decision.backend, "best");
+  assert.equal(outputOf(events), "from best");
+});
+
+test("a failing decision model does not block the prompt", async () => {
+  const backends = [...twoBackends(), makeBackend({ id: "router", skills: { chat: 1 } })];
+  const { engine } = setup(makeConfig(backends, undefined, ["router"]), {
+    router: fails(new BackendError("unavailable", "down")),
+    best: replies("ok"),
+  });
+  const events = await collect(engine, ask("Fix this bug"));
+  assert.equal(eventOf(events, "decision")?.decision.decidedBy, "heuristic");
+  assert.equal(outputOf(events), "ok");
+});
+
+test("a rate limit fails over and pauses that account", async () => {
+  const accounts = [makeAccount("a"), makeAccount("b")];
+  const backends = [
+    makeBackend({ id: "best", account: "a", skills: { code: 10 } }),
+    makeBackend({ id: "next", account: "b", skills: { code: 6 } }),
+  ];
+  const { engine, ledger } = setup(makeConfig(backends, accounts), {
+    best: fails(new BackendError("rate_limit", "slow down", 60_000)),
+    next: replies("rescued"),
+  });
+  const events = await collect(engine, ask("Fix this bug"));
+  assert.equal(eventOf(events, "fallback")?.from, "best");
+  assert.equal(outputOf(events), "rescued");
+  assert.equal(ledger.headroom(accounts[0]!, NOW).cooldownUntil, NOW + 60_000);
+
+  const again = await engine.route(ask("Fix this bug"));
+  assert.equal(again.backend, "next");
+  assert.ok(again.excluded.some((entry) => entry.id === "best"));
+});
+
+test("an exhausted account is not routed to", async () => {
+  const accounts = [
+    makeAccount("a", { limits: [{ window: "day", requests: 1 }] }),
+    makeAccount("b"),
+  ];
+  const backends = [
+    makeBackend({ id: "best", account: "a", skills: { code: 10 } }),
+    makeBackend({ id: "next", account: "b", skills: { code: 6 } }),
+  ];
+  const { engine, ledger } = setup(makeConfig(backends, accounts), {});
+  ledger.record({
+    ts: NOW,
+    account: "a",
+    backend: "best",
+    task: "code",
+    status: "ok",
+    inputTokens: 1,
+    outputTokens: 1,
+    usd: 0,
+    weight: 1,
+    latencyMs: 1,
+    estimated: false,
+  });
+  const decision = await engine.route(ask("Fix this bug"));
+  assert.equal(decision.backend, "next");
+  assert.equal(
+    decision.excluded.find((entry) => entry.id === "best")?.reason,
+    "Usage limit reached",
+  );
+});
+
+test("prompts with secrets never reach low-trust backends", async () => {
+  const backends = [
+    makeBackend({ id: "cheap", trust: "low", skills: { code: 10 } }),
+    makeBackend({ id: "safe", skills: { code: 5 } }),
+    makeBackend({ id: "low-router", trust: "low", skills: { chat: 1 } }),
+  ];
+  const { engine, calls } = setup(makeConfig(backends, undefined, ["low-router"]), {
+    safe: fails(new BackendError("unavailable", "down")),
+  });
+  const events = await collect(engine, ask("Why does sk-abcdefghijklmnopqrstuvwx fail in code?"));
+  assert.deepEqual(
+    calls.map((call) => call.backend),
+    ["safe"],
+  );
+  assert.equal(eventOf(events, "decision")?.decision.private, true);
+  assert.equal(eventOf(events, "error")?.kind, "unavailable");
+});
+
+test("a refusal is shown instead of being retried elsewhere", async () => {
+  const { engine, calls } = setup(makeConfig(twoBackends()), {
+    best: fails(new BackendError("refused", "declined")),
+    next: replies("should not run"),
+  });
+  const events = await collect(engine, ask("Fix this bug"));
+  assert.equal(eventOf(events, "error")?.kind, "refused");
+  assert.equal(calls.length, 1);
+});
+
+test("a failure after partial output is not spliced with another model", async () => {
+  const partial: Script = async function* () {
+    yield { type: "text", text: "half an ans" };
+    throw new BackendError("unavailable", "dropped");
+  };
+  const { engine, calls } = setup(makeConfig(twoBackends()), {
+    best: partial,
+    next: replies("other model"),
+  });
+  const events = await collect(engine, ask("Fix this bug"));
+  assert.equal(outputOf(events), "half an ans");
+  assert.equal(eventOf(events, "error")?.kind, "unavailable");
+  assert.equal(calls.length, 1);
+});
+
+test("a manual model choice skips the decision model and has no fallbacks", async () => {
+  const backends = [...twoBackends(), makeBackend({ id: "router", skills: { chat: 1 } })];
+  const { engine, calls } = setup(makeConfig(backends, undefined, ["router"]), {
+    next: fails(new BackendError("unavailable", "down")),
+  });
+  const events = await collect(engine, ask("Fix this bug", { backend: "next" }));
+  assert.equal(eventOf(events, "decision")?.decision.decidedBy, "manual");
+  assert.equal(eventOf(events, "fallback")?.from, "next");
+  assert.deepEqual(
+    calls.map((call) => call.backend),
+    ["next"],
+  );
+});
+
+test("attachments only route to backends that can read them", async () => {
+  const backends = [
+    makeBackend({ id: "text", skills: { chat: 10 } }),
+    makeBackend({ id: "eyes", skills: { chat: 5, vision: 8 } }),
+  ];
+  const { engine } = setup(makeConfig(backends), {});
+  const decision = await engine.route({
+    messages: [{ role: "user", content: "hello" }],
+    attachments: [{ name: "a.png", mime: "image/png", data: "AA==" }],
+  });
+  assert.equal(decision.backend, "eyes");
+});
+
+test("a slash prompt from MCP is injected before routing", async () => {
+  const mcp = {
+    expandSlash: async (text: string) => (text.startsWith("/review") ? "Review this code" : null),
+    status: () => [],
+  } as unknown as McpHub;
+  const { engine, calls } = setup(makeConfig(twoBackends()), { best: replies("done") }, mcp);
+  const events = await collect(engine, ask("/review focus=security"));
+  assert.equal(eventOf(events, "injected")?.text, "Review this code");
+  assert.equal(calls[0]?.input.messages.at(-1)?.content, "Review this code");
+});
+
+test("usage is recorded with token cost", async () => {
+  const backend = makeBackend({
+    id: "paid",
+    skills: { chat: 8 },
+    price: { input: 1, output: 2 },
+  });
+  const script: Script = async function* () {
+    yield { type: "text", text: "hi" };
+    yield { type: "usage", inputTokens: 1_000_000, outputTokens: 1_000_000 };
+  };
+  const { engine, ledger } = setup(makeConfig([backend]), { paid: script });
+  const events = await collect(engine, ask("hello"));
+  assert.equal(eventOf(events, "done")?.usd, 3);
+  assert.equal(ledger.recent(1)[0]?.usd, 3);
+  assert.equal(ledger.recent(1)[0]?.estimated, false);
+});
+
+test("a model the account cannot use is skipped without pausing the account", async () => {
+  const { engine, calls } = setup(makeConfig(twoBackends()), {
+    best: fails(new BackendError("unavailable", 'Model "x" is not available.')),
+    next: replies("rescued"),
+  });
+  assert.equal(outputOf(await collect(engine, ask("Fix this bug"))), "rescued");
+  const decision = await engine.route(ask("Fix this bug"));
+  assert.equal(decision.backend, "next");
+  assert.equal(
+    decision.excluded.find((entry) => entry.id === "best")?.reason,
+    "Model not available on this account",
+  );
+  assert.equal(calls.filter((call) => call.backend === "best").length, 1);
+});
+
+test("bad requests return a clear error", async () => {
+  const { engine } = setup(makeConfig(twoBackends()), {});
+  const events = await collect(engine, { messages: [] });
+  assert.match(eventOf(events, "error")?.message ?? "", /non-empty/);
+});

@@ -1,0 +1,234 @@
+import type { ChildProcessWithoutNullStreams, SpawnOptionsWithoutStdio } from "node:child_process";
+import { spawn as nodeSpawn } from "node:child_process";
+import { mkdirSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import crossSpawn from "cross-spawn";
+import { BackendError } from "../types.ts";
+import type { Adapter, Backend, ChatMessage } from "../types.ts";
+
+const WINDOWS_ARG_LIMIT = 30_000;
+const DEFAULT_TIMEOUT_MS = 10 * 60_000;
+/** Held back so a short "limit reached" reply on exit 0 is not shown as an answer. */
+const HOLD_BACK_CHARS = 400;
+const ANSI = new RegExp(`${String.fromCharCode(27)}\\[[0-9;?]*[ -/]*[@-~]`, "g");
+const RATE_LIMIT =
+  /usage limit|rate limit|limit reached|hit your limit|quota (?:exceeded|exhausted)|exceeded your [\w -]{0,30}(?:quota|limit)|too many requests|out of (?:credits|premium requests)/i;
+const MONTHLY_LIMIT = /monthly (?:quota|limit)/i;
+const AUTH =
+  /not logged in|please log ?in|run .*login|unauthori[sz]ed|authentication (?:failed|required)|invalid api key/i;
+
+/** Keys that would switch a CLI from its subscription login to API billing or another account. */
+const ALWAYS_STRIPPED = /(_API_KEY$|^ANTHROPIC_|^CLAUDECODE$|^CLAUDE_CODE_|^CLAUDE_CONFIG_DIR$)/i;
+const GITHUB_TOKENS = /^(GH_TOKEN|GITHUB_TOKEN|COPILOT_GITHUB_TOKEN)$/i;
+/** agy has no flag to disable tools and auto-approves edits in -p runs, so deny them per session. */
+const AGY_DENY_ALL_TOOLS = JSON.stringify({
+  permissions: {
+    deny: ["command(*)", "write_file(*)", "read_file(*)", "read_url(*)", "mcp(*)", "mcp(*/*)"],
+  },
+});
+
+export type SpawnFn = (
+  command: string,
+  args: string[],
+  options: SpawnOptionsWithoutStdio,
+) => ChildProcessWithoutNullStreams;
+
+export function childEnv(
+  backend: Backend,
+  base: Record<string, string | undefined> = process.env,
+): Record<string, string> {
+  const env: Record<string, string> = { NO_COLOR: "1" };
+  for (const [key, value] of Object.entries(base)) {
+    if (value === undefined || ALWAYS_STRIPPED.test(key)) continue;
+    if (backend.adapter !== "copilot" && GITHUB_TOKENS.test(key)) continue;
+    env[key] = value;
+  }
+  for (const [key, value] of Object.entries(backend.env)) {
+    if (value) env[key] = value;
+  }
+  return env;
+}
+
+export function flatten(messages: ChatMessage[]): string {
+  if (messages.length === 1) return messages[0]?.content ?? "";
+  const turns = messages.map(
+    (message) => `${message.role === "user" ? "User" : "Assistant"}:\n${message.content}`,
+  );
+  return `Continue this conversation. Reply only as the assistant.\n\n${turns.join("\n\n")}`;
+}
+
+/** Every invocation disables tools, so a routed prompt can only produce text. */
+export function buildInvocation(
+  backend: Backend,
+  prompt: string,
+): { args: string[]; stdin?: string } {
+  switch (backend.adapter) {
+    case "copilot":
+      return {
+        args: [
+          "-s",
+          "--no-auto-update",
+          "--no-custom-instructions",
+          "--disable-builtin-mcps",
+          "--available-tools=",
+          "--model",
+          backend.model,
+        ],
+        stdin: prompt,
+      };
+    case "claude-cli":
+      return {
+        args: [
+          "-p",
+          "--model",
+          backend.model,
+          "--output-format",
+          "text",
+          "--tools",
+          "",
+          "--strict-mcp-config",
+          "--no-session-persistence",
+          "--disable-slash-commands",
+        ],
+        stdin: prompt,
+      };
+    case "agy":
+      // agy reads its prompt from argv only.
+      if (process.platform === "win32" && prompt.length > WINDOWS_ARG_LIMIT) {
+        throw new BackendError("unavailable", "Prompt is too long for the agy command line");
+      }
+      return {
+        args: [
+          "--model",
+          backend.model,
+          "--disable-slash-commands",
+          "--settings",
+          AGY_DENY_ALL_TOOLS,
+          "-p",
+          prompt,
+        ],
+      };
+    default:
+      throw new BackendError("bad_request", `${backend.adapter} is not a CLI adapter`);
+  }
+}
+
+/** An empty folder, so CLIs pick up no repo files or project instructions. */
+function sandboxDir(): string {
+  const folder = path.join(os.tmpdir(), "model-switchboard-sandbox");
+  mkdirSync(folder, { recursive: true });
+  return folder;
+}
+
+function killTree(child: ChildProcessWithoutNullStreams): void {
+  if (process.platform === "win32" && child.pid) {
+    nodeSpawn("taskkill", ["/pid", String(child.pid), "/T", "/F"], {
+      stdio: "ignore",
+      windowsHide: true,
+    }).on("error", () => child.kill());
+    return;
+  }
+  child.kill("SIGTERM");
+}
+
+function msUntilNextMonth(now: number): number {
+  const date = new Date(now);
+  return Date.UTC(date.getUTCFullYear(), date.getUTCMonth() + 1, 1) - now;
+}
+
+export function classifyFailure(
+  output: string,
+  command: string,
+  code: number | null,
+  now: number = Date.now(),
+) {
+  const detail = output.replace(ANSI, "").trim().replace(/\s+/g, " ").slice(0, 300);
+  const message = `${command} exited with ${code}: ${detail || "no output"}`;
+  if (RATE_LIMIT.test(output)) {
+    return new BackendError(
+      "rate_limit",
+      message,
+      MONTHLY_LIMIT.test(output) ? msUntilNextMonth(now) : undefined,
+    );
+  }
+  if (AUTH.test(output)) return new BackendError("auth", message);
+  return new BackendError("unavailable", message);
+}
+
+export function createCliAdapter(
+  spawn: SpawnFn = crossSpawn as unknown as SpawnFn,
+  timeoutMs: number = DEFAULT_TIMEOUT_MS,
+): Adapter {
+  return async function* (backend, input) {
+    if (input.attachments.length) {
+      throw new BackendError("unavailable", `${backend.label} cannot read attachments`);
+    }
+    const { args, stdin } = buildInvocation(backend, flatten(input.messages));
+    const command = backend.command ?? backend.adapter;
+    const child = spawn(command, args, {
+      cwd: sandboxDir(),
+      env: childEnv(backend),
+      windowsHide: true,
+    });
+
+    let spawnError: Error | undefined;
+    let stderr = "";
+    let timedOut = false;
+    const closed = new Promise<number | null>((resolve) => {
+      child.on("error", (error) => {
+        spawnError = error;
+        resolve(null);
+      });
+      child.on("close", (code) => resolve(code));
+    });
+    child.stderr.setEncoding("utf8");
+    child.stderr.on("data", (chunk: string) => {
+      if (stderr.length < 8000) stderr += chunk;
+    });
+    child.stdin.on("error", () => {}); // The CLI may exit before reading all of stdin.
+    child.stdin.end(stdin ?? "");
+
+    const stop = () => killTree(child);
+    const timer = setTimeout(() => {
+      timedOut = true;
+      stop();
+    }, timeoutMs);
+    timer.unref();
+    input.signal.addEventListener("abort", stop, { once: true });
+    if (input.signal.aborted) stop();
+
+    let held = "";
+    let released = false;
+    try {
+      child.stdout.setEncoding("utf8");
+      for await (const chunk of child.stdout as AsyncIterable<string>) {
+        const clean = chunk.replace(ANSI, "");
+        if (released) {
+          yield { type: "text", text: clean };
+          continue;
+        }
+        held += clean;
+        if (held.length > HOLD_BACK_CHARS) {
+          released = true;
+          yield { type: "text", text: held };
+        }
+      }
+      const code = await closed;
+
+      if (input.signal.aborted) throw new BackendError("cancelled", "Request cancelled");
+      if (timedOut) throw new BackendError("timeout", `${command} timed out`);
+      if (spawnError) throw new BackendError("unavailable", `Could not start ${command}`);
+      if (code !== 0) throw classifyFailure(`${stderr}\n${held}`, command, code);
+      if (!released) {
+        if (RATE_LIMIT.test(held)) throw classifyFailure(held, command, code);
+        if (!held.trim()) throw new BackendError("unavailable", `${command} returned no output`);
+        yield { type: "text", text: held };
+      }
+    } finally {
+      clearTimeout(timer);
+      input.signal.removeEventListener("abort", stop);
+      if (child.exitCode === null && child.signalCode === null) stop();
+    }
+  };
+}

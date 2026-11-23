@@ -1,0 +1,534 @@
+const $ = (id) => document.getElementById(id);
+
+const state = {
+  history: [],
+  files: [],
+  prompts: [],
+  selectedPrompt: null,
+  controller: null,
+  backendsLoaded: false,
+};
+
+function el(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
+
+async function api(url, body) {
+  const options = body
+    ? {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(body),
+      }
+    : {};
+  const response = await fetch(url, options);
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(data.error || `Request failed (${response.status})`);
+  return data;
+}
+
+/** Renders fenced code and paragraphs with textContent, so model output is never parsed as HTML. */
+function renderText(container, text) {
+  container.replaceChildren();
+  const parts = text.split(/```[^\n]*\n?/);
+  parts.forEach((part, index) => {
+    if (index % 2 === 1) {
+      const pre = el("pre");
+      pre.append(el("code", "", part.replace(/\n$/, "")));
+      container.append(pre);
+      return;
+    }
+    for (const paragraph of part.split(/\n{2,}/)) {
+      if (paragraph.trim()) container.append(el("p", "", paragraph.trim()));
+    }
+  });
+}
+
+function addMessage(role, text = "", meta = "") {
+  $("empty")?.remove();
+  const wrapper = el("article", `message ${role}`);
+  const metaNode = el("div", "meta", meta);
+  const body = el("div", "body");
+  const foot = el("div", "foot");
+  if (meta) wrapper.append(metaNode);
+  wrapper.append(body, foot);
+  if (text) renderText(body, text);
+  $("thread").append(wrapper);
+  scrollThread();
+  return { wrapper, metaNode, body, foot };
+}
+
+function scrollThread() {
+  const thread = $("thread");
+  thread.scrollTop = thread.scrollHeight;
+}
+
+function formatWindow(window) {
+  return (
+    { minute: "this minute", hour: "this hour", "5h": "5 hours", day: "24 hours" }[window] ??
+    (window === "week" ? "7 days" : "this month")
+  );
+}
+
+function formatAmount(value, metric) {
+  if (metric === "usd") return `$${value.toFixed(value < 1 ? 3 : 2)}`;
+  return Math.round(value).toLocaleString();
+}
+
+function formatTime(ms) {
+  const minutes = Math.max(1, Math.round((ms - Date.now()) / 60000));
+  if (minutes < 60) return `${minutes} min`;
+  if (minutes < 2880) return `${Math.round(minutes / 60)} h`;
+  return `${Math.round(minutes / 1440)} days`;
+}
+
+function setBar(bar, share, tone) {
+  const fill = el("span", tone);
+  fill.style.width = `${Math.max(0, Math.min(100, share * 100))}%`;
+  bar.replaceChildren(fill);
+}
+
+function accountStatus(account, usable) {
+  if (account.cooldownUntil) {
+    return ["critical", account.cooldownReason === "Paused by you" ? "Paused" : "Blocked"];
+  }
+  if (!usable) return ["off", "Not set up"];
+  if (account.headroom <= 0) return ["critical", "Limit reached"];
+  if (account.headroom < 0.2) return ["warning", "Running low"];
+  return ["good", "Available"];
+}
+
+function renderUsage(status) {
+  const container = $("usage");
+  container.replaceChildren();
+  for (const account of status.accounts) {
+    const usable = status.backends.some((b) => b.account === account.id && b.available);
+    const [tone, label] = accountStatus(account, usable);
+    const row = el("div", "account");
+    const head = el("div", "account-head");
+    head.append(el("span", "label", account.label), el("span", `status ${tone}`, label));
+
+    if (usable) {
+      const toggle = el("button", "quiet mini", account.cooldownUntil ? "Resume" : "Pause");
+      toggle.type = "button";
+      toggle.setAttribute(
+        "aria-label",
+        `${account.cooldownUntil ? "Resume" : "Pause"} ${account.label}`,
+      );
+      toggle.addEventListener("click", async () => {
+        await api(`/api/accounts/${account.id}/cooldown`, {
+          minutes: account.cooldownUntil ? null : 60,
+        }).catch(showStatusError);
+        refresh();
+      });
+      head.append(toggle);
+    }
+    row.append(head);
+
+    for (const limit of account.limits) {
+      const line = el("div", "limit");
+      const textRow = el("div", "limit-text");
+      const unit = limit.metric === "usd" ? "" : ` ${limit.metric}`;
+      textRow.append(
+        el(
+          "span",
+          "",
+          `${formatAmount(limit.used, limit.metric)} / ${formatAmount(limit.limit, limit.metric)}${unit}`,
+        ),
+        el("span", "", formatWindow(limit.window)),
+      );
+      const bar = el("div", "bar");
+      bar.setAttribute("role", "img");
+      bar.setAttribute("aria-label", `${Math.round((1 - limit.remaining) * 100)}% used`);
+      const barTone = limit.remaining <= 0 ? "critical" : limit.remaining < 0.2 ? "warning" : "";
+      setBar(bar, 1 - limit.remaining, barTone);
+      line.append(textRow, bar);
+      row.append(line);
+    }
+    if (account.cooldownUntil) {
+      row.append(
+        el(
+          "div",
+          "cooldown",
+          `${account.cooldownReason}. Back in ${formatTime(account.cooldownUntil)}.`,
+        ),
+      );
+    }
+    container.append(row);
+  }
+}
+
+function renderMcp(status) {
+  const container = $("mcp");
+  container.replaceChildren();
+  if (!status.mcp.length) container.append(el("p", "muted", "None configured."));
+  for (const server of status.mcp) {
+    const row = el("div", "row");
+    row.append(
+      el("span", "", server.name),
+      el(
+        "span",
+        `status ${server.connected ? "good" : "critical"}`,
+        server.connected ? `Connected, ${server.promptCount} prompts` : "Offline",
+      ),
+    );
+    container.append(row);
+    if (!server.connected && server.error) container.append(el("p", "footnote", server.error));
+  }
+}
+
+function renderBackends(status) {
+  const container = $("backends");
+  container.replaceChildren();
+  const ordered = [...status.backends].sort((a, b) => Number(b.available) - Number(a.available));
+  for (const backend of ordered) {
+    const row = el("div", "row");
+    row.append(
+      el("span", "", backend.label),
+      backend.available
+        ? el("span", "status good", "Ready")
+        : el("span", "why", backend.reason || "Unavailable"),
+    );
+    container.append(row);
+  }
+  if (!state.backendsLoaded) {
+    const select = $("backend");
+    for (const backend of status.backends.filter((b) => b.available)) {
+      const option = el("option", "", backend.label);
+      option.value = backend.id;
+      select.append(option);
+    }
+    state.backendsLoaded = true;
+  }
+}
+
+function renderRecent(status) {
+  const body = $("recent");
+  body.replaceChildren();
+  for (const call of status.recent) {
+    const row = el("tr");
+    row.append(
+      el("td", "", call.backend),
+      el("td", "", call.task),
+      el("td", "", call.status),
+      el("td", "num", (call.inputTokens + call.outputTokens).toLocaleString()),
+    );
+    body.append(row);
+  }
+}
+
+function renderDecision(decision) {
+  const container = $("route");
+  container.replaceChildren();
+  container.append(
+    el("div", "route-choice", decision.label),
+    el("p", "route-reason", decision.reason),
+  );
+  const tags = el("div", "tags");
+  const decider = decision.decidedBy === "heuristic" ? "Scored locally" : decision.decidedBy;
+  for (const text of [decision.task, `complexity ${decision.complexity}`, decider]) {
+    tags.append(el("span", "tag", text));
+  }
+  if (decision.private) tags.append(el("span", "tag", "private"));
+  container.append(tags);
+  if (decision.privateReasons.length) {
+    container.append(
+      el("p", "footnote", `Kept on trusted backends: ${decision.privateReasons.join(", ")}.`),
+    );
+  }
+
+  const top = decision.candidates.slice(0, 5);
+  const max = Math.max(...top.map((candidate) => candidate.score), 0.01);
+  for (const candidate of top) {
+    const row = el("div", `rank${candidate.id === decision.backend ? " chosen" : ""}`);
+    const bar = el("div", "bar");
+    bar.setAttribute("role", "img");
+    bar.setAttribute("aria-label", `Score ${candidate.score}`);
+    setBar(bar, candidate.score / max, "");
+    row.append(
+      el("span", "name", candidate.label),
+      el("span", "value", candidate.score.toFixed(2)),
+      bar,
+    );
+    row.title = `Skill ${candidate.skill}/10, ${Math.round(candidate.headroom * 100)}% quota left, ${candidate.costClass}`;
+    container.append(row);
+  }
+}
+
+function showStatusError(error) {
+  $("composer-status").textContent = error.message;
+}
+
+async function refresh() {
+  try {
+    const status = await api("/api/status");
+    renderUsage(status);
+    renderMcp(status);
+    renderBackends(status);
+    renderRecent(status);
+  } catch (error) {
+    showStatusError(error);
+  }
+}
+
+function setBusy(busy) {
+  $("send").textContent = busy ? "Stop" : "Send";
+  $("send").type = busy ? "button" : "submit";
+}
+
+function readFile(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error(`Could not read ${file.name}`));
+    reader.onload = () =>
+      resolve({
+        name: file.name,
+        mime: file.type || "application/octet-stream",
+        data: String(reader.result).split(",")[1] ?? "",
+      });
+    reader.readAsDataURL(file);
+  });
+}
+
+function renderFiles() {
+  const container = $("files");
+  container.hidden = state.files.length === 0;
+  container.replaceChildren();
+  state.files.forEach((file, index) => {
+    const chip = el("button", "quiet file-chip", `${file.name} ×`);
+    chip.type = "button";
+    chip.setAttribute("aria-label", `Remove ${file.name}`);
+    chip.addEventListener("click", () => {
+      state.files.splice(index, 1);
+      renderFiles();
+    });
+    container.append(chip);
+  });
+}
+
+async function send() {
+  const input = $("prompt");
+  const text = input.value.trim();
+  if (!text && !state.files.length) return;
+
+  const attachments = state.files;
+  const userIndex = state.history.length;
+  state.history.push({ role: "user", content: text });
+  const userMessage = addMessage("user", text || attachments.map((f) => f.name).join(", "));
+  input.value = "";
+  state.files = [];
+  renderFiles();
+
+  const reply = addMessage("assistant", "", "Routing…");
+  const controller = new AbortController();
+  state.controller = controller;
+  setBusy(true);
+  $("composer-status").textContent = "Choosing a model…";
+
+  let output = "";
+  let finished = false;
+
+  const handle = (event) => {
+    switch (event.type) {
+      case "injected":
+        state.history[userIndex].content = event.text;
+        renderText(userMessage.body, event.text);
+        break;
+      case "decision":
+        renderDecision(event.decision);
+        break;
+      case "attempt":
+        reply.metaNode.textContent = event.label;
+        $("composer-status").textContent = `Waiting on ${event.label}…`;
+        break;
+      case "fallback":
+        $("composer-status").textContent = `${event.from} failed, trying the next model…`;
+        break;
+      case "text":
+        output += event.text;
+        renderText(reply.body, output);
+        scrollThread();
+        break;
+      case "image": {
+        const image = el("img");
+        image.src = `data:${event.mime};base64,${event.data}`;
+        image.alt = "Generated image";
+        reply.body.append(image);
+        scrollThread();
+        break;
+      }
+      case "done": {
+        finished = true;
+        const cost = event.usd > 0 ? `, $${event.usd.toFixed(4)}` : "";
+        const approx = event.estimated ? "~" : "";
+        reply.foot.textContent = `${(event.latencyMs / 1000).toFixed(1)}s, ${approx}${event.outputTokens.toLocaleString()} tokens out${cost}`;
+        state.history.push({ role: "assistant", content: output });
+        break;
+      }
+      case "error":
+        finished = true;
+        reply.wrapper.classList.add("error");
+        reply.metaNode.textContent = "Not completed";
+        if (output) reply.body.append(el("p", "muted", event.message));
+        else renderText(reply.body, event.message);
+        break;
+    }
+  };
+
+  try {
+    const response = await fetch("/api/run", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        messages: state.history,
+        attachments,
+        hints: {
+          priority: $("priority").value,
+          backend: $("backend").value,
+          private: $("private").checked,
+        },
+      }),
+      signal: controller.signal,
+    });
+    if (!response.ok || !response.body) {
+      const data = await response.json().catch(() => ({}));
+      throw new Error(data.error || `Request failed (${response.status})`);
+    }
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split("\n");
+      buffer = lines.pop() ?? "";
+      for (const line of lines) if (line.trim()) handle(JSON.parse(line));
+    }
+    if (!finished) throw new Error("The connection ended before the model finished.");
+  } catch (error) {
+    if (!finished) {
+      handle({
+        type: "error",
+        message: error.name === "AbortError" ? "Stopped." : error.message,
+      });
+    }
+  } finally {
+    if (state.history.at(-1)?.role === "user") state.history.splice(userIndex, 1);
+    state.controller = null;
+    setBusy(false);
+    $("composer-status").textContent = "";
+    refresh();
+  }
+}
+
+function renderPromptList() {
+  const query = $("prompt-search").value.toLowerCase();
+  const list = $("prompt-list");
+  list.replaceChildren();
+  const matches = state.prompts.filter((prompt) =>
+    `${prompt.name} ${prompt.description ?? ""}`.toLowerCase().includes(query),
+  );
+  if (!matches.length) list.append(el("p", "muted", "No prompts found."));
+  for (const prompt of matches) {
+    const item = el("button", "prompt-item", prompt.name);
+    item.type = "button";
+    if (prompt === state.selectedPrompt) item.classList.add("selected");
+    if (prompt.description) item.append(el("small", "", prompt.description));
+    item.addEventListener("click", () => selectPrompt(prompt));
+    list.append(item);
+  }
+}
+
+function selectPrompt(prompt) {
+  state.selectedPrompt = prompt;
+  $("prompt-form").hidden = false;
+  $("prompt-name").textContent = prompt.name;
+  $("prompt-description").textContent = prompt.description ?? "";
+  const args = $("prompt-args");
+  args.replaceChildren();
+  for (const argument of prompt.arguments) {
+    const label = el("label", "", `${argument.name}${argument.required ? " (required)" : ""}`);
+    const input = el("input");
+    input.type = "text";
+    input.name = argument.name;
+    input.required = argument.required;
+    input.placeholder = argument.description ?? "";
+    label.append(input);
+    args.append(label);
+  }
+  renderPromptList();
+}
+
+async function openPrompts() {
+  try {
+    const { prompts } = await api("/api/mcp/prompts");
+    state.prompts = prompts;
+    state.selectedPrompt = null;
+    $("prompt-form").hidden = true;
+    $("prompt-search").value = "";
+    renderPromptList();
+    $("prompt-dialog").showModal();
+  } catch (error) {
+    showStatusError(error);
+  }
+}
+
+$("composer").addEventListener("submit", (event) => {
+  event.preventDefault();
+  if (!state.controller) send();
+});
+$("send").addEventListener("click", () => state.controller?.abort());
+$("prompt").addEventListener("keydown", (event) => {
+  if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
+    event.preventDefault();
+    if (!state.controller) send();
+  }
+});
+$("attach").addEventListener("change", async (event) => {
+  try {
+    const added = await Promise.all([...event.target.files].map(readFile));
+    state.files.push(...added);
+    renderFiles();
+  } catch (error) {
+    showStatusError(error);
+  }
+  event.target.value = "";
+});
+$("new-chat").addEventListener("click", () => {
+  state.controller?.abort();
+  state.history = [];
+  $("thread").replaceChildren();
+  $("route").replaceChildren(el("p", "muted", "No prompt routed yet."));
+});
+$("open-prompts").addEventListener("click", openPrompts);
+$("close-prompts").addEventListener("click", () => $("prompt-dialog").close());
+$("prompt-search").addEventListener("input", renderPromptList);
+$("prompt-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const prompt = state.selectedPrompt;
+  if (!prompt) return;
+  const values = {};
+  for (const input of $("prompt-args").querySelectorAll("input")) {
+    if (input.value) values[input.name] = input.value;
+  }
+  try {
+    const { text } = await api("/api/mcp/render", {
+      server: prompt.server,
+      name: prompt.name,
+      arguments: values,
+    });
+    const composer = $("prompt");
+    composer.value = composer.value ? `${composer.value}\n\n${text}` : text;
+    $("prompt-dialog").close();
+    composer.focus();
+  } catch (error) {
+    $("prompt-description").textContent = error.message;
+  }
+});
+
+refresh();
+setInterval(refresh, 10_000);

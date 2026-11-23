@@ -1,0 +1,229 @@
+import { readFileSync } from "node:fs";
+import path from "node:path";
+import { parse } from "yaml";
+import { TASKS } from "./types.ts";
+import type {
+  Account,
+  AdapterName,
+  Backend,
+  Config,
+  LimitRule,
+  McpServerConfig,
+  Task,
+} from "./types.ts";
+
+export const REPO_ROOT = path.resolve(import.meta.dirname, "..");
+
+type Env = Record<string, string | undefined>;
+type Raw = Record<string, unknown>;
+
+const VARIABLE = /\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}/g;
+const ADAPTERS: AdapterName[] = ["copilot", "agy", "claude-cli", "openai", "gemini", "anthropic"];
+const WINDOWS = ["minute", "hour", "5h", "day", "week", "month"];
+const DEFAULT_COMMANDS: Partial<Record<AdapterName, string>> = {
+  copilot: "copilot",
+  agy: "agy",
+  "claude-cli": "claude",
+};
+
+export class ConfigError extends Error {
+  constructor(message: string) {
+    super(`Invalid config: ${message}`);
+    this.name = "ConfigError";
+  }
+}
+
+function expand(value: unknown, env: Env): unknown {
+  if (typeof value === "string") {
+    return value.replace(
+      VARIABLE,
+      (_match, name: string, fallback?: string) => env[name] || fallback || "",
+    );
+  }
+  if (Array.isArray(value)) return value.map((item) => expand(item, env));
+  if (value && typeof value === "object") {
+    return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, expand(v, env)]));
+  }
+  return value;
+}
+
+function asRecord(value: unknown, where: string): Raw {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new ConfigError(`${where} must be a mapping`);
+  }
+  return value as Raw;
+}
+
+function asList(value: unknown, where: string): unknown[] {
+  if (value === undefined) return [];
+  if (!Array.isArray(value)) throw new ConfigError(`${where} must be a list`);
+  return value;
+}
+
+function text(value: unknown, where: string): string {
+  if (typeof value !== "string" || !value.trim()) {
+    throw new ConfigError(`${where} must be a non-empty string`);
+  }
+  return value;
+}
+
+function parseLimit(value: unknown, where: string): LimitRule {
+  const raw = asRecord(value, where);
+  if (!WINDOWS.includes(String(raw.window))) {
+    throw new ConfigError(`${where}.window must be one of ${WINDOWS.join(", ")}`);
+  }
+  const rule: LimitRule = { window: raw.window as LimitRule["window"] };
+  for (const metric of ["requests", "tokens", "usd"] as const) {
+    if (raw[metric] === undefined) continue;
+    const amount = Number(raw[metric]);
+    if (!Number.isFinite(amount) || amount <= 0) {
+      throw new ConfigError(`${where}.${metric} must be a positive number`);
+    }
+    rule[metric] = amount;
+  }
+  if (rule.requests === undefined && rule.tokens === undefined && rule.usd === undefined) {
+    throw new ConfigError(`${where} needs requests, tokens or usd`);
+  }
+  return rule;
+}
+
+function parseAccounts(value: unknown): Map<string, Account> {
+  const accounts = new Map<string, Account>();
+  for (const [id, entry] of Object.entries(asRecord(value, "accounts"))) {
+    const raw = asRecord(entry, `accounts.${id}`);
+    const kind = String(raw.kind ?? "subscription");
+    if (kind !== "subscription" && kind !== "api" && kind !== "free") {
+      throw new ConfigError(`accounts.${id}.kind must be subscription, api or free`);
+    }
+    accounts.set(id, {
+      id,
+      label: text(raw.label ?? id, `accounts.${id}.label`),
+      kind,
+      limits: asList(raw.limits, `accounts.${id}.limits`).map((limit, index) =>
+        parseLimit(limit, `accounts.${id}.limits[${index}]`),
+      ),
+    });
+  }
+  return accounts;
+}
+
+function parseSkills(value: unknown, where: string): Partial<Record<Task, number>> {
+  const skills: Partial<Record<Task, number>> = {};
+  for (const [task, score] of Object.entries(asRecord(value, where))) {
+    if (!TASKS.includes(task as Task)) throw new ConfigError(`${where} has unknown task ${task}`);
+    const number = Number(score);
+    if (!Number.isFinite(number) || number < 0 || number > 10) {
+      throw new ConfigError(`${where}.${task} must be between 0 and 10`);
+    }
+    skills[task as Task] = number;
+  }
+  return skills;
+}
+
+function parseBackend(value: unknown, index: number, accounts: Map<string, Account>): Backend {
+  const raw = asRecord(value, `backends[${index}]`);
+  const id = text(raw.id, `backends[${index}].id`);
+  const where = `backend ${id}`;
+  const account = text(raw.account, `${where}.account`);
+  if (!accounts.has(account)) throw new ConfigError(`${where} uses unknown account ${account}`);
+  const adapter = raw.adapter as AdapterName;
+  if (!ADAPTERS.includes(adapter)) {
+    throw new ConfigError(`${where}.adapter must be one of ${ADAPTERS.join(", ")}`);
+  }
+  const apiKeyEnv = raw.apiKeyEnv === undefined ? undefined : text(raw.apiKeyEnv, where);
+  if (["openai", "gemini", "anthropic"].includes(adapter) && !apiKeyEnv) {
+    throw new ConfigError(`${where} needs apiKeyEnv`);
+  }
+  if (adapter === "openai" && !raw.baseUrl) throw new ConfigError(`${where} needs baseUrl`);
+  const requiresEnv = asList(raw.requiresEnv, `${where}.requiresEnv`).map(String);
+  if (apiKeyEnv && !requiresEnv.includes(apiKeyEnv)) requiresEnv.push(apiKeyEnv);
+  const price = raw.price === undefined ? {} : asRecord(raw.price, `${where}.price`);
+  const trust = raw.trust ?? "high";
+  if (trust !== "high" && trust !== "low") throw new ConfigError(`${where}.trust must be high/low`);
+
+  return {
+    id,
+    label: text(raw.label ?? id, `${where}.label`),
+    account,
+    adapter,
+    // A model may be empty until its requiresEnv variable is set.
+    model: String(raw.model ?? ""),
+    trust,
+    skills: parseSkills(raw.skills, `${where}.skills`),
+    speed: Number(raw.speed ?? 5),
+    bias: Number(raw.bias ?? 0),
+    requestWeight: Number(raw.requestWeight ?? 1),
+    price: { input: Number(price.input ?? 0), output: Number(price.output ?? 0) },
+    requiresEnv,
+    env: Object.fromEntries(
+      Object.entries(raw.env === undefined ? {} : asRecord(raw.env, `${where}.env`)).map(
+        ([key, envValue]) => [key, String(envValue)],
+      ),
+    ),
+    command: raw.command === undefined ? DEFAULT_COMMANDS[adapter] : String(raw.command),
+    baseUrl: raw.baseUrl === undefined ? undefined : String(raw.baseUrl).replace(/\/+$/, ""),
+    apiKeyEnv,
+  };
+}
+
+function parseMcpServer(value: unknown, index: number): McpServerConfig {
+  const raw = asRecord(value, `mcpServers[${index}]`);
+  return {
+    name: text(raw.name, `mcpServers[${index}].name`),
+    command: text(raw.command, `mcpServers[${index}].command`),
+    args: asList(raw.args, `mcpServers[${index}].args`).map(String),
+    env:
+      raw.env === undefined
+        ? undefined
+        : Object.fromEntries(
+            Object.entries(asRecord(raw.env, `mcpServers[${index}].env`)).map(([k, v]) => [
+              k,
+              String(v),
+            ]),
+          ),
+  };
+}
+
+export function parseConfig(source: string, env: Env = process.env): Config {
+  const root = asRecord(expand(parse(source), env), "config");
+  const accounts = parseAccounts(root.accounts);
+  const backends = asList(root.backends, "backends").map((entry, index) =>
+    parseBackend(entry, index, accounts),
+  );
+  if (!backends.length) throw new ConfigError("at least one backend is required");
+
+  const ids = new Set<string>();
+  for (const backend of backends) {
+    if (ids.has(backend.id)) throw new ConfigError(`duplicate backend id ${backend.id}`);
+    ids.add(backend.id);
+  }
+
+  const router = root.router === undefined ? {} : asRecord(root.router, "router");
+  const decisionBackends = asList(router.decisionBackends, "router.decisionBackends").map(String);
+  for (const id of decisionBackends) {
+    if (!ids.has(id)) throw new ConfigError(`router.decisionBackends has unknown backend ${id}`);
+  }
+
+  return {
+    router: {
+      decisionBackends,
+      decisionTimeoutMs: Number(router.decisionTimeoutMs ?? 30_000),
+      reserve: Number(router.reserve ?? 0.05),
+      maxFallbacks: Number(router.maxFallbacks ?? 3),
+    },
+    accounts,
+    backends,
+    mcpServers: asList(root.mcpServers, "mcpServers").map(parseMcpServer),
+  };
+}
+
+export function loadConfig(env: Env = process.env): Config {
+  const file = path.resolve(REPO_ROOT, env.SWITCHBOARD_CONFIG || "config/switchboard.yaml");
+  let source: string;
+  try {
+    source = readFileSync(file, "utf8");
+  } catch {
+    throw new ConfigError(`cannot read ${file}`);
+  }
+  return parseConfig(source, env);
+}

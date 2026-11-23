@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Model Switchboard</title>
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <h1>Model Switchboard</h1>
+      <div class="controls">
+        <label>
+          Priority
+          <select id="priority">
+            <option value="balanced">Balanced</option>
+            <option value="quality">Best quality</option>
+            <option value="cheap">Save quota</option>
+            <option value="fast">Fastest</option>
+          </select>
+        </label>
+        <label>
+          Model
+          <select id="backend">
+            <option value="auto">Auto route</option>
+          </select>
+        </label>
+        <label class="check" title="Only send this prompt to trusted backends">
+          <input id="private" type="checkbox" />
+          Private
+        </label>
+        <button id="new-chat" type="button" class="quiet">New chat</button>
+      </div>
+    </header>
+
+    <main class="layout">
+      <section class="chat" aria-label="Conversation">
+        <div id="thread" class="thread" aria-live="polite">
+          <div id="empty" class="empty">
+            <h2>Ask anything</h2>
+            <p>
+              Each prompt goes to the best model with quota left. Type
+              <code>/prompt-name</code> or open Prompts to inject one from your MCP library.
+            </p>
+          </div>
+        </div>
+
+        <form id="composer" class="composer">
+          <div id="files" class="files" hidden></div>
+          <textarea
+            id="prompt"
+            rows="3"
+            placeholder="Message, or /prompt-name key=value"
+            aria-label="Prompt"
+          ></textarea>
+          <div class="composer-actions">
+            <button id="open-prompts" type="button" class="quiet">Prompts</button>
+            <label class="quiet button">
+              Attach
+              <input id="attach" type="file" multiple hidden />
+            </label>
+            <span id="composer-status" class="muted" role="status"></span>
+            <button id="send" type="submit">Send</button>
+          </div>
+        </form>
+      </section>
+
+      <aside class="rail">
+        <section class="panel" aria-labelledby="route-title">
+          <h2 id="route-title">Routing decision</h2>
+          <div id="route"><p class="muted">No prompt routed yet.</p></div>
+        </section>
+        <section class="panel" aria-labelledby="usage-title">
+          <h2 id="usage-title">Usage limits</h2>
+          <div id="usage"></div>
+          <p class="footnote">Counts calls made here against the limits in your config.</p>
+        </section>
+        <section class="panel" aria-labelledby="mcp-title">
+          <h2 id="mcp-title">MCP servers</h2>
+          <div id="mcp"></div>
+        </section>
+        <section class="panel" aria-labelledby="backends-title">
+          <h2 id="backends-title">Backends</h2>
+          <div id="backends"></div>
+        </section>
+        <section class="panel" aria-labelledby="recent-title">
+          <h2 id="recent-title">Recent calls</h2>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th scope="col">Backend</th>
+                  <th scope="col">Task</th>
+                  <th scope="col">Status</th>
+                  <th scope="col" class="num">Tokens</th>
+                </tr>
+              </thead>
+              <tbody id="recent"></tbody>
+            </table>
+          </div>
+        </section>
+      </aside>
+    </main>
+
+    <dialog id="prompt-dialog" aria-labelledby="prompt-dialog-title">
+      <div class="dialog-head">
+        <h2 id="prompt-dialog-title">Inject a prompt</h2>
+        <button id="close-prompts" type="button" class="quiet">Close</button>
+      </div>
+      <input id="prompt-search" type="search" placeholder="Filter prompts" aria-label="Filter" />
+      <div id="prompt-list" class="prompt-list"></div>
+      <form id="prompt-form" hidden>
+        <h3 id="prompt-name"></h3>
+        <p id="prompt-description" class="muted"></p>
+        <div id="prompt-args"></div>
+        <button type="submit">Insert into composer</button>
+      </form>
+    </dialog>
+
+    <script type="module" src="/app.js"></script>
+  </body>
+</html>

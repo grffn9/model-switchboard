@@ -1,0 +1,530 @@
+import { checkBackend } from "./availability.ts";
+import type { McpHub } from "./mcp.ts";
+import { detectSensitive } from "./privacy.ts";
+import {
+  buildDecisionPrompt,
+  canHandle,
+  classify,
+  estimateComplexity,
+  inputModes,
+  parseVerdict,
+  rankCandidates,
+} from "./router.ts";
+import type { RankInput, Verdict } from "./router.ts";
+import { BackendError, PRIORITIES, TASKS } from "./types.ts";
+import type {
+  Account,
+  AccountHeadroom,
+  Adapter,
+  AdapterName,
+  Attachment,
+  Backend,
+  Candidate,
+  ChatMessage,
+  Complexity,
+  Config,
+  Decision,
+  FailureKind,
+  InputMode,
+  Priority,
+  RunEvent,
+  RunRequest,
+  Task,
+} from "./types.ts";
+import type { UsageLedger } from "./usage.ts";
+
+const RATE_LIMIT_COOLDOWN_MS = 15 * 60_000;
+const CLI_RATE_LIMIT_COOLDOWN_MS = 60 * 60_000;
+const AUTH_COOLDOWN_MS = 60 * 60_000;
+const MODEL_BLOCK_MS = 6 * 60 * 60_000;
+const MODEL_MISSING = /model\b.*\b(?:not available|not found|does not exist)|HTTP 404/i;
+const FAILS_OVER: FailureKind[] = ["rate_limit", "auth", "unavailable", "timeout"];
+const MAX_ATTACHMENTS = 10;
+
+export class RequestError extends Error {}
+
+export interface EngineDeps {
+  config: Config;
+  ledger: UsageLedger;
+  adapters: Record<AdapterName, Adapter>;
+  mcp?: McpHub;
+  env?: Record<string, string | undefined>;
+  hasCommand?: (command: string) => boolean;
+  now?: () => number;
+}
+
+interface Prepared {
+  messages: ChatMessage[];
+  attachments: Attachment[];
+  hints: NonNullable<RunRequest["hints"]>;
+  lastText: string;
+  injected: boolean;
+}
+
+const estimateTokens = (text: string) => Math.ceil(text.length / 4);
+
+export class Engine {
+  private readonly deps: EngineDeps;
+  private readonly byId: Map<string, Backend>;
+  /** Backends whose model the provider says this account cannot use. */
+  private readonly modelBlocks = new Map<string, number>();
+
+  constructor(deps: EngineDeps) {
+    this.deps = deps;
+    this.byId = new Map(deps.config.backends.map((backend) => [backend.id, backend]));
+  }
+
+  private now(): number {
+    return this.deps.now?.() ?? Date.now();
+  }
+
+  private account(backend: Backend): Account {
+    return this.deps.config.accounts.get(backend.account) as Account;
+  }
+
+  private availability(backend: Backend): { available: boolean; reason?: string } {
+    if ((this.modelBlocks.get(backend.id) ?? 0) > this.now()) {
+      return { available: false, reason: "Model not available on this account" };
+    }
+    return checkBackend(backend, this.deps.env ?? process.env, this.deps.hasCommand);
+  }
+
+  /** Returns why a backend cannot serve right now, or null if it can. */
+  private blockedReason(backend: Backend, usage: AccountHeadroom): string | null {
+    const availability = this.availability(backend);
+    if (!availability.available) return availability.reason ?? "Unavailable";
+    if (usage.cooldownUntil !== null) return usage.cooldownReason ?? "Cooling down";
+    if (usage.headroom <= 0) return "Usage limit reached";
+    return null;
+  }
+
+  status() {
+    const now = this.now();
+    const accounts = [...this.deps.config.accounts.values()].map((account) => ({
+      id: account.id,
+      label: account.label,
+      kind: account.kind,
+      ...this.deps.ledger.headroom(account, now),
+    }));
+    const backends = this.deps.config.backends.map((backend) => {
+      const availability = this.availability(backend);
+      return {
+        id: backend.id,
+        label: backend.label,
+        account: backend.account,
+        model: backend.model,
+        trust: backend.trust,
+        tasks: Object.keys(backend.skills),
+        available: availability.available,
+        reason: availability.reason ?? null,
+      };
+    });
+    return {
+      now,
+      accounts,
+      backends,
+      mcp: this.deps.mcp?.status() ?? [],
+      recent: this.deps.ledger.recent(12),
+    };
+  }
+
+  private async prepare(request: RunRequest): Promise<Prepared> {
+    if (!Array.isArray(request.messages) || !request.messages.length) {
+      throw new RequestError("messages must be a non-empty list");
+    }
+    const messages = request.messages.map((message) => {
+      if (
+        (message?.role !== "user" && message?.role !== "assistant") ||
+        typeof message.content !== "string"
+      ) {
+        throw new RequestError("each message needs a role and text content");
+      }
+      return { role: message.role, content: message.content };
+    });
+    const last = messages.at(-1) as ChatMessage;
+    if (last.role !== "user") throw new RequestError("the last message must be from the user");
+
+    const attachments = request.attachments ?? [];
+    if (!Array.isArray(attachments) || attachments.length > MAX_ATTACHMENTS) {
+      throw new RequestError(`attach at most ${MAX_ATTACHMENTS} files`);
+    }
+    for (const file of attachments) {
+      if (typeof file?.mime !== "string" || typeof file.data !== "string") {
+        throw new RequestError("each attachment needs a mime type and base64 data");
+      }
+    }
+    if (!last.content.trim() && !attachments.length) throw new RequestError("prompt is empty");
+
+    const hints = request.hints ?? {};
+    if (hints.priority && !PRIORITIES.includes(hints.priority)) {
+      throw new RequestError(`priority must be one of ${PRIORITIES.join(", ")}`);
+    }
+    if (hints.task && !TASKS.includes(hints.task)) {
+      throw new RequestError(`task must be one of ${TASKS.join(", ")}`);
+    }
+
+    let injected = false;
+    if (this.deps.mcp && last.content.startsWith("/")) {
+      const expanded = await this.deps.mcp.expandSlash(last.content);
+      if (expanded !== null) {
+        last.content = expanded;
+        injected = true;
+      }
+    }
+    return { messages, attachments, hints, lastText: last.content, injected };
+  }
+
+  private rank(
+    task: Task,
+    modes: InputMode[],
+    priority: Priority,
+    complexity: Complexity,
+    isPrivate: boolean,
+  ): { ranked: Candidate[]; excluded: Decision["excluded"] } {
+    const now = this.now();
+    const inputs: RankInput[] = [];
+    const excluded: Decision["excluded"] = [];
+    for (const backend of this.deps.config.backends) {
+      const account = this.account(backend);
+      const usage = this.deps.ledger.headroom(account, now);
+      let reason = this.blockedReason(backend, usage);
+      if (!reason && isPrivate && backend.trust !== "high")
+        reason = "Not trusted with private data";
+      if (!reason && !canHandle(backend, task, modes)) reason = `Cannot do ${task}`;
+      if (reason) excluded.push({ id: backend.id, label: backend.label, reason });
+      else inputs.push({ backend, account, headroom: usage.headroom });
+    }
+    const ranked = rankCandidates(
+      inputs,
+      task,
+      priority,
+      complexity,
+      this.deps.config.router.reserve,
+    );
+    return { ranked, excluded };
+  }
+
+  private async askDecisionModel(
+    text: string,
+    ranked: Candidate[],
+    priority: Priority,
+    isPrivate: boolean,
+    signal: AbortSignal,
+  ): Promise<{ verdict: Verdict; backend: Backend } | null> {
+    const { decisionBackends, decisionTimeoutMs } = this.deps.config.router;
+    const now = this.now();
+    for (const id of decisionBackends) {
+      const backend = this.byId.get(id) as Backend;
+      if (isPrivate && backend.trust !== "high") continue;
+      const usage = this.deps.ledger.headroom(this.account(backend), now);
+      if (this.blockedReason(backend, usage)) continue;
+
+      const prompt = buildDecisionPrompt(text, ranked, this.byId, priority);
+      const timeout = AbortSignal.timeout(decisionTimeoutMs);
+      const callSignal = AbortSignal.any([signal, timeout]);
+      let output = "";
+      try {
+        const result = await this.call(
+          backend,
+          {
+            messages: [{ role: "user", content: prompt }],
+            attachments: [],
+            task: "router",
+            complexity: 1,
+            signal: callSignal,
+            maxOutputTokens: 300,
+          },
+          (event) => {
+            if (event.type === "text") output += event.text;
+          },
+        );
+        if (result.failure) continue;
+      } catch {
+        continue;
+      }
+      const verdict = parseVerdict(output);
+      if (verdict) return { verdict, backend };
+    }
+    return null;
+  }
+
+  private async decide(prepared: Prepared, signal: AbortSignal): Promise<Decision> {
+    const { hints, attachments, messages, lastText } = prepared;
+    const modes = inputModes(attachments);
+    const privateReasons = detectSensitive(messages.map((message) => message.content).join("\n"));
+    const isPrivate = Boolean(hints.private) || privateReasons.length > 0;
+    const priority = hints.priority ?? "balanced";
+    let task = hints.task ?? classify(lastText, modes);
+    let complexity = estimateComplexity(lastText);
+    let { ranked, excluded } = this.rank(task, modes, priority, complexity, isPrivate);
+
+    const forced = hints.backend && hints.backend !== "auto" ? hints.backend : null;
+    if (forced) {
+      const backend = this.byId.get(forced);
+      if (!backend) throw new RequestError(`Unknown backend: ${forced}`);
+      const candidate = ranked.find((entry) => entry.id === forced);
+      if (!candidate) {
+        const why = excluded.find((entry) => entry.id === forced)?.reason ?? "Unavailable";
+        throw new RequestError(`${backend.label} cannot take this prompt: ${why}`);
+      }
+      return {
+        task,
+        complexity,
+        priority,
+        backend: forced,
+        label: backend.label,
+        reason: "You picked this model",
+        decidedBy: "manual",
+        private: isPrivate,
+        privateReasons,
+        fallbacks: [],
+        candidates: ranked,
+        excluded,
+      };
+    }
+
+    if (!ranked.length) {
+      throw new RequestError(
+        isPrivate
+          ? "No trusted backend is available for this private prompt"
+          : `No backend is available for ${task}`,
+      );
+    }
+
+    let chosen = ranked[0] as Candidate;
+    let decidedBy = "heuristic";
+    let reason = `Top score for ${task} at current quota`;
+
+    if (ranked.length > 1 && hints.useDecisionModel !== false) {
+      const answer = await this.askDecisionModel(lastText, ranked, priority, isPrivate, signal);
+      if (answer) {
+        const { verdict, backend: decider } = answer;
+        const nextTask = hints.task ?? verdict.task;
+        const next = this.rank(nextTask, modes, priority, verdict.complexity, isPrivate);
+        if (next.ranked.length) {
+          task = nextTask;
+          complexity = verdict.complexity;
+          ranked = next.ranked;
+          excluded = next.excluded;
+          chosen = ranked[0] as Candidate;
+          const reserve = this.deps.config.router.reserve;
+          const pick = ranked.find((entry) => entry.id === verdict.backend);
+          const hasHealthy = ranked.some((entry) => entry.headroom >= reserve);
+          if (pick && (pick.headroom >= reserve || !hasHealthy)) {
+            chosen = pick;
+            decidedBy = decider.id;
+            reason = verdict.reason || `Chosen by ${decider.label}`;
+          } else {
+            reason = `Top score for ${task}; ${decider.label} picked an ineligible backend`;
+          }
+        }
+      }
+    }
+
+    const { maxFallbacks } = this.deps.config.router;
+    return {
+      task,
+      complexity,
+      priority,
+      backend: chosen.id,
+      label: chosen.label,
+      reason,
+      decidedBy,
+      private: isPrivate,
+      privateReasons,
+      fallbacks: ranked
+        .filter((entry) => entry.id !== chosen.id)
+        .slice(0, maxFallbacks)
+        .map((entry) => entry.id),
+      candidates: ranked,
+      excluded,
+    };
+  }
+
+  async route(request: RunRequest, signal: AbortSignal = new AbortController().signal) {
+    return this.decide(await this.prepare(request), signal);
+  }
+
+  /** Runs one backend, records the call, and reports failures instead of throwing them. */
+  private async call(
+    backend: Backend,
+    input: Parameters<Adapter>[1],
+    emit: (
+      event: { type: "text"; text: string } | { type: "image"; mime: string; data: string },
+    ) => void,
+  ) {
+    const started = this.now();
+    let outputText = "";
+    let hasOutput = false;
+    let reported: { inputTokens: number; outputTokens: number } | null = null;
+    let failure: BackendError | null = null;
+    try {
+      for await (const event of this.deps.adapters[backend.adapter](backend, input)) {
+        if (event.type === "usage") {
+          reported = { inputTokens: event.inputTokens, outputTokens: event.outputTokens };
+          continue;
+        }
+        hasOutput = true;
+        if (event.type === "text") outputText += event.text;
+        emit(event);
+      }
+    } catch (error) {
+      failure =
+        error instanceof BackendError
+          ? error
+          : new BackendError("unavailable", error instanceof Error ? error.message : "Failed");
+    }
+
+    const inputChars = input.messages.reduce((sum, message) => sum + message.content.length, 0);
+    const usage = reported ?? {
+      inputTokens: Math.ceil(inputChars / 4),
+      outputTokens: estimateTokens(outputText),
+    };
+    const usd =
+      (usage.inputTokens * backend.price.input + usage.outputTokens * backend.price.output) /
+      1_000_000;
+    const latencyMs = this.now() - started;
+    this.deps.ledger.record({
+      ts: this.now(),
+      account: backend.account,
+      backend: backend.id,
+      task: input.task,
+      status: failure ? (hasOutput ? "partial" : failure.kind) : "ok",
+      inputTokens: failure && !hasOutput ? 0 : usage.inputTokens,
+      outputTokens: failure && !hasOutput ? 0 : usage.outputTokens,
+      usd: failure && !hasOutput ? 0 : usd,
+      weight: backend.requestWeight,
+      latencyMs,
+      estimated: reported === null,
+    });
+    if (failure) this.applyCooldown(backend, failure);
+    return { failure, hasOutput, usage, usd, latencyMs, estimated: reported === null };
+  }
+
+  private applyCooldown(backend: Backend, failure: BackendError): void {
+    if (failure.kind === "rate_limit") {
+      const isCli = Boolean(backend.command);
+      const wait =
+        failure.retryAfterMs ?? (isCli ? CLI_RATE_LIMIT_COOLDOWN_MS : RATE_LIMIT_COOLDOWN_MS);
+      this.deps.ledger.setCooldown(backend.account, this.now() + wait, "Provider limit reached");
+    } else if (failure.kind === "auth") {
+      this.deps.ledger.setCooldown(
+        backend.account,
+        this.now() + AUTH_COOLDOWN_MS,
+        "Sign-in or API key rejected",
+      );
+    } else if (failure.kind === "unavailable" && MODEL_MISSING.test(failure.message)) {
+      // Only this model is affected, so the rest of the account stays routable.
+      this.modelBlocks.set(backend.id, this.now() + MODEL_BLOCK_MS);
+    }
+  }
+
+  async *run(request: RunRequest, signal: AbortSignal): AsyncGenerator<RunEvent> {
+    let prepared: Prepared;
+    let decision: Decision;
+    try {
+      prepared = await this.prepare(request);
+      if (prepared.injected) yield { type: "injected", text: prepared.lastText };
+      decision = await this.decide(prepared, signal);
+    } catch (error) {
+      yield { type: "error", message: error instanceof Error ? error.message : "Routing failed" };
+      return;
+    }
+    yield { type: "decision", decision };
+
+    const order = [decision.backend, ...decision.fallbacks];
+    let lastFailure: BackendError | null = null;
+
+    for (const [index, id] of order.entries()) {
+      if (signal.aborted) {
+        yield { type: "error", message: "Cancelled", kind: "cancelled" };
+        return;
+      }
+      const backend = this.byId.get(id) as Backend;
+      // An earlier failure may have put this account on cooldown.
+      if (index > 0) {
+        const usage = this.deps.ledger.headroom(this.account(backend), this.now());
+        if (this.blockedReason(backend, usage)) continue;
+      }
+      yield { type: "attempt", backend: id, label: backend.label, attempt: index + 1 };
+
+      const queue: RunEvent[] = [];
+      let wake: (() => void) | null = null;
+      let finished = false;
+      const pending = this.call(
+        backend,
+        {
+          messages: prepared.messages,
+          attachments: prepared.attachments,
+          task: decision.task,
+          complexity: decision.complexity,
+          signal,
+        },
+        (event) => {
+          queue.push(event);
+          wake?.();
+        },
+      ).finally(() => {
+        finished = true;
+        wake?.();
+      });
+
+      while (!finished || queue.length) {
+        const event = queue.shift();
+        if (event) {
+          yield event;
+          continue;
+        }
+        await new Promise<void>((resolve) => {
+          wake = resolve;
+        });
+        wake = null;
+      }
+
+      const result = await pending;
+      if (!result.failure) {
+        yield {
+          type: "done",
+          backend: id,
+          label: backend.label,
+          inputTokens: result.usage.inputTokens,
+          outputTokens: result.usage.outputTokens,
+          usd: result.usd,
+          latencyMs: result.latencyMs,
+          estimated: result.estimated,
+        };
+        return;
+      }
+
+      lastFailure = result.failure;
+      // Never splice two models' output, and never shop a refusal around other providers.
+      if (result.hasOutput || !FAILS_OVER.includes(result.failure.kind)) {
+        yield { type: "error", message: result.failure.message, kind: result.failure.kind };
+        return;
+      }
+      yield { type: "fallback", from: id, reason: result.failure.message };
+    }
+
+    yield {
+      type: "error",
+      message: lastFailure
+        ? `All backends failed. Last error: ${lastFailure.message}`
+        : "No backend could take this prompt",
+      kind: lastFailure?.kind,
+    };
+  }
+
+  setCooldown(accountId: string, minutes: number | null): void {
+    if (!this.deps.config.accounts.has(accountId)) {
+      throw new RequestError(`Unknown account: ${accountId}`);
+    }
+    if (minutes === null) {
+      this.deps.ledger.clearCooldown(accountId);
+      return;
+    }
+    if (!Number.isFinite(minutes) || minutes <= 0 || minutes > 60 * 24 * 31) {
+      throw new RequestError("minutes must be between 0 and 44640");
+    }
+    this.deps.ledger.setCooldown(accountId, this.now() + minutes * 60_000, "Paused by you");
+  }
+}

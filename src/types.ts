@@ -1,0 +1,196 @@
+export const TASKS = [
+  "chat",
+  "code",
+  "reasoning",
+  "writing",
+  "summarize",
+  "vision",
+  "document",
+  "audio",
+  "image-gen",
+] as const;
+export type Task = (typeof TASKS)[number];
+
+/** Input types that only some backends can read. */
+export type InputMode = Extract<Task, "vision" | "document" | "audio">;
+
+export const PRIORITIES = ["balanced", "quality", "cheap", "fast"] as const;
+export type Priority = (typeof PRIORITIES)[number];
+
+export type Complexity = 1 | 2 | 3;
+export type LimitWindow = "minute" | "hour" | "5h" | "day" | "week" | "month";
+export type AdapterName = "copilot" | "agy" | "claude-cli" | "openai" | "gemini" | "anthropic";
+
+export interface LimitRule {
+  window: LimitWindow;
+  requests?: number;
+  tokens?: number;
+  usd?: number;
+}
+
+export interface Account {
+  id: string;
+  label: string;
+  kind: "subscription" | "api" | "free";
+  limits: LimitRule[];
+}
+
+export interface Backend {
+  id: string;
+  label: string;
+  account: string;
+  adapter: AdapterName;
+  model: string;
+  trust: "high" | "low";
+  skills: Partial<Record<Task, number>>;
+  speed: number;
+  bias: number;
+  requestWeight: number;
+  price: { input: number; output: number };
+  requiresEnv: string[];
+  env: Record<string, string>;
+  command?: string;
+  baseUrl?: string;
+  apiKeyEnv?: string;
+}
+
+export interface McpServerConfig {
+  name: string;
+  command: string;
+  args: string[];
+  env?: Record<string, string>;
+}
+
+export interface RouterConfig {
+  decisionBackends: string[];
+  decisionTimeoutMs: number;
+  reserve: number;
+  maxFallbacks: number;
+}
+
+export interface Config {
+  router: RouterConfig;
+  accounts: Map<string, Account>;
+  backends: Backend[];
+  mcpServers: McpServerConfig[];
+}
+
+export interface ChatMessage {
+  role: "user" | "assistant";
+  content: string;
+}
+
+export interface Attachment {
+  name: string;
+  mime: string;
+  /** Base64 without a data: prefix. */
+  data: string;
+}
+
+export interface RunHints {
+  priority?: Priority;
+  /** A backend id, or "auto"/undefined to let the router choose. */
+  backend?: string;
+  task?: Task;
+  private?: boolean;
+  useDecisionModel?: boolean;
+}
+
+export interface RunRequest {
+  messages: ChatMessage[];
+  attachments?: Attachment[];
+  hints?: RunHints;
+}
+
+export interface GenerateInput {
+  messages: ChatMessage[];
+  attachments: Attachment[];
+  task: Task | "router";
+  complexity: Complexity;
+  signal: AbortSignal;
+  maxOutputTokens?: number;
+}
+
+export type OutputEvent =
+  | { type: "text"; text: string }
+  | { type: "image"; mime: string; data: string }
+  | { type: "usage"; inputTokens: number; outputTokens: number };
+
+export type Adapter = (backend: Backend, input: GenerateInput) => AsyncIterable<OutputEvent>;
+
+export type FailureKind =
+  "rate_limit" | "auth" | "unavailable" | "timeout" | "bad_request" | "refused" | "cancelled";
+
+export class BackendError extends Error {
+  readonly kind: FailureKind;
+  readonly retryAfterMs?: number;
+
+  constructor(kind: FailureKind, message: string, retryAfterMs?: number) {
+    super(message);
+    this.name = "BackendError";
+    this.kind = kind;
+    this.retryAfterMs = retryAfterMs;
+  }
+}
+
+export interface LimitUsage {
+  window: LimitWindow;
+  metric: "requests" | "tokens" | "usd";
+  used: number;
+  limit: number;
+  remaining: number;
+  resetsAt: number | null;
+}
+
+export interface AccountHeadroom {
+  account: string;
+  /** Lowest remaining share across the account's limits, from 0 to 1. */
+  headroom: number;
+  limits: LimitUsage[];
+  cooldownUntil: number | null;
+  cooldownReason: string | null;
+}
+
+export interface Candidate {
+  id: string;
+  label: string;
+  account: string;
+  score: number;
+  skill: number;
+  headroom: number;
+  costClass: "free" | "subscription" | "metered";
+}
+
+export interface Decision {
+  task: Task;
+  complexity: Complexity;
+  priority: Priority;
+  backend: string;
+  label: string;
+  reason: string;
+  decidedBy: string;
+  private: boolean;
+  privateReasons: string[];
+  fallbacks: string[];
+  candidates: Candidate[];
+  excluded: { id: string; label: string; reason: string }[];
+}
+
+export type RunEvent =
+  | { type: "injected"; text: string }
+  | { type: "decision"; decision: Decision }
+  | { type: "attempt"; backend: string; label: string; attempt: number }
+  | { type: "fallback"; from: string; reason: string }
+  | { type: "text"; text: string }
+  | { type: "image"; mime: string; data: string }
+  | {
+      type: "done";
+      backend: string;
+      label: string;
+      inputTokens: number;
+      outputTokens: number;
+      usd: number;
+      latencyMs: number;
+      estimated: boolean;
+    }
+  | { type: "error"; message: string; kind?: FailureKind };

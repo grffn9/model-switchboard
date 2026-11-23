@@ -1,0 +1,17 @@
+import type { Adapter, AdapterName } from "../types.ts";
+import { anthropicAdapter } from "./anthropic.ts";
+import { createCliAdapter } from "./cli.ts";
+import { geminiAdapter } from "./gemini.ts";
+import { openaiAdapter } from "./openai.ts";
+
+export function defaultAdapters(): Record<AdapterName, Adapter> {
+  const cli = createCliAdapter();
+  return {
+    copilot: cli,
+    agy: cli,
+    "claude-cli": cli,
+    openai: openaiAdapter,
+    gemini: geminiAdapter,
+    anthropic: anthropicAdapter,
+  };
+}
