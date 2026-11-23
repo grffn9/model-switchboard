@@ -108,7 +108,10 @@ export function createServer(engine: Engine, mcp: McpHub | undefined, publicDir:
     const key = `${req.method} ${url}`;
 
     if (req.method === "GET" && (await sendStatic(res, publicDir, url))) return;
-    if (key === "GET /api/status") return sendJson(res, 200, engine.status());
+    if (key === "GET /api/status") {
+      await engine.refreshUsage();
+      return sendJson(res, 200, engine.status());
+    }
     if (key === "GET /api/mcp/prompts") {
       return sendJson(res, 200, { prompts: (await mcp?.listPrompts()) ?? [] });
     }

@@ -1,0 +1,333 @@
+import { execFile } from "node:child_process";
+import { readFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import type { Account, LimitUsage, LimitWindow, LiveUsageSource } from "./types.ts";
+
+type Env = Record<string, string | undefined>;
+type Raw = Record<string, unknown>;
+
+/** A reading that failed in a way worth showing the user, such as a missing sign-in. */
+export class LiveUsageError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "LiveUsageError";
+  }
+}
+
+const isRecord = (value: unknown): value is Raw =>
+  Boolean(value) && typeof value === "object" && !Array.isArray(value);
+
+const share = (value: number) => Math.min(1, Math.max(0, value));
+
+function parseTime(value: unknown): number | null {
+  const time = typeof value === "string" ? Date.parse(value) : NaN;
+  return Number.isFinite(time) ? time : null;
+}
+
+/**
+ * Reads GitHub's Copilot quota. It covers the billing source selected in GitHub settings, so
+ * credits from another source show up only after switching to it there.
+ */
+export function parseCopilotQuota(body: unknown): LimitUsage[] {
+  const snapshots = isRecord(body) ? body.quota_snapshots : undefined;
+  const credits = isRecord(snapshots) ? snapshots.premium_interactions : undefined;
+  if (!isRecord(body) || !isRecord(credits)) {
+    throw new LiveUsageError("GitHub's reply had no Copilot credit quota");
+  }
+  if (credits.unlimited === true) return [];
+
+  const limit = Number(credits.entitlement);
+  const remaining = Math.max(0, Number(credits.remaining ?? credits.quota_remaining));
+  if (!(limit > 0) || !Number.isFinite(remaining)) {
+    throw new LiveUsageError("GitHub's reply had no Copilot credit allowance");
+  }
+  const reported = Number(credits.credits_used);
+  return [
+    {
+      window: "month",
+      metric: "credits",
+      used: Number.isFinite(reported) ? reported : limit - remaining,
+      limit,
+      remaining: share(remaining / limit),
+      resetsAt: parseTime(body.quota_reset_date_utc ?? body.quota_reset_date),
+    },
+  ];
+}
+
+const CLAUDE_WINDOWS: [string, LimitWindow][] = [
+  ["five_hour", "5h"],
+  ["seven_day", "week"],
+];
+
+/** Reads Claude's subscription usage, a percentage of each rolling window. */
+export function parseClaudeUsage(body: unknown): LimitUsage[] {
+  const limits: LimitUsage[] = [];
+  for (const [key, window] of CLAUDE_WINDOWS) {
+    const entry = isRecord(body) ? body[key] : undefined;
+    if (!isRecord(entry)) continue;
+    const used = Number(entry.utilization);
+    if (!Number.isFinite(used)) continue;
+    limits.push({
+      window,
+      metric: "percent",
+      used,
+      limit: 100,
+      remaining: share((100 - used) / 100),
+      resetsAt: parseTime(entry.resets_at),
+    });
+  }
+  if (!limits.length) throw new LiveUsageError("Claude's reply had no usage windows");
+  return limits;
+}
+
+export type LiveReader = (account: Account, signal: AbortSignal) => Promise<LimitUsage[]>;
+
+/** Seams for tests. Each defaults to the real thing. */
+export interface ReaderDeps {
+  fetch?: typeof fetch;
+  env?: Env;
+  /** Runs a command and resolves to its trimmed output, or null if it fails. */
+  run?: (command: string, args: string[]) => Promise<string | null>;
+  /** Resolves to a file's text, or null if it cannot be read. */
+  readText?: (file: string) => Promise<string | null>;
+  platform?: NodeJS.Platform;
+  homedir?: () => string;
+  now?: () => number;
+}
+
+const COPILOT_URL = "https://api.github.com/copilot_internal/user";
+const CLAUDE_URL = "https://api.anthropic.com/api/oauth/usage";
+/** Checked in the order the Copilot CLI checks them, so both read the same account. */
+const GITHUB_TOKEN_ENV = ["COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"];
+const KEYCHAIN_SERVICE = "Claude Code-credentials";
+const CLAUDE_EXPIRED = "Claude sign-in expired. Run claude once to refresh it";
+const COMMAND_TIMEOUT_MS = 10_000;
+/** These commands only read a sign-in, so they never get API keys. */
+const SECRET_ENV = /(_API_KEY$|^ANTHROPIC_)/i;
+
+function runCommand(command: string, args: string[]): Promise<string | null> {
+  const env = Object.fromEntries(
+    Object.entries(process.env).filter(([key]) => !SECRET_ENV.test(key)),
+  );
+  return new Promise((resolve) => {
+    execFile(
+      command,
+      args,
+      { env, timeout: COMMAND_TIMEOUT_MS, windowsHide: true },
+      (error, stdout) => resolve(error ? null : String(stdout).trim() || null),
+    );
+  });
+}
+
+async function readText(file: string): Promise<string | null> {
+  try {
+    return await readFile(file, "utf8");
+  } catch {
+    return null;
+  }
+}
+
+async function getJson(
+  fetchFn: typeof fetch,
+  url: string,
+  headers: Record<string, string>,
+  signal: AbortSignal,
+  provider: string,
+): Promise<{ status: number; body: unknown }> {
+  let response: Response;
+  try {
+    response = await fetchFn(url, { headers, signal });
+  } catch {
+    throw new LiveUsageError(`Could not reach ${provider}`);
+  }
+  const body: unknown = response.ok ? await response.json().catch(() => null) : null;
+  return { status: response.status, body };
+}
+
+/** Reads Copilot credits with the same GitHub sign-in the Copilot CLI would use. */
+export function copilotReader(deps: ReaderDeps = {}): LiveReader {
+  const fetchFn = deps.fetch ?? fetch;
+  const env = deps.env ?? process.env;
+  const run = deps.run ?? runCommand;
+  return async (_account, signal) => {
+    const envName = GITHUB_TOKEN_ENV.find((name) => env[name]?.trim());
+    const token = envName ? env[envName]?.trim() : await run("gh", ["auth", "token"]);
+    if (!token) {
+      throw new LiveUsageError("Run gh auth login, or set GH_TOKEN, to read Copilot usage");
+    }
+    const { status, body } = await getJson(
+      fetchFn,
+      COPILOT_URL,
+      { authorization: `token ${token}`, accept: "application/json" },
+      signal,
+      "GitHub",
+    );
+    if (status === 401) {
+      throw new LiveUsageError(
+        envName
+          ? `GitHub rejected the token in ${envName}`
+          : "GitHub rejected the gh sign-in. Run gh auth login",
+      );
+    }
+    if (status !== 200) throw new LiveUsageError(`GitHub returned HTTP ${status}`);
+    return parseCopilotQuota(body);
+  };
+}
+
+function parseSignIn(text: string | null): { token: string; expiresAt: number | null } | null {
+  if (!text) return null;
+  try {
+    const oauth = (JSON.parse(text) as { claudeAiOauth?: Raw }).claudeAiOauth;
+    if (typeof oauth?.accessToken !== "string" || !oauth.accessToken) return null;
+    const expiresAt = Number(oauth.expiresAt);
+    return { token: oauth.accessToken, expiresAt: Number.isFinite(expiresAt) ? expiresAt : null };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Reads Claude subscription usage with the Claude Code sign-in in the account's config folder.
+ * It never refreshes the sign-in, because that would replace the tokens Claude Code relies on.
+ */
+export function claudeReader(deps: ReaderDeps = {}): LiveReader {
+  const fetchFn = deps.fetch ?? fetch;
+  const run = deps.run ?? runCommand;
+  const read = deps.readText ?? readText;
+  const platform = deps.platform ?? process.platform;
+  const homedir = deps.homedir ?? os.homedir;
+  const now = deps.now ?? Date.now;
+  return async (account, signal) => {
+    const custom = account.liveUsage?.configDir?.trim();
+    const folder = custom || path.join(homedir(), ".claude");
+    let text = await read(path.join(folder, ".credentials.json"));
+    // On macOS, Claude Code keeps the default sign-in in the keychain instead of a file.
+    if (text === null && !custom && platform === "darwin") {
+      text = await run("security", ["find-generic-password", "-s", KEYCHAIN_SERVICE, "-w"]);
+    }
+    const signIn = parseSignIn(text);
+    if (!signIn) {
+      throw new LiveUsageError(`No Claude Code sign-in in ${folder}. Run claude to log in`);
+    }
+    if (signIn.expiresAt !== null && signIn.expiresAt <= now()) {
+      throw new LiveUsageError(CLAUDE_EXPIRED);
+    }
+    const { status, body } = await getJson(
+      fetchFn,
+      CLAUDE_URL,
+      { authorization: `Bearer ${signIn.token}`, "anthropic-beta": "oauth-2025-04-20" },
+      signal,
+      "Claude",
+    );
+    if (status === 401 || status === 403) throw new LiveUsageError(CLAUDE_EXPIRED);
+    if (status !== 200) throw new LiveUsageError(`Claude returned HTTP ${status}`);
+    return parseClaudeUsage(body);
+  };
+}
+
+export interface LiveReading {
+  /** The provider's limits, or null when there is no recent good reading. */
+  limits: LimitUsage[] | null;
+  checkedAt: number | null;
+  error: string | null;
+}
+
+export interface LiveUsageOptions {
+  /** How long a reading is reused before the provider is asked again. */
+  ttlMs?: number;
+  /** How long the last good reading still counts while new reads fail. */
+  maxAgeMs?: number;
+  /** How long one read may take. */
+  timeoutMs?: number;
+  now?: () => number;
+}
+
+interface Entry extends LiveReading {
+  attemptedAt: number;
+  pending: Promise<void> | null;
+}
+
+export function defaultReaders(): Record<LiveUsageSource, LiveReader> {
+  return { copilot: copilotReader(), claude: claudeReader() };
+}
+
+function withTimeout<T>(work: (signal: AbortSignal) => Promise<T>, ms: number): Promise<T> {
+  const controller = new AbortController();
+  let timer: NodeJS.Timeout | undefined;
+  const timeout = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => {
+      controller.abort();
+      reject(new LiveUsageError("The provider did not answer in time"));
+    }, ms);
+    timer.unref();
+  });
+  return Promise.race([work(controller.signal), timeout]).finally(() => clearTimeout(timer));
+}
+
+/** Caches each account's provider usage so the dashboard and router can read it cheaply. */
+export class LiveUsage {
+  private readonly readers: Partial<Record<LiveUsageSource, LiveReader>>;
+  private readonly entries = new Map<string, Entry>();
+  private readonly ttlMs: number;
+  private readonly maxAgeMs: number;
+  private readonly timeoutMs: number;
+  private readonly now: () => number;
+
+  constructor(
+    readers: Partial<Record<LiveUsageSource, LiveReader>>,
+    options: LiveUsageOptions = {},
+  ) {
+    this.readers = readers;
+    this.ttlMs = options.ttlMs ?? 60_000;
+    this.maxAgeMs = options.maxAgeMs ?? 15 * 60_000;
+    this.timeoutMs = options.timeoutMs ?? 10_000;
+    this.now = options.now ?? Date.now;
+  }
+
+  /** Reads every stale account. Failures are kept per account, never thrown. */
+  async refresh(accounts: Account[]): Promise<void> {
+    await Promise.all(accounts.map((account) => this.refreshOne(account)));
+  }
+
+  private refreshOne(account: Account): Promise<void> {
+    const source = account.liveUsage?.source;
+    const reader = source ? this.readers[source] : undefined;
+    if (!reader) return Promise.resolve();
+    const now = this.now();
+    const entry = this.entries.get(account.id) ?? {
+      limits: null,
+      checkedAt: null,
+      error: null,
+      attemptedAt: -Infinity,
+      pending: null,
+    };
+    if (entry.pending) return entry.pending;
+    if (now - entry.attemptedAt < this.ttlMs) return Promise.resolve();
+
+    entry.attemptedAt = now;
+    this.entries.set(account.id, entry);
+    entry.pending = withTimeout((signal) => reader(account, signal), this.timeoutMs)
+      .then(
+        (limits) => {
+          entry.limits = limits;
+          entry.checkedAt = this.now();
+          entry.error = null;
+        },
+        (error: unknown) => {
+          entry.error = error instanceof Error ? error.message : "Could not read usage";
+        },
+      )
+      .finally(() => {
+        entry.pending = null;
+      });
+    return entry.pending;
+  }
+
+  get(accountId: string): LiveReading {
+    const entry = this.entries.get(accountId);
+    if (!entry) return { limits: null, checkedAt: null, error: null };
+    const recent = entry.checkedAt !== null && this.now() - entry.checkedAt < this.maxAgeMs;
+    return { limits: recent ? entry.limits : null, checkedAt: entry.checkedAt, error: entry.error };
+  }
+}

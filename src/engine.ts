@@ -1,4 +1,5 @@
 import { checkBackend } from "./availability.ts";
+import type { LiveUsage } from "./live-usage.ts";
 import type { McpHub } from "./mcp.ts";
 import { detectSensitive } from "./privacy.ts";
 import {
@@ -14,7 +15,7 @@ import type { RankInput, Verdict } from "./router.ts";
 import { BackendError, PRIORITIES, TASKS } from "./types.ts";
 import type {
   Account,
-  AccountHeadroom,
+  AccountUsage,
   Adapter,
   AdapterName,
   Attachment,
@@ -48,6 +49,7 @@ export interface EngineDeps {
   ledger: UsageLedger;
   adapters: Record<AdapterName, Adapter>;
   mcp?: McpHub;
+  liveUsage?: LiveUsage;
   env?: Record<string, string | undefined>;
   hasCommand?: (command: string) => boolean;
   now?: () => number;
@@ -90,7 +92,7 @@ export class Engine {
   }
 
   /** Returns why a backend cannot serve right now, or null if it can. */
-  private blockedReason(backend: Backend, usage: AccountHeadroom): string | null {
+  private blockedReason(backend: Backend, usage: AccountUsage): string | null {
     const availability = this.availability(backend);
     if (!availability.available) return availability.reason ?? "Unavailable";
     if (usage.cooldownUntil !== null) return usage.cooldownReason ?? "Cooling down";
@@ -98,16 +100,55 @@ export class Engine {
     return null;
   }
 
+  /**
+   * An account's usage. The provider's own numbers win when they can be read; otherwise the
+   * ledger checks calls made here against the config estimates. Cooldowns apply either way.
+   */
+  private usage(account: Account, now: number): AccountUsage {
+    const ledger = this.deps.ledger.headroom(account, now);
+    const live = account.liveUsage ? this.deps.liveUsage?.get(account.id) : undefined;
+    const base = { checkedAt: live?.checkedAt ?? null, liveError: live?.error ?? null };
+    if (!live?.limits) return { ...ledger, ...base, source: "estimate" };
+    return {
+      ...ledger,
+      ...base,
+      source: "provider",
+      limits: live.limits,
+      headroom: live.limits.length ? Math.min(...live.limits.map((limit) => limit.remaining)) : 1,
+    };
+  }
+
+  /** Reads provider usage for accounts that have a backend set up, when it is due. */
+  async refreshUsage(): Promise<void> {
+    if (!this.deps.liveUsage) return;
+    const accounts = [...this.deps.config.accounts.values()].filter(
+      (account) =>
+        account.liveUsage &&
+        this.deps.config.backends.some(
+          (backend) => backend.account === account.id && this.availability(backend).available,
+        ),
+    );
+    await this.deps.liveUsage.refresh(accounts);
+  }
+
   status() {
     const now = this.now();
+    const usage = new Map(
+      [...this.deps.config.accounts.values()].map((account) => [
+        account.id,
+        this.usage(account, now),
+      ]),
+    );
     const accounts = [...this.deps.config.accounts.values()].map((account) => ({
       id: account.id,
       label: account.label,
       kind: account.kind,
-      ...this.deps.ledger.headroom(account, now),
+      liveSource: account.liveUsage?.source ?? null,
+      ...(usage.get(account.id) as AccountUsage),
     }));
     const backends = this.deps.config.backends.map((backend) => {
       const availability = this.availability(backend);
+      const blocked = this.blockedReason(backend, usage.get(backend.account) as AccountUsage);
       return {
         id: backend.id,
         label: backend.label,
@@ -115,8 +156,11 @@ export class Engine {
         model: backend.model,
         trust: backend.trust,
         tasks: Object.keys(backend.skills),
+        /** Set up: its key, sign-in or CLI is present. */
         available: availability.available,
-        reason: availability.reason ?? null,
+        /** Set up and its account can take a prompt right now. */
+        ready: blocked === null,
+        reason: blocked,
       };
     });
     return {
@@ -186,7 +230,7 @@ export class Engine {
     const excluded: Decision["excluded"] = [];
     for (const backend of this.deps.config.backends) {
       const account = this.account(backend);
-      const usage = this.deps.ledger.headroom(account, now);
+      const usage = this.usage(account, now);
       let reason = this.blockedReason(backend, usage);
       if (!reason && isPrivate && backend.trust !== "high")
         reason = "Not trusted with private data";
@@ -216,7 +260,7 @@ export class Engine {
     for (const id of decisionBackends) {
       const backend = this.byId.get(id) as Backend;
       if (isPrivate && backend.trust !== "high") continue;
-      const usage = this.deps.ledger.headroom(this.account(backend), now);
+      const usage = this.usage(this.account(backend), now);
       if (this.blockedReason(backend, usage)) continue;
 
       const prompt = buildDecisionPrompt(text, ranked, this.byId, priority);
@@ -250,6 +294,7 @@ export class Engine {
 
   private async decide(prepared: Prepared, signal: AbortSignal): Promise<Decision> {
     const { hints, attachments, messages, lastText } = prepared;
+    await this.refreshUsage();
     const modes = inputModes(attachments);
     const privateReasons = detectSensitive(messages.map((message) => message.content).join("\n"));
     const isPrivate = Boolean(hints.private) || privateReasons.length > 0;
@@ -443,7 +488,7 @@ export class Engine {
       const backend = this.byId.get(id) as Backend;
       // An earlier failure may have put this account on cooldown.
       if (index > 0) {
-        const usage = this.deps.ledger.headroom(this.account(backend), this.now());
+        const usage = this.usage(this.account(backend), this.now());
         if (this.blockedReason(backend, usage)) continue;
       }
       yield { type: "attempt", backend: id, label: backend.label, attempt: index + 1 };

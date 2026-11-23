@@ -73,8 +73,13 @@ function formatWindow(window) {
   );
 }
 
+const PROVIDERS = { copilot: "GitHub", claude: "Claude" };
+const UNITS = { requests: " requests", tokens: " tokens", credits: " AI credits" };
+const PROVIDER_WINDOWS = { "5h": "5-hour limit", week: "Weekly limit", month: "This month" };
+
 function formatAmount(value, metric) {
   if (metric === "usd") return `$${value.toFixed(value < 1 ? 3 : 2)}`;
+  if (metric === "percent") return `${Math.round(value)}%`;
   return Math.round(value).toLocaleString();
 }
 
@@ -83,6 +88,33 @@ function formatTime(ms) {
   if (minutes < 60) return `${minutes} min`;
   if (minutes < 2880) return `${Math.round(minutes / 60)} h`;
   return `${Math.round(minutes / 1440)} days`;
+}
+
+/** Shows each limit in its provider's own unit: AI credits, or percent of a window. */
+function limitAmount(limit) {
+  if (limit.metric === "percent") return `${formatAmount(limit.used, "percent")} used`;
+  const unit = UNITS[limit.metric] ?? "";
+  return `${formatAmount(limit.used, limit.metric)} / ${formatAmount(limit.limit, limit.metric)}${unit}`;
+}
+
+function limitWindow(limit, source) {
+  if (source !== "provider") return `${formatWindow(limit.window)}, estimated`;
+  const name = PROVIDER_WINDOWS[limit.window] ?? formatWindow(limit.window);
+  return limit.resetsAt ? `${name}, resets in ${formatTime(limit.resetsAt)}` : name;
+}
+
+/** Says where an account's numbers came from, or why its provider could not be read. */
+function usageSource(account) {
+  const provider = PROVIDERS[account.liveSource];
+  if (!provider) return null;
+  if (account.source === "provider") {
+    const minutes = Math.round((Date.now() - account.checkedAt) / 60000);
+    const checked = minutes < 1 ? "just now" : `${minutes} min ago`;
+    const failed = account.liveError ? ` Latest read failed: ${account.liveError}.` : "";
+    return `From ${provider}, checked ${checked}.${failed}`;
+  }
+  if (!account.liveError) return null;
+  return `Can't read ${provider} usage: ${account.liveError}. Showing estimates from calls made here.`;
 }
 
 function setBar(bar, share, tone) {
@@ -131,14 +163,9 @@ function renderUsage(status) {
     for (const limit of account.limits) {
       const line = el("div", "limit");
       const textRow = el("div", "limit-text");
-      const unit = limit.metric === "usd" ? "" : ` ${limit.metric}`;
       textRow.append(
-        el(
-          "span",
-          "",
-          `${formatAmount(limit.used, limit.metric)} / ${formatAmount(limit.limit, limit.metric)}${unit}`,
-        ),
-        el("span", "", formatWindow(limit.window)),
+        el("span", "", limitAmount(limit)),
+        el("span", "", limitWindow(limit, account.source)),
       );
       const bar = el("div", "bar");
       bar.setAttribute("role", "img");
@@ -157,6 +184,8 @@ function renderUsage(status) {
         ),
       );
     }
+    const source = usable ? usageSource(account) : null;
+    if (source) row.append(el("div", "cooldown", source));
     container.append(row);
   }
 }
@@ -183,12 +212,12 @@ function renderMcp(status) {
 function renderBackends(status) {
   const container = $("backends");
   container.replaceChildren();
-  const ordered = [...status.backends].sort((a, b) => Number(b.available) - Number(a.available));
+  const ordered = [...status.backends].sort((a, b) => Number(b.ready) - Number(a.ready));
   for (const backend of ordered) {
     const row = el("div", "row");
     row.append(
       el("span", "", backend.label),
-      backend.available
+      backend.ready
         ? el("span", "status good", "Ready")
         : el("span", "why", backend.reason || "Unavailable"),
     );
