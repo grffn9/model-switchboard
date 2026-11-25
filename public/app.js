@@ -1,14 +1,37 @@
 const $ = (id) => document.getElementById(id);
 
 const state = {
-  history: [],
   files: [],
   prompts: [],
   selectedPrompt: null,
-  controller: null,
   backendsLoaded: false,
   backends: [],
+  /** Summaries of every session, newest first. */
+  sessions: [],
+  /** The open session, or null for a new one that starts on the first prompt. */
+  activeId: null,
+  activeStatus: "idle",
+  /** The open session's folder, or the one picked for a new session. Null is a tool-free chat. */
+  activeFolder: null,
+  /** Following the open session's run. Aborting it leaves the run going on the server. */
+  follow: null,
+  sending: false,
+  folders: { roots: [], folders: [], recent: [] },
 };
+
+const COLLAPSED_KEY = "switchboard.collapsedFolders";
+/** Folder groups you closed in the sidebar, kept across reloads. */
+const collapsed = new Set(readStored(COLLAPSED_KEY));
+const EMPTY = document.getElementById("empty").cloneNode(true);
+
+function readStored(key) {
+  try {
+    const value = JSON.parse(localStorage.getItem(key) ?? "[]");
+    return Array.isArray(value) ? value : [];
+  } catch {
+    return [];
+  }
+}
 
 /** Lowest first, matching the server's levels. */
 const EFFORTS = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
@@ -29,14 +52,14 @@ function el(tag, className, text) {
   return node;
 }
 
-async function api(url, body) {
+async function api(url, body, method) {
   const options = body
     ? {
-        method: "POST",
+        method: method ?? "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify(body),
       }
-    : {};
+    : { method: method ?? "GET" };
   const response = await fetch(url, options);
   const data = await response.json().catch(() => ({}));
   if (!response.ok) throw new Error(data.error || `Request failed (${response.status})`);
@@ -325,6 +348,22 @@ function renderBackends(status) {
     }
     renderEffortOptions();
     state.backendsLoaded = true;
+    applyModelFilter();
+  }
+}
+
+/** In a folder only the CLI backends have tools, so the others cannot be picked. */
+function applyModelFilter() {
+  const select = $("backend");
+  const agentOnly = Boolean(state.activeFolder);
+  for (const option of select.querySelectorAll("option")) {
+    if (option.value === "auto") continue;
+    const backend = state.backends.find((entry) => entry.id === option.value);
+    option.disabled = agentOnly && !backend?.agent;
+  }
+  if (select.selectedOptions[0]?.disabled) {
+    select.value = "auto";
+    renderEffortOptions();
   }
 }
 
@@ -451,41 +490,61 @@ function renderFiles() {
   });
 }
 
-async function send() {
-  const input = $("prompt");
-  const text = input.value.trim();
-  if (!text && !state.files.length) return;
+function replyMeta(label, effort) {
+  if (!label) return "";
+  return effort ? `${label} · ${EFFORT_LABELS[effort] ?? effort} effort` : label;
+}
 
-  const attachments = state.files;
-  const userIndex = state.history.length;
-  state.history.push({ role: "user", content: text });
-  const userMessage = addMessage("user", text || attachments.map((f) => f.name).join(", "));
-  input.value = "";
-  state.files = [];
-  renderFiles();
+function statsText(stats) {
+  const cost = stats.usd > 0 ? `, $${stats.usd.toFixed(4)}` : "";
+  const approx = stats.estimated ? "~" : "";
+  return `${(stats.latencyMs / 1000).toFixed(1)}s, ${approx}${stats.outputTokens.toLocaleString()} tokens out${cost}`;
+}
 
+function appendImage(body, mime, data) {
+  const image = el("img");
+  image.src = `data:${mime};base64,${data}`;
+  image.alt = "Generated image";
+  body.append(image);
+}
+
+function showError(node, message, hasOutput) {
+  node.wrapper.classList.add("error");
+  node.metaNode.textContent = "Not completed";
+  if (!node.metaNode.isConnected) node.wrapper.prepend(node.metaNode);
+  if (hasOutput) node.body.append(el("p", "muted", message));
+  else renderText(node.body, message);
+}
+
+/** Draws a saved turn. Failed turns stay visible but are never sent back to a model. */
+function renderStored(message) {
+  if (message.role === "user") {
+    const names = message.attachments ?? [];
+    const node = addMessage("user", message.content || names.join(", "));
+    if (message.content && names.length) node.foot.textContent = `Attached: ${names.join(", ")}`;
+    return node;
+  }
+  const node = addMessage("assistant", message.content, replyMeta(message.label, message.effort));
+  for (const image of message.images ?? []) appendImage(node.body, image.mime, image.data);
+  if (message.stats) node.foot.textContent = statsText(message.stats);
+  if (message.error) showError(node, message.error, Boolean(message.content));
+  return node;
+}
+
+/** A reply drawn from a run's events as they arrive. */
+function liveReply(userNode) {
   const reply = addMessage("assistant", "", "Routing…");
-  const controller = new AbortController();
-  state.controller = controller;
-  setBusy(true);
-  $("composer-status").textContent = "Choosing a model…";
-
   let output = "";
-  let finished = false;
-
-  const handle = (event) => {
+  return (event) => {
     switch (event.type) {
       case "injected":
-        state.history[userIndex].content = event.text;
-        renderText(userMessage.body, event.text);
+        if (userNode) renderText(userNode.body, event.text);
         break;
       case "decision":
         renderDecision(event.decision);
         break;
       case "attempt":
-        reply.metaNode.textContent = event.effort
-          ? `${event.label} · ${EFFORT_LABELS[event.effort]} effort`
-          : event.label;
+        reply.metaNode.textContent = replyMeta(event.label, event.effort);
         $("composer-status").textContent = `Waiting on ${event.label}…`;
         break;
       case "fallback":
@@ -496,78 +555,352 @@ async function send() {
         renderText(reply.body, output);
         scrollThread();
         break;
-      case "image": {
-        const image = el("img");
-        image.src = `data:${event.mime};base64,${event.data}`;
-        image.alt = "Generated image";
-        reply.body.append(image);
+      case "image":
+        appendImage(reply.body, event.mime, event.data);
         scrollThread();
         break;
-      }
-      case "done": {
-        finished = true;
-        const cost = event.usd > 0 ? `, $${event.usd.toFixed(4)}` : "";
-        const approx = event.estimated ? "~" : "";
-        reply.foot.textContent = `${(event.latencyMs / 1000).toFixed(1)}s, ${approx}${event.outputTokens.toLocaleString()} tokens out${cost}`;
-        state.history.push({ role: "assistant", content: output });
+      case "done":
+        reply.foot.textContent = statsText(event);
         break;
-      }
       case "error":
-        finished = true;
-        reply.wrapper.classList.add("error");
-        reply.metaNode.textContent = "Not completed";
-        if (output) reply.body.append(el("p", "muted", event.message));
-        else renderText(reply.body, event.message);
+        showError(reply, event.message, Boolean(output));
         break;
     }
   };
+}
 
+async function readEvents(body, handle) {
+  const reader = body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    const lines = buffer.split("\n");
+    buffer = lines.pop() ?? "";
+    for (const line of lines) if (line.trim()) handle(JSON.parse(line));
+  }
+}
+
+function stopFollowing() {
+  state.follow?.abort();
+  state.follow = null;
+}
+
+/**
+ * Follows the open session's run until it ends, then redraws it from what was saved. Leaving
+ * the session stops following, not the run.
+ */
+async function followRun(id, userNode) {
+  const controller = new AbortController();
+  state.follow = controller;
+  const handle = liveReply(userNode);
+  $("composer-status").textContent = "Choosing a model…";
   try {
-    const response = await fetch("/api/run", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        messages: state.history,
-        attachments,
-        hints: {
-          priority: $("priority").value,
-          backend: $("backend").value,
-          effort: $("effort").value,
-          private: $("private").checked,
-        },
-      }),
+    const response = await fetch(`/api/sessions/${id}/events?from=0`, {
       signal: controller.signal,
     });
     if (!response.ok || !response.body) {
       const data = await response.json().catch(() => ({}));
       throw new Error(data.error || `Request failed (${response.status})`);
     }
-    const reader = response.body.getReader();
-    const decoder = new TextDecoder();
-    let buffer = "";
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-      const lines = buffer.split("\n");
-      buffer = lines.pop() ?? "";
-      for (const line of lines) if (line.trim()) handle(JSON.parse(line));
-    }
-    if (!finished) throw new Error("The connection ended before the model finished.");
+    await readEvents(response.body, handle);
   } catch (error) {
-    if (!finished) {
-      handle({
-        type: "error",
-        message: error.name === "AbortError" ? "Stopped." : error.message,
-      });
-    }
+    if (error.name !== "AbortError") showStatusError(error);
+    return;
   } finally {
-    if (state.history.at(-1)?.role === "user") state.history.splice(userIndex, 1);
-    state.controller = null;
-    setBusy(false);
-    $("composer-status").textContent = "";
-    refresh();
+    if (state.follow === controller) state.follow = null;
   }
+  if (state.activeId === id) await openSession(id);
+  refresh();
+}
+
+function renderRoute(decision) {
+  if (decision) renderDecision(decision);
+  else $("route").replaceChildren(el("p", "muted", "No prompt routed yet."));
+}
+
+function folderLabel(folder) {
+  return (
+    folder
+      .split(/[\\/]+/)
+      .filter(Boolean)
+      .at(-1) ?? folder
+  );
+}
+
+function renderFolder() {
+  const button = $("folder");
+  const folder = state.activeFolder;
+  button.textContent = folder ? folderLabel(folder) : "No folder";
+  button.title = folder ?? "Chat only: models get no tools";
+  button.setAttribute("aria-label", folder ? `Folder: ${folder}` : "Folder: none, chat only");
+  // A session's folder is fixed once it starts.
+  button.disabled = Boolean(state.activeId);
+  $("agent-note").hidden = !folder;
+  // CLIs cannot read attachments, and only CLIs work in folders.
+  $("attach").disabled = Boolean(folder);
+  $("attach-label").classList.toggle("disabled", Boolean(folder));
+  $("attach-label").title = folder ? "Agents in a folder cannot read attachments" : "";
+  if (folder && state.files.length) {
+    state.files = [];
+    renderFiles();
+  }
+  applyModelFilter();
+}
+
+function showSession(session) {
+  stopFollowing();
+  state.activeId = session.id;
+  state.activeFolder = session.folder;
+  state.activeStatus = session.status;
+  const thread = $("thread");
+  thread.replaceChildren();
+  if (!session.messages.length) thread.append(EMPTY.cloneNode(true));
+  let last = null;
+  for (const message of session.messages) last = renderStored(message);
+  scrollThread();
+  renderRoute(session.decision);
+  renderFolder();
+  setBusy(session.status === "running");
+  $("composer-status").textContent = "";
+  if (session.status === "running") followRun(session.id, last);
+  else if (session.unread) {
+    api(`/api/sessions/${session.id}/seen`, {})
+      .then(refreshSessions)
+      .catch(() => {});
+  }
+  renderSessions();
+}
+
+async function openSession(id) {
+  stopFollowing();
+  state.activeId = id;
+  history.replaceState(null, "", `#${id}`);
+  renderSessions();
+  try {
+    const session = await api(`/api/sessions/${id}`);
+    if (state.activeId === id) showSession(session);
+  } catch (error) {
+    newSession();
+    showStatusError(error);
+  }
+}
+
+function newSession() {
+  stopFollowing();
+  state.activeId = null;
+  state.activeStatus = "idle";
+  state.activeFolder = null;
+  history.replaceState(null, "", location.pathname);
+  $("thread").replaceChildren(EMPTY.cloneNode(true));
+  renderRoute(null);
+  renderFolder();
+  setBusy(false);
+  $("composer-status").textContent = "";
+  renderSessions();
+}
+
+async function send() {
+  const input = $("prompt");
+  const text = input.value.trim();
+  if ((!text && !state.files.length) || state.sending || state.activeStatus === "running") return;
+  state.sending = true;
+  $("composer-status").textContent = "";
+  try {
+    if (!state.activeId) {
+      const session = await api("/api/sessions", { folder: state.activeFolder });
+      state.activeId = session.id;
+      history.replaceState(null, "", `#${session.id}`);
+    }
+    await api(`/api/sessions/${state.activeId}/messages`, {
+      text,
+      attachments: state.files,
+      hints: {
+        priority: $("priority").value,
+        backend: $("backend").value,
+        effort: $("effort").value,
+        private: $("private").checked,
+      },
+    });
+    input.value = "";
+    state.files = [];
+    renderFiles();
+    refreshSessions();
+    await openSession(state.activeId);
+  } catch (error) {
+    showStatusError(error);
+  } finally {
+    state.sending = false;
+  }
+}
+
+async function stopRun() {
+  if (!state.activeId) return;
+  await api(`/api/sessions/${state.activeId}/stop`, {}).catch(showStatusError);
+}
+
+const DOTS = {
+  running: "Running",
+  failed: "Last run failed",
+  unread: "Finished, not opened yet",
+  idle: "Idle",
+};
+
+function dotState(session) {
+  if (session.status === "running") return "running";
+  if (session.status === "failed") return "failed";
+  if (session.unread && session.id !== state.activeId) return "unread";
+  return "idle";
+}
+
+/** Sessions under their folder, the most recently active folder first. Chats go last. */
+function groupSessions(sessions) {
+  const groups = new Map();
+  for (const session of sessions) {
+    const key = session.folder ?? "";
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(session);
+  }
+  const counts = new Map();
+  for (const folder of groups.keys()) {
+    if (folder) counts.set(folderLabel(folder), (counts.get(folderLabel(folder)) ?? 0) + 1);
+  }
+  const named = [...groups].map(([folder, list]) => {
+    if (!folder)
+      return { key: "", name: "Chats", title: "No folder: models only write text", list };
+    const parts = folder.split(/[\\/]+/).filter(Boolean);
+    // Two folders with the same name are told apart by their parent.
+    const name =
+      counts.get(folderLabel(folder)) > 1 ? parts.slice(-2).join("/") : folderLabel(folder);
+    return { key: folder, name, title: folder, list };
+  });
+  return [...named.filter((group) => group.key), ...named.filter((group) => !group.key)];
+}
+
+function sessionItem(session) {
+  const item = el("li", "session-item");
+  const active = session.id === state.activeId;
+  const row = el("button", `session-row${active ? " active" : ""}`);
+  row.type = "button";
+  if (active) row.setAttribute("aria-current", "true");
+  const dot = dotState(session);
+  const marker = el("span", `dot ${dot}`);
+  marker.setAttribute("role", "img");
+  marker.setAttribute("aria-label", DOTS[dot]);
+  marker.title = DOTS[dot];
+  row.append(el("span", "session-title", session.title), marker);
+  row.addEventListener("click", () => openSession(session.id));
+
+  const remove = el("button", "quiet session-delete", "×");
+  remove.type = "button";
+  remove.disabled = session.status === "running";
+  remove.title = remove.disabled ? "Stop this session to delete it" : "Delete session";
+  remove.setAttribute("aria-label", `Delete ${session.title}`);
+  remove.addEventListener("click", async () => {
+    if (!confirm(`Delete "${session.title}"? Its saved transcript is removed.`)) return;
+    try {
+      await api(`/api/sessions/${session.id}`, null, "DELETE");
+      if (state.activeId === session.id) newSession();
+      refreshSessions();
+    } catch (error) {
+      showStatusError(error);
+    }
+  });
+  item.append(row, remove);
+  return item;
+}
+
+function renderSessions() {
+  const container = $("session-list");
+  container.replaceChildren();
+  if (!state.sessions.length) {
+    container.append(el("p", "muted sidebar-empty", "No sessions yet."));
+    return;
+  }
+  for (const group of groupSessions(state.sessions)) {
+    const section = el("section", "session-group");
+    const open = !collapsed.has(group.key);
+    const head = el("button", "group-head");
+    head.type = "button";
+    head.title = group.title;
+    head.setAttribute("aria-label", group.name);
+    head.setAttribute("aria-expanded", String(open));
+    head.append(el("span", "group-name", group.name), el("span", "chevron"));
+    head.addEventListener("click", () => {
+      if (collapsed.has(group.key)) collapsed.delete(group.key);
+      else collapsed.add(group.key);
+      localStorage.setItem(COLLAPSED_KEY, JSON.stringify([...collapsed]));
+      renderSessions();
+    });
+    const items = el("ul", "session-items");
+    items.hidden = !open;
+    items.append(...group.list.map(sessionItem));
+    section.append(head, items);
+    container.append(section);
+  }
+}
+
+async function refreshSessions() {
+  try {
+    const { sessions } = await api("/api/sessions");
+    state.sessions = sessions;
+    renderSessions();
+  } catch (error) {
+    showStatusError(error);
+  }
+}
+
+function renderFolderList() {
+  const query = $("folder-search").value.trim().toLowerCase();
+  const list = $("folder-list");
+  list.replaceChildren();
+  const option = (label, detail, folder) => {
+    const item = el("button", "prompt-item", label);
+    item.type = "button";
+    if (detail) item.append(el("small", "", detail));
+    if (folder === state.activeFolder) item.classList.add("selected");
+    item.addEventListener("click", () => chooseFolder(folder));
+    return item;
+  };
+  const matches = (entries) =>
+    entries.filter((entry) => `${entry.name} ${entry.path}`.toLowerCase().includes(query));
+  if (!query) list.append(option("No folder", "Chat only: models get no tools", null));
+  const recent = matches(state.folders.recent);
+  if (recent.length) list.append(el("h3", "list-head", "Recent"));
+  for (const entry of recent) list.append(option(entry.name, entry.path, entry.path));
+  const used = new Set(state.folders.recent.map((entry) => entry.path));
+  const others = matches(state.folders.folders).filter((entry) => !used.has(entry.path));
+  if (others.length) {
+    const roots = state.folders.roots;
+    list.append(el("h3", "list-head", roots.length === 1 ? `In ${roots[0]}` : "In your folders"));
+  }
+  for (const entry of others) list.append(option(entry.name, entry.path, entry.path));
+  if (query && !recent.length && !others.length) {
+    list.append(el("p", "muted", "No folders match. Enter a full path below."));
+  }
+}
+
+async function openFolders() {
+  try {
+    state.folders = await api("/api/folders");
+  } catch (error) {
+    showStatusError(error);
+    return;
+  }
+  $("folder-search").value = "";
+  $("folder-path").value = state.activeFolder ?? "";
+  renderFolderList();
+  $("folder-dialog").showModal();
+  $("folder-search").focus();
+}
+
+function chooseFolder(folder) {
+  state.activeFolder = folder;
+  renderFolder();
+  $("folder-dialog").close();
+  $("prompt").focus();
 }
 
 function renderPromptList() {
@@ -624,13 +957,15 @@ async function openPrompts() {
 
 $("composer").addEventListener("submit", (event) => {
   event.preventDefault();
-  if (!state.controller) send();
+  send();
 });
-$("send").addEventListener("click", () => state.controller?.abort());
+$("send").addEventListener("click", () => {
+  if (state.activeStatus === "running") stopRun();
+});
 $("prompt").addEventListener("keydown", (event) => {
   if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
     event.preventDefault();
-    if (!state.controller) send();
+    send();
   }
 });
 $("attach").addEventListener("change", async (event) => {
@@ -643,11 +978,16 @@ $("attach").addEventListener("change", async (event) => {
   }
   event.target.value = "";
 });
-$("new-chat").addEventListener("click", () => {
-  state.controller?.abort();
-  state.history = [];
-  $("thread").replaceChildren();
-  $("route").replaceChildren(el("p", "muted", "No prompt routed yet."));
+$("new-session").addEventListener("click", () => {
+  newSession();
+  $("prompt").focus();
+});
+$("folder").addEventListener("click", openFolders);
+$("close-folders").addEventListener("click", () => $("folder-dialog").close());
+$("folder-search").addEventListener("input", renderFolderList);
+$("folder-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  chooseFolder($("folder-path").value.trim() || null);
 });
 $("backend").addEventListener("change", renderEffortOptions);
 $("open-prompts").addEventListener("click", openPrompts);
@@ -678,3 +1018,11 @@ $("prompt-form").addEventListener("submit", async (event) => {
 
 refresh();
 setInterval(refresh, 10_000);
+// Reopen the session in the address, so a reload lands where you were.
+refreshSessions().then(() => {
+  const id = location.hash.slice(1);
+  if (id && state.sessions.some((session) => session.id === id)) openSession(id);
+  else newSession();
+});
+// Keeps every session's status dot current, including runs started in another tab.
+setInterval(refreshSessions, 3_000);
