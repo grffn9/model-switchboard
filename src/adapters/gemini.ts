@@ -45,7 +45,13 @@ export const geminiAdapter: Adapter = async function* (backend, input) {
     const response = await fetch(url, {
       method: "POST",
       headers: { "content-type": "application/json", "x-goog-api-key": apiKey },
-      body: JSON.stringify({ contents: buildContents(input), generationConfig }),
+      body: JSON.stringify({
+        ...(input.instructions?.trim()
+          ? { systemInstruction: { parts: [{ text: input.instructions.trim() }] } }
+          : {}),
+        contents: buildContents(input),
+        generationConfig,
+      }),
       signal: input.signal,
     });
     if (!response.ok || !response.body) {

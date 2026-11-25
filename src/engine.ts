@@ -101,13 +101,26 @@ type Emit = (event: Exclude<OutputEvent, { type: "usage" }>) => void;
 
 export class Engine {
   private readonly deps: EngineDeps;
-  private readonly byId: Map<string, Backend>;
+  private byId: Map<string, Backend>;
   /** Backends whose model the provider says this account cannot use. */
   private readonly modelBlocks = new Map<string, number>();
+  /** Your custom instructions from setup, sent with every prompt. */
+  private instructions = "";
 
   constructor(deps: EngineDeps) {
     this.deps = deps;
     this.byId = new Map(deps.config.backends.map((backend) => [backend.id, backend]));
+  }
+
+  /** Swaps in a reloaded config, such as after setup saves a key, without a restart. */
+  setConfig(config: Config): void {
+    this.deps.config = config;
+    this.byId = new Map(config.backends.map((backend) => [backend.id, backend]));
+  }
+
+  /** Sets the instructions sent to every model a prompt is routed to. Blank for none. */
+  setInstructions(text: string): void {
+    this.instructions = text.trim();
   }
 
   private now(): number {
@@ -567,6 +580,8 @@ export class Engine {
     }
     yield { type: "decision", decision };
 
+    // A config reloaded mid-run must not pull a backend out from under this run.
+    const byId = this.byId;
     const order = [decision.backend, ...decision.fallbacks];
     let lastFailure: BackendError | null = null;
 
@@ -575,7 +590,7 @@ export class Engine {
         yield { type: "error", message: "Cancelled", kind: "cancelled" };
         return;
       }
-      const backend = this.byId.get(id) as Backend;
+      const backend = byId.get(id) as Backend;
       // An earlier failure may have put this account on cooldown.
       if (index > 0) {
         const usage = this.usage(this.account(backend), this.now());
@@ -609,6 +624,7 @@ export class Engine {
           effort,
           signal,
           folder: prepared.folder,
+          instructions: this.instructions || undefined,
         },
         (event) => {
           queue.push(event);

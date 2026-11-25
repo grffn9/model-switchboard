@@ -106,6 +106,7 @@ export const anthropicAdapter: Adapter = async function* (backend, input) {
         model,
         max_tokens: input.maxOutputTokens ?? 64_000,
         ...thinking,
+        ...(input.instructions?.trim() ? { system: input.instructions.trim() } : {}),
         messages: buildMessages(input),
         ...(HAS_SERVER_FALLBACK.test(model)
           ? { betas: ["server-side-fallback-2026-07-01"], fallbacks: "default" as const }

@@ -152,6 +152,8 @@ export interface GenerateInput {
   decision?: DecisionRequest;
   /** CLI backends only: the folder to work in with tools on. Unset means tool-free. */
   folder?: string;
+  /** Your custom instructions from setup, sent as the system prompt. Unset or blank for none. */
+  instructions?: string;
 }
 
 /** A Decisions API request body without the model: context plus typed questions. */

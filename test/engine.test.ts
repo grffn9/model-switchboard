@@ -608,3 +608,37 @@ test("status says which backends can work in a folder", () => {
     .map((backend) => backend.id);
   assert.deepEqual(agents, ["claude", "copilot"]);
 });
+
+test("custom instructions reach the routed model but not the decision model", async () => {
+  const backends = [...twoBackends(), makeBackend({ id: "router", skills: { chat: 1 } })];
+  const { engine, calls } = setup(makeConfig(backends, undefined, ["router"]), {
+    router: replies('{"task":"code","complexity":2,"backend":"best","reason":"x"}'),
+    best: replies("ok"),
+  });
+  engine.setInstructions("Answer in French.");
+  await collect(engine, ask("Fix this bug"));
+  assert.deepEqual(
+    calls.map((call) => [call.backend, call.input.instructions]),
+    [
+      ["router", undefined],
+      ["best", "Answer in French."],
+    ],
+  );
+});
+
+test("a new config takes effect without a restart", async () => {
+  const { engine, calls } = setup(makeConfig([makeBackend({ id: "old" })]), {
+    old: replies("old"),
+    added: replies("added"),
+  });
+  engine.setConfig(makeConfig([makeBackend({ id: "added", skills: { chat: 9 } })]));
+  assert.deepEqual(
+    engine.status().backends.map((backend) => backend.id),
+    ["added"],
+  );
+  assert.equal(outputOf(await collect(engine, ask("hi"))), "added");
+  assert.deepEqual(
+    calls.map((call) => call.backend),
+    ["added"],
+  );
+});
