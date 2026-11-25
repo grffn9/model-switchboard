@@ -29,32 +29,65 @@ interface Connection {
   promptCount: number;
   retryMs: number;
   timer: NodeJS.Timeout | null;
+  /** Removed from the hub, so it must not reconnect. */
+  removed: boolean;
+}
+
+function newConnection(config: McpServerConfig): Connection {
+  return {
+    config,
+    client: null,
+    error: null,
+    promptCount: 0,
+    retryMs: 2000,
+    timer: null,
+    removed: false,
+  };
 }
 
 /** Connects to MCP servers over stdio and exposes their prompts for injection. */
 export class McpHub {
-  private readonly connections: Connection[];
+  private connections: Connection[];
   private readonly cwd: string;
   private closing = false;
 
   constructor(servers: McpServerConfig[], cwd: string) {
     this.cwd = cwd;
-    this.connections = servers.map((config) => ({
-      config,
-      client: null,
-      error: null,
-      promptCount: 0,
-      retryMs: 2000,
-      timer: null,
-    }));
+    this.connections = servers.map(newConnection);
   }
 
   async connectAll(): Promise<void> {
     await Promise.all(this.connections.map((connection) => this.connect(connection)));
   }
 
+  /**
+   * Makes the hub serve exactly these servers: new or changed ones connect, and ones no longer
+   * listed are closed. Unchanged servers keep their connection.
+   */
+  async setServers(servers: McpServerConfig[]): Promise<void> {
+    const key = (config: McpServerConfig) => JSON.stringify(config);
+    const current = new Map(
+      this.connections.map((connection) => [key(connection.config), connection]),
+    );
+    const next = servers.map((config) => current.get(key(config)) ?? newConnection(config));
+    const removed = this.connections.filter((connection) => !next.includes(connection));
+    const added = next.filter((connection) => !this.connections.includes(connection));
+    this.connections = next;
+    await Promise.all(removed.map((connection) => this.disconnect(connection)));
+    await Promise.all(added.map((connection) => this.connect(connection)));
+  }
+
+  private async disconnect(connection: Connection): Promise<void> {
+    connection.removed = true;
+    if (connection.timer) clearTimeout(connection.timer);
+    connection.timer = null;
+    const client = connection.client;
+    connection.client = null;
+    await client?.close().catch(() => {});
+  }
+
   private async connect(connection: Connection): Promise<void> {
-    if (this.closing) return;
+    if (this.closing || connection.removed) return;
     const { config } = connection;
     const client = new Client({ name: "model-switchboard", version: "0.1.0" });
     const transport = new StdioClientTransport({
@@ -76,6 +109,10 @@ export class McpHub {
     try {
       await client.connect(transport);
       const { prompts } = await client.listPrompts();
+      if (connection.removed) {
+        await client.close().catch(() => {});
+        return;
+      }
       connection.client = client;
       connection.error = null;
       connection.promptCount = prompts.length;
@@ -89,7 +126,7 @@ export class McpHub {
   }
 
   private scheduleRetry(connection: Connection): void {
-    if (this.closing || connection.timer) return;
+    if (this.closing || connection.removed || connection.timer) return;
     connection.timer = setTimeout(() => {
       connection.timer = null;
       void this.connect(connection);

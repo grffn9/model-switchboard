@@ -61,3 +61,48 @@ test("parseSlashArgs reads key=value pairs then free text", () => {
   });
   assert.deepEqual(parseSlashArgs("just text a=1"), { args: {}, remainder: "just text a=1" });
 });
+
+test("servers can be added and removed while running", async () => {
+  const library = { name: "library", command: "node", args: [fixture] };
+  const notes = { name: "notes", command: "node", args: [fixture] };
+  const hub = new McpHub([library], root);
+  try {
+    await hub.connectAll();
+    await hub.setServers([library, notes]);
+    assert.deepEqual(
+      hub.status().map((entry) => [entry.name, entry.connected]),
+      [
+        ["library", true],
+        ["notes", true],
+      ],
+    );
+    assert.deepEqual(
+      (await hub.listPrompts()).map((prompt) => prompt.server),
+      ["library", "notes"],
+    );
+
+    await hub.setServers([notes]);
+    assert.deepEqual(
+      hub.status().map((entry) => entry.name),
+      ["notes"],
+    );
+    await assert.rejects(hub.renderPrompt("library", "code-review"), /Unknown MCP server/);
+  } finally {
+    await hub.close();
+  }
+});
+
+test("a server whose command changes is reconnected with the new one", async () => {
+  const missing = path.join(root, "test", "fixtures", "does-not-exist.mjs");
+  const hub = new McpHub([{ name: "library", command: "node", args: [missing] }], root);
+  try {
+    await hub.connectAll();
+    assert.equal(hub.status()[0]?.connected, false);
+    await hub.setServers([{ name: "library", command: "node", args: [fixture] }]);
+    assert.deepEqual(hub.status(), [
+      { name: "library", connected: true, promptCount: 1, error: null },
+    ]);
+  } finally {
+    await hub.close();
+  }
+});
