@@ -862,6 +862,89 @@ h1::before {
   line-height: 1.55;
 }
 
+/* Markdown in replies. Headings here are reading type, not the engraved section labels. */
+.body :is(h1, h2, h3, h4, h5, h6) {
+  display: block;
+  margin: 1.4em 0 0.5em;
+  color: var(--ink);
+  font-family: var(--font-sans);
+  font-size: var(--text-body);
+  font-weight: 600;
+  letter-spacing: normal;
+  line-height: 1.35;
+  text-transform: none;
+}
+
+.body :is(h1, h2) {
+  font-size: var(--text-title);
+}
+
+.body :is(h5, h6) {
+  color: var(--ink-secondary);
+}
+
+.body h1::before {
+  content: none;
+}
+
+.body :is(ul, ol) {
+  margin: 0 0 0.75em;
+  padding-left: 1.5em;
+}
+
+.body li + li {
+  margin-top: 0.2em;
+}
+
+.body li > :is(ul, ol) {
+  margin: 0.2em 0 0;
+}
+
+.body blockquote {
+  margin: 0 0 0.75em;
+  padding-left: var(--space-3);
+  border-left: 2px solid var(--line-strong);
+  color: var(--ink-secondary);
+}
+
+.body hr {
+  margin: 1.25em 0;
+  border: 0;
+  border-top: 1px solid var(--line);
+}
+
+.body .table-wrap {
+  margin: 0 0 0.9em;
+}
+
+.body table {
+  font-size: var(--text-small);
+}
+
+/* Cells wrap between words only, so columns stay readable and a wide table scrolls instead. */
+.body :is(th, td) {
+  padding-right: var(--space-3);
+  overflow-wrap: break-word;
+  vertical-align: top;
+  white-space: normal;
+}
+
+.body td code {
+  white-space: nowrap;
+}
+
+.body td {
+  color: var(--ink);
+}
+
+.body > :first-child {
+  margin-top: 0;
+}
+
+.body :last-child {
+  margin-bottom: 0;
+}
+
 .body img {
   display: block;
   max-width: 100%;
