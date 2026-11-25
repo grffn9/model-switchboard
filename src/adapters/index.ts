@@ -1,6 +1,7 @@
 import type { Adapter, AdapterName } from "../types.ts";
 import { anthropicAdapter } from "./anthropic.ts";
 import { createCliAdapter } from "./cli.ts";
+import { decisionsAdapter } from "./decisions.ts";
 import { geminiAdapter } from "./gemini.ts";
 import { openaiAdapter } from "./openai.ts";
 
@@ -13,5 +14,6 @@ export function defaultAdapters(): Record<AdapterName, Adapter> {
     openai: openaiAdapter,
     gemini: geminiAdapter,
     anthropic: anthropicAdapter,
+    decisions: decisionsAdapter,
   };
 }

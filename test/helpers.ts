@@ -59,9 +59,17 @@ export function scriptedAdapters(scripts: Record<string, Script>) {
     return script(input);
   };
   const adapters = Object.fromEntries(
-    (["copilot", "agy", "claude-cli", "openai", "gemini", "anthropic"] as AdapterName[]).map(
-      (name) => [name, adapter],
-    ),
+    (
+      [
+        "copilot",
+        "agy",
+        "claude-cli",
+        "openai",
+        "gemini",
+        "anthropic",
+        "decisions",
+      ] as AdapterName[]
+    ).map((name) => [name, adapter]),
   ) as Record<AdapterName, Adapter>;
   return { adapters, calls };
 }
