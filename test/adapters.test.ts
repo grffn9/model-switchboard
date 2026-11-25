@@ -91,6 +91,17 @@ test("CLI environment drops API keys so subscriptions are not billed as API", ()
   }
 });
 
+test("Codex uses its ChatGPT sign-in, never an API key or another account's token", () => {
+  const env = childEnv(makeBackend({ id: "x", adapter: "codex" }), {
+    PATH: "/bin",
+    CODEX_HOME: "/codex",
+    CODEX_API_KEY: "secret",
+    OPENAI_API_KEY: "secret",
+    CODEX_ACCESS_TOKEN: "secret",
+  });
+  assert.deepEqual(env, { NO_COLOR: "1", PATH: "/bin", CODEX_HOME: "/codex" });
+});
+
 test("Copilot keeps its GitHub token", () => {
   const env = childEnv(makeBackend({ id: "c", adapter: "copilot" }), { GH_TOKEN: "token" });
   assert.equal(env.GH_TOKEN, "token");
@@ -115,6 +126,28 @@ test("CLI invocations disable tools", () => {
   }
 });
 
+test("Codex runs one tool-free turn that reads the prompt from stdin", () => {
+  const { args, stdin } = buildInvocation(
+    makeBackend({ id: "x", adapter: "codex", model: "gpt-6.2-sol" }),
+    "hi",
+  );
+  const configs = args.flatMap((arg, index) => (args[index - 1] === "-c" ? [arg] : []));
+  assert.equal(args[0], "exec");
+  assert.equal(args.at(-1), "-");
+  assert.equal(stdin, "hi");
+  assert.equal(args[args.indexOf("--model") + 1], "gpt-6.2-sol");
+  assert.equal(args[args.indexOf("--sandbox") + 1], "read-only");
+  for (const flag of ["--skip-git-repo-check", "--ephemeral", "--ignore-user-config"]) {
+    assert.ok(args.includes(flag), flag);
+  }
+  for (const feature of ["shell_tool", "unified_exec", "view_image", "code_mode_host", "apps"]) {
+    assert.ok(configs.includes(`features.${feature}=false`), feature);
+  }
+  assert.ok(configs.includes("web_search=disabled"));
+  // Some models default to the Fast tier, which spends credits twice as fast.
+  assert.ok(configs.includes("service_tier=default"));
+});
+
 test("agent invocations turn tools on and skip approvals", () => {
   const agent = (adapter: Backend["adapter"]) =>
     buildInvocation(makeBackend({ id: "c", adapter }), "hi", undefined, true).args;
@@ -132,6 +165,17 @@ test("agent invocations turn tools on and skip approvals", () => {
   assert.ok(agy.includes("--dangerously-skip-permissions"));
   assert.ok(!agy.includes("--settings"));
   assert.equal(agy.at(-1), "hi");
+
+  // Codex uses its own config and rules, as by hand, but still spends credits at standard speed.
+  const codex = agent("codex");
+  assert.ok(codex.includes("--dangerously-bypass-approvals-and-sandbox"));
+  for (const flag of ["--sandbox", "--ignore-user-config", "--ignore-rules"]) {
+    assert.ok(!codex.includes(flag), flag);
+  }
+  assert.ok(!codex.some((arg) => arg.startsWith("features.") || arg.startsWith("web_search")));
+  assert.ok(codex.includes("service_tier=default"));
+  assert.ok(codex.includes("--ephemeral"));
+  assert.equal(codex.at(-1), "-");
 });
 
 test("CLI invocations pass effort in each CLI's own flag", () => {
@@ -143,9 +187,11 @@ test("CLI invocations pass effort in each CLI's own flag", () => {
   assert.equal(flagValue(effortOf("copilot", "xhigh"), "--reasoning-effort"), "xhigh");
   assert.equal(flagValue(effortOf("claude-cli", "max"), "--effort"), "max");
   assert.equal(flagValue(effortOf("agy", "low"), "--effort"), "low");
-  for (const adapter of ["copilot", "claude-cli", "agy"] as const) {
+  assert.ok(effortOf("codex", "max").includes("model_reasoning_effort=max"));
+  for (const adapter of ["copilot", "claude-cli", "agy", "codex"] as const) {
     const args = effortOf(adapter);
     assert.ok(!args.includes("--effort") && !args.includes("--reasoning-effort"), adapter);
+    assert.ok(!args.some((arg) => arg.startsWith("model_reasoning_effort")), adapter);
   }
 
   const agy = makeBackend({
@@ -172,6 +218,27 @@ test("CLI failures are classified", () => {
   assert.equal(classifyFailure("You've hit your limit", "x", 1).kind, "rate_limit");
   assert.equal(classifyFailure("Not logged in", "x", 1).kind, "auth");
   assert.equal(classifyFailure("segfault", "x", 1).kind, "unavailable");
+});
+
+test("Codex limit, credit and sign-in errors are classified", () => {
+  const kind = (stderr: string) => classifyFailure(stderr, "codex", 1).kind;
+  assert.equal(kind("ERROR: You’ve hit your usage limit. Try again at 3:04 PM."), "rate_limit");
+  assert.equal(
+    kind("ERROR: Your workspace is out of credits. Add credits to continue."),
+    "rate_limit",
+  );
+  assert.equal(
+    kind(
+      "ERROR: You hit your spend cap set in your workspace. Increase your spend cap to continue.",
+    ),
+    "rate_limit",
+  );
+  assert.equal(
+    kind(
+      "ERROR: Your access token could not be refreshed because your refresh token has expired. Please log out and sign in again.",
+    ),
+    "auth",
+  );
 });
 
 test("a monthly quota error pauses until the next month", () => {

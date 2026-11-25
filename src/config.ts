@@ -27,6 +27,7 @@ const ADAPTERS: AdapterName[] = [
   "copilot",
   "agy",
   "claude-cli",
+  "codex",
   "openai",
   "gemini",
   "anthropic",
@@ -39,6 +40,7 @@ const DEFAULT_COMMANDS: Partial<Record<AdapterName, string>> = {
   copilot: "copilot",
   agy: "agy",
   "claude-cli": "claude",
+  codex: "codex",
 };
 
 export class ConfigError extends Error {
@@ -105,10 +107,10 @@ function parseLimit(value: unknown, where: string): LimitRule {
 function parseLiveUsage(value: unknown, where: string): LiveUsageConfig | undefined {
   if (value === undefined) return undefined;
   const raw = asRecord(value, where);
-  if (raw.source !== "copilot" && raw.source !== "claude") {
-    throw new ConfigError(`${where}.source must be copilot or claude`);
+  if (raw.source !== "copilot" && raw.source !== "claude" && raw.source !== "codex") {
+    throw new ConfigError(`${where}.source must be copilot, claude or codex`);
   }
-  // An empty folder, such as an unset ${VAR}, means the default Claude Code sign-in.
+  // An empty folder, such as an unset ${VAR}, means the CLI's default sign-in.
   const configDir = raw.configDir === undefined ? "" : String(raw.configDir).trim();
   return configDir ? { source: raw.source, configDir } : { source: raw.source };
 }

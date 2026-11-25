@@ -3,11 +3,14 @@ import path from "node:path";
 import { test } from "node:test";
 import {
   claudeReader,
+  codexReader,
   copilotReader,
   LiveUsage,
   LiveUsageError,
   parseClaudeUsage,
+  parseCodexUsage,
   parseCopilotQuota,
+  providerHeadroom,
 } from "../src/live-usage.ts";
 import type { LiveReader } from "../src/live-usage.ts";
 import type { LimitUsage } from "../src/types.ts";
@@ -101,6 +104,105 @@ test("Claude usage over 100% leaves no headroom", () => {
 
 test("a Claude reply without usage windows is rejected", () => {
   assert.throws(() => parseClaudeUsage({ error: "nope" }), LiveUsageError);
+});
+
+/** The shape ChatGPT returns behind /status in the Codex CLI, for a plan with bought credits. */
+const codexUsage = {
+  plan_type: "plus",
+  rate_limit: {
+    allowed: true,
+    limit_reached: false,
+    primary_window: {
+      used_percent: 42,
+      limit_window_seconds: 18_000,
+      reset_after_seconds: 3_600,
+      reset_at: 1_795_000_000,
+    },
+    secondary_window: {
+      used_percent: 100,
+      limit_window_seconds: 604_800,
+      reset_after_seconds: 86_400,
+      reset_at: 1_795_100_000,
+    },
+  },
+  credits: { has_credits: true, unlimited: false, balance: "2431.5" },
+};
+
+test("Codex usage maps to percent of its plan windows plus the credit balance", () => {
+  assert.deepEqual(parseCodexUsage(codexUsage), [
+    {
+      window: "5h",
+      metric: "percent",
+      used: 42,
+      limit: 100,
+      remaining: 0.58,
+      resetsAt: 1_795_000_000_000,
+    },
+    {
+      window: "week",
+      metric: "percent",
+      used: 100,
+      limit: 100,
+      remaining: 0,
+      resetsAt: 1_795_100_000_000,
+    },
+    { window: "balance", metric: "credits", used: 0, limit: 2431.5, remaining: 1, resetsAt: null },
+  ]);
+});
+
+test("a Codex plan with no 5-hour window or no credits shows only what it has", () => {
+  const body = structuredClone(codexUsage) as Record<string, unknown>;
+  body.rate_limit = { ...codexUsage.rate_limit, primary_window: null };
+  body.credits = { has_credits: false, unlimited: false, balance: "0" };
+  assert.deepEqual(
+    parseCodexUsage(body).map((limit) => [limit.window, limit.limit, limit.remaining]),
+    [
+      ["week", 100, 0],
+      ["balance", 0, 0],
+    ],
+  );
+  delete body.credits;
+  assert.deepEqual(
+    parseCodexUsage(body).map((limit) => limit.window),
+    ["week"],
+  );
+});
+
+test("unlimited Codex credits mean no limit applies", () => {
+  const body = { ...codexUsage, credits: { has_credits: true, unlimited: true, balance: null } };
+  assert.deepEqual(parseCodexUsage(body), []);
+});
+
+test("a Codex reply without windows or credits is rejected", () => {
+  assert.throws(() => parseCodexUsage({ detail: "Unauthorized" }), LiveUsageError);
+});
+
+const window = (remaining: number): LimitUsage => ({
+  window: "5h",
+  metric: "percent",
+  used: (1 - remaining) * 100,
+  limit: 100,
+  remaining,
+  resetsAt: null,
+});
+const balance = (left: number): LimitUsage => ({
+  window: "balance",
+  metric: "credits",
+  used: 0,
+  limit: left,
+  remaining: left > 0 ? 1 : 0,
+  resetsAt: null,
+});
+
+test("headroom is the tightest window, or full with no limits", () => {
+  assert.equal(providerHeadroom([]), 1);
+  assert.equal(providerHeadroom([window(0.6), window(0.25)]), 0.25);
+});
+
+test("credits keep an account usable once its plan windows run out", () => {
+  assert.equal(providerHeadroom([window(0), balance(2431.5)]), 1);
+  assert.equal(providerHeadroom([window(0), balance(0)]), 0);
+  assert.equal(providerHeadroom([window(0.5), balance(0)]), 0.5);
 });
 
 const NOW = Date.UTC(2026, 10, 23, 12);
@@ -273,6 +375,92 @@ test("a missing or rejected Claude sign-in is reported plainly", async () => {
     name: "LiveUsageError",
     message: /expired.*claude/i,
   });
+});
+
+const codexAccount = (configDir?: string) =>
+  makeAccount("codex", {
+    liveUsage: configDir ? { source: "codex", configDir } : { source: "codex" },
+  });
+
+/** An access token shaped like the JWT Codex stores, expiring at `exp` (ms). */
+const jwt = (exp: number) =>
+  `head.${Buffer.from(JSON.stringify({ exp: Math.floor(exp / 1000) })).toString("base64url")}.sig`;
+
+/** auth.json as `codex login` leaves it after a ChatGPT sign-in. */
+const codexSignIn = (accessToken = jwt(NOW + 3_600_000)) => ({
+  auth_mode: "chatgpt",
+  OPENAI_API_KEY: null,
+  tokens: {
+    id_token: "id",
+    access_token: accessToken,
+    refresh_token: "never-sent",
+    account_id: "acct-1",
+  },
+  last_refresh: "2026-11-23T11:00:00Z",
+});
+
+test("Codex usage is read with the ChatGPT sign-in in CODEX_HOME", async () => {
+  const folder = path.join("profiles", "codex");
+  const token = jwt(NOW + 3_600_000);
+  const { readText } = claudeFiles({ [path.join(folder, "auth.json")]: codexSignIn(token) });
+  const { fetch, requests } = fakeFetch(200, codexUsage);
+  const read = codexReader({ fetch, readText, now: () => NOW });
+  const limits = await read(codexAccount(folder), signal);
+  assert.deepEqual(
+    limits.map((limit) => limit.window),
+    ["5h", "week", "balance"],
+  );
+  assert.equal(requests[0]?.url, "https://chatgpt.com/backend-api/wham/usage");
+  assert.equal(requests[0]?.headers.authorization, `Bearer ${token}`);
+  assert.equal(requests[0]?.headers["chatgpt-account-id"], "acct-1");
+});
+
+test("Codex usage without a folder reads the default ~/.codex sign-in", async () => {
+  const home = path.join("home", "me");
+  const { readText, reads } = claudeFiles({
+    [path.join(home, ".codex", "auth.json")]: codexSignIn(),
+  });
+  const read = codexReader({
+    fetch: fakeFetch(200, codexUsage).fetch,
+    readText,
+    homedir: () => home,
+    now: () => NOW,
+  });
+  await read(codexAccount(), signal);
+  assert.deepEqual(reads, [path.join(home, ".codex", "auth.json")]);
+});
+
+test("a missing, API-key or expired Codex sign-in is not sent and says what to do", async () => {
+  const { fetch, requests } = fakeFetch(200, codexUsage);
+  const reader = (file: unknown) =>
+    codexReader({
+      fetch,
+      readText: claudeFiles(file ? { [path.join("c", "auth.json")]: file } : {}).readText,
+      now: () => NOW,
+    })(codexAccount("c"), signal);
+
+  await assert.rejects(reader(null), {
+    name: "LiveUsageError",
+    message: /No Codex sign-in.*codex login/,
+  });
+  await assert.rejects(reader({ auth_mode: "apikey", OPENAI_API_KEY: "sk-x", tokens: null }), {
+    name: "LiveUsageError",
+    message: /API key.*codex login/,
+  });
+  await assert.rejects(reader(codexSignIn(jwt(NOW - 1000))), {
+    name: "LiveUsageError",
+    message: /expired.*codex/i,
+  });
+  assert.equal(requests.length, 0);
+});
+
+test("a rejected Codex sign-in and an outage are reported plainly", async () => {
+  const files = claudeFiles({ [path.join("c", "auth.json")]: codexSignIn() }).readText;
+  const read = (fetch: typeof globalThis.fetch) =>
+    codexReader({ fetch, readText: files, now: () => NOW })(codexAccount("c"), signal);
+  await assert.rejects(read(fakeFetch(401, {}).fetch), { message: /expired.*codex/i });
+  await assert.rejects(read(fakeFetch(503, {}).fetch), { message: "OpenAI returned HTTP 503" });
+  await assert.rejects(read(offline), { message: "Could not reach OpenAI" });
 });
 
 /** A reader that answers from a queue, recording each call. */

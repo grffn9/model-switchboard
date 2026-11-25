@@ -4,6 +4,8 @@
 # liveUsage reads an account's real usage from its provider, in the provider's own units:
 #   copilot  AI credits used this month, with the GitHub sign-in the Copilot CLI uses
 #   claude   percent of the 5-hour and weekly limits, with the account's Claude Code sign-in
+#   codex    percent of the plan's usage windows plus the credit balance, with the ChatGPT
+#            sign-in in CODEX_HOME. Credits pay once a window runs out.
 # limits are caps YOU choose, such as a monthly API budget. The ledger counts only calls made
 # through this app against them. Don't put a guess at a provider's limit here: an account with no
 # real numbers shows none, and pauses itself when the provider reports a limit.
@@ -70,6 +72,12 @@ accounts:
     kind: api
     limits:
       - { window: month, usd: 5 }
+  # Codex spends its plan's included usage first, then credits. Both belong to the ChatGPT sign-in
+  # in CODEX_HOME (~/.codex when unset); an API key never spends them.
+  codex:
+    label: Codex
+    kind: subscription
+    liveUsage: { source: codex, configDir: "${CODEX_HOME}" }
 
 # skills: 0-10 starting estimates per task. A task left out means the backend cannot do it.
 # trust: low backends (free tiers, third-party hosts) never receive prompts flagged as private.
@@ -93,10 +101,13 @@ templates:
   gemini-xhigh-efforts: &gemini-xhigh-efforts [low, medium, high, xhigh]
   gemini-lite-efforts: &gemini-lite-efforts [minimal, low, medium, high]
   deepseek-efforts: &deepseek-efforts [low, high, max]
+  # Codex's catalog also lists ultra, which hands work to subagents, so it is left out.
+  codex-efforts: &codex-efforts [low, medium, high, xhigh, max]
 
   # Where each account's models run.
   copilot: &copilot { account: ghcp-pro, adapter: copilot, bias: 0.04 }
   agy: &agy { account: gemini-pro, adapter: agy, bias: 0.03 }
+  codex: &codex { account: codex, adapter: codex, efforts: *codex-efforts, bias: 0.03 }
   claude-max: &claude-max
     account: claude-max
     adapter: claude-cli
@@ -212,6 +223,58 @@ templates:
     model: claude-haiku-4-5
     speed: 9
     skills: &haiku-4-5-skills { chat: 6, code: 6, reasoning: 5, writing: 6, summarize: 7 }
+  # GPT models Copilot and Codex both offer, at the effort levels Copilot lists. Codex backends
+  # take Codex's own levels from the codex template.
+  gpt-6-2-sol: &gpt-6-2-sol
+    model: gpt-6.2-sol
+    efforts: *gpt-efforts
+    speed: 5
+    skills: { chat: 9, code: 10, reasoning: 10, writing: 9, summarize: 9 }
+  gpt-6-2-astra: &gpt-6-2-astra
+    model: gpt-6.2-astra
+    efforts: *gpt-efforts
+    speed: 6
+    skills: { chat: 8, code: 9, reasoning: 9, writing: 8, summarize: 8 }
+  gpt-6-1-sol: &gpt-6-1-sol
+    model: gpt-6.1-sol
+    efforts: *gpt-efforts
+    speed: 6
+    skills: { chat: 8, code: 9, reasoning: 9, writing: 8, summarize: 8 }
+  gpt-6-1-terra: &gpt-6-1-terra
+    model: gpt-6.1-terra
+    efforts: *gpt-efforts
+    speed: 7
+    skills: { chat: 7, code: 8, reasoning: 7, writing: 7, summarize: 8 }
+  gpt-6-sol: &gpt-6-sol
+    model: gpt-6-sol
+    efforts: *gpt-efforts
+    speed: 6
+    skills: { chat: 8, code: 8, reasoning: 8, writing: 8, summarize: 8 }
+  gpt-6-astra: &gpt-6-astra
+    model: gpt-6-astra
+    efforts: *gpt-efforts
+    speed: 7
+    skills: { chat: 7, code: 8, reasoning: 8, writing: 7, summarize: 8 }
+  gpt-6-luna: &gpt-6-luna
+    model: gpt-6-luna
+    efforts: *gpt-efforts
+    speed: 8
+    skills: { chat: 6, code: 6, reasoning: 5, writing: 6, summarize: 7 }
+  gpt-5-6-sol: &gpt-5-6-sol
+    model: gpt-5.6-sol
+    efforts: *gpt-efforts
+    speed: 6
+    skills: { chat: 7, code: 8, reasoning: 8, writing: 7, summarize: 8 }
+  gpt-5-6-terra: &gpt-5-6-terra
+    model: gpt-5.6-terra
+    efforts: *gpt-efforts
+    speed: 7
+    skills: { chat: 7, code: 7, reasoning: 7, writing: 7, summarize: 7 }
+  gpt-5-6-luna: &gpt-5-6-luna
+    model: gpt-5.6-luna
+    efforts: *gpt-efforts
+    speed: 8
+    skills: { chat: 6, code: 6, reasoning: 5, writing: 6, summarize: 7 }
   gemini-4-carbon: &gemini-4-carbon
     model: gemini-4-carbon
     efforts: *gemini-efforts
@@ -269,76 +332,36 @@ templates:
 
 backends:
   # GitHub Copilot: every model in `copilot help config`. Model ids use dots.
-  - <<: *copilot
+  - <<: [*copilot, *gpt-6-2-sol]
     id: copilot-gpt-6.2-sol
     label: Copilot · GPT-6.2 Sol
-    model: gpt-6.2-sol
-    efforts: *gpt-efforts
-    speed: 5
-    skills: { chat: 9, code: 10, reasoning: 10, writing: 9, summarize: 9 }
-  - <<: *copilot
+  - <<: [*copilot, *gpt-6-2-astra]
     id: copilot-gpt-6.2-astra
     label: Copilot · GPT-6.2 Astra
-    model: gpt-6.2-astra
-    efforts: *gpt-efforts
-    speed: 6
-    skills: { chat: 8, code: 9, reasoning: 9, writing: 8, summarize: 8 }
-  - <<: *copilot
+  - <<: [*copilot, *gpt-6-1-sol]
     id: copilot-gpt-6.1-sol
     label: Copilot · GPT-6.1 Sol
-    model: gpt-6.1-sol
-    efforts: *gpt-efforts
-    speed: 6
-    skills: { chat: 8, code: 9, reasoning: 9, writing: 8, summarize: 8 }
-  - <<: *copilot
+  - <<: [*copilot, *gpt-6-1-terra]
     id: copilot-gpt-6.1-terra
     label: Copilot · GPT-6.1 Terra
-    model: gpt-6.1-terra
-    efforts: *gpt-efforts
-    speed: 7
-    skills: { chat: 7, code: 8, reasoning: 7, writing: 7, summarize: 8 }
-  - <<: *copilot
+  - <<: [*copilot, *gpt-6-sol]
     id: copilot-gpt-6-sol
     label: Copilot · GPT-6 Sol
-    model: gpt-6-sol
-    efforts: *gpt-efforts
-    speed: 6
-    skills: { chat: 8, code: 8, reasoning: 8, writing: 8, summarize: 8 }
-  - <<: *copilot
+  - <<: [*copilot, *gpt-6-astra]
     id: copilot-gpt-6-astra
     label: Copilot · GPT-6 Astra
-    model: gpt-6-astra
-    efforts: *gpt-efforts
-    speed: 7
-    skills: { chat: 7, code: 8, reasoning: 8, writing: 7, summarize: 8 }
-  - <<: *copilot
+  - <<: [*copilot, *gpt-6-luna]
     id: copilot-gpt-6-luna
     label: Copilot · GPT-6 Luna
-    model: gpt-6-luna
-    efforts: *gpt-efforts
-    speed: 8
-    skills: { chat: 6, code: 6, reasoning: 5, writing: 6, summarize: 7 }
-  - <<: *copilot
+  - <<: [*copilot, *gpt-5-6-sol]
     id: copilot-gpt-5.6-sol
     label: Copilot · GPT-5.6 Sol
-    model: gpt-5.6-sol
-    efforts: *gpt-efforts
-    speed: 6
-    skills: { chat: 7, code: 8, reasoning: 8, writing: 7, summarize: 8 }
-  - <<: *copilot
+  - <<: [*copilot, *gpt-5-6-terra]
     id: copilot-gpt-5.6-terra
     label: Copilot · GPT-5.6 Terra
-    model: gpt-5.6-terra
-    efforts: *gpt-efforts
-    speed: 7
-    skills: { chat: 7, code: 7, reasoning: 7, writing: 7, summarize: 7 }
-  - <<: *copilot
+  - <<: [*copilot, *gpt-5-6-luna]
     id: copilot-gpt-5.6-luna
     label: Copilot · GPT-5.6 Luna
-    model: gpt-5.6-luna
-    efforts: *gpt-efforts
-    speed: 8
-    skills: { chat: 6, code: 6, reasoning: 5, writing: 6, summarize: 7 }
   - <<: *copilot
     id: copilot-gpt-5.3-codex
     label: Copilot · GPT-5.3-Codex
@@ -433,6 +456,40 @@ backends:
     efforts: [low, medium, high]
     speed: 6
     skills: { chat: 8, code: 9, reasoning: 8, writing: 7, summarize: 8 }
+
+  # Codex: every model in its picker (`codex debug models`) for a ChatGPT sign-in, as of CLI
+  # 0.172.0. Retired and Trusted Access-only models are left out. Runs spend plan usage, then
+  # credits.
+  - <<: [*codex, *gpt-6-2-sol]
+    id: codex-gpt-6.2-sol
+    label: Codex · GPT-6.2 Sol
+  - <<: [*codex, *gpt-6-2-astra]
+    id: codex-gpt-6.2-astra
+    label: Codex · GPT-6.2 Astra
+  - <<: [*codex, *gpt-6-1-sol]
+    id: codex-gpt-6.1-sol
+    label: Codex · GPT-6.1 Sol
+  - <<: [*codex, *gpt-6-1-terra]
+    id: codex-gpt-6.1-terra
+    label: Codex · GPT-6.1 Terra
+  - <<: [*codex, *gpt-6-sol]
+    id: codex-gpt-6-sol
+    label: Codex · GPT-6 Sol
+  - <<: [*codex, *gpt-6-astra]
+    id: codex-gpt-6-astra
+    label: Codex · GPT-6 Astra
+  - <<: [*codex, *gpt-6-luna]
+    id: codex-gpt-6-luna
+    label: Codex · GPT-6 Luna
+  - <<: [*codex, *gpt-5-6-sol]
+    id: codex-gpt-5.6-sol
+    label: Codex · GPT-5.6 Sol
+  - <<: [*codex, *gpt-5-6-terra]
+    id: codex-gpt-5.6-terra
+    label: Codex · GPT-5.6 Terra
+  - <<: [*codex, *gpt-5-6-luna]
+    id: codex-gpt-5.6-luna
+    label: Codex · GPT-5.6 Luna
 
   # Antigravity: every model in `agy models`. Its ids name the effort level.
   - <<: [*agy, *gemini-4-hydrogen]

@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { Engine, RequestError } from "../src/engine.ts";
-import { LiveUsage, LiveUsageError } from "../src/live-usage.ts";
+import { LiveUsage, LiveUsageError, parseCodexUsage } from "../src/live-usage.ts";
 import type { McpHub } from "../src/mcp.ts";
 import { BackendError } from "../src/types.ts";
 import type { Backend, Config, Effort, LimitUsage, RunEvent, RunRequest } from "../src/types.ts";
@@ -409,6 +409,33 @@ test("an account the provider reports exhausted is not routed to or shown as rea
   assert.equal(best?.available, true);
   assert.equal(best?.ready, false);
   assert.equal(best?.reason, "Usage limit reached");
+});
+
+test("credits keep a Codex account routable once its plan windows run out", async () => {
+  const accounts = [makeAccount("a", { liveUsage: { source: "codex" } }), makeAccount("b")];
+  const backends = [
+    makeBackend({ id: "best", account: "a", skills: { code: 10 } }),
+    makeBackend({ id: "next", account: "b", skills: { code: 6 } }),
+  ];
+  const usage = (credits: string) => async () =>
+    parseCodexUsage({
+      rate_limit: {
+        primary_window: { used_percent: 100, limit_window_seconds: 18_000, reset_at: 0 },
+      },
+      credits: { has_credits: credits !== "0", unlimited: false, balance: credits },
+    });
+
+  const withCredits = setup(
+    makeConfig(backends, accounts),
+    {},
+    undefined,
+    live({ codex: usage("2431") }),
+  );
+  assert.equal((await withCredits.engine.route(ask("Fix this bug"))).backend, "best");
+  assert.equal(withCredits.engine.status().accounts[0]?.headroom, 1);
+
+  const spent = setup(makeConfig(backends, accounts), {}, undefined, live({ codex: usage("0") }));
+  assert.equal((await spent.engine.route(ask("Fix this bug"))).backend, "next");
 });
 
 const signedOut = () =>

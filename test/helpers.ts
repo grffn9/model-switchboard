@@ -65,6 +65,7 @@ export function scriptedAdapters(scripts: Record<string, Script>) {
         "copilot",
         "agy",
         "claude-cli",
+        "codex",
         "openai",
         "gemini",
         "anthropic",

@@ -81,6 +81,80 @@ export function parseClaudeUsage(body: unknown): LimitUsage[] {
   return limits;
 }
 
+/** Window lengths in seconds, for naming a provider's window by its length. */
+const WINDOW_SECONDS: [LimitWindow, number][] = [
+  ["minute", 60],
+  ["hour", 3_600],
+  ["5h", 18_000],
+  ["day", 86_400],
+  ["week", 604_800],
+  ["month", 2_592_000],
+];
+
+/** The named window closest in length, so an odd length still gets a sensible label. */
+function windowFor(seconds: number): LimitWindow {
+  const distance = (length: number) => Math.abs(Math.log(seconds / length));
+  return WINDOW_SECONDS.reduce((best, entry) =>
+    distance(entry[1]) < distance(best[1]) ? entry : best,
+  )[0];
+}
+
+function parseCodexWindow(value: unknown): LimitUsage | null {
+  if (!isRecord(value)) return null;
+  const used = Number(value.used_percent);
+  const seconds = Number(value.limit_window_seconds);
+  if (!Number.isFinite(used) || !(seconds > 0)) return null;
+  const resetAt = Number(value.reset_at);
+  return {
+    window: windowFor(seconds),
+    metric: "percent",
+    used,
+    limit: 100,
+    remaining: share((100 - used) / 100),
+    resetsAt: Number.isFinite(resetAt) && resetAt > 0 ? resetAt * 1000 : null,
+  };
+}
+
+/**
+ * Reads Codex's usage: percent of each plan window, then the credit balance that pays once a
+ * window runs out. Unlimited credits mean no limit applies.
+ */
+export function parseCodexUsage(body: unknown): LimitUsage[] {
+  const rateLimit = isRecord(body) ? body.rate_limit : undefined;
+  const credits = isRecord(body) ? body.credits : undefined;
+  if (isRecord(credits) && credits.unlimited === true) return [];
+  const limits = isRecord(rateLimit)
+    ? [parseCodexWindow(rateLimit.primary_window), parseCodexWindow(rateLimit.secondary_window)]
+    : [];
+  const left = isRecord(credits) ? Number.parseFloat(String(credits.balance)) : NaN;
+  if (Number.isFinite(left)) {
+    const balance = Math.max(0, left);
+    limits.push({
+      window: "balance",
+      metric: "credits",
+      used: 0,
+      limit: balance,
+      remaining: balance > 0 ? 1 : 0,
+      resetsAt: null,
+    });
+  }
+  const found = limits.filter((limit): limit is LimitUsage => limit !== null);
+  if (!found.length) throw new LiveUsageError("OpenAI's reply had no Codex usage");
+  return found;
+}
+
+/**
+ * The lowest remaining share across an account's provider limits. A credit balance pays once
+ * the plan's windows run out, so while it lasts the account stays usable.
+ */
+export function providerHeadroom(limits: LimitUsage[]): number {
+  const windows = limits.filter((limit) => limit.window !== "balance");
+  const plan = windows.length ? Math.min(...windows.map((limit) => limit.remaining)) : 1;
+  const balance = limits.find((limit) => limit.window === "balance");
+  if (!balance) return plan;
+  return windows.length ? Math.max(plan, balance.remaining) : balance.remaining;
+}
+
 export type LiveReader = (account: Account, signal: AbortSignal) => Promise<LimitUsage[]>;
 
 /** Seams for tests. Each defaults to the real thing. */
@@ -102,6 +176,9 @@ const CLAUDE_URL = "https://api.anthropic.com/api/oauth/usage";
 const GITHUB_TOKEN_ENV = ["COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"];
 const KEYCHAIN_SERVICE = "Claude Code-credentials";
 const CLAUDE_EXPIRED = "Claude sign-in expired. Run claude once to refresh it";
+/** What the Codex CLI's /status reads. Not a documented API, so it may change. */
+const CODEX_URL = "https://chatgpt.com/backend-api/wham/usage";
+const CODEX_EXPIRED = "Codex sign-in expired. Run codex once to refresh it";
 const COMMAND_TIMEOUT_MS = 10_000;
 /** These commands only read a sign-in, so they never get API keys. */
 const SECRET_ENV = /(_API_KEY$|^ANTHROPIC_)/i;
@@ -226,6 +303,67 @@ export function claudeReader(deps: ReaderDeps = {}): LiveReader {
   };
 }
 
+/** When a JWT access token expires, from its exp claim, or null if it can't be read. */
+function jwtExpiry(token: string): number | null {
+  try {
+    const claims = JSON.parse(Buffer.from(token.split(".")[1] ?? "", "base64url").toString("utf8"));
+    const exp = Number((claims as Raw).exp);
+    return Number.isFinite(exp) ? exp * 1000 : null;
+  } catch {
+    return null;
+  }
+}
+
+type CodexSignIn = { token: string; accountId: string | null } | "api-key" | null;
+
+/** Reads auth.json as `codex login` writes it. An API-key sign-in has no ChatGPT usage. */
+function parseCodexSignIn(text: string | null): CodexSignIn {
+  if (!text) return null;
+  try {
+    const auth = JSON.parse(text) as Raw;
+    const tokens = isRecord(auth.tokens) ? auth.tokens : undefined;
+    if (typeof tokens?.access_token === "string" && tokens.access_token) {
+      const accountId = typeof tokens.account_id === "string" ? tokens.account_id : null;
+      return { token: tokens.access_token, accountId };
+    }
+    return auth.OPENAI_API_KEY ? "api-key" : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Reads Codex plan usage and credits with the ChatGPT sign-in in the account's CODEX_HOME.
+ * Like the Claude reader, it never refreshes the sign-in: the Codex CLI owns those tokens.
+ */
+export function codexReader(deps: ReaderDeps = {}): LiveReader {
+  const fetchFn = deps.fetch ?? fetch;
+  const read = deps.readText ?? readText;
+  const homedir = deps.homedir ?? os.homedir;
+  const now = deps.now ?? Date.now;
+  return async (account, signal) => {
+    const folder = account.liveUsage?.configDir?.trim() || path.join(homedir(), ".codex");
+    const signIn = parseCodexSignIn(await read(path.join(folder, "auth.json")));
+    if (signIn === "api-key") {
+      throw new LiveUsageError(
+        "Codex is signed in with an API key, which has no ChatGPT usage or credits. Run codex login",
+      );
+    }
+    if (!signIn) throw new LiveUsageError(`No Codex sign-in in ${folder}. Run codex login`);
+    const expiresAt = jwtExpiry(signIn.token);
+    if (expiresAt !== null && expiresAt <= now()) throw new LiveUsageError(CODEX_EXPIRED);
+    const headers: Record<string, string> = {
+      authorization: `Bearer ${signIn.token}`,
+      accept: "application/json",
+    };
+    if (signIn.accountId) headers["chatgpt-account-id"] = signIn.accountId;
+    const { status, body } = await getJson(fetchFn, CODEX_URL, headers, signal, "OpenAI");
+    if (status === 401 || status === 403) throw new LiveUsageError(CODEX_EXPIRED);
+    if (status !== 200) throw new LiveUsageError(`OpenAI returned HTTP ${status}`);
+    return parseCodexUsage(body);
+  };
+}
+
 export interface LiveReading {
   /** The provider's limits, or null when there is no recent good reading. */
   limits: LimitUsage[] | null;
@@ -249,7 +387,7 @@ interface Entry extends LiveReading {
 }
 
 export function defaultReaders(): Record<LiveUsageSource, LiveReader> {
-  return { copilot: copilotReader(), claude: claudeReader() };
+  return { copilot: copilotReader(), claude: claudeReader(), codex: codexReader() };
 }
 
 function withTimeout<T>(work: (signal: AbortSignal) => Promise<T>, ms: number): Promise<T> {

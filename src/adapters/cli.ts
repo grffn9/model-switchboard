@@ -16,13 +16,17 @@ const AGENT_TIMEOUT_MS = 2 * 60 * 60_000;
 const HOLD_BACK_CHARS = 400;
 const ANSI = new RegExp(`${String.fromCharCode(27)}\\[[0-9;?]*[ -/]*[@-~]`, "g");
 const RATE_LIMIT =
-  /usage limit|rate limit|limit reached|hit your limit|quota (?:exceeded|exhausted)|exceeded your [\w -]{0,30}(?:quota|limit)|too many requests|out of (?:credits|premium requests)/i;
+  /usage limit|rate limit|limit reached|hit your limit|quota (?:exceeded|exhausted)|exceeded your [\w -]{0,30}(?:quota|limit)|too many requests|out of (?:credits|premium requests)|spend cap/i;
 const MONTHLY_LIMIT = /monthly (?:quota|limit)/i;
 const AUTH =
-  /not logged in|please log ?in|run .*login|unauthori[sz]ed|authentication (?:failed|required)|invalid api key/i;
+  /not logged in|please log ?in|sign in again|run .*login|unauthori[sz]ed|authentication (?:failed|required)|invalid api key/i;
 
-/** Keys that would switch a CLI from its subscription login to API billing or another account. */
-const ALWAYS_STRIPPED = /(_API_KEY$|^ANTHROPIC_|^CLAUDECODE$|^CLAUDE_CODE_|^CLAUDE_CONFIG_DIR$)/i;
+/**
+ * Keys that would switch a CLI from its subscription login to API billing or another account.
+ * CODEX_ACCESS_TOKEN would replace the sign-in in CODEX_HOME, which live usage reads.
+ */
+const ALWAYS_STRIPPED =
+  /(_API_KEY$|^ANTHROPIC_|^CLAUDECODE$|^CLAUDE_CODE_|^CLAUDE_CONFIG_DIR$|^CODEX_ACCESS_TOKEN$)/i;
 const GITHUB_TOKENS = /^(GH_TOKEN|GITHUB_TOKEN|COPILOT_GITHUB_TOKEN)$/i;
 /** agy has no flag to disable tools and auto-approves edits in -p runs, so deny them per session. */
 const AGY_DENY_ALL_TOOLS = JSON.stringify({
@@ -30,6 +34,30 @@ const AGY_DENY_ALL_TOOLS = JSON.stringify({
     deny: ["command(*)", "write_file(*)", "read_file(*)", "read_url(*)", "mcp(*)", "mcp(*/*)"],
   },
 });
+/**
+ * Codex has no single switch for tools, so every default-on feature that gives the model a tool
+ * is turned off. Set with -c rather than --disable, which fails on a name a later release drops.
+ */
+const CODEX_TOOL_FEATURES = [
+  "shell_tool",
+  "unified_exec",
+  "view_image",
+  "sleep_tool",
+  "code_mode_host",
+  "multi_agent",
+  "apps",
+  "plugins",
+  "browser_use",
+  "computer_use",
+  "image_generation",
+  "tool_suggest",
+  "skill_search",
+  "hooks",
+];
+const CODEX_TOOLS_OFF = [
+  ...CODEX_TOOL_FEATURES.map((feature) => `features.${feature}=false`),
+  "web_search=disabled",
+];
 
 export type SpawnFn = (
   command: string,
@@ -103,6 +131,35 @@ export function buildInvocation(
             : ["--tools", "", "--strict-mcp-config", "--disable-slash-commands"]),
           // Keeps these runs out of the user's own Claude Code session list.
           "--no-session-persistence",
+        ],
+        stdin: prompt,
+      };
+    case "codex":
+      // -c values that aren't valid TOML are read as plain strings, so no quotes are needed.
+      return {
+        args: [
+          "exec",
+          "--model",
+          model,
+          ...(effort ? ["-c", `model_reasoning_effort=${effort}`] : []),
+          ...(agent
+            ? ["--dangerously-bypass-approvals-and-sandbox"]
+            : [
+                ...CODEX_TOOLS_OFF.flatMap((setting) => ["-c", setting]),
+                "--sandbox",
+                "read-only",
+                "--ignore-user-config",
+                "--ignore-rules",
+              ]),
+          // Standard speed: some models default to Fast, which spends credits twice as fast.
+          "-c",
+          "service_tier=default",
+          "--skip-git-repo-check",
+          // Keeps these runs out of the user's own Codex session list.
+          "--ephemeral",
+          "--color",
+          "never",
+          "-",
         ],
         stdin: prompt,
       };
