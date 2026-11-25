@@ -44,6 +44,7 @@ export function makeConfig(
     accounts: new Map(accounts.map((account) => [account.id, account])),
     backends,
     mcpServers: [],
+    workspaces: { roots: [] },
   };
 }
 
