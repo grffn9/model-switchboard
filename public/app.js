@@ -1,3 +1,5 @@
+import { menuPosition, sessionMenuItems } from "/menu.js";
+
 const $ = (id) => document.getElementById(id);
 
 const state = {
@@ -797,7 +799,8 @@ function groupSessions(sessions) {
 }
 
 function sessionItem(session) {
-  const item = el("li", "session-item");
+  const item = el("li", `session-item${session.id === menuSessionId ? " menu-open" : ""}`);
+  item.dataset.id = session.id;
   const active = session.id === state.activeId;
   const row = el("button", `session-row${active ? " active" : ""}`);
   row.type = "button";
@@ -809,24 +812,84 @@ function sessionItem(session) {
   marker.title = DOTS[dot];
   row.append(el("span", "session-title", session.title), marker);
   row.addEventListener("click", () => openSession(session.id));
+  // Right-click, the context-menu key or Shift+F10.
+  item.addEventListener("contextmenu", (event) => openSessionMenu(event, session, item));
 
   const remove = el("button", "quiet session-delete", "×");
   remove.type = "button";
   remove.disabled = session.status === "running";
   remove.title = remove.disabled ? "Stop this session to delete it" : "Delete session";
   remove.setAttribute("aria-label", `Delete ${session.title}`);
-  remove.addEventListener("click", async () => {
-    if (!confirm(`Delete "${session.title}"? Its saved transcript is removed.`)) return;
-    try {
-      await api(`/api/sessions/${session.id}`, null, "DELETE");
-      if (state.activeId === session.id) newSession();
-      refreshSessions();
-    } catch (error) {
-      showStatusError(error);
-    }
-  });
+  remove.addEventListener("click", () => deleteSession(session));
   item.append(row, remove);
   return item;
+}
+
+async function deleteSession(session) {
+  if (!confirm(`Delete "${session.title}"? Its saved transcript is removed.`)) return;
+  try {
+    await api(`/api/sessions/${session.id}`, null, "DELETE");
+    if (state.activeId === session.id) newSession();
+    refreshSessions();
+  } catch (error) {
+    showStatusError(error);
+  }
+}
+
+/** The session whose right-click menu is open, or null. */
+let menuSessionId = null;
+
+/** A session's current list item. The list is redrawn every few seconds, so look it up by id. */
+function sessionElement(id) {
+  return [...$("session-list").querySelectorAll(".session-item")].find(
+    (item) => item.dataset.id === id,
+  );
+}
+
+function openSessionMenu(event, session, item) {
+  event.preventDefault();
+  const menu = $("session-menu");
+  if (menu.matches(":popover-open")) menu.hidePopover();
+  menu.replaceChildren();
+  menu.setAttribute("aria-label", session.title);
+  for (const entry of sessionMenuItems(session)) {
+    const button = el("button", `menu-item${entry.danger ? " danger" : ""}`, entry.label);
+    button.type = "button";
+    button.setAttribute("role", "menuitem");
+    button.disabled = entry.disabled;
+    button.addEventListener("click", () => {
+      closeSessionMenu(true);
+      if (entry.action === "delete") deleteSession(session);
+    });
+    menu.append(button);
+    if (entry.note) menu.append(el("p", "menu-note", entry.note));
+  }
+  menuSessionId = session.id;
+  item.classList.add("menu-open");
+  menu.showPopover();
+  // A pointer opens the menu where it is. A keyboard gives no point on the row, so it opens below.
+  const box = item.getBoundingClientRect();
+  const onRow =
+    event.clientX >= box.left &&
+    event.clientX <= box.right &&
+    event.clientY >= box.top &&
+    event.clientY <= box.bottom;
+  const { left, top } = menuPosition(
+    onRow ? { x: event.clientX, y: event.clientY } : { x: box.left, y: box.bottom },
+    { width: menu.offsetWidth, height: menu.offsetHeight },
+    { width: window.innerWidth, height: window.innerHeight },
+  );
+  menu.style.left = `${left}px`;
+  menu.style.top = `${top}px`;
+  (menu.querySelector(".menu-item:not(:disabled)") ?? menu).focus();
+}
+
+/** Closes the menu. With `refocus`, focus goes back to the session it was opened on. */
+function closeSessionMenu(refocus = false) {
+  const menu = $("session-menu");
+  const id = menuSessionId;
+  if (menu.matches(":popover-open")) menu.hidePopover();
+  if (refocus && id) sessionElement(id)?.querySelector(".session-row")?.focus();
 }
 
 function renderSessions() {
@@ -1000,6 +1063,21 @@ $("new-session").addEventListener("click", () => {
   $("prompt").focus();
 });
 $("folder").addEventListener("click", openFolders);
+// The menu closes itself on a click elsewhere. Escape and Tab are handled here to refocus the row.
+$("session-menu").addEventListener("keydown", (event) => {
+  if (event.key !== "Escape" && event.key !== "Tab") return;
+  event.preventDefault();
+  closeSessionMenu(true);
+});
+$("session-menu").addEventListener("toggle", (event) => {
+  if (event.newState !== "closed") return;
+  if (menuSessionId) sessionElement(menuSessionId)?.classList.remove("menu-open");
+  menuSessionId = null;
+});
+// Like a desktop menu, it closes when anything scrolls or the window resizes or loses focus.
+document.addEventListener("scroll", () => closeSessionMenu(), { capture: true, passive: true });
+window.addEventListener("resize", () => closeSessionMenu());
+window.addEventListener("blur", () => closeSessionMenu());
 $("close-folders").addEventListener("click", () => $("folder-dialog").close());
 $("folder-search").addEventListener("input", renderFolderList);
 $("folder-form").addEventListener("submit", (event) => {
