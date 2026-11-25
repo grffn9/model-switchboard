@@ -9,9 +9,9 @@ interface StreamChunk {
   error?: { message?: string };
 }
 
-function buildMessages({ messages, attachments }: GenerateInput): unknown[] {
+function buildMessages({ messages, attachments, instructions }: GenerateInput): unknown[] {
   const images = attachments.filter((file) => file.mime.startsWith("image/"));
-  return messages.map((message, index) => {
+  const turns = messages.map((message, index) => {
     if (index !== messages.length - 1 || !images.length) return message;
     return {
       role: message.role,
@@ -24,6 +24,8 @@ function buildMessages({ messages, attachments }: GenerateInput): unknown[] {
       ],
     };
   });
+  const system = instructions?.trim();
+  return system ? [{ role: "system", content: system }, ...turns] : turns;
 }
 
 /** Works with any OpenAI-compatible host: DeepSeek, OpenRouter, Groq, Together and others. */

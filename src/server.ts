@@ -8,6 +8,7 @@ import { firstExistingFolder, folderName, listFolders } from "./folders.ts";
 import type { McpHub } from "./mcp.ts";
 import { SessionError } from "./sessions.ts";
 import type { SessionStore } from "./sessions.ts";
+import type { SetupService } from "./setup.ts";
 import type { Attachment, RunHints, RunRequest } from "./types.ts";
 
 const MAX_BODY_BYTES = 32 * 1024 * 1024;
@@ -20,6 +21,7 @@ const STATIC_FILES: Record<string, [string, string]> = {
   "/override.js": ["override.js", "text/javascript; charset=utf-8"],
   "/paste.js": ["paste.js", "text/javascript; charset=utf-8"],
   "/sidebar.js": ["sidebar.js", "text/javascript; charset=utf-8"],
+  "/setup.js": ["setup.js", "text/javascript; charset=utf-8"],
   "/styles.css": ["styles.css", "text/css; charset=utf-8"],
   "/fonts/ibm-plex-sans-latin-wght.woff2": ["fonts/ibm-plex-sans-latin-wght.woff2", "font/woff2"],
   "/fonts/ibm-plex-mono-latin-400.woff2": ["fonts/ibm-plex-mono-latin-400.woff2", "font/woff2"],
@@ -155,6 +157,8 @@ export interface ServerExtras {
   /** Folders whose subfolders are offered when picking a folder to work in. */
   workspaceRoots?: string[];
   folderPicker?: FolderPicker;
+  /** First-run setup: linking accounts, instructions and MCP servers. */
+  setup?: SetupService;
 }
 
 const nativeFolderPicker: FolderPicker = {
@@ -168,7 +172,36 @@ export function createServer(
   publicDir: string,
   extras: ServerExtras = {},
 ) {
-  const { sessions, workspaceRoots = [], folderPicker = nativeFolderPicker } = extras;
+  const { sessions, workspaceRoots = [], folderPicker = nativeFolderPicker, setup } = extras;
+  const setupRoutes = async (req: IncomingMessage, res: ServerResponse, url: string) => {
+    if (!setup) throw new HttpError(404, "Not found");
+    const key = `${req.method} ${url}`;
+    if (key === "GET /api/setup") return sendJson(res, 200, setup.view());
+    if (key === "POST /api/setup/env") {
+      const body = await readJson(req);
+      return sendJson(res, 200, await setup.setEnv(body.name, body.value));
+    }
+    if (key === "POST /api/setup/mcp") {
+      const body = await readJson(req);
+      return sendJson(
+        res,
+        200,
+        await setup.addMcpServer({
+          name: String(body.name ?? ""),
+          location: String(body.location ?? ""),
+          args: typeof body.args === "string" ? body.args : "",
+        }),
+      );
+    }
+    const server = url.match(/^\/api\/setup\/mcp\/([\w-]+)$/);
+    if (server && req.method === "DELETE") {
+      return sendJson(res, 200, await setup.removeMcpServer(server[1] as string));
+    }
+    if (key === "POST /api/setup/complete") {
+      return sendJson(res, 200, setup.complete((await readJson(req)).instructions));
+    }
+    throw new HttpError(404, "Not found");
+  };
   let picking = false;
 
   /** Opens the folder picker in the folder asked for, or the first root, until it closes. */
@@ -249,6 +282,7 @@ export function createServer(
     if (url === "/api/sessions" || url.startsWith("/api/sessions/")) {
       return sessionRoutes(req, res, parsed);
     }
+    if (url === "/api/setup" || url.startsWith("/api/setup/")) return setupRoutes(req, res, url);
     if (key === "GET /api/folders") {
       return sendJson(res, 200, {
         roots: workspaceRoots,

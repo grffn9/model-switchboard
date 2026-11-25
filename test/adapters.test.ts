@@ -658,3 +658,45 @@ test("Claude adapter refuses to run with no key and no sign-in", async () => {
   );
   assert.equal(seen.length, 0);
 });
+
+test("custom instructions go to OpenAI-compatible APIs as a system message", async () => {
+  process.env.TEST_KEY = "key";
+  const bodies = recordBodies(() => sseResponse(['{"choices":[{"delta":{"content":"ok"}}]}']));
+  const backend = makeBackend({ id: "d", baseUrl: "https://example.test", apiKeyEnv: "TEST_KEY" });
+  await drain(openaiAdapter, backend, input({ instructions: "Answer in French." }));
+  await drain(openaiAdapter, backend);
+  assert.deepEqual((bodies[0]?.messages as unknown[])[0], {
+    role: "system",
+    content: "Answer in French.",
+  });
+  assert.equal((bodies[0]?.messages as unknown[]).length, 2);
+  assert.deepEqual(bodies[1]?.messages, [{ role: "user", content: "hello" }]);
+});
+
+test("custom instructions go to Gemini as its system instruction", async () => {
+  process.env.TEST_KEY = "key";
+  const bodies = recordBodies(() =>
+    sseResponse([JSON.stringify({ candidates: [{ content: { parts: [{ text: "ok" }] } }] })]),
+  );
+  const backend = makeBackend({ id: "g", adapter: "gemini", apiKeyEnv: "TEST_KEY" });
+  await drain(geminiAdapter, backend, input({ instructions: "Answer in French." }));
+  await drain(geminiAdapter, backend);
+  assert.deepEqual(bodies[0]?.systemInstruction, { parts: [{ text: "Answer in French." }] });
+  assert.equal(bodies[1]?.systemInstruction, undefined);
+});
+
+test("custom instructions go to Claude as the system prompt", async () => {
+  process.env.TEST_KEY = "sk-test";
+  const bodies: Record<string, unknown>[] = [];
+  fakeClaudeApi(200, bodies);
+  await drain(anthropicAdapter, claudeBackend, input({ instructions: "Answer in French." }));
+  await drain(anthropicAdapter, claudeBackend);
+  assert.equal(bodies[0]?.system, "Answer in French.");
+  assert.equal(bodies[1]?.system, undefined);
+});
+
+test("custom instructions lead the prompt a CLI reads", () => {
+  const text = flatten([{ role: "user", content: "hello" }], "Answer in French.");
+  assert.equal(text, "Follow these instructions from the user:\nAnswer in French.\n\nhello");
+  assert.equal(flatten([{ role: "user", content: "hello" }], "  "), "hello");
+});

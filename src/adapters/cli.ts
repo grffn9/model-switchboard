@@ -85,12 +85,16 @@ export function childEnv(
   return env;
 }
 
-export function flatten(messages: ChatMessage[]): string {
-  if (messages.length === 1) return messages[0]?.content ?? "";
+/** The prompt a CLI reads on stdin. CLIs take no system prompt, so instructions lead it. */
+export function flatten(messages: ChatMessage[], instructions?: string): string {
+  const preamble = instructions?.trim()
+    ? `Follow these instructions from the user:\n${instructions.trim()}\n\n`
+    : "";
+  if (messages.length === 1) return preamble + (messages[0]?.content ?? "");
   const turns = messages.map(
     (message) => `${message.role === "user" ? "User" : "Assistant"}:\n${message.content}`,
   );
-  return `Continue this conversation. Reply only as the assistant.\n\n${turns.join("\n\n")}`;
+  return `${preamble}Continue this conversation. Reply only as the assistant.\n\n${turns.join("\n\n")}`;
 }
 
 /**
@@ -256,7 +260,12 @@ export function createCliAdapter(
       throw new BackendError("unavailable", `${backend.label} cannot read attachments`);
     }
     const agent = Boolean(input.folder);
-    const { args, stdin } = buildInvocation(backend, flatten(input.messages), input.effort, agent);
+    const { args, stdin } = buildInvocation(
+      backend,
+      flatten(input.messages, input.instructions),
+      input.effort,
+      agent,
+    );
     const command = backend.command ?? backend.adapter;
     const child = spawn(command, args, {
       cwd: input.folder || sandboxDir(),

@@ -27,6 +27,10 @@ test("the shipped config is valid and covers every subscription", () => {
     "deepseek-api",
     "openrouter",
     "codex",
+    "openai-api",
+    "xai-api",
+    "mistral-api",
+    "groq",
   ]) {
     assert.ok(config.accounts.has(id), id);
     assert.ok(
@@ -125,7 +129,62 @@ const PROVIDER_MODELS: Record<string, string[]> = {
   "deepseek-api": ["deepseek-flash", "deepseek-v4-pro"],
   // The models this ChatGPT sign-in lists (`codex debug models`, not `--bundled`), CLI 0.172.0.
   codex: ["gpt-6-luna", "gpt-5.6-terra", "gpt-5.6-luna"],
+  // The current GPT-6 and GPT-5.6 models on OpenAI's API pricing page, 2026-11.
+  "openai-api": [
+    "gpt-6.2-sol",
+    "gpt-6.2-astra",
+    "gpt-6.1-sol",
+    "gpt-6.1-terra",
+    "gpt-6-sol",
+    "gpt-6-astra",
+    "gpt-6-luna",
+    "gpt-5.6-sol",
+    "gpt-5.6-terra",
+    "gpt-5.6-luna",
+  ],
+  "xai-api": ["grok-4.7"],
+  "mistral-api": ["mistral-large-4-0", "mistral-small-2603", "codestral-2508"],
+  // Groq's production models with a published price.
+  groq: ["openai/gpt-oss-120b", "openai/gpt-oss-20b"],
 };
+
+/** USD per million tokens from each provider's own pricing pages, checked 2026-11-25. */
+const OFFICIAL_PRICES: Record<string, { input: number; output: number }> = {
+  "gpt-6.2-sol": { input: 2, output: 10 },
+  "gpt-6.2-astra": { input: 8, output: 40 },
+  "gpt-6.1-sol": { input: 2, output: 10 },
+  "gpt-6.1-terra": { input: 1, output: 5 },
+  "gpt-6-sol": { input: 2, output: 10 },
+  "gpt-6-astra": { input: 10, output: 50 },
+  "gpt-6-luna": { input: 0.1, output: 0.5 },
+  "gpt-5.6-sol": { input: 4, output: 20 },
+  "gpt-5.6-terra": { input: 2, output: 12 },
+  "gpt-5.6-luna": { input: 0.2, output: 1.2 },
+  "grok-4.7": { input: 2, output: 6 },
+  "mistral-large-4-0": { input: 0.7, output: 2.1 },
+  "mistral-small-2603": { input: 0.15, output: 0.6 },
+  "codestral-2508": { input: 0.3, output: 0.9 },
+  "openai/gpt-oss-120b": { input: 0.15, output: 0.6 },
+  "openai/gpt-oss-20b": { input: 0.075, output: 0.3 },
+};
+
+test("the added API providers use their official prices, their own keys and no guessed limits", () => {
+  const config = parseConfig(shipped, {});
+  const keys: Record<string, string> = {
+    "openai-api": "OPENAI_API_KEY",
+    "xai-api": "XAI_API_KEY",
+    "mistral-api": "MISTRAL_API_KEY",
+    groq: "GROQ_API_KEY",
+  };
+  for (const [account, key] of Object.entries(keys)) {
+    assert.deepEqual(config.accounts.get(account)?.limits, [], account);
+    for (const backend of config.backends.filter((entry) => entry.account === account)) {
+      assert.deepEqual(backend.price, OFFICIAL_PRICES[backend.model], backend.id);
+      assert.equal(backend.apiKeyEnv, key, backend.id);
+      assert.equal(backend.adapter, "openai", backend.id);
+    }
+  }
+});
 
 test("the shipped config has every model each provider offers, at every effort level", () => {
   const config = parseConfig(shipped, {});

@@ -2,6 +2,7 @@ import { parseMarkdown } from "./markdown.js";
 import { menuPosition, sessionMenuItems } from "./menu.js";
 import { rerunDefaults, rerunGroups, rerunState } from "./override.js";
 import { pastedImages } from "./paste.js";
+import { createSetup, modelOptionsKey } from "./setup.js";
 import { folderLabel, groupSessions, newSessionLabel } from "./sidebar.js";
 
 const $ = (id) => document.getElementById(id);
@@ -10,7 +11,8 @@ const state = {
   files: [],
   prompts: [],
   selectedPrompt: null,
-  backendsLoaded: false,
+  /** The models the Model menu lists, so it is rebuilt only when linking changes them. */
+  modelOptions: null,
   backends: [],
   /** Accounts in config order, for grouping models. */
   accounts: [],
@@ -446,10 +448,15 @@ function renderBackends(status) {
     }
     container.append(details);
   }
-  if (!state.backendsLoaded) {
-    state.backends = status.backends;
-    state.accounts = status.accounts.map(({ id, label }) => ({ id, label }));
+  state.backends = status.backends;
+  state.accounts = status.accounts.map(({ id, label }) => ({ id, label }));
+  // Linking an account in setup adds models, so the menu follows what is available.
+  const options = modelOptionsKey(status.backends);
+  if (options !== state.modelOptions) {
+    state.modelOptions = options;
     const select = $("backend");
+    const picked = select.value;
+    select.querySelectorAll("optgroup").forEach((group) => group.remove());
     // A backend with no tasks only makes routing decisions, so it cannot be picked here.
     const available = status.backends.filter(
       (backend) => backend.available && backend.tasks.length,
@@ -464,8 +471,8 @@ function renderBackends(status) {
       }
       select.append(optgroup);
     }
+    select.value = available.some((backend) => backend.id === picked) ? picked : "auto";
     renderEffortOptions();
-    state.backendsLoaded = true;
     applyModelFilter();
     // The override's effort list needs each model's levels, which arrive with this list.
     renderOverride();
@@ -1431,8 +1438,17 @@ $("prompt-form").addEventListener("submit", async (event) => {
   }
 });
 
+const setup = createSetup({ api, el, onChange: refresh });
+$("open-setup").addEventListener("click", () => setup.open(1));
+
 refresh();
 setInterval(refresh, 10_000);
+// The first run opens on setup, to link accounts before anything is routed.
+api("/api/setup")
+  .then((view) => {
+    if (!view.complete) setup.open(1);
+  })
+  .catch(showStatusError);
 // Reopen the session in the address, so a reload lands where you were.
 refreshSessions().then(() => {
   const id = location.hash.slice(1);

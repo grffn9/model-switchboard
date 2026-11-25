@@ -1,12 +1,16 @@
 import path from "node:path";
 import { defaultAdapters } from "./adapters/index.ts";
+import { findCommand } from "./availability.ts";
 import { ConfigError, loadConfig, REPO_ROOT } from "./config.ts";
 import { Engine } from "./engine.ts";
+import { EnvFile } from "./env-file.ts";
 import { defaultReaders, LiveUsage } from "./live-usage.ts";
 import { McpHub } from "./mcp.ts";
 import { openBrowser, shouldOpenBrowser } from "./open-browser.ts";
 import { createServer } from "./server.ts";
 import { SessionStore } from "./sessions.ts";
+import { SettingsStore } from "./settings.ts";
+import { SetupService } from "./setup.ts";
 import { UsageLedger } from "./usage.ts";
 
 const HOST = "127.0.0.1"; // The API can spend quota, so it is never exposed to the network.
@@ -21,10 +25,31 @@ async function main(): Promise<void> {
   const ledger = new UsageLedger(
     path.resolve(REPO_ROOT, process.env.SWITCHBOARD_DB || "data/usage.sqlite"),
   );
-  const mcp = new McpHub(config.mcpServers, REPO_ROOT);
+  // What setup saved: whether it is done, your instructions and the MCP servers you added.
+  const settings = new SettingsStore(
+    path.resolve(REPO_ROOT, process.env.SWITCHBOARD_SETTINGS || "data/settings.json"),
+  );
+  const saved = settings.get();
+  const mcp = new McpHub([...config.mcpServers, ...saved.mcpServers], REPO_ROOT);
   await mcp.connectAll();
   const liveUsage = new LiveUsage(defaultReaders());
   const engine = new Engine({ config, ledger, adapters: defaultAdapters(), mcp, liveUsage });
+  engine.setInstructions(saved.instructions);
+  // Keys saved in setup go to the .env file npm start loads, and apply without a restart.
+  const setup = new SetupService(config, {
+    engine,
+    mcp,
+    settings,
+    envFile: new EnvFile(
+      path.join(REPO_ROOT, ".env"),
+      process.env,
+      path.join(REPO_ROOT, ".env.example"),
+    ),
+    loadConfig: () => loadConfig(),
+    env: process.env,
+    hasCommand: (command) => findCommand(command) !== null,
+    platform: process.platform,
+  });
   // Read provider usage now, so the first page load does not wait on it.
   void engine.refreshUsage();
   // Sessions, prompts included, are kept here on this machine, apart from the usage database.
@@ -35,6 +60,7 @@ async function main(): Promise<void> {
   const server = createServer(engine, mcp, path.join(REPO_ROOT, "public"), {
     sessions,
     workspaceRoots: config.workspaces.roots,
+    setup,
   });
 
   server.on("error", (error: NodeJS.ErrnoException) => {
@@ -51,6 +77,7 @@ async function main(): Promise<void> {
     const url = `http://localhost:${port}`;
     console.log(`Model Switchboard: ${url}`);
     console.log(`Backends set up: ${ready}/${status.backends.length}`);
+    if (!saved.setupComplete) console.log("First run: the dashboard opens on account setup.");
     for (const entry of status.mcp) {
       console.log(
         `MCP ${entry.name}: ${entry.connected ? `${entry.promptCount} prompts` : `offline (${entry.error})`}`,
