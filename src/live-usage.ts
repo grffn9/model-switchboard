@@ -144,15 +144,14 @@ export function parseCodexUsage(body: unknown): LimitUsage[] {
 }
 
 /**
- * The lowest remaining share across an account's provider limits. A credit balance pays once
- * the plan's windows run out, so while it lasts the account stays usable.
+ * The lowest remaining share across an account's provider limits. Plan windows decide it: a
+ * credit balance is paid overflow, so routing never spends it once a window runs out, and it
+ * never makes a window look fuller than it is. It counts only for an account with no windows.
  */
 export function providerHeadroom(limits: LimitUsage[]): number {
   const windows = limits.filter((limit) => limit.window !== "balance");
-  const plan = windows.length ? Math.min(...windows.map((limit) => limit.remaining)) : 1;
-  const balance = limits.find((limit) => limit.window === "balance");
-  if (!balance) return plan;
-  return windows.length ? Math.max(plan, balance.remaining) : balance.remaining;
+  if (windows.length) return Math.min(...windows.map((limit) => limit.remaining));
+  return limits.find((limit) => limit.window === "balance")?.remaining ?? 1;
 }
 
 export type LiveReader = (account: Account, signal: AbortSignal) => Promise<LimitUsage[]>;
