@@ -25,6 +25,7 @@ test("the shipped config is valid and covers every subscription", () => {
     "gemini-api-paid",
     "deepseek-api",
     "openrouter",
+    "codex",
   ]) {
     assert.ok(config.accounts.has(id), id);
     assert.ok(
@@ -121,6 +122,19 @@ const PROVIDER_MODELS: Record<string, string[]> = {
     "gemini-3-pro-image",
   ],
   "deepseek-api": ["deepseek-flash", "deepseek-v4-pro"],
+  // Codex's model picker (`codex debug models`) for a ChatGPT sign-in, as of CLI 0.172.0.
+  codex: [
+    "gpt-6.2-sol",
+    "gpt-6.2-astra",
+    "gpt-6.1-sol",
+    "gpt-6.1-terra",
+    "gpt-6-sol",
+    "gpt-6-astra",
+    "gpt-6-luna",
+    "gpt-5.6-sol",
+    "gpt-5.6-terra",
+    "gpt-5.6-luna",
+  ],
 };
 
 test("the shipped config has every model each provider offers, at every effort level", () => {
@@ -149,6 +163,20 @@ test("Claude backends offer the effort levels each Claude model accepts", () => 
   for (const backend of config.backends) {
     if (backend.adapter !== "anthropic" && backend.adapter !== "claude-cli") continue;
     assert.deepEqual(backend.efforts, efforts(backend.model), backend.id);
+  }
+});
+
+test("Codex models run at every effort level Codex accepts, rated as on Copilot", () => {
+  const backends = parseConfig(shipped, {}).backends;
+  const codex = backends.filter((backend) => backend.account === "codex");
+  for (const backend of codex) {
+    assert.equal(backend.adapter, "codex", backend.id);
+    assert.deepEqual(backend.efforts, ["low", "medium", "high", "xhigh", "max"], backend.id);
+    const copilot = backends.find(
+      (entry) => entry.adapter === "copilot" && entry.model === backend.model,
+    );
+    assert.deepEqual(backend.skills, copilot?.skills, backend.id);
+    assert.equal(backend.speed, copilot?.speed, backend.id);
   }
 });
 
@@ -243,6 +271,13 @@ test("backends without their key or CLI are unavailable", () => {
     },
   );
   assert.equal(checkBackend(backend("claude-pro-sonnet-5-5"), {}, () => true).available, false);
+  assert.deepEqual(
+    checkBackend(backend("codex-gpt-6.2-sol"), {}, () => false),
+    {
+      available: false,
+      reason: "codex CLI not found",
+    },
+  );
   assert.equal(checkBackend(backend("copilot-gpt-6.1-sol"), {}, () => true).available, true);
 });
 
@@ -353,8 +388,13 @@ test("the shipped config guesses no provider limits, only sets dollar budgets", 
   }
 });
 
-test("the shipped config reads live usage for Copilot and the Claude subscriptions", () => {
+test("the shipped config reads live usage for Copilot, Codex and the Claude subscriptions", () => {
   const accounts = parseConfig(shipped, { CLAUDE_PRO_CONFIG_DIR: "profiles/pro" }).accounts;
+  assert.deepEqual(accounts.get("codex")?.liveUsage, { source: "codex" });
+  assert.deepEqual(parseConfig(shipped, { CODEX_HOME: "c" }).accounts.get("codex")?.liveUsage, {
+    source: "codex",
+    configDir: "c",
+  });
   assert.deepEqual(accounts.get("ghcp-pro")?.liveUsage, { source: "copilot" });
   assert.deepEqual(accounts.get("claude-max")?.liveUsage, { source: "claude" });
   assert.deepEqual(accounts.get("claude-pro")?.liveUsage, {
