@@ -426,6 +426,17 @@ test("accounts can read live usage from their provider", () => {
   );
 });
 
+test("an account's limits apply to the whole account unless it says they are per model", () => {
+  const source = (scope: string) =>
+    `accounts: { a: { label: A${scope} } }\nbackends:\n  - { id: x, account: a, adapter: agy, model: m, skills: {} }`;
+  const scope = (text: string) => parseConfig(source(text), {}).accounts.get("a")?.limitScope;
+  assert.equal(scope(""), "account");
+  assert.equal(scope(", limitScope: model"), "model");
+  assert.throws(() => scope(", limitScope: team"), /limitScope must be account or model/);
+  // Antigravity keeps a separate quota for each model group, each with its own reset.
+  assert.equal(parseConfig(shipped, {}).accounts.get("gemini-pro")?.limitScope, "model");
+});
+
 test("the shipped config guesses no provider limits, only sets dollar budgets", () => {
   const config = parseConfig(shipped, {});
   for (const account of config.accounts.values()) {

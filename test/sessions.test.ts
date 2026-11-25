@@ -255,3 +255,184 @@ test("sessions list newest first, and removing one deletes its file", async () =
     (error: SessionError) => error.status === 404,
   );
 });
+
+/** Two models, each at three effort levels, that say which one answered. */
+function overrideSetup(api: Script = replies("from api")) {
+  const backends = [
+    makeBackend({ id: "api", efforts: ["low", "medium", "high"], skills: { chat: 10 } }),
+    makeBackend({ id: "other", efforts: ["low", "medium", "high"], skills: { chat: 6 } }),
+    makeBackend({ id: "open", trust: "low", skills: { chat: 9 } }),
+  ];
+  const { adapters, calls } = scriptedAdapters({
+    api,
+    other: replies("from other"),
+    open: replies("from open"),
+  });
+  const engine = new Engine({
+    config: makeConfig(backends),
+    ledger: new UsageLedger(":memory:"),
+    adapters,
+    env: {},
+  });
+  return { calls, store: new SessionStore(engine, null) };
+}
+
+test("rerun sends the last prompt to the model and effort you pick, and replaces the answer", async () => {
+  const { store, calls } = overrideSetup();
+  const session = store.create(null);
+  store.send(session.id, { text: "hello" });
+  await store.idle();
+  assert.equal(calls[0]?.backend, "api");
+
+  store.rerun(session.id, { backend: "other", effort: "high" });
+  assert.equal(store.get(session.id).status, "running");
+  await store.idle();
+
+  assert.equal(calls[1]?.backend, "other");
+  assert.equal(calls[1]?.input.effort, "high");
+  assert.deepEqual(calls[1]?.input.messages, [{ role: "user", content: "hello" }]);
+  const done = store.get(session.id);
+  assert.equal(done.status, "idle");
+  assert.equal(done.decision?.decidedBy, "manual");
+  assert.equal(done.decision?.backend, "other");
+  assert.deepEqual(
+    done.messages.map((message) => [message.role, message.content, message.superseded ?? false]),
+    [
+      ["user", "hello", false],
+      ["assistant", "from api", true],
+      ["assistant", "from other", false],
+    ],
+  );
+  assert.equal(done.messages[2]?.effort, "high");
+
+  // The replaced answer is never sent back to a model.
+  store.send(session.id, { text: "and then?" });
+  await store.idle();
+  assert.deepEqual(calls[2]?.input.messages, [
+    { role: "user", content: "hello" },
+    { role: "assistant", content: "from other" },
+    { role: "user", content: "and then?" },
+  ]);
+});
+
+test("a rerun that fails leaves the earlier answer standing", async () => {
+  const { store, calls } = overrideSetup();
+  const session = store.create(null);
+  store.send(session.id, { text: "hello" });
+  await store.idle();
+
+  store.rerun(session.id, { backend: "missing" });
+  await store.idle();
+  const failed = store.get(session.id);
+  assert.equal(failed.status, "failed");
+  assert.equal(failed.messages[0]?.failed, undefined);
+  assert.equal(failed.messages[1]?.superseded, undefined);
+  assert.equal(failed.messages[2]?.failed, true);
+  assert.match(failed.messages[2]?.error ?? "", /Unknown backend/);
+
+  store.send(session.id, { text: "next" });
+  await store.idle();
+  assert.deepEqual(calls.at(-1)?.input.messages, [
+    { role: "user", content: "hello" },
+    { role: "assistant", content: "from api" },
+    { role: "user", content: "next" },
+  ]);
+});
+
+test("a rerun after a failed rerun replaces every earlier answer to that prompt", async () => {
+  const { store, calls } = overrideSetup();
+  const session = store.create(null);
+  store.send(session.id, { text: "hello" });
+  await store.idle();
+  store.rerun(session.id, { backend: "missing" });
+  await store.idle();
+  store.rerun(session.id, { backend: "other" });
+  await store.idle();
+
+  const done = store.get(session.id);
+  assert.equal(done.status, "idle");
+  assert.deepEqual(
+    done.messages.map((message) => message.superseded ?? false),
+    [false, true, true, false],
+  );
+  store.send(session.id, { text: "next" });
+  await store.idle();
+  assert.deepEqual(calls.at(-1)?.input.messages, [
+    { role: "user", content: "hello" },
+    { role: "assistant", content: "from other" },
+    { role: "user", content: "next" },
+  ]);
+});
+
+test("rerunning a failed prompt on another model brings it back into the conversation", async () => {
+  const { store, calls } = overrideSetup(fails(new BackendError("refused", "No.")));
+  const session = store.create(null);
+  store.send(session.id, { text: "hello" });
+  await store.idle();
+  assert.equal(store.get(session.id).status, "failed");
+
+  store.rerun(session.id, { backend: "other" });
+  await store.idle();
+  const done = store.get(session.id);
+  assert.equal(done.status, "idle");
+  assert.equal(done.messages[0]?.failed, undefined);
+  assert.equal(done.messages[2]?.content, "from other");
+
+  store.send(session.id, { text: "next" });
+  await store.idle();
+  assert.deepEqual(calls.at(-1)?.input.messages, [
+    { role: "user", content: "hello" },
+    { role: "assistant", content: "from other" },
+    { role: "user", content: "next" },
+  ]);
+});
+
+test("a private prompt stays private when it is rerun", async () => {
+  const { store, calls } = overrideSetup();
+  const session = store.create(null);
+  store.send(session.id, { text: "hello", hints: { private: true } });
+  await store.idle();
+
+  store.rerun(session.id, { backend: "open" });
+  await store.idle();
+  const after = store.get(session.id);
+  assert.match(after.messages.at(-1)?.error ?? "", /Not trusted with private data/);
+  assert.equal(after.messages[1]?.superseded, undefined);
+  assert.ok(calls.every((call) => call.backend !== "open"));
+});
+
+test("rerun is refused with nothing to rerun, while running, without a model or with attachments", async () => {
+  const { script, release } = gated();
+  const { store } = overrideSetup(script);
+  const session = store.create(null);
+  assert.throws(
+    () => store.rerun(session.id, { backend: "other" }),
+    (error: SessionError) => error.status === 409 && /Nothing to rerun/.test(error.message),
+  );
+
+  store.send(session.id, { text: "hello" });
+  assert.throws(
+    () => store.rerun(session.id, { backend: "other" }),
+    (error: SessionError) => error.status === 409,
+  );
+  release();
+  await store.idle();
+
+  assert.throws(() => store.rerun(session.id, {}), RequestError);
+  assert.throws(() => store.rerun(session.id, { backend: "auto" }), RequestError);
+
+  const withFile = store.create(null);
+  store.send(withFile.id, {
+    text: "what is this?",
+    attachments: [{ name: "shot.png", mime: "image/png", data: "AAAA" }],
+  });
+  await store.idle();
+  assert.throws(
+    () => store.rerun(withFile.id, { backend: "other" }),
+    (error: SessionError) => error.status === 409 && /attachments/.test(error.message),
+  );
+  assert.throws(
+    () => store.rerun("nope", { backend: "other" }),
+    (error: SessionError) => error.status === 404,
+  );
+});

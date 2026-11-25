@@ -754,7 +754,8 @@ h1::before {
   font-size: var(--text-meta);
 }
 
-.steps summary {
+.steps summary,
+.replaced > summary {
   display: flex;
   align-items: center;
   gap: var(--space-2);
@@ -768,11 +769,13 @@ h1::before {
   cursor: pointer;
 }
 
-.steps summary::-webkit-details-marker {
+.steps summary::-webkit-details-marker,
+.replaced > summary::-webkit-details-marker {
   display: none;
 }
 
-.steps summary::before {
+.steps summary::before,
+.replaced > summary::before {
   content: "";
   flex: none;
   width: 6px;
@@ -783,13 +786,27 @@ h1::before {
   transform: rotate(-45deg);
 }
 
-.steps[open] summary::before {
+.steps[open] summary::before,
+.replaced[open] > summary::before {
   margin-top: -3px;
   transform: rotate(45deg);
 }
 
-.steps summary:hover {
+.steps summary:hover,
+.replaced > summary:hover {
   color: var(--ink);
+}
+
+/* An answer a rerun replaced: folded away, and set apart as no longer current. */
+.replaced > summary {
+  font-family: var(--font-mono);
+}
+
+.replaced .body {
+  margin-top: var(--space-1);
+  padding-left: var(--space-3);
+  border-left: 1px solid var(--line-strong);
+  color: var(--ink-secondary);
 }
 
 .steps ol {
@@ -1158,6 +1175,44 @@ h1::before {
 
 .rank.chosen .bar > span {
   background: var(--accent);
+}
+
+/* Rerun on another model, under the routing decision. */
+.override {
+  margin-top: var(--space-4);
+  padding-top: var(--space-3);
+  border-top: 1px solid var(--line);
+}
+
+.override h3 {
+  margin-bottom: var(--space-2);
+}
+
+.override-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 7.5rem) auto;
+  align-items: end;
+  gap: var(--space-2);
+}
+
+.override-field {
+  display: grid;
+  gap: var(--space-1);
+  color: var(--ink-muted);
+  font-family: var(--font-mono);
+  font-size: var(--text-label);
+  letter-spacing: var(--tracking-label);
+  text-transform: uppercase;
+}
+
+.override-field select {
+  width: 100%;
+  max-width: none;
+  color: var(--ink);
+  font-family: var(--font-sans);
+  font-size: var(--text-small);
+  letter-spacing: normal;
+  text-transform: none;
 }
 
 .limit .bar {

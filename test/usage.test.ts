@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { test } from "node:test";
 import { UsageLedger, windowStart } from "../src/usage.ts";
 import type { CallRecord } from "../src/usage.ts";
@@ -66,6 +69,30 @@ test("monthly limits reset on the first of the month", () => {
   assert.equal(usage.limits[0]?.resetsAt, Date.UTC(2026, 11, 1));
   assert.equal(windowStart("month", NOW), Date.UTC(2026, 10, 1));
   ledger.close();
+});
+
+test("a model's own pause lasts until it expires, survives a restart and can be cleared", () => {
+  const folder = mkdtempSync(path.join(os.tmpdir(), "switchboard-ledger-"));
+  const file = path.join(folder, "usage.sqlite");
+  try {
+    const ledger = new UsageLedger(file);
+    ledger.setModelCooldown("agy-flash", NOW + 1000, "Provider limit reached");
+    ledger.close();
+
+    const reopened = new UsageLedger(file);
+    assert.deepEqual(reopened.modelCooldown("agy-flash", NOW), {
+      until: NOW + 1000,
+      reason: "Provider limit reached",
+    });
+    assert.equal(reopened.modelCooldown("agy-flash", NOW + 2000), null);
+    assert.equal(reopened.modelCooldown("agy-opus", NOW), null);
+    assert.equal(reopened.headroom(makeAccount("main"), NOW).cooldownUntil, null);
+    reopened.clearModelCooldowns(["agy-flash"]);
+    assert.equal(reopened.modelCooldown("agy-flash", NOW), null);
+    reopened.close();
+  } finally {
+    rmSync(folder, { recursive: true, force: true });
+  }
 });
 
 test("cooldowns apply until they expire and can be cleared", () => {

@@ -97,6 +97,38 @@ export interface RankInput {
   backend: Backend;
   account: Account;
   headroom: number;
+  /** False when the account has no usage numbers; headroom is then 1. Defaults to true. */
+  quotaKnown?: boolean;
+}
+
+/**
+ * How much quota a task is likely to use, from 1 (small) to 3 (large). Agent work in a folder
+ * counts a size larger than the prompt alone suggests, since an agent makes many model calls.
+ */
+export function taskSize(complexity: Complexity, agent = false): Complexity {
+  return Math.min(3, complexity + (agent ? 1 : 0)) as Complexity;
+}
+
+/**
+ * How much remaining quota counts, by task size: its weight in the score, and the share left
+ * below which an account is marked down. Large tasks steer clear of accounts running low; small
+ * ones barely mind, so they can use up what is left there.
+ */
+const QUOTA_BY_SIZE: Record<Complexity, { weight: number; low: number }> = {
+  1: { weight: 0.5, low: 0.1 },
+  2: { weight: 1, low: 0.2 },
+  3: { weight: 1.75, low: 0.4 },
+};
+
+/** Below this share left, the UI says an account is running low, and large tasks avoid it. */
+const RUNNING_LOW = 0.2;
+
+/**
+ * The least quota a backend the decision model picks must have left for a task of this size,
+ * unless no candidate has that much.
+ */
+export function quotaFloor(size: Complexity, reserve: number): number {
+  return size === 3 ? Math.max(reserve, RUNNING_LOW) : reserve;
 }
 
 /** Ranks backends best-first. Accounts under the reserve sort last regardless of score. */
@@ -106,19 +138,22 @@ export function rankCandidates(
   priority: Priority,
   complexity: Complexity,
   reserve: number,
+  agent = false,
 ): Candidate[] {
   const base = WEIGHTS[priority];
   const shift = complexity === 3 ? 0.15 : complexity === 1 ? -0.15 : 0;
+  const quota = QUOTA_BY_SIZE[taskSize(complexity, agent)];
   const weights = {
     ...base,
     quality: Math.max(0.05, base.quality + shift),
+    headroom: base.headroom * quota.weight,
     cost: Math.max(0.02, base.cost - shift),
   };
 
-  const ranked = inputs.map(({ backend, account, headroom }) => {
+  const ranked = inputs.map(({ backend, account, headroom, quotaKnown = true }) => {
     const skill = backend.skills[task] ?? 0;
     const kind = costClass(backend, account);
-    const lowQuotaPenalty = headroom < 0.2 ? 0.2 - headroom : 0;
+    const lowQuotaPenalty = headroom < quota.low ? quota.low - headroom : 0;
     const score =
       weights.quality * (skill / 10) +
       weights.headroom * headroom +
@@ -133,6 +168,7 @@ export function rankCandidates(
       score: Math.round(score * 1000) / 1000,
       skill,
       headroom,
+      quotaKnown,
       costClass: kind,
     } satisfies Candidate;
   });
@@ -143,25 +179,67 @@ export function rankCandidates(
   });
 }
 
+/**
+ * The order to try the other candidates in if the chosen one fails. Most failures (a limit, a
+ * sign-in, a broken CLI) take a whole account down, so the best of each other account comes
+ * first, then the rest in rank order. Accounts under the reserve stay last.
+ */
+export function fallbackOrder(candidates: Candidate[], chosen: string, reserve: number): string[] {
+  const chosenAccount = candidates.find((candidate) => candidate.id === chosen)?.account;
+  const spread = (group: Candidate[]) => {
+    const seen = new Set([chosenAccount]);
+    const first: string[] = [];
+    const rest: string[] = [];
+    for (const candidate of group) {
+      if (candidate.id === chosen) continue;
+      if (seen.has(candidate.account)) {
+        rest.push(candidate.id);
+      } else {
+        seen.add(candidate.account);
+        first.push(candidate.id);
+      }
+    }
+    return [...first, ...rest];
+  };
+  return [
+    ...spread(candidates.filter((candidate) => candidate.headroom >= reserve)),
+    ...spread(candidates.filter((candidate) => candidate.headroom < reserve)),
+  ];
+}
+
 /** How many top-scored candidates the decision model chooses between, to keep its prompt short. */
 export const DECISION_SHORTLIST = 15;
+
+/** How the decision model should weigh quota against the task's size. */
+function sizeGuidance(agent: boolean): string {
+  return (
+    "Match quota to the size of the task: a big task (hard, long, or agent work in a folder, " +
+    "which makes many model calls) needs a backend with plenty of quota left, while a small " +
+    "task can use a backend with little left, saving fuller ones for big work." +
+    (agent ? " This prompt is agent work in a folder." : "")
+  );
+}
 
 export function buildDecisionPrompt(
   prompt: string,
   candidates: Candidate[],
   backends: Map<string, Backend>,
   priority: Priority,
+  agent = false,
 ): string {
   const rows = candidates.slice(0, DECISION_SHORTLIST).map((candidate) => {
     const skills = Object.entries(backends.get(candidate.id)?.skills ?? {})
       .map(([task, score]) => `${task}:${score}`)
       .join(" ");
-    const quota = Math.round(candidate.headroom * 100);
-    return `- ${candidate.id} | ${candidate.costClass} | quota left ${quota}% | score ${candidate.score} | ${skills}`;
+    const quota = candidate.quotaKnown
+      ? `quota left ${Math.round(candidate.headroom * 100)}%`
+      : "quota not reported";
+    return `- ${candidate.id} | ${candidate.costClass} | ${quota} | score ${candidate.score} | ${skills}`;
   });
   return [
     "You are a model router. Pick the one backend best suited to the user's prompt.",
     `The user's priority is "${priority}". Prefer backends with quota left, and do not spend a top model on a trivial prompt.`,
+    sizeGuidance(agent),
     `Valid tasks: ${TASKS.join(", ")}.`,
     "Candidates (id | cost | quota | pre-computed score | skills out of 10):",
     ...rows,
@@ -235,29 +313,32 @@ export function buildDecisionQuestions(
   candidates: Candidate[],
   backends: Map<string, Backend>,
   priority: Priority,
+  agent = false,
 ): DecisionRequest {
   const options = Object.fromEntries(
     candidates.slice(0, DECISION_SHORTLIST).map((candidate) => {
       const skills = Object.entries(backends.get(candidate.id)?.skills ?? {})
         .map(([task, score]) => `${task} ${score}`)
         .join(", ");
-      const quota = Math.round(candidate.headroom * 100);
+      const quota = candidate.quotaKnown
+        ? `${Math.round(candidate.headroom * 100)}% quota left`
+        : "usage not reported, so how much quota is left is unknown";
       return [
         candidate.id,
-        `${candidate.label}: ${COST_TEXT[candidate.costClass]}, ${quota}% quota left. ` +
+        `${candidate.label}: ${COST_TEXT[candidate.costClass]}, ${quota}. ` +
           `Strengths out of 10: ${skills}.`,
       ];
     }),
   );
   return {
-    state: { prompt: prompt.slice(0, 4000) },
+    state: { prompt: prompt.slice(0, 4000), work: agent ? "agent in a folder" : "chat" },
     questions: {
       backend: {
         type: "choice",
         instructions:
           "Pick the cheapest backend that will answer this prompt well. A simple prompt can go " +
           "to any capable backend; a hard prompt needs the strongest backend for its task. " +
-          `The user's priority is "${priority}". Avoid backends with little quota left.`,
+          `${sizeGuidance(agent)} The user's priority is "${priority}".`,
         criteria: options,
       },
       task: {

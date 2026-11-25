@@ -90,13 +90,15 @@ While an agent works, its reply lists each step as it happens, such as "Read src
 
 The right panel shows why a model was chosen, the runner-up scores, each account's usage and the MCP connection. **Priority** shifts routing toward quality, cost or speed. **Model** overrides the router, grouped by account. **Effort** sets how hard the model thinks; Auto matches it to the prompt, and picking a model narrows the list to the levels that model accepts. **Private** keeps a prompt on trusted backends. **Pause** takes an account out of routing for an hour.
 
+If you disagree with the router's pick once you see it, **Disagree? Rerun on** under the routing decision runs the same prompt and history again on the model and effort you choose. It starts on the router's own pick, so you can keep the model and only raise the effort, and offers only the models that could take that prompt. A rerun skips the decision model and never falls back to another model. The earlier answer stays until the rerun finishes, then folds away as **Replaced**, where you can still open it to compare, and is no longer sent to models. If the rerun fails, the earlier answer stands. A prompt sent as Private stays private when rerun. A prompt with attachments can't be rerun, since their contents aren't kept; send it again with them instead.
+
 ## Configure
 
 Setup saves your instructions, the MCP servers you added and whether setup is done to `data/settings.json` (`SWITCHBOARD_SETTINGS` moves it). Keys never go there, only to `.env`.
 
 Everything else personal is in [`config/switchboard.yaml`](config/switchboard.yaml):
 
-- `accounts`: `liveUsage` to read real usage from the provider, and optional caps of your own per window (`minute`, `hour`, `5h`, `day`, `week`, `month`) in requests, tokens or USD, such as a monthly API budget.
+- `accounts`: `liveUsage` to read real usage from the provider, and optional caps of your own per window (`minute`, `hour`, `5h`, `day`, `week`, `month`) in requests, tokens or USD, such as a monthly API budget. `limitScope: model` is for providers that keep a quota per model: a limit error then pauses only the model that hit it.
 - `backends`: model, adapter, trust level, price, 0-10 skill scores per task, and `efforts`, the reasoning effort levels the model accepts. Shared fields live under `templates` and merge into each backend with YAML `<<` merge keys. A model id with `{effort}` names the level itself, as Antigravity's ids do.
 - `router.decisionBackends`: which models make the routing decision, in order. The first is [TypeSafe Jev](https://openrouter.ai/docs/guides/community/jev), a decision model on OpenRouter's Decisions API: it answers typed questions with probabilities instead of writing text, takes about 150 ms and costs about $0.00006 a decision. Microsoft-Decision-1.1, Gemini Decision 1, GPT-6 Luna Decisions and the Perplexity Decider are set up too (`decide-*` backends); put one first to use it instead. Decision models have no skills, so they are never routed a prompt, and being third-party hosts they are skipped for private prompts, which the trusted chat deciders after them handle.
 - `workspaces.roots`: folders whose subfolders the folder picker offers. The default, `..`, is the folder this repo sits in, where your other repos usually are. `~` is your home folder.
@@ -115,7 +117,9 @@ Accounts with `liveUsage` show the provider's own numbers, including usage from 
 
 All three read endpoints that the providers' own apps use. They are not documented APIs, so if one changes or a sign-in is missing, the panel shows no numbers and says why. It never fills the gap with a guess.
 
-Limits in the config are caps you choose, such as the monthly API budgets, and the ledger counts only calls made through this app against them. An account with neither live usage nor a cap of yours, like Gemini Pro (Antigravity) or the free Gemini API, shows no numbers and is treated as available. Usage there, and in other apps, is invisible until the provider returns a limit error, and then the account is paused until its reset.
+Limits in the config are caps you choose, such as the monthly API budgets, and the ledger counts only calls made through this app against them. An account with neither live usage nor a cap of yours, like Gemini Pro (Antigravity) or the free Gemini API, shows no numbers and is treated as available; the decision model is told its usage is not reported. Usage there, and in other apps, is invisible until the provider returns a limit error, and then the account is paused until its reset.
+
+Antigravity keeps its own quota for each model group, separate from the usage page in the Gemini app, so that page can show 1% used while `agy` reports "Individual quota reached". Its account has `limitScope: model`, so the limit pauses only the models that hit it, until the reset `agy` reports ("Resets in 4h48m33s"), and its other models stay routable. Agent work spends this quota fastest, since an agent makes many model calls for one prompt.
 
 Paid overage is never used automatically: an account at its included allowance is skipped even if the provider would bill extra usage.
 
@@ -124,12 +128,12 @@ Paid overage is never used automatically: an account at its included allowance i
 1. Detect private content and required input types.
 2. Read live usage for accounts that have it, if the last check is over a minute old.
 3. Drop backends that are missing, paused, out of quota, untrusted for this prompt, or unable to do the task.
-4. Score the rest on skill, remaining quota, cost, speed and your priority.
-5. Ask the decision model to choose from the 15 top scores, along with the task type and how hard the prompt is. An invalid or refused answer falls back to the top score.
+4. Score the rest on skill, remaining quota, cost, speed and your priority. Remaining quota counts more the larger the task: a hard or long prompt, or agent work in a folder, steers clear of accounts running low, while a small prompt barely minds and can use up what is left there.
+5. Ask the decision model to choose from the 15 top scores, along with the task type and how hard the prompt is. It sees each account's quota left, or that the account reports none, and whether the prompt is agent work. An invalid or refused answer falls back to the top score, and so does a pick under 20% quota left for a large task while another backend has more.
 6. Pick each backend's effort: your choice, or one matched to complexity (low, medium, high), a step higher for Best quality and lower for Save quota or Fastest, clamped to a level the model accepts. A level the provider turns down is retried once at the model's default.
-7. Run the choice and fail over on limits, auth errors and outages.
+7. Run the choice and fail over on limits, auth errors and outages, to the best backend of each other account first, then the rest. A limit pauses its account or model and never counts against `router.maxFallbacks`, so a prompt only stops on limits once no eligible backend is left; other failures stop after that many fallbacks. A model you pick yourself runs alone.
 
-A refusal is shown rather than retried on another provider, and a reply that fails midway is not spliced with another model's output.
+A refusal is shown rather than retried on another provider, and a reply that fails midway is not spliced with another model's output. An agent that takes over from one that stopped partway is told the folder may already hold some of the changes.
 
 ## Security
 

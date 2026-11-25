@@ -1,0 +1,108 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { rerunDefaults, rerunGroups, rerunState } from "../public/override.js";
+
+const accounts = [
+  { id: "max", label: "Claude Max" },
+  { id: "api", label: "Claude API" },
+];
+const backends = [
+  { id: "opus", label: "Opus", account: "max", efforts: ["low", "medium", "high"] },
+  { id: "haiku", label: "Haiku", account: "max", efforts: [] },
+  { id: "sonnet-api", label: "Sonnet API", account: "api", efforts: ["low", "high"] },
+  { id: "paused", label: "Paused", account: "api", efforts: [] },
+];
+
+function decision(backend: string, effort: string | null, candidates: string[]) {
+  return {
+    backend,
+    effort,
+    candidates: candidates.map((id) => {
+      const match = backends.find((entry) => entry.id === id);
+      return { id, label: match?.label ?? id, account: match?.account ?? "max" };
+    }),
+  };
+}
+
+test("only the models that could take the prompt are offered, grouped by account in config order", () => {
+  const groups = rerunGroups(
+    decision("sonnet-api", "high", ["sonnet-api", "haiku", "opus"]),
+    backends,
+    accounts,
+  );
+  assert.deepEqual(
+    groups.map((group) => [group.label, group.options.map((option) => option.id)]),
+    [
+      ["Claude Max", ["opus", "haiku"]],
+      ["Claude API", ["sonnet-api"]],
+    ],
+  );
+  assert.deepEqual(groups[0]?.options[0]?.efforts, ["low", "medium", "high"]);
+});
+
+test("before the backend list loads, the decision's own candidates are offered", () => {
+  const groups = rerunGroups(decision("opus", null, ["opus", "sonnet-api"]), [], []);
+  assert.deepEqual(
+    groups.map((group) => [group.label, group.options.map((option) => option.id)]),
+    [
+      ["max", ["opus"]],
+      ["api", ["sonnet-api"]],
+    ],
+  );
+});
+
+test("the form starts on the router's pick and effort, so you change only what you disagree with", () => {
+  const groups = rerunGroups(decision("opus", "medium", ["opus", "haiku"]), backends, accounts);
+  assert.deepEqual(rerunDefaults(decision("opus", "medium", ["opus", "haiku"]), groups), {
+    backend: "opus",
+    effort: "medium",
+  });
+  // A pick no longer on offer falls back to the first model, at Auto effort.
+  assert.deepEqual(rerunDefaults(decision("gone", "high", ["opus", "haiku"]), groups), {
+    backend: "opus",
+    effort: "auto",
+  });
+  // A model with no effort setting starts on Auto.
+  assert.deepEqual(rerunDefaults(decision("haiku", null, ["opus", "haiku"]), groups), {
+    backend: "haiku",
+    effort: "auto",
+  });
+});
+
+test("rerun is offered once a prompt has been routed, and not while it runs", () => {
+  const routed = decision("opus", "high", ["opus"]);
+  const turns = [
+    { role: "user", content: "hi" },
+    { role: "assistant", content: "hello" },
+  ];
+  assert.deepEqual(rerunState(null), { show: false, reason: null });
+  assert.deepEqual(rerunState({ status: "idle", messages: [], decision: null }), {
+    show: false,
+    reason: null,
+  });
+  assert.deepEqual(rerunState({ status: "running", messages: turns, decision: routed }), {
+    show: false,
+    reason: null,
+  });
+  assert.deepEqual(rerunState({ status: "idle", messages: turns, decision: null }), {
+    show: false,
+    reason: null,
+  });
+  assert.deepEqual(rerunState({ status: "failed", messages: turns, decision: routed }), {
+    show: true,
+    reason: null,
+  });
+});
+
+test("a prompt with attachments says why it cannot be rerun", () => {
+  const state = rerunState({
+    status: "idle",
+    decision: decision("opus", "high", ["opus"]),
+    messages: [
+      { role: "user", content: "what is this?", attachments: ["shot.png"] },
+      { role: "assistant", content: "A cat." },
+    ],
+  });
+  assert.equal(state.show, true);
+  assert.match(state.reason ?? "", /attachments/);
+});

@@ -18,6 +18,7 @@ const STATIC_FILES: Record<string, [string, string]> = {
   "/app.js": ["app.js", "text/javascript; charset=utf-8"],
   "/markdown.js": ["markdown.js", "text/javascript; charset=utf-8"],
   "/menu.js": ["menu.js", "text/javascript; charset=utf-8"],
+  "/override.js": ["override.js", "text/javascript; charset=utf-8"],
   "/paste.js": ["paste.js", "text/javascript; charset=utf-8"],
   "/sidebar.js": ["sidebar.js", "text/javascript; charset=utf-8"],
   "/setup.js": ["setup.js", "text/javascript; charset=utf-8"],
@@ -252,6 +253,11 @@ export function createServer(
           attachments: body.attachments as Attachment[] | undefined,
           hints: body.hints as RunHints | undefined,
         });
+        return sendJson(res, 202, { ok: true });
+      }
+      case "POST rerun": {
+        const body = await readJson(req);
+        sessions.rerun(id, (body.hints ?? {}) as RunHints);
         return sendJson(res, 202, { ok: true });
       }
       case "POST stop":

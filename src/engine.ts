@@ -13,10 +13,13 @@ import {
   canWorkInFolder,
   classify,
   estimateComplexity,
+  fallbackOrder,
   inputModes,
   parseDecisionAnswers,
   parseVerdict,
+  quotaFloor,
   rankCandidates,
+  taskSize,
 } from "./router.ts";
 import type { RankInput, Verdict } from "./router.ts";
 import { BackendError, EFFORTS, PRIORITIES, TASKS } from "./types.ts";
@@ -97,6 +100,17 @@ export function checkFolder(value: unknown): string {
 
 const estimateTokens = (text: string) => Math.ceil(text.length / 4);
 
+const HANDOFF_NOTE =
+  "Note from Model Switchboard: another agent started this task in this folder and stopped " +
+  "partway through, so some of the work may already be done. Check the folder's current state " +
+  "first, for example with git status and git diff, then finish the task rather than starting over.";
+
+/** The prompt for an agent taking over from one that stopped partway, in the same folder. */
+function withHandoffNote(messages: ChatMessage[]): ChatMessage[] {
+  const last = messages.at(-1) as ChatMessage;
+  return [...messages.slice(0, -1), { ...last, content: `${last.content}\n\n${HANDOFF_NOTE}` }];
+}
+
 type Emit = (event: Exclude<OutputEvent, { type: "usage" }>) => void;
 
 export class Engine {
@@ -143,6 +157,8 @@ export class Engine {
     const availability = this.availability(backend);
     if (!availability.available) return availability.reason ?? "Unavailable";
     if (usage.cooldownUntil !== null) return usage.cooldownReason ?? "Cooling down";
+    const paused = this.deps.ledger.modelCooldown(backend.id, this.now());
+    if (paused) return paused.reason;
     if (usage.headroom <= 0) return "Usage limit reached";
     return null;
   }
@@ -221,6 +237,8 @@ export class Engine {
         /** Set up and its account can take a prompt right now. */
         ready: blocked === null,
         reason: blocked,
+        /** When a pause of this model alone ends, for accounts with per-model limits. */
+        pausedUntil: this.deps.ledger.modelCooldown(backend.id, now)?.until ?? null,
       };
     });
     return {
@@ -305,7 +323,11 @@ export class Engine {
         reason = "Not trusted with private data";
       if (!reason && !canHandle(backend, task, modes)) reason = `Cannot do ${task}`;
       if (reason) excluded.push({ id: backend.id, label: backend.label, reason });
-      else inputs.push({ backend, account, headroom: usage.headroom });
+      else {
+        // No numbers from the provider and no cap of yours: available, but nothing is known.
+        const quotaKnown = usage.source === "provider" || usage.limits.length > 0;
+        inputs.push({ backend, account, headroom: usage.headroom, quotaKnown });
+      }
     }
     const ranked = rankCandidates(
       inputs,
@@ -313,6 +335,7 @@ export class Engine {
       priority,
       complexity,
       this.deps.config.router.reserve,
+      inFolder,
     );
     return { ranked, excluded };
   }
@@ -322,6 +345,7 @@ export class Engine {
     ranked: Candidate[],
     priority: Priority,
     isPrivate: boolean,
+    inFolder: boolean,
     signal: AbortSignal,
   ): Promise<{ verdict: Verdict; backend: Backend } | null> {
     const { decisionBackends, decisionTimeoutMs } = this.deps.config.router;
@@ -335,9 +359,9 @@ export class Engine {
       // Decision models answer typed questions; chat models get the same question as a prompt.
       const typed = backend.adapter === "decisions";
       const decision = typed
-        ? buildDecisionQuestions(text, ranked, this.byId, priority)
+        ? buildDecisionQuestions(text, ranked, this.byId, priority, inFolder)
         : undefined;
-      const prompt = typed ? "" : buildDecisionPrompt(text, ranked, this.byId, priority);
+      const prompt = typed ? "" : buildDecisionPrompt(text, ranked, this.byId, priority, inFolder);
       const timeout = AbortSignal.timeout(decisionTimeoutMs);
       const callSignal = AbortSignal.any([signal, timeout]);
       let output = "";
@@ -424,7 +448,14 @@ export class Engine {
     let reason = `Top score for ${task} at current quota`;
 
     if (ranked.length > 1 && hints.useDecisionModel !== false) {
-      const answer = await this.askDecisionModel(lastText, ranked, priority, isPrivate, signal);
+      const answer = await this.askDecisionModel(
+        lastText,
+        ranked,
+        priority,
+        isPrivate,
+        inFolder,
+        signal,
+      );
       if (answer) {
         const { verdict, backend: decider } = answer;
         const nextTask = fixedTask ?? verdict.task;
@@ -435,13 +466,16 @@ export class Engine {
           ranked = next.ranked;
           excluded = next.excluded;
           chosen = ranked[0] as Candidate;
-          const reserve = this.deps.config.router.reserve;
+          // A large task needs more quota left than a small one, unless nothing has it.
+          const floor = quotaFloor(taskSize(complexity, inFolder), this.deps.config.router.reserve);
           const pick = ranked.find((entry) => entry.id === verdict.backend);
-          const hasHealthy = ranked.some((entry) => entry.headroom >= reserve);
-          if (pick && (pick.headroom >= reserve || !hasHealthy)) {
+          const hasHealthy = ranked.some((entry) => entry.headroom >= floor);
+          if (pick && (pick.headroom >= floor || !hasHealthy)) {
             chosen = pick;
             decidedBy = decider.id;
             reason = verdict.reason || `Chosen by ${decider.label}`;
+          } else if (pick) {
+            reason = `Top score for ${task}; ${decider.label} picked a backend running low on quota for a large task`;
           } else {
             reason = `Top score for ${task}; ${decider.label} picked an ineligible backend`;
           }
@@ -449,7 +483,7 @@ export class Engine {
       }
     }
 
-    const { maxFallbacks } = this.deps.config.router;
+    const { maxFallbacks, reserve } = this.deps.config.router;
     const backend = this.byId.get(chosen.id) as Backend;
     return {
       task,
@@ -462,10 +496,7 @@ export class Engine {
       decidedBy,
       private: isPrivate,
       privateReasons,
-      fallbacks: ranked
-        .filter((entry) => entry.id !== chosen.id)
-        .slice(0, maxFallbacks)
-        .map((entry) => entry.id),
+      fallbacks: fallbackOrder(ranked, chosen.id, reserve).slice(0, maxFallbacks),
       candidates: ranked,
       excluded,
     };
@@ -554,7 +585,13 @@ export class Engine {
       const isCli = Boolean(backend.command);
       const wait =
         failure.retryAfterMs ?? (isCli ? CLI_RATE_LIMIT_COOLDOWN_MS : RATE_LIMIT_COOLDOWN_MS);
-      this.deps.ledger.setCooldown(backend.account, this.now() + wait, "Provider limit reached");
+      const until = this.now() + wait;
+      // Some providers keep a quota per model, so their other models stay routable.
+      if (this.account(backend).limitScope === "model") {
+        this.deps.ledger.setModelCooldown(backend.id, until, "Provider limit reached");
+      } else {
+        this.deps.ledger.setCooldown(backend.account, until, "Provider limit reached");
+      }
     } else if (failure.kind === "auth") {
       this.deps.ledger.setCooldown(
         backend.account,
@@ -582,20 +619,28 @@ export class Engine {
 
     // A config reloaded mid-run must not pull a backend out from under this run.
     const byId = this.byId;
-    const order = [decision.backend, ...decision.fallbacks];
+    // A model you picked runs alone. Otherwise every other candidate is a fallback, so a limit
+    // never stops the prompt while a backend is left.
+    const { maxFallbacks, reserve } = this.deps.config.router;
+    const order =
+      decision.decidedBy === "manual"
+        ? [decision.backend]
+        : [decision.backend, ...fallbackOrder(decision.candidates, decision.backend, reserve)];
     let lastFailure: BackendError | null = null;
+    let attempt = 0;
+    let counted = 0;
+    let messages = prepared.messages;
 
-    for (const [index, id] of order.entries()) {
+    for (const id of order) {
       if (signal.aborted) {
         yield { type: "error", message: "Cancelled", kind: "cancelled" };
         return;
       }
       const backend = byId.get(id) as Backend;
-      // An earlier failure may have put this account on cooldown.
-      if (index > 0) {
-        const usage = this.usage(this.account(backend), this.now());
-        if (this.blockedReason(backend, usage)) continue;
-      }
+      // An earlier failure may have paused this account or model.
+      if (attempt > 0 && this.blockedReason(backend, this.usage(this.account(backend), this.now())))
+        continue;
+      attempt += 1;
       const effort = chooseEffort(
         backend,
         decision.complexity,
@@ -606,7 +651,7 @@ export class Engine {
         type: "attempt",
         backend: id,
         label: backend.label,
-        attempt: index + 1,
+        attempt,
         effort: effort ?? null,
         startedAt: this.now(),
       };
@@ -614,10 +659,11 @@ export class Engine {
       const queue: RunEvent[] = [];
       let wake: (() => void) | null = null;
       let finished = false;
+      let steps = 0;
       const pending = this.call(
         backend,
         {
-          messages: prepared.messages,
+          messages,
           attachments: prepared.attachments,
           task: decision.task,
           complexity: decision.complexity,
@@ -627,6 +673,7 @@ export class Engine {
           instructions: this.instructions || undefined,
         },
         (event) => {
+          if (event.type === "step") steps += 1;
           queue.push(event);
           wake?.();
         },
@@ -669,6 +716,13 @@ export class Engine {
         yield { type: "error", message: result.failure.message, kind: result.failure.kind };
         return;
       }
+      // A failure that paused its account or model, such as a limit, takes it out of routing, so
+      // it costs nothing from the fallback budget. Other failures could repeat, so they count.
+      const paused = this.blockedReason(backend, this.usage(this.account(backend), this.now()));
+      if (!paused) counted += 1;
+      if (counted > maxFallbacks) break;
+      // The next agent may find this one's half-done changes in the folder.
+      if (prepared.folder && steps > 0) messages = withHandoffNote(prepared.messages);
       yield { type: "fallback", from: id, reason: result.failure.message };
     }
 
@@ -687,6 +741,11 @@ export class Engine {
     }
     if (minutes === null) {
       this.deps.ledger.clearCooldown(accountId);
+      this.deps.ledger.clearModelCooldowns(
+        this.deps.config.backends
+          .filter((backend) => backend.account === accountId)
+          .map((backend) => backend.id),
+      );
       return;
     }
     if (!Number.isFinite(minutes) || minutes <= 0 || minutes > 60 * 24 * 31) {

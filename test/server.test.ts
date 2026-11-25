@@ -358,6 +358,38 @@ test("stop ends a session's run", async () => {
   }
 });
 
+test("rerun runs a session's last prompt again on the model you pick", async () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "switchboard-roots-"));
+  const { call, release, sessions, close } = await sessionServer(dir);
+  try {
+    const id = String((await call("POST", "/api/sessions", {})).body.id);
+    const early = await call("POST", `/api/sessions/${id}/rerun`, { hints: { backend: "only" } });
+    assert.deepEqual([early.status, early.body.error], [409, "Nothing to rerun yet"]);
+
+    await call("POST", `/api/sessions/${id}/messages`, { text: "hi" });
+    release();
+    await sessions.idle();
+
+    assert.equal((await call("POST", `/api/sessions/${id}/rerun`, { hints: {} })).status, 400);
+    const rerun = await call("POST", `/api/sessions/${id}/rerun`, {
+      hints: { backend: "only", effort: "auto" },
+    });
+    assert.equal(rerun.status, 202);
+    await sessions.idle();
+    const messages = (await call("GET", `/api/sessions/${id}`)).body.messages as {
+      superseded?: boolean;
+    }[];
+    assert.deepEqual(
+      messages.map((message) => message.superseded ?? false),
+      [false, true, false],
+    );
+  } finally {
+    release();
+    await close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("folders lists your roots' folders and the ones sessions used, and checks a new one", async () => {
   const dir = mkdtempSync(path.join(os.tmpdir(), "switchboard-roots-"));
   mkdirSync(path.join(dir, "model-switchboard"));

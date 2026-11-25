@@ -16,9 +16,12 @@ const AGENT_TIMEOUT_MS = 2 * 60 * 60_000;
 /** Held back so a short "limit reached" reply on exit 0 is not shown as an answer. */
 const HOLD_BACK_CHARS = 400;
 const ANSI = new RegExp(`${String.fromCharCode(27)}\\[[0-9;?]*[ -/]*[@-~]`, "g");
+/** Antigravity says "Individual quota reached … RESOURCE_EXHAUSTED (code 429)". */
 const RATE_LIMIT =
-  /usage limit|rate limit|limit reached|hit your limit|quota (?:exceeded|exhausted)|exceeded your [\w -]{0,30}(?:quota|limit)|too many requests|out of (?:credits|premium requests)|spend cap/i;
+  /usage limit|rate limit|limit reached|hit your limit|quota (?:exceeded|exhausted|reached)|resource_exhausted|exceeded your [\w -]{0,30}(?:quota|limit)|too many requests|out of (?:credits|premium requests)|spend cap/i;
 const MONTHLY_LIMIT = /monthly (?:quota|limit)/i;
+/** A Go-style duration, as in Antigravity's "Resets in 4h48m33s". */
+const RESETS_IN = /resets in (?=\d)(?:(\d+)h)?(?:(\d+)m(?!s))?(?:(\d+(?:\.\d+)?)s)?/i;
 const AUTH =
   /not logged in|please log ?in|sign in again|run .*login|unauthori[sz]ed|authentication (?:failed|required)|invalid api key/i;
 
@@ -219,6 +222,15 @@ function msUntilNextMonth(now: number): number {
   return Date.UTC(date.getUTCFullYear(), date.getUTCMonth() + 1, 1) - now;
 }
 
+/** How long until a limit resets, when the CLI says, as in "Resets in 4h48m33s". */
+function resetsInMs(output: string): number | undefined {
+  const match = RESETS_IN.exec(output);
+  if (!match) return undefined;
+  const [, hours = "0", minutes = "0", seconds = "0"] = match;
+  const ms = ((Number(hours) * 60 + Number(minutes)) * 60 + Number(seconds)) * 1000;
+  return ms > 0 ? Math.round(ms) : undefined;
+}
+
 export function classifyFailure(
   output: string,
   command: string,
@@ -231,7 +243,7 @@ export function classifyFailure(
     return new BackendError(
       "rate_limit",
       message,
-      MONTHLY_LIMIT.test(output) ? msUntilNextMonth(now) : undefined,
+      resetsInMs(output) ?? (MONTHLY_LIMIT.test(output) ? msUntilNextMonth(now) : undefined),
     );
   }
   if (AUTH.test(output)) return new BackendError("auth", message);

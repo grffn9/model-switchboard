@@ -31,7 +31,7 @@ export function makeBackend(overrides: Partial<Backend> & { id: string }): Backe
 }
 
 export function makeAccount(id: string, overrides: Partial<Account> = {}): Account {
-  return { id, label: id, kind: "subscription", limits: [], ...overrides };
+  return { id, label: id, kind: "subscription", limits: [], limitScope: "account", ...overrides };
 }
 
 export function makeConfig(

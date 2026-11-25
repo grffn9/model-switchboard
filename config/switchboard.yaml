@@ -18,6 +18,9 @@ router:
   decisionTimeoutMs: 30000
   # Accounts below this share of remaining quota are used only when nothing else is left.
   reserve: 0.05
+  # Failures that may repeat (an outage, a crash) stop a prompt after this many fallbacks. A limit
+  # pauses its account or model instead, and never counts, so it never stops a prompt while
+  # another backend is left.
   maxFallbacks: 3
 
 mcpServers:
@@ -36,10 +39,13 @@ accounts:
     label: GitHub Copilot Pro
     kind: subscription
     liveUsage: { source: copilot }
-  # This app can't read Antigravity usage yet, so this account shows none.
+  # This app can't read Antigravity usage yet, so this account shows none. Antigravity keeps its
+  # own quota per model group, apart from the Gemini app's usage page, each with its own reset, so
+  # a limit error pauses only the model that hit it, until the reset agy reports.
   gemini-pro:
     label: Gemini Pro (Antigravity)
     kind: subscription
+    limitScope: model
   claude-max:
     label: Claude Max
     kind: subscription
