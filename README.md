@@ -37,7 +37,7 @@ CLI backends use the login you already have for `copilot`, `agy`, `claude` and `
 
 Install the [Codex CLI](https://github.com/openai/codex) (`npm install -g @openai/codex`), run `codex login` and choose **Sign in with ChatGPT**. Codex credits belong to your ChatGPT account, so an API key never spends them; the dashboard keeps `CODEX_API_KEY` and `OPENAI_API_KEY` out of the CLI's environment for that reason.
 
-Each Codex run spends your plan's included usage first, then credits. The Codex card shows both: percent used of each plan window, and the credits left. While credits remain, a used-up window doesn't stop Codex being routed to; with neither left, the account is skipped.
+The Codex card shows percent used of each plan window and your credit balance. Routing follows the plan windows only: once any window is used up, Codex is skipped until it resets, and a window running low counts as low however many credits are left. The dashboard never routes prompts just to spend credits; the Codex CLI can still spend them when you run it yourself.
 
 Every model in Codex's picker for a ChatGPT sign-in is configured, from low to max effort. Codex's `ultra` effort, which hands work to subagents, is left out, and runs use the standard speed tier, since Fast spends credits twice as fast.
 

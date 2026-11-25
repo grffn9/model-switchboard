@@ -216,7 +216,7 @@ const PROVIDER_WINDOWS = {
   "5h": "5-hour limit",
   week: "Weekly limit",
   month: "This month",
-  balance: "Spent after plan limits",
+  balance: "Credit balance, not used for routing",
 };
 
 function formatAmount(value, metric) {
