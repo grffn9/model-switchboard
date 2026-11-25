@@ -368,10 +368,7 @@ const CLAUDE_STREAM = [
   .join("");
 
 /** Stands in for the Claude API and records the headers and body of each request. */
-function fakeClaudeApi(
-  status = 200,
-  bodies: Record<string, unknown>[] = [],
-): Headers[] {
+function fakeClaudeApi(status = 200, bodies: Record<string, unknown>[] = []): Headers[] {
   const seen: Headers[] = [];
   globalThis.fetch = (async (url: RequestInfo | URL, init?: RequestInit) => {
     seen.push(url instanceof Request ? url.headers : new Headers(init?.headers));

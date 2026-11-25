@@ -422,7 +422,8 @@ export class Engine {
       !backend.model.includes(EFFORT_SLOT) &&
       (failure.kind === "bad_request" || failure.kind === "unavailable") &&
       EFFORT_REJECTED.test(failure.message);
-    if (effortRejected) result = await this.callOnce(backend, { ...input, effort: undefined }, emit);
+    if (effortRejected)
+      result = await this.callOnce(backend, { ...input, effort: undefined }, emit);
     if (result.failure) this.applyCooldown(backend, result.failure);
     return result;
   }
