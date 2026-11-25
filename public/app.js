@@ -86,9 +86,14 @@ function formatWindow(window) {
   );
 }
 
-const PROVIDERS = { copilot: "GitHub", claude: "Claude" };
+const PROVIDERS = { copilot: "GitHub", claude: "Claude", codex: "OpenAI" };
 const UNITS = { requests: " requests", tokens: " tokens", credits: " AI credits" };
-const PROVIDER_WINDOWS = { "5h": "5-hour limit", week: "Weekly limit", month: "This month" };
+const PROVIDER_WINDOWS = {
+  "5h": "5-hour limit",
+  week: "Weekly limit",
+  month: "This month",
+  balance: "Spent after plan limits",
+};
 
 function formatAmount(value, metric) {
   if (metric === "usd") return `$${value.toFixed(value < 1 ? 3 : 2)}`;
@@ -103,9 +108,15 @@ function formatTime(ms) {
   return `${Math.round(minutes / 1440)} days`;
 }
 
-/** Shows each limit in its provider's own unit: AI credits, or percent of a window. */
+/**
+ * Shows each limit in its provider's own unit: AI credits, percent of a window, or a credit
+ * balance, which has no total, so it shows only what is left.
+ */
 function limitAmount(limit) {
   if (limit.metric === "percent") return `${formatAmount(limit.used, "percent")} used`;
+  if (limit.window === "balance") {
+    return `${limit.limit.toLocaleString(undefined, { maximumFractionDigits: 2 })} credits left`;
+  }
   const unit = UNITS[limit.metric] ?? "";
   return `${formatAmount(limit.used, limit.metric)} / ${formatAmount(limit.limit, limit.metric)}${unit}`;
 }
@@ -189,6 +200,12 @@ function renderUsage(status) {
         el("span", "", limitAmount(limit)),
         el("span", "", limitWindow(limit, account.source)),
       );
+      // A balance has no total to measure against, so it gets no bar.
+      if (limit.window === "balance") {
+        line.append(textRow);
+        row.append(line);
+        continue;
+      }
       const bar = el("div", "bar");
       bar.setAttribute("role", "img");
       bar.setAttribute("aria-label", `${Math.round((1 - limit.remaining) * 100)}% used`);

@@ -2,8 +2,8 @@
 
 A local dashboard that sends each prompt to the best AI model you have access to. A small decision model reads the prompt, weighs each model's strengths, cost and remaining quota, and picks one. If that model fails or hits a limit, the prompt moves to the next best.
 
-- **Routes across subscriptions and APIs:** GitHub Copilot, Gemini, two Claude accounts, the Claude, Gemini and DeepSeek APIs, and cheap open models through OpenRouter. Every model each one offers is configured, at every effort level it accepts.
-- **Tracks usage limits:** reads real usage from GitHub Copilot (AI credits this month) and Claude subscriptions (percent of the 5-hour and weekly limits), and checks API spend against the budgets you set. Nothing is estimated: an account without real numbers says so. Low quota lowers a model's score, an exhausted account is skipped, and real provider limit errors pause that account automatically.
+- **Routes across subscriptions and APIs:** GitHub Copilot, Codex, Gemini, two Claude accounts, the Claude, Gemini and DeepSeek APIs, and cheap open models through OpenRouter. Every model each one offers is configured, at every effort level it accepts.
+- **Tracks usage limits:** reads real usage from GitHub Copilot (AI credits this month), Codex (percent of its plan's windows, and your credit balance) and Claude subscriptions (percent of the 5-hour and weekly limits), and checks API spend against the budgets you set. Nothing is estimated: an account without real numbers says so. Low quota lowers a model's score, an exhausted account is skipped, and real provider limit errors pause that account automatically.
 - **Injects MCP prompts:** connects to your prompt library over MCP. Type `/prompt-name key=value` or use the Prompts button.
 - **Handles more than text:** routes images, PDFs and audio to models that can read them, and image requests to an image model.
 - **Protects private prompts:** text that looks like a key, password or ID stays on backends marked `trust: high`.
@@ -23,7 +23,15 @@ Add whichever keys you have to `.env`. A backend with a missing key or CLI shows
 
 Gemini models with no free tier, image generation included, use their own `GEMINI_PAID_API_KEY` from a Google Cloud project with billing on, so a free-tier key never hits a paid-only model.
 
-CLI backends use the login you already have for `copilot`, `agy` and `claude`.
+CLI backends use the login you already have for `copilot`, `agy`, `claude` and `codex`.
+
+### Codex and Codex credits
+
+Install the [Codex CLI](https://github.com/openai/codex) (`npm install -g @openai/codex`), run `codex login` and choose **Sign in with ChatGPT**. Codex credits belong to your ChatGPT account, so an API key never spends them; the dashboard keeps `CODEX_API_KEY` and `OPENAI_API_KEY` out of the CLI's environment for that reason.
+
+Each Codex run spends your plan's included usage first, then credits. The Codex card shows both: percent used of each plan window, and the credits left. While credits remain, a used-up window doesn't stop Codex being routed to; with neither left, the account is skipped.
+
+Every model in Codex's picker for a ChatGPT sign-in is configured, from low to max effort. Codex's `ultra` effort, which hands work to subagents, is left out, and runs use the standard speed tier, since Fast spends credits twice as fast.
 
 ### Claude API: key or `ant` sign-in
 
@@ -84,7 +92,9 @@ Accounts with `liveUsage` show the provider's own numbers, including usage from 
 - **`copilot`** reads the AI credits used this month with the GitHub sign-in the Copilot CLI uses: `COPILOT_GITHUB_TOKEN`, `GH_TOKEN` or `GITHUB_TOKEN` if set, otherwise `gh auth token`. GitHub reports only the billing source selected under "Usage billed to" in your Copilot settings, and has no API to change it. If you have more than one source, use **Change billing source** on the Copilot card to open that setting, switch it, then press **Check now** to read the new source's credits straight away.
 - **`claude`** reads the percent used of the 5-hour and weekly limits with the Claude Code sign-in in `configDir`, or `~/.claude` when that is empty. On macOS the default sign-in is read from the keychain. The dashboard never refreshes this sign-in; Claude Code does that whenever it runs, so if it has been idle for a while the panel asks you to run `claude` once.
 
-Both read endpoints that GitHub's and Claude's own apps use. They are not documented APIs, so if one changes or a sign-in is missing, the panel shows no numbers and says why. It never fills the gap with a guess.
+- **`codex`** reads the percent used of each Codex plan window and the credit balance with the ChatGPT sign-in in `configDir` (`CODEX_HOME`), or `~/.codex` when that is empty. Like the Claude sign-in, the dashboard never refreshes it; running `codex` does. A balance has no total to measure against, so the card shows the credits left without a bar.
+
+All three read endpoints that the providers' own apps use. They are not documented APIs, so if one changes or a sign-in is missing, the panel shows no numbers and says why. It never fills the gap with a guess.
 
 Limits in the config are caps you choose, such as the monthly API budgets, and the ledger counts only calls made through this app against them. An account with neither live usage nor a cap of yours, like Gemini Pro (Antigravity) or the free Gemini API, shows no numbers and is treated as available. Usage there, and in other apps, is invisible until the provider returns a limit error, and then the account is paused until its reset.
 
@@ -110,7 +120,7 @@ The server binds to `127.0.0.1` and rejects other hosts and cross-site requests,
 ssh -L 4319:localhost:4319 your-vps
 ```
 
-CLI backends run with tools disabled in an empty folder, so a routed prompt can only produce text. API keys are removed from their environment, which also stops a subscription CLI from silently billing an API key. Prompt text is not stored in the usage database. Live usage checks send the GitHub token only to `api.github.com` and the Claude Code sign-in only to `api.anthropic.com`, and neither appears in the dashboard's API.
+CLI backends run with tools disabled in an empty folder, so a routed prompt can only produce text. API keys are removed from their environment, which also stops a subscription CLI from silently billing an API key. Prompt text is not stored in the usage database. Live usage checks send the GitHub token only to `api.github.com`, the Claude Code sign-in only to `api.anthropic.com` and the Codex sign-in only to `chatgpt.com`, and none appears in the dashboard's API. Codex runs with every tool feature off, web search off and a read-only sandbox, and ignores your Codex config and rules, so it can't load your MCP servers or plugins.
 
 ## Develop
 
