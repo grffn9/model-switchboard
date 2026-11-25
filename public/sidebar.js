@@ -1,0 +1,69 @@
+/** The sidebar's session grouping, kept free of the DOM so it can be tested in Node. */
+
+/**
+ * @template {{ folder: string | null }} T
+ * @typedef {object} SessionGroup
+ * @property {string} key Stable id for remembering whether the group is folded.
+ * @property {string | null} folder Where a session started from the group works; null is a chat.
+ * @property {string} name
+ * @property {string} title
+ * @property {T[]} list
+ */
+
+/**
+ * A folder's last path segment, on any OS's separators.
+ * @param {string} folder
+ * @returns {string}
+ */
+export function folderLabel(folder) {
+  return (
+    folder
+      .split(/[\\/]+/)
+      .filter(Boolean)
+      .at(-1) ?? folder
+  );
+}
+
+/**
+ * Sessions under their folder, the most recently active folder first. Chats go last. Each group's
+ * `folder` is where a new session started from it works, or null for a tool-free chat.
+ * @template {{ folder: string | null }} T
+ * @param {T[]} sessions
+ * @returns {SessionGroup<T>[]}
+ */
+export function groupSessions(sessions) {
+  /** @type {Map<string, T[]>} */
+  const groups = new Map();
+  for (const session of sessions) {
+    const key = session.folder ?? "";
+    const list = groups.get(key) ?? [];
+    list.push(session);
+    groups.set(key, list);
+  }
+  /** @type {Map<string, number>} */
+  const counts = new Map();
+  for (const folder of groups.keys()) {
+    if (folder) counts.set(folderLabel(folder), (counts.get(folderLabel(folder)) ?? 0) + 1);
+  }
+  const named = [...groups].map(([folder, list]) => {
+    if (!folder) {
+      const title = "No folder: models only write text";
+      return { key: "", folder: null, name: "Chats", title, list };
+    }
+    const parts = folder.split(/[\\/]+/).filter(Boolean);
+    // Two folders with the same name are told apart by their parent.
+    const name =
+      (counts.get(folderLabel(folder)) ?? 0) > 1 ? parts.slice(-2).join("/") : folderLabel(folder);
+    return { key: folder, folder, name, title: folder, list };
+  });
+  return [...named.filter((group) => group.key), ...named.filter((group) => !group.key)];
+}
+
+/**
+ * The accessible name of a group's + button, which starts a new session in its folder.
+ * @param {{ folder: string | null, name: string }} group
+ * @returns {string}
+ */
+export function newSessionLabel(group) {
+  return group.folder ? `New session in ${group.name}` : "New chat with no folder";
+}
