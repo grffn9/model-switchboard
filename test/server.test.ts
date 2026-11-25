@@ -106,6 +106,23 @@ test("serves the sidebar module, and every module the page imports, as JavaScrip
   }
 });
 
+test("serves every font the stylesheet loads, and lets the page use only its own fonts", async () => {
+  const css = await readFile(
+    path.resolve(import.meta.dirname, "..", "public", "styles.css"),
+    "utf8",
+  );
+  const fonts = [...css.matchAll(/url\("?(\/fonts\/[\w.-]+\.woff2)"?\)/g)].map(
+    (match) => match[1] as string,
+  );
+  assert.ok(fonts.length > 0, "the stylesheet loads no fonts");
+  for (const url of new Set(fonts)) {
+    const res = await request("GET", url);
+    assert.equal(res.status, 200, `${url} is not served`);
+    assert.equal(res.headers["content-type"], "font/woff2");
+    assert.match(String(res.headers["content-security-policy"]), /font-src 'self'[;\s]/);
+  }
+});
+
 test("does not serve files outside the allowlist", async () => {
   const res = await request("GET", "/../package.json");
   assert.equal(res.status, 404);
