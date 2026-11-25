@@ -126,6 +126,26 @@ test("CLI invocations disable tools", () => {
   }
 });
 
+test("agy takes a prompt too long for its command line on stdin, on every OS", () => {
+  const prompt = "x".repeat(40_000);
+  const agy = buildInvocation(makeBackend({ id: "c", adapter: "agy" }), prompt);
+  assert.ok(!agy.args.includes(prompt));
+  assert.deepEqual(agy.args.slice(-2), ["-p", ""]);
+  assert.equal(agy.args[agy.args.indexOf("--input-format") + 1], "stream-json");
+  assert.equal(agy.args[agy.args.indexOf("--output-format") + 1], "stream-json");
+  assert.equal(agy.json, true);
+  assert.deepEqual(JSON.parse(agy.stdin ?? ""), { event: "user", message: { content: prompt } });
+  assert.ok(agy.stdin?.endsWith("\n"));
+  // Still tool-free.
+  assert.ok(agy.args.includes("--settings"));
+  assert.ok(!agy.args.includes("--dangerously-skip-permissions"));
+
+  const short = buildInvocation(makeBackend({ id: "c", adapter: "agy" }), "hi");
+  assert.equal(short.stdin, undefined);
+  assert.equal(short.json, false);
+  assert.ok(!short.args.includes("--input-format"));
+});
+
 test("Codex runs one tool-free turn that reads the prompt from stdin", () => {
   const { args, stdin } = buildInvocation(
     makeBackend({ id: "x", adapter: "codex", model: "gpt-6.2-sol" }),
@@ -264,6 +284,29 @@ test("CLI adapter streams stdout", async () => {
   const adapter = createCliAdapter(fakeCli("process.stdout.write('hello from cli')"));
   const events = await drain(adapter, makeBackend({ id: "c", adapter: "copilot" }));
   assert.equal(textOf(events), "hello from cli");
+});
+
+test("CLI adapter answers a long agy chat from agy's JSON output", async () => {
+  // Reads the stream-json message on stdin and answers with the prompt's length, as agy would.
+  const script = `
+    let input = "";
+    process.stdin.on("data", (chunk) => (input += chunk));
+    process.stdin.on("end", () => {
+      const { event, message } = JSON.parse(input);
+      const answer = event + " " + message.content.length;
+      const step = { step_index: 1, step_type: "agent_response", state: "DONE", text_delta: answer };
+      process.stdout.write(JSON.stringify({ event: "step_update", step_update: step }) + "\\n");
+      const result = { status: "SUCCESS", response: answer };
+      process.stdout.write(JSON.stringify({ event: "result", result }) + "\\n");
+    });`;
+  const content = "y".repeat(40_000);
+  const events = await drain(
+    createCliAdapter(fakeCli(script)),
+    makeBackend({ id: "c", adapter: "agy" }),
+    input({ messages: [{ role: "user", content }] }),
+  );
+  assert.equal(textOf(events), "user 40000");
+  assert.ok(events.every((event) => event.type === "text"));
 });
 
 test("CLI adapter treats a limit message on exit 0 as a rate limit", async () => {
