@@ -83,6 +83,8 @@ While an agent works, its reply lists each step as it happens, such as "Read src
 
 The right panel shows why a model was chosen, the runner-up scores, each account's usage and the MCP connection. **Priority** shifts routing toward quality, cost or speed. **Model** overrides the router, grouped by account. **Effort** sets how hard the model thinks; Auto matches it to the prompt, and picking a model narrows the list to the levels that model accepts. **Private** keeps a prompt on trusted backends. **Pause** takes an account out of routing for an hour.
 
+If you disagree with the router's pick once you see it, **Disagree? Rerun on** under the routing decision runs the same prompt and history again on the model and effort you choose. It starts on the router's own pick, so you can keep the model and only raise the effort, and offers only the models that could take that prompt. A rerun skips the decision model and never falls back to another model. The earlier answer stays until the rerun finishes, then folds away as **Replaced**, where you can still open it to compare, and is no longer sent to models. If the rerun fails, the earlier answer stands. A prompt sent as Private stays private when rerun. A prompt with attachments can't be rerun, since their contents aren't kept; send it again with them instead.
+
 ## Configure
 
 Everything personal is in [`config/switchboard.yaml`](config/switchboard.yaml):

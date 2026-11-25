@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { checkFolder } from "./engine.ts";
+import { checkFolder, RequestError } from "./engine.ts";
 import type { Engine } from "./engine.ts";
 import type { Attachment, ChatMessage, Decision, Effort, RunEvent, RunHints } from "./types.ts";
 
@@ -25,6 +25,8 @@ export interface StoredMessage {
   content: string;
   /** User turns: the names of attached files. Their contents are not kept. */
   attachments?: string[];
+  /** User turns: sent as Private, so a rerun stays on trusted backends too. */
+  private?: boolean;
   /** Assistant turns: the backend that answered, and at what effort. */
   label?: string;
   effort?: Effort | null;
@@ -35,6 +37,8 @@ export interface StoredMessage {
   error?: string;
   /** Both turns of a failed exchange are kept for you to read but never sent to a model. */
   failed?: boolean;
+  /** Assistant turns: an answer a rerun on another model replaced. Kept, never sent to a model. */
+  superseded?: boolean;
 }
 
 export type SessionStatus = "idle" | "running" | "failed";
@@ -86,10 +90,10 @@ function titleFrom(text: string, attachments: string[]): string {
   return title.length > TITLE_LENGTH ? `${title.slice(0, TITLE_LENGTH - 1).trimEnd()}…` : title;
 }
 
-/** What the model sees: every turn that did not fail. */
+/** What the model sees: every turn that did not fail and was not replaced. */
 function history(messages: StoredMessage[]): ChatMessage[] {
   return messages
-    .filter((message) => !message.failed)
+    .filter((message) => !message.failed && !message.superseded)
     .map((message) => ({ role: message.role, content: message.content }));
 }
 
@@ -199,8 +203,53 @@ export class SessionStore {
     const names = attachments.map((file) => String(file?.name ?? "file"));
     const user: StoredMessage = { role: "user", content: String(input.text ?? "") };
     if (names.length) user.attachments = names;
+    if (input.hints?.private) user.private = true;
     if (!session.messages.length) session.title = titleFrom(user.content, names);
     session.messages.push(user);
+    this.start(session, user, {
+      messages: history(session.messages),
+      attachments,
+      hints: input.hints,
+      folder: session.folder ?? undefined,
+    });
+  }
+
+  /**
+   * Runs the session's latest prompt again on the model and effort in `hints`, for when you
+   * disagree with the router's pick. The earlier answer stays until the rerun finishes, and is
+   * then kept as replaced; if the rerun fails, the earlier answer still stands.
+   */
+  rerun(id: string, hints: RunHints): void {
+    const session = this.find(id);
+    if (this.runs.has(id)) throw new SessionError(409, "This session is already running");
+    const index = session.messages.findLastIndex((message) => message.role === "user");
+    const user = session.messages[index];
+    if (!user) throw new SessionError(409, "Nothing to rerun yet");
+    const backend = hints?.backend;
+    if (typeof backend !== "string" || !backend || backend === "auto") {
+      throw new RequestError("Pick a model to rerun this prompt on");
+    }
+    if (user.attachments?.length) {
+      throw new SessionError(
+        409,
+        "This prompt had attachments, which aren't kept. Send it again with them to use another model.",
+      );
+    }
+    this.start(session, user, {
+      messages: [
+        ...history(session.messages.slice(0, index)),
+        { role: "user", content: user.content },
+      ],
+      hints: { ...hints, private: Boolean(hints.private) || Boolean(user.private) },
+      folder: session.folder ?? undefined,
+    });
+  }
+
+  private start(
+    session: Session,
+    user: StoredMessage,
+    request: Parameters<Engine["run"]>[0],
+  ): void {
     session.status = "running";
     session.updatedAt = this.now();
     this.save(session);
@@ -212,13 +261,8 @@ export class SessionStore {
       finished: Promise.resolve(),
       wake: new Set(),
     };
-    this.runs.set(id, run);
-    run.finished = this.execute(session, user, run, {
-      messages: history(session.messages),
-      attachments,
-      hints: input.hints,
-      folder: session.folder ?? undefined,
-    });
+    this.runs.set(session.id, run);
+    run.finished = this.execute(session, user, run, request);
   }
 
   private async execute(
@@ -291,9 +335,15 @@ export class SessionStore {
     }
     if (run.controller.signal.aborted) reply.error = "Stopped.";
     else if (!completed && !reply.error) reply.error = "The run ended before the model finished.";
+    // On a rerun, the answers this prompt already has.
+    const earlier = session.messages.slice(session.messages.indexOf(user) + 1);
     if (reply.error) {
-      user.failed = true;
       reply.failed = true;
+      // A rerun that fails leaves the answer it was meant to replace standing.
+      if (!earlier.some((message) => !message.failed && !message.superseded)) user.failed = true;
+    } else {
+      for (const message of earlier) message.superseded = true;
+      delete user.failed;
     }
     session.messages.push(reply);
     session.status = reply.error ? "failed" : "idle";

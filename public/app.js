@@ -1,5 +1,6 @@
 import { parseMarkdown } from "./markdown.js";
 import { menuPosition, sessionMenuItems } from "./menu.js";
+import { rerunDefaults, rerunGroups, rerunState } from "./override.js";
 import { pastedImages } from "./paste.js";
 import { folderLabel, groupSessions, newSessionLabel } from "./sidebar.js";
 
@@ -11,11 +12,15 @@ const state = {
   selectedPrompt: null,
   backendsLoaded: false,
   backends: [],
+  /** Accounts in config order, for grouping models. */
+  accounts: [],
   /** Summaries of every session, newest first. */
   sessions: [],
   /** The open session, or null for a new one that starts on the first prompt. */
   activeId: null,
   activeStatus: "idle",
+  /** The open session as last loaded, or null. */
+  session: null,
   /** The open session's folder, or the one picked for a new session. Null is a tool-free chat. */
   activeFolder: null,
   /** Following the open session's run. Aborting it leaves the run going on the server. */
@@ -443,6 +448,7 @@ function renderBackends(status) {
   }
   if (!state.backendsLoaded) {
     state.backends = status.backends;
+    state.accounts = status.accounts.map(({ id, label }) => ({ id, label }));
     const select = $("backend");
     // A backend with no tasks only makes routing decisions, so it cannot be picked here.
     const available = status.backends.filter(
@@ -461,6 +467,8 @@ function renderBackends(status) {
     renderEffortOptions();
     state.backendsLoaded = true;
     applyModelFilter();
+    // The override's effort list needs each model's levels, which arrive with this list.
+    renderOverride();
   }
 }
 
@@ -479,11 +487,11 @@ function applyModelFilter() {
   }
 }
 
-/** Every level for Auto route, otherwise only the levels the picked model accepts. */
-function renderEffortOptions() {
-  const select = $("effort");
-  const previous = select.value;
-  const picked = state.backends.find((backend) => backend.id === $("backend").value);
+/**
+ * Fills an effort list: every level when no model is picked, otherwise only the levels the picked
+ * model accepts. `preferred` stays selected if the model accepts it.
+ */
+function fillEffortOptions(select, picked, preferred = select.value) {
   const levels = picked ? picked.efforts : EFFORTS;
   select.replaceChildren(el("option", "", "Auto"));
   select.firstChild.value = "auto";
@@ -492,9 +500,14 @@ function renderEffortOptions() {
     option.value = level;
     select.append(option);
   }
-  select.value = levels.includes(previous) ? previous : "auto";
+  select.value = levels.includes(preferred) ? preferred : "auto";
   select.disabled = Boolean(picked) && !levels.length;
   select.title = select.disabled ? "This model has no effort setting" : "";
+}
+
+function renderEffortOptions() {
+  const picked = state.backends.find((backend) => backend.id === $("backend").value);
+  fillEffortOptions($("effort"), picked);
 }
 
 function renderRecent(status) {
@@ -552,6 +565,75 @@ function renderDecision(decision) {
     row.title = `Skill ${candidate.skill}/10, ${quota}, ${candidate.costClass}`;
     container.append(row);
   }
+}
+
+/** A labelled list in the override form. */
+function overrideField(text, select) {
+  const label = el("label", "override-field");
+  label.append(el("span", "", text), select);
+  return label;
+}
+
+/**
+ * Under the routing decision: rerun the latest prompt on a model and effort you pick, for when you
+ * disagree with the router. It starts on the router's pick, so you change only what you need to.
+ */
+function renderOverride() {
+  const container = $("override");
+  const session = state.session?.id === state.activeId ? state.session : null;
+  const { show, reason } = rerunState(session && { ...session, status: state.activeStatus });
+  container.hidden = !show;
+  container.replaceChildren();
+  if (!show) return;
+
+  const groups = rerunGroups(session.decision, state.backends, state.accounts);
+  const options = groups.flatMap((group) => group.options);
+  const defaults = rerunDefaults(session.decision, groups);
+  const model = el("select");
+  for (const group of groups) {
+    const optgroup = el("optgroup");
+    optgroup.label = group.label;
+    for (const entry of group.options) {
+      const option = el("option", "", entry.label);
+      option.value = entry.id;
+      optgroup.append(option);
+    }
+    model.append(optgroup);
+  }
+  model.value = defaults.backend;
+  const effort = el("select");
+  const picked = () => options.find((option) => option.id === model.value);
+  fillEffortOptions(effort, picked(), defaults.effort);
+  model.addEventListener("change", () => fillEffortOptions(effort, picked()));
+
+  const form = el("form", "override");
+  form.setAttribute("aria-labelledby", "override-title");
+  const title = el("h3", "", "Disagree? Rerun on");
+  title.id = "override-title";
+  const submit = el("button", "quiet", "Rerun");
+  submit.type = "submit";
+  const row = el("div", "override-row");
+  row.append(overrideField("Model", model), overrideField("Effort", effort), submit);
+  form.append(title, row);
+  if (reason || !options.length) {
+    model.disabled = true;
+    effort.disabled = true;
+    submit.disabled = true;
+    form.append(el("p", "footnote", reason ?? "No model can take this prompt right now."));
+  } else {
+    form.append(
+      el(
+        "p",
+        "footnote",
+        "Sends the same prompt and history, with no fallback. This answer stays unless the rerun finishes.",
+      ),
+    );
+  }
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    rerun(model.value, effort.value);
+  });
+  container.append(form);
 }
 
 function showStatusError(error) {
@@ -678,7 +760,17 @@ function renderStored(message) {
   for (const image of message.images ?? []) appendImage(node.body, image.mime, image.data);
   if (message.stats) node.foot.textContent = statsText(message.stats);
   if (message.error) showError(node, message.error, Boolean(message.content));
+  if (message.superseded) foldReplaced(node, message);
   return node;
+}
+
+/** An answer a rerun replaced: kept folded away to compare, and no longer sent to models. */
+function foldReplaced(node, message) {
+  const details = el("details", "replaced");
+  const what = replyMeta(message.label, message.effort) || "reply";
+  node.metaNode.remove();
+  details.append(el("summary", "", `Replaced: ${what}`), ...node.wrapper.childNodes);
+  node.wrapper.append(details);
 }
 
 /**
@@ -801,6 +893,7 @@ async function followRun(id, userNode) {
 function renderRoute(decision) {
   if (decision) renderDecision(decision);
   else $("route").replaceChildren(el("p", "muted", "No prompt routed yet."));
+  renderOverride();
 }
 
 function renderFolder() {
@@ -830,17 +923,22 @@ function showSession(session) {
   state.activeId = session.id;
   state.activeFolder = session.folder;
   state.activeStatus = session.status;
+  state.session = session;
   const thread = $("thread");
   thread.replaceChildren();
   if (!session.messages.length) thread.append(EMPTY.cloneNode(true));
-  let last = null;
-  for (const message of session.messages) last = renderStored(message);
+  // A run, first or rerun, belongs to the latest prompt.
+  let prompt = null;
+  for (const message of session.messages) {
+    const node = renderStored(message);
+    if (message.role === "user") prompt = node;
+  }
   scrollThread();
   renderRoute(session.decision);
   renderFolder();
   setBusy(session.status === "running");
   $("composer-status").textContent = "";
-  if (session.status === "running") followRun(session.id, last);
+  if (session.status === "running") followRun(session.id, prompt);
   else if (session.unread) {
     api(`/api/sessions/${session.id}/seen`, {})
       .then(refreshSessions)
@@ -868,6 +966,7 @@ function newSession(folder = null) {
   stopFollowing();
   state.activeId = null;
   state.activeStatus = "idle";
+  state.session = null;
   state.activeFolder = folder;
   history.replaceState(null, "", location.pathname);
   $("thread").replaceChildren(EMPTY.cloneNode(true));
@@ -909,6 +1008,27 @@ async function send() {
     showStatusError(error);
   } finally {
     state.sending = false;
+  }
+}
+
+/** Runs the open session's latest prompt again on the model and effort you picked. */
+async function rerun(backend, effort) {
+  const id = state.activeId;
+  if (!id || state.activeStatus === "running") return;
+  $("composer-status").textContent = "";
+  try {
+    await api(`/api/sessions/${id}/rerun`, {
+      hints: {
+        backend,
+        effort,
+        priority: $("priority").value,
+        private: $("private").checked,
+      },
+    });
+    refreshSessions();
+    await openSession(id);
+  } catch (error) {
+    showStatusError(error);
   }
 }
 
