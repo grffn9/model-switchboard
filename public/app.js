@@ -199,8 +199,49 @@ function renderUsage(status) {
     }
     const source = usable ? usageSource(account) : null;
     if (source) row.append(el("div", "cooldown", source));
+    if (usable && account.liveSource) row.append(...usageActions(account));
     container.append(row);
   }
+}
+
+/** GitHub's Copilot settings, where "Usage billed to" picks which billing source pays. */
+const COPILOT_SETTINGS = "https://github.com/settings/copilot";
+
+/**
+ * Lets you re-read an account's usage right away, and for Copilot, switch billing source.
+ * GitHub has no API for that switch, so the link opens the setting and Check now reads it back.
+ */
+function usageActions(account) {
+  const nodes = [];
+  const actions = el("div", "account-actions");
+  if (account.liveSource === "copilot") {
+    if (account.source === "provider" && account.headroom <= 0) {
+      nodes.push(
+        el(
+          "div",
+          "cooldown",
+          'This billing source is used up. If another source has credits, switch "Usage billed to" on GitHub, then Check now.',
+        ),
+      );
+    }
+    const link = el("a", "", "Change billing source");
+    link.href = COPILOT_SETTINGS;
+    link.target = "_blank";
+    link.rel = "noopener noreferrer";
+    actions.append(link);
+  }
+  const check = el("button", "quiet mini", "Check now");
+  check.type = "button";
+  check.setAttribute("aria-label", `Check ${account.label} usage now`);
+  check.addEventListener("click", async () => {
+    check.disabled = true;
+    check.textContent = "Checking…";
+    await api(`/api/accounts/${account.id}/usage`, {}).catch(showStatusError);
+    refresh();
+  });
+  actions.append(check);
+  nodes.push(actions);
+  return nodes;
 }
 
 function renderMcp(status) {

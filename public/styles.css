@@ -486,6 +486,19 @@ select {
   font-size: 0.76rem;
 }
 
+.account-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+  margin-top: 4px;
+  font-size: 0.76rem;
+}
+
+.account-actions a {
+  color: var(--accent);
+}
+
 .row {
   display: flex;
   align-items: baseline;
