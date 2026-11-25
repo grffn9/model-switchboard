@@ -241,6 +241,18 @@ test("Codex limit, credit and sign-in errors are classified", () => {
   );
 });
 
+test("Antigravity's quota error is a rate limit that lasts until the reset it reports", () => {
+  const stderr =
+    "error: Individual quota reached. Please upgrade your subscription to increase your limits. " +
+    'Resets in 4h48m33s. AGY_ERROR: {"short_error":"RESOURCE_EXHAUSTED (code 429): Individual quota reached."}';
+  const error = classifyFailure(stderr, "agy", 3);
+  assert.equal(error.kind, "rate_limit");
+  assert.equal(error.retryAfterMs, (4 * 3600 + 48 * 60 + 33) * 1000);
+  assert.equal(classifyFailure("RESOURCE_EXHAUSTED", "agy", 3).kind, "rate_limit");
+  assert.equal(classifyFailure("Quota reached. Resets in 45s.", "agy", 3).retryAfterMs, 45_000);
+  assert.equal(classifyFailure("Quota reached. Resets in 2m.", "agy", 3).retryAfterMs, 120_000);
+});
+
 test("a monthly quota error pauses until the next month", () => {
   const now = Date.UTC(2026, 10, 23, 12);
   const error = classifyFailure("You have exceeded your monthly quota", "copilot", 1, now);

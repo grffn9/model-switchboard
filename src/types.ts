@@ -52,6 +52,11 @@ export interface Account {
   /** Estimates the ledger checks. Used only while live usage is off or unreadable. */
   limits: LimitRule[];
   liveUsage?: LiveUsageConfig;
+  /**
+   * What a provider limit error pauses: the whole account, or only the model that hit it, for
+   * providers that keep a separate quota per model, as Antigravity does.
+   */
+  limitScope: "account" | "model";
 }
 
 export interface Backend {
@@ -236,7 +241,10 @@ export interface Candidate {
   account: string;
   score: number;
   skill: number;
+  /** 1 when the account reports no numbers, so it counts as available; see quotaKnown. */
   headroom: number;
+  /** False when neither the provider nor a cap of yours gives usage numbers for the account. */
+  quotaKnown: boolean;
   costClass: "free" | "subscription" | "metered";
 }
 

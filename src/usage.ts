@@ -78,6 +78,11 @@ export class UsageLedger {
         until INTEGER NOT NULL,
         reason TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS model_cooldowns (
+        backend TEXT PRIMARY KEY,
+        until INTEGER NOT NULL,
+        reason TEXT NOT NULL
+      );
     `);
   }
 
@@ -115,6 +120,31 @@ export class UsageLedger {
 
   clearCooldown(account: string): void {
     this.db.prepare("DELETE FROM cooldowns WHERE account = ?").run(account);
+  }
+
+  /** Pauses one backend's model, for providers that keep a separate quota per model. */
+  setModelCooldown(backend: string, until: number, reason: string): void {
+    this.db
+      .prepare(
+        `INSERT INTO model_cooldowns (backend, until, reason) VALUES (?, ?, ?)
+         ON CONFLICT (backend) DO UPDATE SET until = excluded.until, reason = excluded.reason`,
+      )
+      .run(backend, until, reason);
+  }
+
+  modelCooldown(
+    backend: string,
+    now: number = Date.now(),
+  ): { until: number; reason: string } | null {
+    const row = this.db
+      .prepare("SELECT until, reason FROM model_cooldowns WHERE backend = ? AND until > ?")
+      .get(backend, now) as { until: number; reason: string } | undefined;
+    return row ? { until: row.until, reason: row.reason } : null;
+  }
+
+  clearModelCooldowns(backends: string[]): void {
+    const statement = this.db.prepare("DELETE FROM model_cooldowns WHERE backend = ?");
+    for (const backend of backends) statement.run(backend);
   }
 
   headroom(account: Account, now: number = Date.now()): AccountHeadroom {
