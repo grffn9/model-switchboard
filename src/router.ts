@@ -73,7 +73,10 @@ export function canHandle(backend: Backend, task: Task, modes: InputMode[]): boo
 /** Only the CLI backends have tools of their own, so only they can work in a folder. */
 export function canWorkInFolder(backend: Backend): boolean {
   return (
-    backend.adapter === "claude-cli" || backend.adapter === "copilot" || backend.adapter === "agy"
+    backend.adapter === "claude-cli" ||
+    backend.adapter === "copilot" ||
+    backend.adapter === "agy" ||
+    backend.adapter === "codex"
   );
 }
 

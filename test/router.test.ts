@@ -4,6 +4,7 @@ import {
   buildDecisionPrompt,
   buildDecisionQuestions,
   canHandle,
+  canWorkInFolder,
   classify,
   DECISION_SHORTLIST,
   estimateComplexity,
@@ -12,6 +13,7 @@ import {
   parseVerdict,
   rankCandidates,
 } from "../src/router.ts";
+import type { Backend } from "../src/types.ts";
 import { makeAccount, makeBackend } from "./helpers.ts";
 
 test("classify recognizes common task types", () => {
@@ -205,4 +207,14 @@ test("parseDecisionAnswers reads typed answers and rejects refusals", () => {
     null,
   );
   assert.equal(parseDecisionAnswers("not json"), null);
+});
+
+test("every CLI backend can work in a folder, and no API backend can", () => {
+  const agent = (adapter: Backend["adapter"]) => canWorkInFolder(makeBackend({ id: "b", adapter }));
+  for (const adapter of ["claude-cli", "copilot", "codex", "agy"] as const) {
+    assert.equal(agent(adapter), true, adapter);
+  }
+  for (const adapter of ["openai", "gemini", "anthropic", "decisions"] as const) {
+    assert.equal(agent(adapter), false, adapter);
+  }
 });

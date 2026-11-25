@@ -397,7 +397,7 @@ export class Engine {
     if (!ranked.length) {
       throw new RequestError(
         inFolder
-          ? "No CLI backend (Claude Code, Copilot or Antigravity) is available to work in a folder"
+          ? "No CLI backend (Claude Code, Copilot, Codex or Antigravity) is available to work in a folder"
           : isPrivate
             ? "No trusted backend is available for this private prompt"
             : `No backend is available for ${task}`,
