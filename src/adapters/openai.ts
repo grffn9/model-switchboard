@@ -1,3 +1,4 @@
+import { applyEffort } from "../effort.ts";
 import { BackendError } from "../types.ts";
 import type { Adapter, GenerateInput } from "../types.ts";
 import { errorFromFetch, errorFromStatus, readSse } from "./http.ts";
@@ -29,16 +30,18 @@ function buildMessages({ messages, attachments }: GenerateInput): unknown[] {
 export const openaiAdapter: Adapter = async function* (backend, input) {
   const apiKey = backend.apiKeyEnv ? process.env[backend.apiKeyEnv] : undefined;
   if (!apiKey) throw new BackendError("auth", `${backend.apiKeyEnv} is not set`);
+  const { model, effort } = applyEffort(backend, input.effort);
 
   try {
     const response = await fetch(`${backend.baseUrl}/chat/completions`, {
       method: "POST",
       headers: { "content-type": "application/json", authorization: `Bearer ${apiKey}` },
       body: JSON.stringify({
-        model: backend.model,
+        model,
         messages: buildMessages(input),
         stream: true,
         stream_options: { include_usage: true },
+        ...(effort ? { reasoning_effort: effort } : {}),
         ...(input.maxOutputTokens ? { max_tokens: input.maxOutputTokens } : {}),
       }),
       signal: input.signal,

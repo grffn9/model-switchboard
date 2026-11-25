@@ -1,13 +1,18 @@
 import Anthropic from "@anthropic-ai/sdk";
 import { WorkloadIdentityError } from "@anthropic-ai/sdk/lib/credentials/types";
 import { claudeCredential } from "../claude-auth.ts";
+import { applyEffort } from "../effort.ts";
 import { BackendError } from "../types.ts";
-import type { Adapter, Complexity, GenerateInput } from "../types.ts";
+import type { Adapter, Effort, GenerateInput } from "../types.ts";
 import { parseRetryAfter } from "./http.ts";
 
-const EFFORT: Record<Complexity, "low" | "medium" | "high"> = { 1: "low", 2: "medium", 3: "high" };
 const IMAGE_TYPES = ["image/jpeg", "image/png", "image/gif", "image/webp"] as const;
 type ImageType = (typeof IMAGE_TYPES)[number];
+
+const CLAUDE_EFFORTS = ["low", "medium", "high", "xhigh", "max"] as const;
+type ClaudeEffort = (typeof CLAUDE_EFFORTS)[number];
+const isClaudeEffort = (effort: Effort): effort is ClaudeEffort =>
+  CLAUDE_EFFORTS.includes(effort as ClaudeEffort);
 
 /** Models that accept the server-side refusal fallback. */
 const HAS_SERVER_FALLBACK = /^claude-(opus-5(-5)?|sonnet-5-5|fable-5-[12])$/;
@@ -86,16 +91,23 @@ export const anthropicAdapter: Adapter = async function* (backend, input) {
       ? { apiKey: credential.apiKey, maxRetries: 1 }
       : { profile: credential.profile, maxRetries: 1 },
   );
+  const { model, effort } = applyEffort(backend, input.effort);
+  if (effort && !isClaudeEffort(effort)) {
+    throw new BackendError("bad_request", `Claude does not accept ${effort} effort`);
+  }
+  // Models without effort levels, such as Haiku 4.5, take neither adaptive thinking nor effort.
+  const thinking = effort
+    ? { thinking: { type: "adaptive" as const }, output_config: { effort } }
+    : {};
 
   try {
     const stream = client.beta.messages.stream(
       {
-        model: backend.model,
+        model,
         max_tokens: input.maxOutputTokens ?? 64_000,
-        thinking: { type: "adaptive" },
-        output_config: { effort: EFFORT[input.complexity] },
+        ...thinking,
         messages: buildMessages(input),
-        ...(HAS_SERVER_FALLBACK.test(backend.model)
+        ...(HAS_SERVER_FALLBACK.test(model)
           ? { betas: ["server-side-fallback-2026-07-01"], fallbacks: "default" as const }
           : {}),
       },

@@ -108,6 +108,43 @@ test("invalid configs fail with a clear message", () => {
   );
 });
 
+test("backends list the effort levels their model accepts, in order", () => {
+  const source = (extra: string) =>
+    `accounts: { a: { label: A } }\nbackends:\n  - { id: x, account: a, adapter: copilot, model: m, skills: {}${extra} }`;
+  assert.deepEqual(parseConfig(source(""), {}).backends[0]?.efforts, []);
+  assert.deepEqual(
+    parseConfig(source(", efforts: [high, low, xhigh, low]"), {}).backends[0]?.efforts,
+    ["low", "high", "xhigh"],
+  );
+  assert.throws(() => parseConfig(source(", efforts: [turbo]"), {}), /efforts has unknown level/);
+});
+
+test("a model id with an {effort} slot needs effort levels", () => {
+  const source = (extra: string) =>
+    `accounts: { a: { label: A } }\nbackends:\n  - { id: x, account: a, adapter: agy, model: "flash-{effort}", skills: {}${extra} }`;
+  assert.throws(() => parseConfig(source(""), {}), /\{effort\} needs efforts/);
+  assert.deepEqual(parseConfig(source(", efforts: [low]"), {}).backends[0]?.efforts, ["low"]);
+});
+
+test("YAML merge keys share fields between backends", () => {
+  const config = parseConfig(
+    [
+      "templates:",
+      "  base: &base { account: a, adapter: copilot, speed: 8, efforts: [low, high] }",
+      "accounts: { a: { label: A } }",
+      "backends:",
+      "  - { <<: *base, id: one, model: m1, skills: { chat: 5 } }",
+      "  - { <<: *base, id: two, model: m2, speed: 3, skills: { chat: 6 } }",
+    ].join("\n"),
+    {},
+  );
+  const [one, two] = config.backends;
+  assert.equal(one?.adapter, "copilot");
+  assert.equal(one?.speed, 8);
+  assert.deepEqual(one?.efforts, ["low", "high"]);
+  assert.equal(two?.speed, 3);
+});
+
 test("accounts can read live usage from their provider", () => {
   const source = (usage: string) =>
     `accounts: { a: { label: A, liveUsage: ${usage} } }\nbackends:\n  - { id: x, account: a, adapter: agy, model: m, skills: {} }`;

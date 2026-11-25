@@ -17,6 +17,10 @@ export type InputMode = Extract<Task, "vision" | "document" | "audio">;
 export const PRIORITIES = ["balanced", "quality", "cheap", "fast"] as const;
 export type Priority = (typeof PRIORITIES)[number];
 
+/** Reasoning effort levels, lowest first. Each backend lists the ones its model accepts. */
+export const EFFORTS = ["none", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
+export type Effort = (typeof EFFORTS)[number];
+
 export type Complexity = 1 | 2 | 3;
 export type LimitWindow = "minute" | "hour" | "5h" | "day" | "week" | "month";
 export type AdapterName = "copilot" | "agy" | "claude-cli" | "openai" | "gemini" | "anthropic";
@@ -51,7 +55,10 @@ export interface Backend {
   label: string;
   account: string;
   adapter: AdapterName;
+  /** May contain {effort}, for providers whose model ids name the effort level. */
   model: string;
+  /** Effort levels the model accepts, lowest first. Empty means the provider's default only. */
+  efforts: Effort[];
   trust: "high" | "low";
   skills: Partial<Record<Task, number>>;
   speed: number;
@@ -102,6 +109,8 @@ export interface RunHints {
   priority?: Priority;
   /** A backend id, or "auto"/undefined to let the router choose. */
   backend?: string;
+  /** An effort level, or "auto"/undefined to match it to the prompt. */
+  effort?: Effort | "auto";
   task?: Task;
   private?: boolean;
   useDecisionModel?: boolean;
@@ -118,6 +127,8 @@ export interface GenerateInput {
   attachments: Attachment[];
   task: Task | "router";
   complexity: Complexity;
+  /** One of the backend's efforts, or undefined for the provider's default. */
+  effort?: Effort;
   signal: AbortSignal;
   maxOutputTokens?: number;
 }
@@ -188,6 +199,8 @@ export interface Decision {
   priority: Priority;
   backend: string;
   label: string;
+  /** The chosen backend's effort. Each fallback picks its own. */
+  effort: Effort | null;
   reason: string;
   decidedBy: string;
   private: boolean;
@@ -200,7 +213,7 @@ export interface Decision {
 export type RunEvent =
   | { type: "injected"; text: string }
   | { type: "decision"; decision: Decision }
-  | { type: "attempt"; backend: string; label: string; attempt: number }
+  | { type: "attempt"; backend: string; label: string; attempt: number; effort: Effort | null }
   | { type: "fallback"; from: string; reason: string }
   | { type: "text"; text: string }
   | { type: "image"; mime: string; data: string }

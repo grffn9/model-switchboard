@@ -1,4 +1,5 @@
 import { checkBackend } from "./availability.ts";
+import { chooseEffort, EFFORT_SLOT } from "./effort.ts";
 import type { LiveUsage } from "./live-usage.ts";
 import type { McpHub } from "./mcp.ts";
 import { detectSensitive } from "./privacy.ts";
@@ -12,7 +13,7 @@ import {
   rankCandidates,
 } from "./router.ts";
 import type { RankInput, Verdict } from "./router.ts";
-import { BackendError, PRIORITIES, TASKS } from "./types.ts";
+import { BackendError, EFFORTS, PRIORITIES, TASKS } from "./types.ts";
 import type {
   Account,
   AccountUsage,
@@ -26,6 +27,7 @@ import type {
   Config,
   Decision,
   FailureKind,
+  GenerateInput,
   InputMode,
   Priority,
   RunEvent,
@@ -39,6 +41,8 @@ const CLI_RATE_LIMIT_COOLDOWN_MS = 60 * 60_000;
 const AUTH_COOLDOWN_MS = 60 * 60_000;
 const MODEL_BLOCK_MS = 6 * 60 * 60_000;
 const MODEL_MISSING = /model\b.*\b(?:not available|not found|does not exist)|HTTP 404/i;
+/** A provider turning down the effort level rather than the prompt. */
+const EFFORT_REJECTED = /\beffort\b|thinking.?level/i;
 const FAILS_OVER: FailureKind[] = ["rate_limit", "auth", "unavailable", "timeout"];
 const MAX_ATTACHMENTS = 10;
 
@@ -64,6 +68,10 @@ interface Prepared {
 }
 
 const estimateTokens = (text: string) => Math.ceil(text.length / 4);
+
+type Emit = (
+  event: { type: "text"; text: string } | { type: "image"; mime: string; data: string },
+) => void;
 
 export class Engine {
   private readonly deps: EngineDeps;
@@ -154,6 +162,7 @@ export class Engine {
         label: backend.label,
         account: backend.account,
         model: backend.model,
+        efforts: backend.efforts,
         trust: backend.trust,
         tasks: Object.keys(backend.skills),
         /** Set up: its key, sign-in or CLI is present. */
@@ -205,6 +214,9 @@ export class Engine {
     }
     if (hints.task && !TASKS.includes(hints.task)) {
       throw new RequestError(`task must be one of ${TASKS.join(", ")}`);
+    }
+    if (hints.effort && hints.effort !== "auto" && !EFFORTS.includes(hints.effort)) {
+      throw new RequestError(`effort must be auto or one of ${EFFORTS.join(", ")}`);
     }
 
     let injected = false;
@@ -275,6 +287,8 @@ export class Engine {
             attachments: [],
             task: "router",
             complexity: 1,
+            // Choosing a backend is a quick classification, so it runs at the lowest level.
+            effort: backend.efforts[0],
             signal: callSignal,
             maxOutputTokens: 300,
           },
@@ -318,6 +332,7 @@ export class Engine {
         priority,
         backend: forced,
         label: backend.label,
+        effort: chooseEffort(backend, complexity, priority, hints.effort) ?? null,
         reason: "You picked this model",
         decidedBy: "manual",
         private: isPrivate,
@@ -367,12 +382,14 @@ export class Engine {
     }
 
     const { maxFallbacks } = this.deps.config.router;
+    const backend = this.byId.get(chosen.id) as Backend;
     return {
       task,
       complexity,
       priority,
       backend: chosen.id,
       label: chosen.label,
+      effort: chooseEffort(backend, complexity, priority, hints.effort) ?? null,
       reason,
       decidedBy,
       private: isPrivate,
@@ -390,14 +407,27 @@ export class Engine {
     return this.decide(await this.prepare(request), signal);
   }
 
-  /** Runs one backend, records the call, and reports failures instead of throwing them. */
-  private async call(
-    backend: Backend,
-    input: Parameters<Adapter>[1],
-    emit: (
-      event: { type: "text"; text: string } | { type: "image"; mime: string; data: string },
-    ) => void,
-  ) {
+  /**
+   * Runs one backend, records the call, and reports failures instead of throwing them. If the
+   * provider turns down the effort level, the call is retried once at the model's default.
+   */
+  private async call(backend: Backend, input: GenerateInput, emit: Emit) {
+    let result = await this.callOnce(backend, input, emit);
+    const { failure } = result;
+    // An {effort} slot is part of the model id, so there is no setting to drop.
+    const effortRejected =
+      failure !== null &&
+      !result.hasOutput &&
+      input.effort !== undefined &&
+      !backend.model.includes(EFFORT_SLOT) &&
+      (failure.kind === "bad_request" || failure.kind === "unavailable") &&
+      EFFORT_REJECTED.test(failure.message);
+    if (effortRejected) result = await this.callOnce(backend, { ...input, effort: undefined }, emit);
+    if (result.failure) this.applyCooldown(backend, result.failure);
+    return result;
+  }
+
+  private async callOnce(backend: Backend, input: GenerateInput, emit: Emit) {
     const started = this.now();
     let outputText = "";
     let hasOutput = false;
@@ -442,7 +472,6 @@ export class Engine {
       latencyMs,
       estimated: reported === null,
     });
-    if (failure) this.applyCooldown(backend, failure);
     return { failure, hasOutput, usage, usd, latencyMs, estimated: reported === null };
   }
 
@@ -491,7 +520,19 @@ export class Engine {
         const usage = this.usage(this.account(backend), this.now());
         if (this.blockedReason(backend, usage)) continue;
       }
-      yield { type: "attempt", backend: id, label: backend.label, attempt: index + 1 };
+      const effort = chooseEffort(
+        backend,
+        decision.complexity,
+        decision.priority,
+        prepared.hints.effort,
+      );
+      yield {
+        type: "attempt",
+        backend: id,
+        label: backend.label,
+        attempt: index + 1,
+        effort: effort ?? null,
+      };
 
       const queue: RunEvent[] = [];
       let wake: (() => void) | null = null;
@@ -503,6 +544,7 @@ export class Engine {
           attachments: prepared.attachments,
           task: decision.task,
           complexity: decision.complexity,
+          effort,
           signal,
         },
         (event) => {

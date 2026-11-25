@@ -4,8 +4,9 @@ import { mkdirSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import crossSpawn from "cross-spawn";
+import { applyEffort } from "../effort.ts";
 import { BackendError } from "../types.ts";
-import type { Adapter, Backend, ChatMessage } from "../types.ts";
+import type { Adapter, Backend, ChatMessage, Effort } from "../types.ts";
 
 const WINDOWS_ARG_LIMIT = 30_000;
 const DEFAULT_TIMEOUT_MS = 10 * 60_000;
@@ -62,7 +63,10 @@ export function flatten(messages: ChatMessage[]): string {
 export function buildInvocation(
   backend: Backend,
   prompt: string,
+  requestedEffort?: Effort,
 ): { args: string[]; stdin?: string } {
+  const { model, effort } = applyEffort(backend, requestedEffort);
+  const effortArgs = (flag: string) => (effort ? [flag, effort] : []);
   switch (backend.adapter) {
     case "copilot":
       return {
@@ -73,7 +77,8 @@ export function buildInvocation(
           "--disable-builtin-mcps",
           "--available-tools=",
           "--model",
-          backend.model,
+          model,
+          ...effortArgs("--reasoning-effort"),
         ],
         stdin: prompt,
       };
@@ -82,7 +87,8 @@ export function buildInvocation(
         args: [
           "-p",
           "--model",
-          backend.model,
+          model,
+          ...effortArgs("--effort"),
           "--output-format",
           "text",
           "--tools",
@@ -101,7 +107,8 @@ export function buildInvocation(
       return {
         args: [
           "--model",
-          backend.model,
+          model,
+          ...effortArgs("--effort"),
           "--disable-slash-commands",
           "--settings",
           AGY_DENY_ALL_TOOLS,
@@ -164,7 +171,7 @@ export function createCliAdapter(
     if (input.attachments.length) {
       throw new BackendError("unavailable", `${backend.label} cannot read attachments`);
     }
-    const { args, stdin } = buildInvocation(backend, flatten(input.messages));
+    const { args, stdin } = buildInvocation(backend, flatten(input.messages), input.effort);
     const command = backend.command ?? backend.adapter;
     const child = spawn(command, args, {
       cwd: sandboxDir(),
