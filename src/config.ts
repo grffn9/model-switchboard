@@ -25,6 +25,7 @@ const ADAPTERS: AdapterName[] = [
   "copilot",
   "agy",
   "claude-cli",
+  "codex",
   "openai",
   "gemini",
   "anthropic",
@@ -37,6 +38,7 @@ const DEFAULT_COMMANDS: Partial<Record<AdapterName, string>> = {
   copilot: "copilot",
   agy: "agy",
   "claude-cli": "claude",
+  codex: "codex",
 };
 
 export class ConfigError extends Error {

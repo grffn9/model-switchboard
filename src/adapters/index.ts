@@ -11,6 +11,7 @@ export function defaultAdapters(): Record<AdapterName, Adapter> {
     copilot: cli,
     agy: cli,
     "claude-cli": cli,
+    codex: cli,
     openai: openaiAdapter,
     gemini: geminiAdapter,
     anthropic: anthropicAdapter,

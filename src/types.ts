@@ -24,7 +24,7 @@ export type Effort = (typeof EFFORTS)[number];
 export type Complexity = 1 | 2 | 3;
 export type LimitWindow = "minute" | "hour" | "5h" | "day" | "week" | "month";
 export type AdapterName =
-  "copilot" | "agy" | "claude-cli" | "openai" | "gemini" | "anthropic" | "decisions";
+  "copilot" | "agy" | "claude-cli" | "codex" | "openai" | "gemini" | "anthropic" | "decisions";
 
 export interface LimitRule {
   window: LimitWindow;
