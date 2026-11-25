@@ -22,6 +22,7 @@ test("the shipped config is valid and covers every subscription", () => {
     "claude-pro",
     "claude-api",
     "gemini-api",
+    "gemini-api-paid",
     "deepseek-api",
     "openrouter",
   ]) {
@@ -41,10 +42,137 @@ test("decision backends are all trusted", () => {
   }
 });
 
+/** Every Claude model Claude Code and the API accept, as of 2026-11. Mythos needs verification. */
+const CLAUDE_MODELS = [
+  "claude-fable-5-2",
+  "claude-fable-5-1",
+  "claude-fable-5",
+  "claude-opus-5-5",
+  "claude-opus-5",
+  "claude-opus-4-8",
+  "claude-opus-4-7",
+  "claude-opus-4-6",
+  "claude-sonnet-5-5",
+  "claude-sonnet-5",
+  "claude-sonnet-4-6",
+  "claude-haiku-5-5",
+  "claude-haiku-4-5",
+];
+
+/** What each provider offers, from `copilot help config`, `agy models` and the provider docs. */
+const PROVIDER_MODELS: Record<string, string[]> = {
+  "ghcp-pro": [
+    "claude-sonnet-5.5",
+    "claude-sonnet-5",
+    "claude-fable-5.2",
+    "claude-fable-5.1",
+    "claude-fable-5",
+    "claude-opus-5.5",
+    "claude-opus-5",
+    "claude-opus-4.8",
+    "claude-opus-4.8-fast",
+    "claude-sonnet-4.6",
+    "claude-haiku-5.5",
+    "claude-haiku-4.5",
+    "gpt-6.2-sol",
+    "gpt-6.2-astra",
+    "gpt-6.1-sol",
+    "gpt-6.1-terra",
+    "gpt-6-sol",
+    "gpt-6-luna",
+    "gpt-6-astra",
+    "gpt-5.6-sol",
+    "gpt-5.6-terra",
+    "gpt-5.6-luna",
+    "gpt-5.3-codex",
+    "mai-code-1.1-flash",
+    "gemini-4-carbon",
+    "gemini-4-argon",
+    "gemini-3.8-flash",
+    "grok-4.7",
+    "grok-4.6",
+    "kimi-k3",
+  ],
+  "gemini-pro": [
+    "gemini-4-hydrogen-high",
+    "gemini-4-hydrogen-xhigh",
+    "gemini-4-hydrogen-medium",
+    "gemini-4-hydrogen-low",
+    "gemini-3.8-flash-high",
+    "gemini-3.8-flash-medium",
+    "gemini-3.8-flash-low",
+    "claude-sonnet-4-6",
+    "claude-opus-4-6-thinking",
+    "gpt-oss-120b-medium",
+  ],
+  "claude-max": CLAUDE_MODELS,
+  "claude-pro": CLAUDE_MODELS,
+  "claude-api": CLAUDE_MODELS,
+  // The free tier; paid-only models live on gemini-api-paid.
+  "gemini-api": [
+    "gemini-4-hydrogen",
+    "gemini-3.8-flash",
+    "gemini-3.6-flash",
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+    "gemini-2.5-flash-lite",
+  ],
+  "gemini-api-paid": [
+    "gemini-4-carbon",
+    "gemini-4-neon",
+    "gemini-4-argon",
+    "gemini-3.1-pro-preview",
+    "gemini-nano-banana-2.1",
+    "gemini-3.1-flash-image",
+    "gemini-3.1-flash-lite-image",
+    "gemini-3-pro-image",
+  ],
+  "deepseek-api": ["deepseek-flash", "deepseek-v4-pro"],
+};
+
+test("the shipped config has every model each provider offers, at every effort level", () => {
+  const config = parseConfig(shipped, {});
+  for (const [account, expected] of Object.entries(PROVIDER_MODELS)) {
+    const offered = config.backends
+      .filter((backend) => backend.account === account)
+      .flatMap((backend) =>
+        backend.model.includes("{effort}")
+          ? backend.efforts.map((level) => backend.model.replace("{effort}", level))
+          : [backend.model],
+      );
+    assert.deepEqual(offered.sort(), [...expected].sort(), account);
+  }
+});
+
+test("Claude backends offer the effort levels each Claude model accepts", () => {
+  const all = ["low", "medium", "high", "xhigh", "max"];
+  const efforts = (model: string) =>
+    model === "claude-haiku-4-5"
+      ? []
+      : model === "claude-opus-4-6" || model === "claude-sonnet-4-6"
+        ? ["low", "medium", "high", "max"]
+        : all;
+  const config = parseConfig(shipped, {});
+  for (const backend of config.backends) {
+    if (backend.adapter !== "anthropic" && backend.adapter !== "claude-cli") continue;
+    assert.deepEqual(backend.efforts, efforts(backend.model), backend.id);
+  }
+});
+
+test("paid Gemini API models stay off until their own key is set", () => {
+  const config = parseConfig(shipped, {});
+  for (const backend of config.backends.filter((entry) => entry.account === "gemini-api-paid")) {
+    assert.deepEqual(checkBackend(backend, { GEMINI_API_KEY: "free-key" }), {
+      available: false,
+      reason: "Set GEMINI_PAID_API_KEY",
+    });
+  }
+});
+
 test("environment variables and defaults expand", () => {
-  const config = parseConfig(shipped, { GEMINI_API_MODEL: "custom-model" });
+  const config = parseConfig(shipped, { OPENROUTER_QWEN_MODEL: "custom-model" });
   const model = (id: string) => config.backends.find((backend) => backend.id === id)?.model;
-  assert.equal(model("gemini-api-flash"), "custom-model");
+  assert.equal(model("openrouter-qwen"), "custom-model");
   assert.equal(model("openrouter-llama"), "meta-llama/llama-4-maverick");
 });
 
@@ -52,25 +180,27 @@ test("backends without their key or CLI are unavailable", () => {
   const config = parseConfig(shipped, {});
   const backend = (id: string) => config.backends.find((entry) => entry.id === id)!;
   assert.deepEqual(
-    checkBackend(backend("deepseek-chat"), {}, () => true),
+    checkBackend(backend("deepseek-flash"), {}, () => true),
     {
       available: false,
       reason: "Set DEEPSEEK_API_KEY",
     },
   );
   assert.deepEqual(
-    checkBackend(backend("copilot-gpt"), {}, () => false),
+    checkBackend(backend("copilot-gpt-6.1-sol"), {}, () => false),
     {
       available: false,
       reason: "copilot CLI not found",
     },
   );
-  assert.equal(checkBackend(backend("claude-pro-sonnet"), {}, () => true).available, false);
-  assert.equal(checkBackend(backend("copilot-gpt"), {}, () => true).available, true);
+  assert.equal(checkBackend(backend("claude-pro-sonnet-5-5"), {}, () => true).available, false);
+  assert.equal(checkBackend(backend("copilot-gpt-6.1-sol"), {}, () => true).available, true);
 });
 
 test("Claude API backends need either a key or an ant sign-in", () => {
-  const opus = parseConfig(shipped, {}).backends.find((entry) => entry.id === "claude-api-opus")!;
+  const opus = parseConfig(shipped, {}).backends.find(
+    (entry) => entry.id === "claude-api-opus-5-5",
+  )!;
   assert.deepEqual(checkBackend(opus, {}), {
     available: false,
     reason: 'Set ANTHROPIC_API_KEY or run "ant auth login"',

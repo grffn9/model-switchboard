@@ -234,7 +234,7 @@ test("OpenAI-compatible adapter streams text and usage", async () => {
 
   const backend = makeBackend({
     id: "d",
-    model: "deepseek-chat",
+    model: "deepseek-flash",
     baseUrl: "https://example.test",
     apiKeyEnv: "TEST_KEY",
   });
@@ -243,7 +243,7 @@ test("OpenAI-compatible adapter streams text and usage", async () => {
   assert.deepEqual(events.at(-1), { type: "usage", inputTokens: 3, outputTokens: 2 });
   assert.equal(sent?.url, "https://example.test/chat/completions");
   assert.equal(sent?.auth, "Bearer key");
-  assert.equal(sent?.body.model, "deepseek-chat");
+  assert.equal(sent?.body.model, "deepseek-flash");
 });
 
 /** Stands in for an HTTP API and records each request body. */

@@ -221,8 +221,9 @@ function parseMcpServer(value: unknown, index: number): McpServerConfig {
 }
 
 export function parseConfig(source: string, env: Env = process.env): Config {
-  // Merge keys (<<: *anchor) let backends share fields written once.
-  const root = asRecord(expand(parse(source, { merge: true }), env), "config");
+  // Merge keys (<<: *anchor) let backends share fields written once. The alias cap stays as a
+  // guard against runaway expansion, raised so a config with every model fits under it.
+  const root = asRecord(expand(parse(source, { merge: true, maxAliasCount: 1000 }), env), "config");
   const accounts = parseAccounts(root.accounts);
   const backends = asList(root.backends, "backends").map((entry, index) =>
     parseBackend(entry, index, accounts),
