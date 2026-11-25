@@ -15,6 +15,17 @@ export interface McpPrompt {
   arguments: { name: string; description?: string; required: boolean }[];
 }
 
+export interface SlashExpansion {
+  /** The full prompt sent to the model: the library prompt, then your words. */
+  text: string;
+  /** The library prompt's name. */
+  name: string;
+  /** The library prompt as rendered. */
+  template: string;
+  /** What you typed after the command and its arguments, or "" for nothing. */
+  request: string;
+}
+
 export interface McpServerStatus {
   name: string;
   connected: boolean;
@@ -186,8 +197,12 @@ export class McpHub {
       .join("\n\n");
   }
 
-  /** Expands `/prompt-name key=value more text`. Returns null if no such prompt exists. */
-  async expandSlash(input: string): Promise<string | null> {
+  /**
+   * Expands `/prompt-name key=value more text`. Returns null if no such prompt exists. `text` is
+   * the whole expansion; `template` and `request` are its two parts, the library prompt and the
+   * words you typed after it, so the router can weigh them separately.
+   */
+  async expandSlash(input: string): Promise<SlashExpansion | null> {
     const match = input.match(/^\/(?:([\w-]+):)?([\w-]+)(?:\s+([\s\S]*))?$/);
     if (!match) return null;
     const [, serverName, name, rest = ""] = match;
@@ -199,7 +214,12 @@ export class McpHub {
 
     const { args, remainder } = parseSlashArgs(rest);
     const rendered = await this.renderPrompt(prompt.server, prompt.name, args);
-    return remainder ? `${rendered}\n\n${remainder}` : rendered;
+    return {
+      text: remainder ? `${rendered}\n\n${remainder}` : rendered,
+      name: prompt.name,
+      template: rendered,
+      request: remainder,
+    };
   }
 
   async close(): Promise<void> {

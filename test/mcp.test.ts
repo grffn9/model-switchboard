@@ -29,10 +29,12 @@ test("expands slash commands and keeps trailing text", async () => {
   const hub = new McpHub([{ name: "library", command: "node", args: [fixture] }], root);
   try {
     await hub.connectAll();
-    assert.equal(
-      await hub.expandSlash('/code-review focus="error handling" check auth.ts'),
-      "Review with focus on error handling.\n\ncheck auth.ts",
-    );
+    assert.deepEqual(await hub.expandSlash('/code-review focus="error handling" check auth.ts'), {
+      text: "Review with focus on error handling.\n\ncheck auth.ts",
+      name: "code-review",
+      template: "Review with focus on error handling.",
+      request: "check auth.ts",
+    });
     assert.equal(await hub.expandSlash("/not-a-prompt hello"), null);
     assert.equal(await hub.expandSlash("/usr/bin/env is a path"), null);
   } finally {

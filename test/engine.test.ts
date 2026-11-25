@@ -418,13 +418,77 @@ test("attachments only route to backends that can read them", async () => {
 
 test("a slash prompt from MCP is injected before routing", async () => {
   const mcp = {
-    expandSlash: async (text: string) => (text.startsWith("/review") ? "Review this code" : null),
+    expandSlash: async (text: string) =>
+      text.startsWith("/review")
+        ? { text: "Review this code", name: "review", template: "Review this code", request: "" }
+        : null,
     status: () => [],
   } as unknown as McpHub;
   const { engine, calls } = setup(makeConfig(twoBackends()), { best: replies("done") }, mcp);
   const events = await collect(engine, ask("/review focus=security"));
   assert.equal(eventOf(events, "injected")?.text, "Review this code");
   assert.equal(calls[0]?.input.messages.at(-1)?.content, "Review this code");
+});
+
+/** Backends plus a decision model that fails, so its calls show what it was sent. */
+function withJev() {
+  const backends = [
+    ...twoBackends(),
+    makeBackend({ id: "jev", adapter: "decisions", trust: "low", skills: {} }),
+  ];
+  return makeConfig(backends, undefined, ["jev"]);
+}
+const sentState = (calls: { backend: string; input: { decision?: { state: unknown } } }[]) =>
+  calls.find((call) => call.backend === "jev")?.input.decision?.state as Record<string, unknown>;
+
+test("the decision model reads a slash prompt's library text apart from your words", async () => {
+  const template = `Review deeply. ${"checklist ".repeat(800)}`;
+  const mcp = {
+    expandSlash: async () => ({
+      text: `${template}\n\nPort billing to the new API`,
+      name: "deep-review",
+      template,
+      request: "Port billing to the new API",
+    }),
+    status: () => [],
+  } as unknown as McpHub;
+  const { engine, calls } = setup(
+    withJev(),
+    { jev: fails(new BackendError("unavailable", "x")) },
+    mcp,
+  );
+  await engine.route({
+    messages: [
+      { role: "user", content: "We're migrating payments" },
+      { role: "assistant", content: "Here's a plan" },
+      { role: "user", content: "/deep-review Port billing to the new API" },
+    ],
+  });
+  const state = sentState(calls);
+  assert.equal(state.request, "Port billing to the new API");
+  assert.equal((state.libraryPrompt as { name: string }).name, "deep-review");
+  assert.equal(
+    state.earlierConversation,
+    "User: We're migrating payments\nAssistant: Here's a plan",
+  );
+});
+
+test("a library prompt from the picker is told apart only while it is unchanged", async () => {
+  const library = { name: "deep-review", text: "Review deeply." };
+  const { engine, calls } = setup(withJev(), { jev: fails(new BackendError("unavailable", "x")) });
+  await engine.route(ask("Check auth.ts\n\nReview deeply.", { library }));
+  let state = sentState(calls);
+  assert.equal(state.request, "Check auth.ts");
+  assert.deepEqual(state.libraryPrompt, library);
+  assert.equal(state.earlierConversation, undefined);
+
+  calls.length = 0;
+  await engine.route(ask("Check auth.ts\n\nReview it deeply.", { library }));
+  state = sentState(calls);
+  assert.equal(state.request, "Check auth.ts\n\nReview it deeply.");
+  assert.equal(state.libraryPrompt, undefined);
+
+  await assert.rejects(engine.route(ask("hi", { library: { name: "x" } as never })), RequestError);
 });
 
 test("usage is recorded with token cost", async () => {
