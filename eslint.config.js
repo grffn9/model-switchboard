@@ -17,6 +17,7 @@ export default tseslint.config(
         AbortController: "readonly",
         console: "readonly",
         setInterval: "readonly",
+        clearInterval: "readonly",
         localStorage: "readonly",
         history: "readonly",
         location: "readonly",

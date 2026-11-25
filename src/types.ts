@@ -160,7 +160,18 @@ export interface DecisionRequest {
   questions: Record<string, unknown>;
 }
 
+/**
+ * One thing an agent did, such as "Edited src/login.ts", or what it said between tool calls
+ * (tool "message"). Progress only: never part of the answer or sent back to a model.
+ */
+export interface StepEvent {
+  type: "step";
+  tool: string;
+  summary: string;
+}
+
 export type OutputEvent =
+  | StepEvent
   | { type: "text"; text: string }
   | { type: "image"; mime: string; data: string }
   | { type: "usage"; inputTokens: number; outputTokens: number };
@@ -249,8 +260,17 @@ export interface Decision {
 export type RunEvent =
   | { type: "injected"; text: string }
   | { type: "decision"; decision: Decision }
-  | { type: "attempt"; backend: string; label: string; attempt: number; effort: Effort | null }
+  | {
+      type: "attempt";
+      backend: string;
+      label: string;
+      attempt: number;
+      effort: Effort | null;
+      /** So a page that opens mid-run can show how long the model has been working. */
+      startedAt: number;
+    }
   | { type: "fallback"; from: string; reason: string }
+  | StepEvent
   | { type: "text"; text: string }
   | { type: "image"; mime: string; data: string }
   | {

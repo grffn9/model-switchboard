@@ -6,6 +6,8 @@ import type { Engine } from "./engine.ts";
 import type { Attachment, ChatMessage, Decision, Effort, RunEvent, RunHints } from "./types.ts";
 
 const TITLE_LENGTH = 60;
+/** The latest steps a reply keeps, so an hours-long agent run stays a small file. */
+const MAX_STEPS = 500;
 const ID = /^[\w-]+$/;
 
 export class SessionError extends Error {
@@ -27,6 +29,8 @@ export interface StoredMessage {
   label?: string;
   effort?: Effort | null;
   images?: { mime: string; data: string }[];
+  /** Agent turns: what the agent did on the way, oldest first. Never sent to a model. */
+  steps?: { tool: string; summary: string }[];
   stats?: { latencyMs: number; outputTokens: number; usd: number; estimated: boolean };
   error?: string;
   /** Both turns of a failed exchange are kept for you to read but never sent to a model. */
@@ -243,6 +247,22 @@ export class SessionStore {
             reply.label = event.label;
             reply.effort = event.effort;
             break;
+          case "step":
+          case "fallback": {
+            // A fallback is marked only among steps, to show where the next agent took over.
+            if (event.type === "fallback" && !reply.steps) break;
+            const steps = (reply.steps ??= []);
+            steps.push(
+              event.type === "step"
+                ? { tool: event.tool, summary: event.summary }
+                : {
+                    tool: "fallback",
+                    summary: `${event.from} failed: ${event.reason}`.slice(0, 200),
+                  },
+            );
+            if (steps.length > MAX_STEPS) steps.splice(0, steps.length - MAX_STEPS);
+            break;
+          }
           case "text":
             reply.content += event.text;
             break;
