@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { afterEach, test } from "node:test";
 import { checkBackend } from "../src/availability.ts";
@@ -357,4 +358,22 @@ test("the shipped config reads live usage for Copilot and the Claude subscriptio
     source: "claude",
     configDir: "profiles/pro",
   });
+});
+
+test("folder roots resolve from this repo and from your home folder", () => {
+  const source = (workspaces: string) =>
+    `${workspaces}accounts: { a: { label: A } }\nbackends:\n  - { id: x, account: a, adapter: agy, model: m, skills: { chat: 5 } }`;
+  const repo = path.resolve(import.meta.dirname, "..");
+  assert.deepEqual(parseConfig(source(""), {}).workspaces.roots, [path.dirname(repo)]);
+  const absolute = path.resolve(os.tmpdir(), "code");
+  const config = parseConfig(
+    source(`workspaces: { roots: ["..", "~/dev", ${JSON.stringify(absolute)}] }\n`),
+    {},
+  );
+  assert.deepEqual(config.workspaces.roots, [
+    path.dirname(repo),
+    path.join(os.homedir(), "dev"),
+    absolute,
+  ]);
+  assert.deepEqual(parseConfig(shipped, {}).workspaces.roots, [path.dirname(repo)]);
 });

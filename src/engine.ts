@@ -1,3 +1,5 @@
+import { statSync } from "node:fs";
+import path from "node:path";
 import { checkBackend } from "./availability.ts";
 import { chooseEffort, EFFORT_SLOT } from "./effort.ts";
 import type { LiveUsage } from "./live-usage.ts";
@@ -7,6 +9,7 @@ import {
   buildDecisionPrompt,
   buildDecisionQuestions,
   canHandle,
+  canWorkInFolder,
   classify,
   estimateComplexity,
   inputModes,
@@ -67,6 +70,25 @@ interface Prepared {
   hints: NonNullable<RunRequest["hints"]>;
   lastText: string;
   injected: boolean;
+  /** Set for agent mode: the folder the CLI works in. */
+  folder?: string;
+}
+
+/** An agent may have changed files before it timed out, so it is not restarted elsewhere. */
+const AGENT_FAILS_OVER: FailureKind[] = FAILS_OVER.filter((kind) => kind !== "timeout");
+
+/** The folder a run works in, checked to be an existing folder given by its absolute path. */
+export function checkFolder(value: unknown): string {
+  if (typeof value !== "string" || !path.isAbsolute(value)) {
+    throw new RequestError("folder must be an absolute path");
+  }
+  const folder = path.resolve(value);
+  try {
+    if (statSync(folder).isDirectory()) return folder;
+  } catch {
+    // Reported below.
+  }
+  throw new RequestError(`folder not found: ${folder}`);
 }
 
 const estimateTokens = (text: string) => Math.ceil(text.length / 4);
@@ -177,6 +199,8 @@ export class Engine {
         efforts: backend.efforts,
         trust: backend.trust,
         tasks: Object.keys(backend.skills),
+        /** Can work in a folder with tools on. */
+        agent: canWorkInFolder(backend),
         /** Set up: its key, sign-in or CLI is present. */
         available: availability.available,
         /** Set up and its account can take a prompt right now. */
@@ -231,6 +255,8 @@ export class Engine {
       throw new RequestError(`effort must be auto or one of ${EFFORTS.join(", ")}`);
     }
 
+    const folder = request.folder === undefined ? undefined : checkFolder(request.folder);
+
     let injected = false;
     if (this.deps.mcp && last.content.startsWith("/")) {
       const expanded = await this.deps.mcp.expandSlash(last.content);
@@ -239,7 +265,7 @@ export class Engine {
         injected = true;
       }
     }
-    return { messages, attachments, hints, lastText: last.content, injected };
+    return { messages, attachments, hints, lastText: last.content, injected, folder };
   }
 
   private rank(
@@ -248,6 +274,7 @@ export class Engine {
     priority: Priority,
     complexity: Complexity,
     isPrivate: boolean,
+    inFolder: boolean,
   ): { ranked: Candidate[]; excluded: Decision["excluded"] } {
     const now = this.now();
     const inputs: RankInput[] = [];
@@ -256,6 +283,9 @@ export class Engine {
       const account = this.account(backend);
       const usage = this.usage(account, now);
       let reason = this.blockedReason(backend, usage);
+      if (!reason && inFolder && !canWorkInFolder(backend)) {
+        reason = "Has no tools to work in a folder";
+      }
       if (!reason && isPrivate && backend.trust !== "high")
         reason = "Not trusted with private data";
       if (!reason && !canHandle(backend, task, modes)) reason = `Cannot do ${task}`;
@@ -331,9 +361,12 @@ export class Engine {
     const privateReasons = detectSensitive(messages.map((message) => message.content).join("\n"));
     const isPrivate = Boolean(hints.private) || privateReasons.length > 0;
     const priority = hints.priority ?? "balanced";
-    let task = hints.task ?? classify(lastText, modes);
+    const inFolder = prepared.folder !== undefined;
+    // Work in a folder is coding work, whatever the prompt's wording suggests.
+    const fixedTask = hints.task ?? (inFolder ? "code" : undefined);
+    let task = fixedTask ?? classify(lastText, modes);
     let complexity = estimateComplexity(lastText);
-    let { ranked, excluded } = this.rank(task, modes, priority, complexity, isPrivate);
+    let { ranked, excluded } = this.rank(task, modes, priority, complexity, isPrivate, inFolder);
 
     const forced = hints.backend && hints.backend !== "auto" ? hints.backend : null;
     if (forced) {
@@ -363,9 +396,11 @@ export class Engine {
 
     if (!ranked.length) {
       throw new RequestError(
-        isPrivate
-          ? "No trusted backend is available for this private prompt"
-          : `No backend is available for ${task}`,
+        inFolder
+          ? "No CLI backend (Claude Code, Copilot or Antigravity) is available to work in a folder"
+          : isPrivate
+            ? "No trusted backend is available for this private prompt"
+            : `No backend is available for ${task}`,
       );
     }
 
@@ -377,8 +412,8 @@ export class Engine {
       const answer = await this.askDecisionModel(lastText, ranked, priority, isPrivate, signal);
       if (answer) {
         const { verdict, backend: decider } = answer;
-        const nextTask = hints.task ?? verdict.task;
-        const next = this.rank(nextTask, modes, priority, verdict.complexity, isPrivate);
+        const nextTask = fixedTask ?? verdict.task;
+        const next = this.rank(nextTask, modes, priority, verdict.complexity, isPrivate, inFolder);
         if (next.ranked.length) {
           task = nextTask;
           complexity = verdict.complexity;
@@ -565,6 +600,7 @@ export class Engine {
           complexity: decision.complexity,
           effort,
           signal,
+          folder: prepared.folder,
         },
         (event) => {
           queue.push(event);
@@ -604,7 +640,8 @@ export class Engine {
 
       lastFailure = result.failure;
       // Never splice two models' output, and never shop a refusal around other providers.
-      if (result.hasOutput || !FAILS_OVER.includes(result.failure.kind)) {
+      const failsOver = prepared.folder ? AGENT_FAILS_OVER : FAILS_OVER;
+      if (result.hasOutput || !failsOver.includes(result.failure.kind)) {
         yield { type: "error", message: result.failure.message, kind: result.failure.kind };
         return;
       }

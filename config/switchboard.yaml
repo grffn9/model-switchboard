@@ -24,6 +24,11 @@ mcpServers:
     command: node
     args: ["../prompt-library-mcp/server.js"]
 
+workspaces:
+  # Folders whose subfolders you can pick to work in. A relative path resolves from this repo and
+  # ~ is your home folder. ".." is the folder this repo sits in, where your other repos usually are.
+  roots: [".."]
+
 accounts:
   ghcp-pro:
     label: GitHub Copilot Pro

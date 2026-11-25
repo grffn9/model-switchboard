@@ -4,6 +4,7 @@ A local dashboard that sends each prompt to the best AI model you have access to
 
 - **Routes across subscriptions and APIs:** GitHub Copilot, Gemini, two Claude accounts, the Claude, Gemini and DeepSeek APIs, and cheap open models through OpenRouter. Every model each one offers is configured, at every effort level it accepts.
 - **Tracks usage limits:** reads real usage from GitHub Copilot (AI credits this month) and Claude subscriptions (percent of the 5-hour and weekly limits), and checks API spend against the budgets you set. Nothing is estimated: an account without real numbers says so. Low quota lowers a model's score, an exhausted account is skipped, and real provider limit errors pause that account automatically.
+- **Works in your folders:** pick a folder, such as one of your repos, when you start a session, and Claude Code, Copilot CLI or Antigravity works in it with its tools on, so it can implement a feature end to end. Sessions are grouped by folder in the sidebar and keep running if you close the tab.
 - **Injects MCP prompts:** connects to your prompt library over MCP. Type `/prompt-name key=value` or use the Prompts button.
 - **Handles more than text:** routes images, PDFs and audio to models that can read them, and image requests to an image model.
 - **Protects private prompts:** text that looks like a key, password or ID stays on backends marked `trust: high`.
@@ -64,6 +65,10 @@ Write a Python function that reverses a string.
 /explain topic=recursion level=beginner
 ```
 
+The left sidebar lists your sessions under the folder each one works in, newest first. Click a folder's name to fold it away. Each session's dot shows whether it is running (pulsing), finished since you last looked (blue), failed (red) or idle (grey). **New session** starts another; sessions run on the server, so several can run at once and a run keeps going if you close or reload the tab.
+
+**Folder** under the prompt picks where a new session works: one of your folders, one a session used before, or any full path. Leave it on **No folder** for a chat where models only write text. In a folder the session is in agent mode: only the CLI backends (Claude Code, Copilot CLI and Antigravity) take it, and they run inside that folder with tools on and approvals skipped, since no one is there to approve them, so they can read and edit files, run commands and use git. A session's folder is fixed once it starts.
+
 The right panel shows why a model was chosen, the runner-up scores, each account's usage and the MCP connection. **Priority** shifts routing toward quality, cost or speed. **Model** overrides the router, grouped by account. **Effort** sets how hard the model thinks; Auto matches it to the prompt, and picking a model narrows the list to the levels that model accepts. **Private** keeps a prompt on trusted backends. **Pause** takes an account out of routing for an hour.
 
 ## Configure
@@ -73,6 +78,7 @@ Everything personal is in [`config/switchboard.yaml`](config/switchboard.yaml):
 - `accounts`: `liveUsage` to read real usage from the provider, and optional caps of your own per window (`minute`, `hour`, `5h`, `day`, `week`, `month`) in requests, tokens or USD, such as a monthly API budget.
 - `backends`: model, adapter, trust level, price, 0-10 skill scores per task, and `efforts`, the reasoning effort levels the model accepts. Shared fields live under `templates` and merge into each backend with YAML `<<` merge keys. A model id with `{effort}` names the level itself, as Antigravity's ids do.
 - `router.decisionBackends`: which models make the routing decision, in order. The first is [TypeSafe Jev](https://openrouter.ai/docs/guides/community/jev), a decision model on OpenRouter's Decisions API: it answers typed questions with probabilities instead of writing text, takes about 150 ms and costs about $0.00006 a decision. Microsoft-Decision-1.1, Gemini Decision 1, GPT-6 Luna Decisions and the Perplexity Decider are set up too (`decide-*` backends); put one first to use it instead. Decision models have no skills, so they are never routed a prompt, and being third-party hosts they are skipped for private prompts, which the trusted chat deciders after them handle.
+- `workspaces.roots`: folders whose subfolders the folder picker offers. The default, `..`, is the folder this repo sits in, where your other repos usually are. `~` is your home folder.
 - `mcpServers`: any stdio MCP servers. The default expects `prompt-library-mcp` in the folder beside this repo.
 
 To add a model from an OpenAI-compatible host, add a backend with `adapter: openai`, a `baseUrl` and an `apiKeyEnv`. To add another decision model, add a backend with `adapter: decisions`, `baseUrl: https://openrouter.ai/api/alpha`, an `apiKeyEnv` and empty `skills`. On either adapter, `extraBody` adds request fields the host understands, such as OpenRouter's `provider` settings.
@@ -110,7 +116,7 @@ The server binds to `127.0.0.1` and rejects other hosts and cross-site requests,
 ssh -L 4319:localhost:4319 your-vps
 ```
 
-CLI backends run with tools disabled in an empty folder, so a routed prompt can only produce text. API keys are removed from their environment, which also stops a subscription CLI from silently billing an API key. Prompt text is not stored in the usage database. Live usage checks send the GitHub token only to `api.github.com` and the Claude Code sign-in only to `api.anthropic.com`, and neither appears in the dashboard's API.
+In a chat, CLI backends run with tools disabled in an empty folder, so a routed prompt can only produce text. In a session with a folder they run there with tools on and approvals skipped, so pick only folders you would let Claude Code or Copilot change on their own; an agent that times out (after two hours) is not restarted on another backend, since it may have changed files. API keys are removed from their environment in both cases, which also stops a subscription CLI from silently billing an API key. Prompt text is not stored in the usage database. Sessions, prompts included, are saved as JSON under `data/sessions` on this machine (`SWITCHBOARD_SESSIONS` moves them), and deleting a session removes its file. Live usage checks send the GitHub token only to `api.github.com` and the Claude Code sign-in only to `api.anthropic.com`, and neither appears in the dashboard's API.
 
 ## Develop
 

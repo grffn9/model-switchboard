@@ -89,11 +89,17 @@ export interface RouterConfig {
   maxFallbacks: number;
 }
 
+export interface WorkspacesConfig {
+  /** Absolute folders whose subfolders are offered when you pick a folder to work in. */
+  roots: string[];
+}
+
 export interface Config {
   router: RouterConfig;
   accounts: Map<string, Account>;
   backends: Backend[];
   mcpServers: McpServerConfig[];
+  workspaces: WorkspacesConfig;
 }
 
 export interface ChatMessage {
@@ -123,6 +129,11 @@ export interface RunRequest {
   messages: ChatMessage[];
   attachments?: Attachment[];
   hints?: RunHints;
+  /**
+   * An absolute path to work in. Set, the run is in agent mode: only CLI backends take it, and
+   * they run inside this folder with their tools on. Unset, it is a tool-free chat.
+   */
+  folder?: string;
 }
 
 export interface GenerateInput {
@@ -136,6 +147,8 @@ export interface GenerateInput {
   maxOutputTokens?: number;
   /** Decision models only: the typed questions to answer, in place of messages. */
   decision?: DecisionRequest;
+  /** CLI backends only: the folder to work in with tools on. Unset means tool-free. */
+  folder?: string;
 }
 
 /** A Decisions API request body without the model: context plus typed questions. */

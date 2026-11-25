@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { test } from "node:test";
-import { Engine } from "../src/engine.ts";
+import { Engine, RequestError } from "../src/engine.ts";
 import { LiveUsage, LiveUsageError } from "../src/live-usage.ts";
 import type { McpHub } from "../src/mcp.ts";
 import { BackendError } from "../src/types.ts";
@@ -453,4 +456,88 @@ test("live usage is only read for accounts with a backend that is set up", async
   await engine.refreshUsage();
   assert.equal(reads, 0);
   assert.equal(engine.status().accounts[0]?.liveError, null);
+});
+
+function agentSetup(scripts: Record<string, Script>) {
+  const backends = [
+    makeBackend({ id: "api", adapter: "openai", skills: { code: 10, chat: 10 } }),
+    makeBackend({ id: "claude", adapter: "claude-cli", skills: { code: 8, chat: 8 } }),
+    makeBackend({ id: "copilot", adapter: "copilot", skills: { code: 6, chat: 6 } }),
+  ];
+  const folder = mkdtempSync(path.join(os.tmpdir(), "switchboard-work-"));
+  return { ...setup(makeConfig(backends), scripts), folder };
+}
+
+test("a folder run goes only to CLI backends, which work in that folder", async () => {
+  const { engine, calls, folder } = agentSetup({ claude: replies("edited") });
+  try {
+    const events = await collect(engine, { ...ask("Add a login form"), folder });
+    const decision = eventOf(events, "decision")?.decision;
+    assert.equal(decision?.backend, "claude");
+    assert.match(decision?.excluded.find((entry) => entry.id === "api")?.reason ?? "", /folder/);
+    assert.equal(calls[0]?.input.folder, folder);
+    assert.equal(outputOf(events), "edited");
+  } finally {
+    rmSync(folder, { recursive: true, force: true });
+  }
+});
+
+test("a chat with no folder runs tool-free on any backend", async () => {
+  const { engine, calls, folder } = agentSetup({ api: replies("chat") });
+  rmSync(folder, { recursive: true, force: true });
+  const events = await collect(engine, ask("Add a login form"));
+  assert.equal(eventOf(events, "decision")?.decision.backend, "api");
+  assert.equal(calls[0]?.input.folder, undefined);
+});
+
+test("a folder must be an absolute path to an existing folder", async () => {
+  const { engine, folder } = agentSetup({});
+  try {
+    const file = path.join(folder, "notes.txt");
+    writeFileSync(file, "x");
+    for (const bad of ["relative/path", path.join(folder, "missing"), file, ""]) {
+      await assert.rejects(engine.route({ ...ask("hi"), folder: bad }), RequestError, bad);
+    }
+  } finally {
+    rmSync(folder, { recursive: true, force: true });
+  }
+});
+
+test("a picked API model cannot work in a folder", async () => {
+  const { engine, folder } = agentSetup({});
+  try {
+    await assert.rejects(
+      engine.route({ ...ask("hi", { backend: "api" }), folder }),
+      /cannot take this prompt: .*folder/,
+    );
+  } finally {
+    rmSync(folder, { recursive: true, force: true });
+  }
+});
+
+test("an agent that times out is not restarted on another backend", async () => {
+  const { engine, calls, folder } = agentSetup({
+    claude: fails(new BackendError("timeout", "claude timed out")),
+    copilot: replies("second"),
+  });
+  try {
+    const events = await collect(engine, { ...ask("Add a login form"), folder });
+    assert.equal(eventOf(events, "error")?.kind, "timeout");
+    assert.deepEqual(
+      calls.map((call) => call.backend),
+      ["claude"],
+    );
+  } finally {
+    rmSync(folder, { recursive: true, force: true });
+  }
+});
+
+test("status says which backends can work in a folder", () => {
+  const { engine, folder } = agentSetup({});
+  rmSync(folder, { recursive: true, force: true });
+  const agents = engine
+    .status()
+    .backends.filter((backend) => backend.agent)
+    .map((backend) => backend.id);
+  assert.deepEqual(agents, ["claude", "copilot"]);
 });

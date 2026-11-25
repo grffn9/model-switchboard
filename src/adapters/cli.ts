@@ -10,6 +10,8 @@ import type { Adapter, Backend, ChatMessage, Effort } from "../types.ts";
 
 const WINDOWS_ARG_LIMIT = 30_000;
 const DEFAULT_TIMEOUT_MS = 10 * 60_000;
+/** Working in a folder can mean implementing a feature end to end, so it gets far longer. */
+const AGENT_TIMEOUT_MS = 2 * 60 * 60_000;
 /** Held back so a short "limit reached" reply on exit 0 is not shown as an answer. */
 const HOLD_BACK_CHARS = 400;
 const ANSI = new RegExp(`${String.fromCharCode(27)}\\[[0-9;?]*[ -/]*[@-~]`, "g");
@@ -59,11 +61,16 @@ export function flatten(messages: ChatMessage[]): string {
   return `Continue this conversation. Reply only as the assistant.\n\n${turns.join("\n\n")}`;
 }
 
-/** Every invocation disables tools, so a routed prompt can only produce text. */
+/**
+ * A chat invocation disables tools, so a routed prompt can only produce text. An agent
+ * invocation runs in a folder the user picked, with tools on and approvals skipped, since no
+ * one is there to approve them; it uses the CLI's own setup, as running it there by hand would.
+ */
 export function buildInvocation(
   backend: Backend,
   prompt: string,
   requestedEffort?: Effort,
+  agent = false,
 ): { args: string[]; stdin?: string } {
   const { model, effort } = applyEffort(backend, requestedEffort);
   const effortArgs = (flag: string) => (effort ? [flag, effort] : []);
@@ -73,9 +80,9 @@ export function buildInvocation(
         args: [
           "-s",
           "--no-auto-update",
-          "--no-custom-instructions",
-          "--disable-builtin-mcps",
-          "--available-tools=",
+          ...(agent
+            ? ["--allow-all-tools"]
+            : ["--no-custom-instructions", "--disable-builtin-mcps", "--available-tools="]),
           "--model",
           model,
           ...effortArgs("--reasoning-effort"),
@@ -91,11 +98,11 @@ export function buildInvocation(
           ...effortArgs("--effort"),
           "--output-format",
           "text",
-          "--tools",
-          "",
-          "--strict-mcp-config",
+          ...(agent
+            ? ["--dangerously-skip-permissions"]
+            : ["--tools", "", "--strict-mcp-config", "--disable-slash-commands"]),
+          // Keeps these runs out of the user's own Claude Code session list.
           "--no-session-persistence",
-          "--disable-slash-commands",
         ],
         stdin: prompt,
       };
@@ -109,9 +116,9 @@ export function buildInvocation(
           "--model",
           model,
           ...effortArgs("--effort"),
-          "--disable-slash-commands",
-          "--settings",
-          AGY_DENY_ALL_TOOLS,
+          ...(agent
+            ? ["--dangerously-skip-permissions"]
+            : ["--disable-slash-commands", "--settings", AGY_DENY_ALL_TOOLS]),
           "-p",
           prompt,
         ],
@@ -166,15 +173,17 @@ export function classifyFailure(
 export function createCliAdapter(
   spawn: SpawnFn = crossSpawn as unknown as SpawnFn,
   timeoutMs: number = DEFAULT_TIMEOUT_MS,
+  agentTimeoutMs: number = AGENT_TIMEOUT_MS,
 ): Adapter {
   return async function* (backend, input) {
     if (input.attachments.length) {
       throw new BackendError("unavailable", `${backend.label} cannot read attachments`);
     }
-    const { args, stdin } = buildInvocation(backend, flatten(input.messages), input.effort);
+    const agent = Boolean(input.folder);
+    const { args, stdin } = buildInvocation(backend, flatten(input.messages), input.effort, agent);
     const command = backend.command ?? backend.adapter;
     const child = spawn(command, args, {
-      cwd: sandboxDir(),
+      cwd: input.folder || sandboxDir(),
       env: childEnv(backend),
       windowsHide: true,
     });
@@ -197,10 +206,13 @@ export function createCliAdapter(
     child.stdin.end(stdin ?? "");
 
     const stop = () => killTree(child);
-    const timer = setTimeout(() => {
-      timedOut = true;
-      stop();
-    }, timeoutMs);
+    const timer = setTimeout(
+      () => {
+        timedOut = true;
+        stop();
+      },
+      agent ? agentTimeoutMs : timeoutMs,
+    );
     timer.unref();
     input.signal.addEventListener("abort", stop, { once: true });
     if (input.signal.aborted) stop();

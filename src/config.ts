@@ -1,4 +1,5 @@
 import { readFileSync } from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { parse } from "yaml";
 import { EFFORT_SLOT } from "./effort.ts";
@@ -13,6 +14,7 @@ import type {
   LiveUsageConfig,
   McpServerConfig,
   Task,
+  WorkspacesConfig,
 } from "./types.ts";
 
 export const REPO_ROOT = path.resolve(import.meta.dirname, "..");
@@ -271,7 +273,21 @@ export function parseConfig(source: string, env: Env = process.env): Config {
     accounts,
     backends,
     mcpServers: asList(root.mcpServers, "mcpServers").map(parseMcpServer),
+    workspaces: parseWorkspaces(root.workspaces),
   };
+}
+
+/** A root folder: ~ is your home folder, and a relative path resolves from this repo. */
+function resolveRoot(root: string): string {
+  if (root === "~" || /^~[\\/]/.test(root)) return path.join(os.homedir(), root.slice(1));
+  return path.resolve(REPO_ROOT, root);
+}
+
+function parseWorkspaces(value: unknown): WorkspacesConfig {
+  const raw = value === undefined ? {} : asRecord(value, "workspaces");
+  // By default, the folder this repo sits in, where sibling repos usually are.
+  const roots = raw.roots === undefined ? [".."] : asList(raw.roots, "workspaces.roots");
+  return { roots: roots.map((root) => resolveRoot(text(root, "workspaces.roots[]"))) };
 }
 
 export function loadConfig(env: Env = process.env): Config {

@@ -5,6 +5,7 @@ import { Engine } from "./engine.ts";
 import { defaultReaders, LiveUsage } from "./live-usage.ts";
 import { McpHub } from "./mcp.ts";
 import { createServer } from "./server.ts";
+import { SessionStore } from "./sessions.ts";
 import { UsageLedger } from "./usage.ts";
 
 const HOST = "127.0.0.1"; // The API can spend quota, so it is never exposed to the network.
@@ -25,7 +26,15 @@ async function main(): Promise<void> {
   const engine = new Engine({ config, ledger, adapters: defaultAdapters(), mcp, liveUsage });
   // Read provider usage now, so the first page load does not wait on it.
   void engine.refreshUsage();
-  const server = createServer(engine, mcp, path.join(REPO_ROOT, "public"));
+  // Sessions, prompts included, are kept here on this machine, apart from the usage database.
+  const sessions = new SessionStore(
+    engine,
+    path.resolve(REPO_ROOT, process.env.SWITCHBOARD_SESSIONS || "data/sessions"),
+  );
+  const server = createServer(engine, mcp, path.join(REPO_ROOT, "public"), {
+    sessions,
+    workspaceRoots: config.workspaces.roots,
+  });
 
   server.on("error", (error: NodeJS.ErrnoException) => {
     console.error(
@@ -51,6 +60,7 @@ async function main(): Promise<void> {
   const shutdown = () => {
     if (stopping) return;
     stopping = true;
+    sessions.stopAll();
     server.closeAllConnections();
     server.close();
     void mcp.close().finally(() => {
