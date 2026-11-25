@@ -16,6 +16,7 @@ A local dashboard that routes each prompt to the best available AI model, using 
 ## Workflow
 
 - Never commit directly to `main`. Work on a branch named `<engine>/<issue>-<slug>`, e.g. `claude/12-add-login` or `copilot/7-fix-export`.
+- Work in a git worktree, never the main checkout, so parallel agents don't collide (`git worktree add ../model-switchboard-<slug> -b <branch>`; Claude Code uses `.claude/worktrees/`). For Claude Code, `.claude/hooks/require-worktree.ts` blocks file edits and `git commit` in the main checkout.
 - One issue per branch and PR. Put `Closes #<issue>` in the PR body.
 - Stay inside the issue's scope. Mention unrelated problems in the PR description instead of fixing them.
 - Commit in small, logical steps with imperative messages ("Add login form", not "added stuff").
