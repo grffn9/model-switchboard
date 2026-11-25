@@ -4,6 +4,7 @@ import { ConfigError, loadConfig, REPO_ROOT } from "./config.ts";
 import { Engine } from "./engine.ts";
 import { defaultReaders, LiveUsage } from "./live-usage.ts";
 import { McpHub } from "./mcp.ts";
+import { openBrowser, shouldOpenBrowser } from "./open-browser.ts";
 import { createServer } from "./server.ts";
 import { SessionStore } from "./sessions.ts";
 import { UsageLedger } from "./usage.ts";
@@ -47,13 +48,15 @@ async function main(): Promise<void> {
   server.listen(port, HOST, () => {
     const status = engine.status();
     const ready = status.backends.filter((backend) => backend.available).length;
-    console.log(`Model Switchboard: http://localhost:${port}`);
+    const url = `http://localhost:${port}`;
+    console.log(`Model Switchboard: ${url}`);
     console.log(`Backends set up: ${ready}/${status.backends.length}`);
     for (const entry of status.mcp) {
       console.log(
         `MCP ${entry.name}: ${entry.connected ? `${entry.promptCount} prompts` : `offline (${entry.error})`}`,
       );
     }
+    if (shouldOpenBrowser(process.argv, process.env, process.platform)) openBrowser(url);
   });
 
   let stopping = false;
