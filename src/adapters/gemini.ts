@@ -1,3 +1,4 @@
+import { applyEffort } from "../effort.ts";
 import { BackendError } from "../types.ts";
 import type { Adapter, GenerateInput } from "../types.ts";
 import { errorFromFetch, errorFromStatus, readSse } from "./http.ts";
@@ -33,12 +34,14 @@ function buildContents({ messages, attachments }: GenerateInput): unknown[] {
 export const geminiAdapter: Adapter = async function* (backend, input) {
   const apiKey = backend.apiKeyEnv ? process.env[backend.apiKeyEnv] : undefined;
   if (!apiKey) throw new BackendError("auth", `${backend.apiKeyEnv} is not set`);
+  const { model, effort } = applyEffort(backend, input.effort);
   const generationConfig: Record<string, unknown> = {};
   if (input.task === "image-gen") generationConfig.responseModalities = ["TEXT", "IMAGE"];
   if (input.maxOutputTokens) generationConfig.maxOutputTokens = input.maxOutputTokens;
+  if (effort) generationConfig.thinkingConfig = { thinkingLevel: effort };
 
   try {
-    const url = `${BASE_URL}/models/${encodeURIComponent(backend.model)}:streamGenerateContent?alt=sse`;
+    const url = `${BASE_URL}/models/${encodeURIComponent(model)}:streamGenerateContent?alt=sse`;
     const response = await fetch(url, {
       method: "POST",
       headers: { "content-type": "application/json", "x-goog-api-key": apiKey },

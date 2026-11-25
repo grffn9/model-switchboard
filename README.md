@@ -2,7 +2,7 @@
 
 A local dashboard that sends each prompt to the best AI model you have access to. A small decision model reads the prompt, weighs each model's strengths, cost and remaining quota, and picks one. If that model fails or hits a limit, the prompt moves to the next best.
 
-- **Routes across subscriptions and APIs:** GitHub Copilot, Gemini, two Claude accounts, the Claude, Gemini and DeepSeek APIs, and cheap open models through OpenRouter.
+- **Routes across subscriptions and APIs:** GitHub Copilot, Gemini, two Claude accounts, the Claude, Gemini and DeepSeek APIs, and cheap open models through OpenRouter. Every model each one offers is configured, at every effort level it accepts.
 - **Tracks usage limits:** reads real usage from GitHub Copilot (AI credits this month) and Claude subscriptions (percent of the 5-hour and weekly limits). Other accounts use a local ledger of requests, tokens and dollars. Low quota lowers a model's score, an exhausted account is skipped, and real provider limit errors pause that account automatically.
 - **Injects MCP prompts:** connects to your prompt library over MCP. Type `/prompt-name key=value` or use the Prompts button.
 - **Handles more than text:** routes images, PDFs and audio to models that can read them, and image requests to an image model.
@@ -20,6 +20,8 @@ cp .env.example .env
 ```
 
 Add whichever keys you have to `.env`. A backend with a missing key or CLI shows as unavailable and is never routed to.
+
+Gemini models with no free tier, image generation included, use their own `GEMINI_PAID_API_KEY` from a Google Cloud project with billing on, so a free-tier key never hits a paid-only model.
 
 CLI backends use the login you already have for `copilot`, `agy` and `claude`.
 
@@ -62,14 +64,14 @@ Write a Python function that reverses a string.
 /explain topic=recursion level=beginner
 ```
 
-The right panel shows why a model was chosen, the runner-up scores, each account's usage and the MCP connection. **Priority** shifts routing toward quality, cost or speed. **Model** overrides the router. **Private** keeps a prompt on trusted backends. **Pause** takes an account out of routing for an hour.
+The right panel shows why a model was chosen, the runner-up scores, each account's usage and the MCP connection. **Priority** shifts routing toward quality, cost or speed. **Model** overrides the router, grouped by account. **Effort** sets how hard the model thinks; Auto matches it to the prompt, and picking a model narrows the list to the levels that model accepts. **Private** keeps a prompt on trusted backends. **Pause** takes an account out of routing for an hour.
 
 ## Configure
 
 Everything personal is in [`config/switchboard.yaml`](config/switchboard.yaml):
 
 - `accounts`: `liveUsage` to read real usage from the provider, and estimated limits per window (`minute`, `hour`, `5h`, `day`, `week`, `month`) in requests, tokens or USD.
-- `backends`: model, adapter, trust level, price and 0-10 skill scores per task.
+- `backends`: model, adapter, trust level, price, 0-10 skill scores per task, and `efforts`, the reasoning effort levels the model accepts. Shared fields live under `templates` and merge into each backend with YAML `<<` merge keys. A model id with `{effort}` names the level itself, as Antigravity's ids do.
 - `router.decisionBackends`: which models make the routing decision, in order.
 - `mcpServers`: any stdio MCP servers. The default expects `prompt-library-mcp` in the folder beside this repo.
 
@@ -94,8 +96,9 @@ Paid overage is never used automatically: an account at its included allowance i
 2. Read live usage for accounts that have it, if the last check is over a minute old.
 3. Drop backends that are missing, paused, out of quota, untrusted for this prompt, or unable to do the task.
 4. Score the rest on skill, remaining quota, cost, speed and your priority.
-5. Ask the decision model to choose from that list. An invalid answer falls back to the top score.
-6. Run the choice and fail over on limits, auth errors and outages.
+5. Ask the decision model to choose from the 15 top scores. An invalid answer falls back to the top score.
+6. Pick each backend's effort: your choice, or one matched to complexity (low, medium, high), a step higher for Best quality and lower for Save quota or Fastest, clamped to a level the model accepts. A level the provider turns down is retried once at the model's default.
+7. Run the choice and fail over on limits, auth errors and outages.
 
 A refusal is shown rather than retried on another provider, and a reply that fails midway is not spliced with another model's output.
 

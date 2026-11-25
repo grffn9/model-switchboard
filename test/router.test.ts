@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
+  buildDecisionPrompt,
   canHandle,
   classify,
+  DECISION_SHORTLIST,
   estimateComplexity,
   inputModes,
   parseVerdict,
@@ -127,4 +129,26 @@ test("parseVerdict accepts wrapped JSON and rejects invalid replies", () => {
   assert.equal(parseVerdict('{"task":"nope","complexity":2,"backend":"a"}'), null);
   assert.equal(parseVerdict('{"task":"code","complexity":9,"backend":"a"}'), null);
   assert.equal(parseVerdict('{"task":"code","complexity":2}'), null);
+});
+
+test("the decision prompt lists only the top candidates, best first", () => {
+  const backends = Array.from({ length: 40 }, (_, index) =>
+    makeBackend({ id: `b${index}`, skills: { chat: 10 - (index % 10) } }),
+  );
+  const ranked = rankCandidates(
+    backends.map((backend) => ({ backend, account: makeAccount("main"), headroom: 1 })),
+    "chat",
+    "balanced",
+    2,
+    0.05,
+  );
+  const prompt = buildDecisionPrompt(
+    "hi",
+    ranked,
+    new Map(backends.map((b) => [b.id, b])),
+    "balanced",
+  );
+  const rows = prompt.split("\n").filter((line) => line.startsWith("- "));
+  assert.equal(rows.length, DECISION_SHORTLIST);
+  assert.ok(rows[0]?.startsWith(`- ${ranked[0]?.id} |`));
 });

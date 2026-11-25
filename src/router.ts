@@ -132,13 +132,16 @@ export function rankCandidates(
   });
 }
 
+/** How many top-scored candidates the decision model chooses between, to keep its prompt short. */
+export const DECISION_SHORTLIST = 15;
+
 export function buildDecisionPrompt(
   prompt: string,
   candidates: Candidate[],
   backends: Map<string, Backend>,
   priority: Priority,
 ): string {
-  const rows = candidates.map((candidate) => {
+  const rows = candidates.slice(0, DECISION_SHORTLIST).map((candidate) => {
     const skills = Object.entries(backends.get(candidate.id)?.skills ?? {})
       .map(([task, score]) => `${task}:${score}`)
       .join(" ");

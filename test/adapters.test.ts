@@ -14,7 +14,7 @@ import { geminiAdapter } from "../src/adapters/gemini.ts";
 import { errorFromStatus, parseRetryAfter, readSse } from "../src/adapters/http.ts";
 import { openaiAdapter } from "../src/adapters/openai.ts";
 import { BackendError } from "../src/types.ts";
-import type { Adapter, Backend, GenerateInput, OutputEvent } from "../src/types.ts";
+import type { Adapter, Backend, Effort, GenerateInput, OutputEvent } from "../src/types.ts";
 import { antFolder, makeBackend, removeAntFolders } from "./helpers.ts";
 
 const realFetch = globalThis.fetch;
@@ -109,6 +109,31 @@ test("CLI invocations disable tools", () => {
   for (const rule of ["command(*)", "write_file(*)", "read_file(*)"]) {
     assert.ok(agySettings.permissions.deny.includes(rule), rule);
   }
+});
+
+test("CLI invocations pass effort in each CLI's own flag", () => {
+  const flagValue = (args: string[], flag: string) =>
+    args.includes(flag) ? args[args.indexOf(flag) + 1] : undefined;
+  const effortOf = (adapter: Backend["adapter"], effort?: Effort) =>
+    buildInvocation(makeBackend({ id: "c", adapter }), "hi", effort).args;
+
+  assert.equal(flagValue(effortOf("copilot", "xhigh"), "--reasoning-effort"), "xhigh");
+  assert.equal(flagValue(effortOf("claude-cli", "max"), "--effort"), "max");
+  assert.equal(flagValue(effortOf("agy", "low"), "--effort"), "low");
+  for (const adapter of ["copilot", "claude-cli", "agy"] as const) {
+    const args = effortOf(adapter);
+    assert.ok(!args.includes("--effort") && !args.includes("--reasoning-effort"), adapter);
+  }
+
+  const agy = makeBackend({
+    id: "a",
+    adapter: "agy",
+    model: "gemini-3.8-flash-{effort}",
+    efforts: ["low", "medium", "high"],
+  });
+  const args = buildInvocation(agy, "hi", "medium").args;
+  assert.equal(flagValue(args, "--model"), "gemini-3.8-flash-medium");
+  assert.ok(!args.includes("--effort"));
 });
 
 test("multi-turn history is flattened for CLIs", () => {
@@ -209,7 +234,7 @@ test("OpenAI-compatible adapter streams text and usage", async () => {
 
   const backend = makeBackend({
     id: "d",
-    model: "deepseek-chat",
+    model: "deepseek-flash",
     baseUrl: "https://example.test",
     apiKeyEnv: "TEST_KEY",
   });
@@ -218,7 +243,40 @@ test("OpenAI-compatible adapter streams text and usage", async () => {
   assert.deepEqual(events.at(-1), { type: "usage", inputTokens: 3, outputTokens: 2 });
   assert.equal(sent?.url, "https://example.test/chat/completions");
   assert.equal(sent?.auth, "Bearer key");
-  assert.equal(sent?.body.model, "deepseek-chat");
+  assert.equal(sent?.body.model, "deepseek-flash");
+});
+
+/** Stands in for an HTTP API and records each request body. */
+function recordBodies(reply: () => Response): Record<string, unknown>[] {
+  const bodies: Record<string, unknown>[] = [];
+  globalThis.fetch = (async (_url: string, init: RequestInit) => {
+    bodies.push(JSON.parse(String(init.body)) as Record<string, unknown>);
+    return reply();
+  }) as typeof fetch;
+  return bodies;
+}
+
+test("OpenAI-compatible adapter sends reasoning_effort only when there is one", async () => {
+  process.env.TEST_KEY = "key";
+  const bodies = recordBodies(() => sseResponse(['{"choices":[{"delta":{"content":"ok"}}]}']));
+  const backend = makeBackend({ id: "d", baseUrl: "https://example.test", apiKeyEnv: "TEST_KEY" });
+  await drain(openaiAdapter, backend, input({ effort: "max" }));
+  await drain(openaiAdapter, backend);
+  assert.equal(bodies[0]?.reasoning_effort, "max");
+  assert.equal("reasoning_effort" in (bodies[1] ?? {}), false);
+});
+
+test("Gemini adapter sends the effort as a thinking level", async () => {
+  process.env.TEST_KEY = "key";
+  const bodies = recordBodies(() =>
+    sseResponse([JSON.stringify({ candidates: [{ content: { parts: [{ text: "ok" }] } }] })]),
+  );
+  const backend = makeBackend({ id: "g", adapter: "gemini", apiKeyEnv: "TEST_KEY" });
+  await drain(geminiAdapter, backend, input({ effort: "minimal" }));
+  await drain(geminiAdapter, backend);
+  const config = (index: number) => bodies[index]?.generationConfig as Record<string, unknown>;
+  assert.deepEqual(config(0).thinkingConfig, { thinkingLevel: "minimal" });
+  assert.equal(config(1).thinkingConfig, undefined);
 });
 
 test("OpenAI-compatible adapter maps an auth failure", async () => {
@@ -309,11 +367,13 @@ const CLAUDE_STREAM = [
   .map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`)
   .join("");
 
-/** Stands in for the Claude API and records the headers of each request. */
-function fakeClaudeApi(status = 200): Headers[] {
+/** Stands in for the Claude API and records the headers and body of each request. */
+function fakeClaudeApi(status = 200, bodies: Record<string, unknown>[] = []): Headers[] {
   const seen: Headers[] = [];
   globalThis.fetch = (async (url: RequestInfo | URL, init?: RequestInit) => {
     seen.push(url instanceof Request ? url.headers : new Headers(init?.headers));
+    const body = url instanceof Request ? await url.clone().text() : String(init?.body ?? "{}");
+    bodies.push(JSON.parse(body) as Record<string, unknown>);
     if (status !== 200) {
       return new Response(
         '{"type":"error","error":{"type":"authentication_error","message":"invalid token"}}',
@@ -344,6 +404,20 @@ test("Claude adapter sends the API key when one is set, even if signed in", asyn
   // SDK 1.x sends API keys as a bearer token; only the sign-in adds the OAuth beta.
   assert.equal(seen[0]?.get("authorization"), "Bearer sk-test");
   assert.doesNotMatch(seen[0]?.get("anthropic-beta") ?? "", /oauth/);
+});
+
+test("Claude adapter thinks at the chosen effort, and at the model default without one", async () => {
+  process.env.TEST_KEY = "sk-test";
+  const bodies: Record<string, unknown>[] = [];
+  fakeClaudeApi(200, bodies);
+
+  await drain(anthropicAdapter, claudeBackend, input({ effort: "xhigh" }));
+  await drain(anthropicAdapter, claudeBackend);
+  assert.deepEqual(bodies[0]?.output_config, { effort: "xhigh" });
+  assert.deepEqual(bodies[0]?.thinking, { type: "adaptive" });
+  // Models without effort levels, such as Haiku 4.5, take neither setting.
+  assert.equal(bodies[1]?.output_config, undefined);
+  assert.equal(bodies[1]?.thinking, undefined);
 });
 
 test("Claude adapter uses the ant sign-in when no key is set", async () => {

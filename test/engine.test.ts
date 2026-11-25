@@ -4,7 +4,7 @@ import { Engine } from "../src/engine.ts";
 import { LiveUsage, LiveUsageError } from "../src/live-usage.ts";
 import type { McpHub } from "../src/mcp.ts";
 import { BackendError } from "../src/types.ts";
-import type { Backend, Config, LimitUsage, RunEvent, RunRequest } from "../src/types.ts";
+import type { Backend, Config, Effort, LimitUsage, RunEvent, RunRequest } from "../src/types.ts";
 import { UsageLedger } from "../src/usage.ts";
 import {
   fails,
@@ -259,6 +259,80 @@ test("bad requests return a clear error", async () => {
   const { engine } = setup(makeConfig(twoBackends()), {});
   const events = await collect(engine, { messages: [] });
   assert.match(eventOf(events, "error")?.message ?? "", /non-empty/);
+  const badEffort = await collect(engine, ask("hello", { effort: "turbo" as Effort }));
+  assert.match(eventOf(badEffort, "error")?.message ?? "", /effort must be/);
+});
+
+const ALL_EFFORTS: Effort[] = ["low", "medium", "high", "xhigh", "max"];
+
+test("each backend runs at an effort matched to the prompt, and the effort is reported", async () => {
+  const backend = makeBackend({ id: "deep", efforts: ALL_EFFORTS });
+  const { engine, calls } = setup(makeConfig([backend]), { deep: replies("ok") });
+
+  const quick = await collect(engine, ask("hi"));
+  assert.equal(calls[0]?.input.effort, "low");
+  assert.equal(eventOf(quick, "decision")?.decision.effort, "low");
+  assert.equal(eventOf(quick, "attempt")?.effort, "low");
+
+  const hard = `Design a distributed, production system architecture ${"in detail ".repeat(20)}`;
+  await collect(engine, ask(hard, { priority: "quality" }));
+  assert.equal(calls[1]?.input.effort, "xhigh");
+});
+
+test("a chosen effort is clamped to what each backend accepts, fallbacks included", async () => {
+  const backends = [
+    makeBackend({ id: "best", skills: { chat: 10 }, efforts: ALL_EFFORTS }),
+    makeBackend({ id: "next", skills: { chat: 6 }, efforts: ["low", "high"] }),
+    makeBackend({ id: "plain", skills: { chat: 5 } }),
+  ];
+  const { engine, calls } = setup(makeConfig(backends), {
+    best: fails(new BackendError("unavailable", "down")),
+    next: fails(new BackendError("timeout", "slow")),
+    plain: replies("ok"),
+  });
+  const events = await collect(engine, ask("hello", { effort: "max" }));
+  assert.equal(outputOf(events), "ok");
+  assert.deepEqual(
+    calls.map((call) => [call.backend, call.input.effort]),
+    [
+      ["best", "max"],
+      ["next", "high"],
+      ["plain", undefined],
+    ],
+  );
+});
+
+test("decision models run at their lowest effort", async () => {
+  const backends = [
+    ...twoBackends(),
+    makeBackend({ id: "router", skills: { chat: 1 }, efforts: ["minimal", "low", "high"] }),
+  ];
+  const { engine, calls } = setup(makeConfig(backends, undefined, ["router"]), {
+    router: replies('{"task":"code","complexity":2,"backend":"best","reason":"x"}'),
+    best: replies("ok"),
+  });
+  await collect(engine, ask("Fix this bug"));
+  assert.equal(calls[0]?.backend, "router");
+  assert.equal(calls[0]?.input.effort, "minimal");
+});
+
+test("an effort the provider rejects is retried once at its default, without a pause", async () => {
+  const backends = [makeBackend({ id: "best", skills: { chat: 9 }, efforts: ALL_EFFORTS })];
+  const picky: Script = async function* (input) {
+    if (input.effort === "xhigh") {
+      throw new BackendError("bad_request", "reasoning effort 'xhigh' is not supported");
+    }
+    yield { type: "text", text: "at default" };
+  };
+  const { engine, calls } = setup(makeConfig(backends), { best: picky });
+  const events = await collect(engine, ask("hello", { effort: "xhigh" }));
+  assert.equal(outputOf(events), "at default");
+  assert.deepEqual(
+    calls.map((call) => call.input.effort),
+    ["xhigh", undefined],
+  );
+  assert.equal(engine.status().backends[0]?.ready, true);
+  assert.deepEqual(engine.status().backends[0]?.efforts, ALL_EFFORTS);
 });
 
 const live = (readers: ConstructorParameters<typeof LiveUsage>[0]) =>

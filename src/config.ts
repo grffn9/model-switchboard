@@ -1,12 +1,14 @@
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { parse } from "yaml";
-import { TASKS } from "./types.ts";
+import { EFFORT_SLOT } from "./effort.ts";
+import { EFFORTS, TASKS } from "./types.ts";
 import type {
   Account,
   AdapterName,
   Backend,
   Config,
+  Effort,
   LimitRule,
   LiveUsageConfig,
   McpServerConfig,
@@ -135,6 +137,16 @@ function parseSkills(value: unknown, where: string): Partial<Record<Task, number
   return skills;
 }
 
+function parseEfforts(value: unknown, where: string): Effort[] {
+  const levels = asList(value, where).map(String);
+  for (const level of levels) {
+    if (!EFFORTS.includes(level as Effort)) {
+      throw new ConfigError(`${where} has unknown level ${level}; use ${EFFORTS.join(", ")}`);
+    }
+  }
+  return EFFORTS.filter((level) => levels.includes(level));
+}
+
 function parseBackend(value: unknown, index: number, accounts: Map<string, Account>): Backend {
   const raw = asRecord(value, `backends[${index}]`);
   const id = text(raw.id, `backends[${index}].id`);
@@ -158,14 +170,20 @@ function parseBackend(value: unknown, index: number, accounts: Map<string, Accou
   const price = raw.price === undefined ? {} : asRecord(raw.price, `${where}.price`);
   const trust = raw.trust ?? "high";
   if (trust !== "high" && trust !== "low") throw new ConfigError(`${where}.trust must be high/low`);
+  // A model may be empty until its requiresEnv variable is set.
+  const model = String(raw.model ?? "");
+  const efforts = parseEfforts(raw.efforts, `${where}.efforts`);
+  if (model.includes(EFFORT_SLOT) && !efforts.length) {
+    throw new ConfigError(`${where}.model with ${EFFORT_SLOT} needs efforts`);
+  }
 
   return {
     id,
     label: text(raw.label ?? id, `${where}.label`),
     account,
     adapter,
-    // A model may be empty until its requiresEnv variable is set.
-    model: String(raw.model ?? ""),
+    model,
+    efforts,
     trust,
     skills: parseSkills(raw.skills, `${where}.skills`),
     speed: Number(raw.speed ?? 5),
@@ -203,7 +221,9 @@ function parseMcpServer(value: unknown, index: number): McpServerConfig {
 }
 
 export function parseConfig(source: string, env: Env = process.env): Config {
-  const root = asRecord(expand(parse(source), env), "config");
+  // Merge keys (<<: *anchor) let backends share fields written once. The alias cap stays as a
+  // guard against runaway expansion, raised so a config with every model fits under it.
+  const root = asRecord(expand(parse(source, { merge: true, maxAliasCount: 1000 }), env), "config");
   const accounts = parseAccounts(root.accounts);
   const backends = asList(root.backends, "backends").map((entry, index) =>
     parseBackend(entry, index, accounts),

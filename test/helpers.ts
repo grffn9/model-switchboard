@@ -17,6 +17,7 @@ export function makeBackend(overrides: Partial<Backend> & { id: string }): Backe
     account: "main",
     adapter: "openai",
     model: "test-model",
+    efforts: [],
     trust: "high",
     skills: { chat: 7, code: 7, reasoning: 7, writing: 7, summarize: 7 },
     speed: 5,

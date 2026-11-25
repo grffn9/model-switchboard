@@ -9,7 +9,8 @@
 
 router:
   # Tried in order. These see an excerpt of every prompt, so keep them trust: high.
-  decisionBackends: [agy-flash-low, copilot-luna]
+  # They run at their lowest effort level and choose between the 15 top-scored candidates.
+  decisionBackends: [agy-gemini-3.8-flash, copilot-gpt-6-luna]
   decisionTimeoutMs: 30000
   # Accounts below this share of remaining quota are used only when nothing else is left.
   reserve: 0.05
@@ -56,6 +57,11 @@ accounts:
     limits:
       - { window: minute, requests: 10 }
       - { window: day, requests: 250 }
+  gemini-api-paid:
+    label: Gemini API (paid)
+    kind: api
+    limits:
+      - { window: month, usd: 10 }
   deepseek-api:
     label: DeepSeek API
     kind: api
@@ -71,155 +77,639 @@ accounts:
 # trust: low backends (free tiers, third-party hosts) never receive prompts flagged as private.
 # bias: small score nudge. Copilot and Gemini lead so Claude quota is spent where it matters.
 # price: USD per million tokens, used for budgets. Check these against your provider's pricing.
-backends:
-  - id: copilot-gpt
-    label: Copilot · GPT-6.1 Sol
-    account: ghcp-pro
-    adapter: copilot
-    model: gpt-6.1-sol
-    speed: 6
-    bias: 0.05
-    skills: { chat: 8, code: 9, reasoning: 9, writing: 8, summarize: 8 }
-  - id: copilot-luna
-    label: Copilot · GPT-6 Luna
-    account: ghcp-pro
-    adapter: copilot
-    model: gpt-6-luna
-    speed: 8
-    bias: 0.03
-    skills: { chat: 6, code: 6, reasoning: 5, writing: 6, summarize: 7 }
+# efforts: the reasoning effort levels the model accepts (none, minimal, low, medium, high, xhigh,
+#   max). Auto routing picks one from the prompt's complexity and your priority; the Effort menu
+#   picks one yourself. Leave it out for models with no effort setting. A model id with {effort}
+#   names the level itself, as agy's ids do. A level the provider turns down is retried at the
+#   model's default, so trim a list if that keeps happening.
+#
+# Shared fields live in templates and merge into each backend with <<. Later merges and a
+# backend's own fields win. The app reads backends only, so templates can hold anything.
+templates:
+  # Effort levels per model family, from each provider's docs as of 2026-11.
+  claude-efforts: &claude-efforts [low, medium, high, xhigh, max]
+  claude-4-6-efforts: &claude-4-6-efforts [low, medium, high, max]
+  # Copilot's model catalog lists these for its GPT models.
+  gpt-efforts: &gpt-efforts [low, medium, high, xhigh]
+  gemini-efforts: &gemini-efforts [low, medium, high]
+  gemini-xhigh-efforts: &gemini-xhigh-efforts [low, medium, high, xhigh]
+  gemini-lite-efforts: &gemini-lite-efforts [minimal, low, medium, high]
+  deepseek-efforts: &deepseek-efforts [low, high, max]
 
-  - id: agy-flash-high
-    label: Gemini 3.8 Flash High
-    account: gemini-pro
-    adapter: agy
-    model: gemini-3.8-flash-high
-    speed: 3
-    bias: 0.03
-    skills: { chat: 8, code: 8, reasoning: 8, writing: 7, summarize: 8 }
-  - id: agy-flash-low
-    label: Gemini 3.8 Flash Low
-    account: gemini-pro
-    adapter: agy
-    model: gemini-3.8-flash-low
-    speed: 9
-    bias: 0.03
-    skills: { chat: 6, code: 5, reasoning: 5, writing: 6, summarize: 7 }
-
-  - id: claude-max-opus
-    label: Claude Max · Opus 5.5
+  # Where each account's models run.
+  copilot: &copilot { account: ghcp-pro, adapter: copilot, bias: 0.04 }
+  agy: &agy { account: gemini-pro, adapter: agy, bias: 0.03 }
+  claude-max: &claude-max
     account: claude-max
     adapter: claude-cli
-    model: claude-opus-5-5
-    speed: 4
     bias: -0.03
     env: { CLAUDE_CONFIG_DIR: "${CLAUDE_MAX_CONFIG_DIR}" }
-    skills: { chat: 9, code: 10, reasoning: 10, writing: 10, summarize: 9 }
-  - id: claude-max-sonnet
-    label: Claude Max · Sonnet 5.5
-    account: claude-max
-    adapter: claude-cli
-    model: claude-sonnet-5-5
-    speed: 6
-    bias: -0.03
-    env: { CLAUDE_CONFIG_DIR: "${CLAUDE_MAX_CONFIG_DIR}" }
-    skills: { chat: 8, code: 9, reasoning: 8, writing: 9, summarize: 8 }
-  - id: claude-pro-sonnet
-    label: Claude Pro · Sonnet 5.5
+  claude-pro: &claude-pro
     account: claude-pro
     adapter: claude-cli
-    model: claude-sonnet-5-5
-    speed: 6
     bias: -0.04
     requiresEnv: [CLAUDE_PRO_CONFIG_DIR]
     env: { CLAUDE_CONFIG_DIR: "${CLAUDE_PRO_CONFIG_DIR}" }
-    skills: { chat: 8, code: 9, reasoning: 8, writing: 9, summarize: 8 }
-
   # Claude API backends use apiKeyEnv when it is set, otherwise your "ant auth login" sign-in.
-  - id: claude-api-opus
-    label: Claude API · Opus 5.5
+  claude-api: &claude-api
     account: claude-api
     adapter: anthropic
-    model: claude-opus-5-5
     apiKeyEnv: ANTHROPIC_API_KEY
-    speed: 5
-    bias: -0.05
-    price: { input: 4, output: 20 }
-    skills: { chat: 9, code: 10, reasoning: 10, writing: 10, summarize: 9, vision: 9, document: 10 }
-  - id: claude-api-haiku
-    label: Claude API · Haiku 5.5
-    account: claude-api
-    adapter: anthropic
-    model: claude-haiku-5-5
-    apiKeyEnv: ANTHROPIC_API_KEY
-    speed: 9
-    bias: -0.02
-    price: { input: 0.1, output: 0.5 }
-    skills: { chat: 7, code: 7, reasoning: 6, writing: 7, summarize: 8, vision: 7, document: 7 }
-
-  - id: gemini-api-flash
-    label: Gemini API · Flash
+    bias: -0.04
+  gemini-api: &gemini-api
     account: gemini-api
     adapter: gemini
-    model: "${GEMINI_API_MODEL:-gemini-3.8-flash}"
     apiKeyEnv: GEMINI_API_KEY
     trust: low
-    speed: 9
-    skills:
-      { chat: 7, code: 7, reasoning: 7, writing: 7, summarize: 8, vision: 8, document: 8, audio: 8 }
-  - id: gemini-api-image
-    label: Gemini API · Image
-    account: gemini-api
+  # Models with no free tier need a key from a project with billing on.
+  gemini-paid: &gemini-paid
+    account: gemini-api-paid
     adapter: gemini
-    model: "${GEMINI_IMAGE_MODEL}"
-    apiKeyEnv: GEMINI_API_KEY
-    requiresEnv: [GEMINI_IMAGE_MODEL]
-    trust: low
-    speed: 5
-    skills: { image-gen: 8 }
-
-  - id: deepseek-chat
-    label: DeepSeek Chat
+    apiKeyEnv: GEMINI_PAID_API_KEY
+    bias: -0.03
+  deepseek: &deepseek
     account: deepseek-api
     adapter: openai
-    model: deepseek-chat
     baseUrl: https://api.deepseek.com
     apiKeyEnv: DEEPSEEK_API_KEY
     trust: low
-    speed: 7
-    price: { input: 0.28, output: 0.42 }
-    skills: { chat: 7, code: 8, reasoning: 7, writing: 6, summarize: 7 }
-  - id: deepseek-reasoner
-    label: DeepSeek Reasoner
-    account: deepseek-api
-    adapter: openai
-    model: deepseek-reasoner
-    baseUrl: https://api.deepseek.com
-    apiKeyEnv: DEEPSEEK_API_KEY
-    trust: low
-    speed: 3
-    price: { input: 0.28, output: 0.42 }
-    skills: { code: 8, reasoning: 9 }
-
-  - id: openrouter-llama
-    label: OpenRouter · Llama
+  openrouter: &openrouter
     account: openrouter
     adapter: openai
-    model: "${OPENROUTER_LLAMA_MODEL:-meta-llama/llama-4-maverick}"
     baseUrl: https://openrouter.ai/api/v1
     apiKeyEnv: OPENROUTER_API_KEY
     trust: low
+
+  # Models more than one account offers: id, effort levels, speed and text skills.
+  fable-5-2: &fable-5-2
+    model: claude-fable-5-2
+    efforts: *claude-efforts
+    speed: 3
+    skills: &fable-5-2-skills { chat: 9, code: 10, reasoning: 10, writing: 10, summarize: 9 }
+  fable-5-1: &fable-5-1
+    model: claude-fable-5-1
+    efforts: *claude-efforts
+    speed: 3
+    skills: &fable-5-1-skills { chat: 9, code: 10, reasoning: 10, writing: 9, summarize: 9 }
+  fable-5: &fable-5
+    model: claude-fable-5
+    efforts: *claude-efforts
+    speed: 3
+    skills: &fable-5-skills { chat: 9, code: 9, reasoning: 10, writing: 9, summarize: 9 }
+  opus-5-5: &opus-5-5
+    model: claude-opus-5-5
+    efforts: *claude-efforts
+    speed: 4
+    skills: &opus-5-5-skills { chat: 9, code: 10, reasoning: 10, writing: 10, summarize: 9 }
+  opus-5: &opus-5
+    model: claude-opus-5
+    efforts: *claude-efforts
+    speed: 4
+    skills: &opus-5-skills { chat: 9, code: 9, reasoning: 9, writing: 9, summarize: 9 }
+  opus-4-8: &opus-4-8
+    model: claude-opus-4-8
+    efforts: *claude-efforts
+    speed: 4
+    skills: &opus-4-8-skills { chat: 8, code: 9, reasoning: 9, writing: 9, summarize: 8 }
+  opus-4-7: &opus-4-7
+    model: claude-opus-4-7
+    efforts: *claude-efforts
+    speed: 4
+    skills: &opus-4-7-skills { chat: 8, code: 9, reasoning: 9, writing: 8, summarize: 8 }
+  opus-4-6: &opus-4-6
+    model: claude-opus-4-6
+    efforts: *claude-4-6-efforts
+    speed: 4
+    skills: &opus-4-6-skills { chat: 8, code: 8, reasoning: 8, writing: 8, summarize: 8 }
+  sonnet-5-5: &sonnet-5-5
+    model: claude-sonnet-5-5
+    efforts: *claude-efforts
+    speed: 6
+    skills: &sonnet-5-5-skills { chat: 8, code: 9, reasoning: 8, writing: 9, summarize: 8 }
+  sonnet-5: &sonnet-5
+    model: claude-sonnet-5
+    efforts: *claude-efforts
+    speed: 6
+    skills: &sonnet-5-skills { chat: 8, code: 8, reasoning: 8, writing: 8, summarize: 8 }
+  sonnet-4-6: &sonnet-4-6
+    model: claude-sonnet-4-6
+    efforts: *claude-4-6-efforts
+    speed: 6
+    skills: &sonnet-4-6-skills { chat: 7, code: 8, reasoning: 7, writing: 8, summarize: 8 }
+  haiku-5-5: &haiku-5-5
+    model: claude-haiku-5-5
+    efforts: *claude-efforts
+    speed: 9
+    skills: &haiku-5-5-skills { chat: 7, code: 7, reasoning: 6, writing: 7, summarize: 8 }
+  haiku-4-5: &haiku-4-5
+    model: claude-haiku-4-5
+    speed: 9
+    skills: &haiku-4-5-skills { chat: 6, code: 6, reasoning: 5, writing: 6, summarize: 7 }
+  gemini-4-carbon: &gemini-4-carbon
+    model: gemini-4-carbon
+    efforts: *gemini-efforts
+    speed: 4
+    skills: &gemini-4-carbon-skills { chat: 9, code: 10, reasoning: 10, writing: 9, summarize: 9 }
+  gemini-4-neon: &gemini-4-neon
+    model: gemini-4-neon
+    efforts: *gemini-xhigh-efforts
+    speed: 7
+    skills: &gemini-4-neon-skills { chat: 9, code: 9, reasoning: 9, writing: 8, summarize: 9 }
+  gemini-4-argon: &gemini-4-argon
+    model: gemini-4-argon
+    efforts: *gemini-efforts
+    speed: 6
+    skills: &gemini-4-argon-skills { chat: 8, code: 9, reasoning: 9, writing: 8, summarize: 8 }
+  gemini-4-hydrogen: &gemini-4-hydrogen
+    model: gemini-4-hydrogen
+    efforts: *gemini-xhigh-efforts
+    speed: 6
+    skills: &gemini-4-hydrogen-skills { chat: 8, code: 9, reasoning: 8, writing: 8, summarize: 8 }
+  gemini-3-8-flash: &gemini-3-8-flash
+    model: gemini-3.8-flash
+    efforts: *gemini-efforts
+    speed: 7
+    skills: &gemini-3-8-flash-skills { chat: 8, code: 8, reasoning: 8, writing: 7, summarize: 8 }
+  gemini-3-6-flash: &gemini-3-6-flash
+    model: gemini-3.6-flash
+    efforts: *gemini-lite-efforts
+    speed: 8
+    skills: &gemini-3-6-flash-skills { chat: 7, code: 7, reasoning: 7, writing: 7, summarize: 8 }
+  gemini-3-5-flash-lite: &gemini-3-5-flash-lite
+    model: gemini-3.5-flash-lite
+    efforts: *gemini-lite-efforts
+    speed: 9
+    skills:
+      &gemini-3-5-flash-lite-skills { chat: 6, code: 6, reasoning: 6, writing: 6, summarize: 7 }
+  gemini-3-1-flash-lite: &gemini-3-1-flash-lite
+    model: gemini-3.1-flash-lite
+    efforts: *gemini-lite-efforts
+    speed: 9
+    skills:
+      &gemini-3-1-flash-lite-skills { chat: 6, code: 5, reasoning: 5, writing: 6, summarize: 7 }
+  gemini-2-5-flash-lite: &gemini-2-5-flash-lite
+    model: gemini-2.5-flash-lite
+    efforts: *gemini-efforts
+    speed: 9
+    skills:
+      &gemini-2-5-flash-lite-skills { chat: 5, code: 5, reasoning: 4, writing: 5, summarize: 6 }
+  gemini-3-1-pro-preview: &gemini-3-1-pro-preview
+    model: gemini-3.1-pro-preview
+    efforts: *gemini-efforts
+    speed: 4
+    skills:
+      &gemini-3-1-pro-preview-skills { chat: 8, code: 8, reasoning: 9, writing: 8, summarize: 8 }
+
+backends:
+  # GitHub Copilot: every model in `copilot help config`. Model ids use dots.
+  - <<: *copilot
+    id: copilot-gpt-6.2-sol
+    label: Copilot · GPT-6.2 Sol
+    model: gpt-6.2-sol
+    efforts: *gpt-efforts
+    speed: 5
+    skills: { chat: 9, code: 10, reasoning: 10, writing: 9, summarize: 9 }
+  - <<: *copilot
+    id: copilot-gpt-6.2-astra
+    label: Copilot · GPT-6.2 Astra
+    model: gpt-6.2-astra
+    efforts: *gpt-efforts
+    speed: 6
+    skills: { chat: 8, code: 9, reasoning: 9, writing: 8, summarize: 8 }
+  - <<: *copilot
+    id: copilot-gpt-6.1-sol
+    label: Copilot · GPT-6.1 Sol
+    model: gpt-6.1-sol
+    efforts: *gpt-efforts
+    speed: 6
+    skills: { chat: 8, code: 9, reasoning: 9, writing: 8, summarize: 8 }
+  - <<: *copilot
+    id: copilot-gpt-6.1-terra
+    label: Copilot · GPT-6.1 Terra
+    model: gpt-6.1-terra
+    efforts: *gpt-efforts
+    speed: 7
+    skills: { chat: 7, code: 8, reasoning: 7, writing: 7, summarize: 8 }
+  - <<: *copilot
+    id: copilot-gpt-6-sol
+    label: Copilot · GPT-6 Sol
+    model: gpt-6-sol
+    efforts: *gpt-efforts
+    speed: 6
+    skills: { chat: 8, code: 8, reasoning: 8, writing: 8, summarize: 8 }
+  - <<: *copilot
+    id: copilot-gpt-6-astra
+    label: Copilot · GPT-6 Astra
+    model: gpt-6-astra
+    efforts: *gpt-efforts
+    speed: 7
+    skills: { chat: 7, code: 8, reasoning: 8, writing: 7, summarize: 8 }
+  - <<: *copilot
+    id: copilot-gpt-6-luna
+    label: Copilot · GPT-6 Luna
+    model: gpt-6-luna
+    efforts: *gpt-efforts
+    speed: 8
+    skills: { chat: 6, code: 6, reasoning: 5, writing: 6, summarize: 7 }
+  - <<: *copilot
+    id: copilot-gpt-5.6-sol
+    label: Copilot · GPT-5.6 Sol
+    model: gpt-5.6-sol
+    efforts: *gpt-efforts
+    speed: 6
+    skills: { chat: 7, code: 8, reasoning: 8, writing: 7, summarize: 8 }
+  - <<: *copilot
+    id: copilot-gpt-5.6-terra
+    label: Copilot · GPT-5.6 Terra
+    model: gpt-5.6-terra
+    efforts: *gpt-efforts
+    speed: 7
+    skills: { chat: 7, code: 7, reasoning: 7, writing: 7, summarize: 7 }
+  - <<: *copilot
+    id: copilot-gpt-5.6-luna
+    label: Copilot · GPT-5.6 Luna
+    model: gpt-5.6-luna
+    efforts: *gpt-efforts
+    speed: 8
+    skills: { chat: 6, code: 6, reasoning: 5, writing: 6, summarize: 7 }
+  - <<: *copilot
+    id: copilot-gpt-5.3-codex
+    label: Copilot · GPT-5.3-Codex
+    model: gpt-5.3-codex
+    efforts: *gpt-efforts
+    speed: 6
+    skills: { chat: 5, code: 8, reasoning: 7, writing: 4, summarize: 6 }
+  - <<: [*copilot, *fable-5-2]
+    id: copilot-claude-fable-5.2
+    label: Copilot · Claude Fable 5.2
+    model: claude-fable-5.2
+  - <<: [*copilot, *fable-5-1]
+    id: copilot-claude-fable-5.1
+    label: Copilot · Claude Fable 5.1
+    model: claude-fable-5.1
+  - <<: [*copilot, *fable-5]
+    id: copilot-claude-fable-5
+    label: Copilot · Claude Fable 5
+    model: claude-fable-5
+  - <<: [*copilot, *opus-5-5]
+    id: copilot-claude-opus-5.5
+    label: Copilot · Claude Opus 5.5
+    model: claude-opus-5.5
+  - <<: [*copilot, *opus-5]
+    id: copilot-claude-opus-5
+    label: Copilot · Claude Opus 5
+    model: claude-opus-5
+  - <<: [*copilot, *opus-4-8]
+    id: copilot-claude-opus-4.8
+    label: Copilot · Claude Opus 4.8
+    model: claude-opus-4.8
+  - <<: [*copilot, *sonnet-5-5]
+    id: copilot-claude-sonnet-5.5
+    label: Copilot · Claude Sonnet 5.5
+    model: claude-sonnet-5.5
+  - <<: [*copilot, *sonnet-5]
+    id: copilot-claude-sonnet-5
+    label: Copilot · Claude Sonnet 5
+    model: claude-sonnet-5
+  - <<: [*copilot, *sonnet-4-6]
+    id: copilot-claude-sonnet-4.6
+    label: Copilot · Claude Sonnet 4.6
+    model: claude-sonnet-4.6
+  - <<: [*copilot, *haiku-5-5]
+    id: copilot-claude-haiku-5.5
+    label: Copilot · Claude Haiku 5.5
+    model: claude-haiku-5.5
+  - <<: [*copilot, *haiku-4-5]
+    id: copilot-claude-haiku-4.5
+    label: Copilot · Claude Haiku 4.5
+    model: claude-haiku-4.5
+  # Fast mode takes no effort setting.
+  - <<: [*copilot, *opus-4-8]
+    id: copilot-claude-opus-4.8-fast
+    label: Copilot · Claude Opus 4.8 Fast
+    model: claude-opus-4.8-fast
+    efforts: []
+    speed: 7
+  - <<: [*copilot, *gemini-4-carbon]
+    id: copilot-gemini-4-carbon
+    label: Copilot · Gemini 4 Carbon
+  - <<: [*copilot, *gemini-4-argon]
+    id: copilot-gemini-4-argon
+    label: Copilot · Gemini 4 Argon
+  # Copilot lists no effort setting for these.
+  - <<: [*copilot, *gemini-3-8-flash]
+    id: copilot-gemini-3.8-flash
+    label: Copilot · Gemini 3.8 Flash
+    efforts: []
+  - <<: *copilot
+    id: copilot-mai-code-1.1-flash
+    label: Copilot · MAI-Code-1.1-Flash
+    model: mai-code-1.1-flash
+    speed: 9
+    skills: { chat: 5, code: 6, reasoning: 5, writing: 5, summarize: 6 }
+  - <<: *copilot
+    id: copilot-grok-4.7
+    label: Copilot · Grok 4.7
+    model: grok-4.7
+    speed: 6
+    skills: { chat: 8, code: 8, reasoning: 9, writing: 8, summarize: 8 }
+  - <<: *copilot
+    id: copilot-grok-4.6
+    label: Copilot · Grok 4.6
+    model: grok-4.6
+    speed: 6
+    skills: { chat: 7, code: 8, reasoning: 8, writing: 7, summarize: 7 }
+  - <<: *copilot
+    id: copilot-kimi-k3
+    label: Copilot · Kimi K3
+    model: kimi-k3
+    efforts: [low, medium, high]
+    speed: 6
+    skills: { chat: 8, code: 9, reasoning: 8, writing: 7, summarize: 8 }
+
+  # Antigravity: every model in `agy models`. Its ids name the effort level.
+  - <<: [*agy, *gemini-4-hydrogen]
+    id: agy-gemini-4-hydrogen
+    label: Antigravity · Gemini 4 Hydrogen
+    model: "gemini-4-hydrogen-{effort}"
+  - <<: [*agy, *gemini-3-8-flash]
+    id: agy-gemini-3.8-flash
+    label: Antigravity · Gemini 3.8 Flash
+    model: "gemini-3.8-flash-{effort}"
+  # These run with thinking on and take no effort setting.
+  - <<: [*agy, *sonnet-4-6]
+    id: agy-claude-sonnet-4-6
+    label: Antigravity · Claude Sonnet 4.6
+    efforts: []
+  - <<: [*agy, *opus-4-6]
+    id: agy-claude-opus-4-6
+    label: Antigravity · Claude Opus 4.6
+    model: claude-opus-4-6-thinking
+    efforts: []
+  - <<: *agy
+    id: agy-gpt-oss-120b
+    label: Antigravity · GPT-OSS 120B
+    model: gpt-oss-120b-medium
+    speed: 7
+    skills: { chat: 6, code: 6, reasoning: 6, writing: 5, summarize: 6 }
+
+  # Claude Max: every Claude model Claude Code accepts.
+  - <<: [*claude-max, *fable-5-2]
+    id: claude-max-fable-5-2
+    label: Claude Max · Fable 5.2
+  - <<: [*claude-max, *fable-5-1]
+    id: claude-max-fable-5-1
+    label: Claude Max · Fable 5.1
+  - <<: [*claude-max, *fable-5]
+    id: claude-max-fable-5
+    label: Claude Max · Fable 5
+  - <<: [*claude-max, *opus-5-5]
+    id: claude-max-opus-5-5
+    label: Claude Max · Opus 5.5
+  - <<: [*claude-max, *opus-5]
+    id: claude-max-opus-5
+    label: Claude Max · Opus 5
+  - <<: [*claude-max, *opus-4-8]
+    id: claude-max-opus-4-8
+    label: Claude Max · Opus 4.8
+  - <<: [*claude-max, *opus-4-7]
+    id: claude-max-opus-4-7
+    label: Claude Max · Opus 4.7
+  - <<: [*claude-max, *opus-4-6]
+    id: claude-max-opus-4-6
+    label: Claude Max · Opus 4.6
+  - <<: [*claude-max, *sonnet-5-5]
+    id: claude-max-sonnet-5-5
+    label: Claude Max · Sonnet 5.5
+  - <<: [*claude-max, *sonnet-5]
+    id: claude-max-sonnet-5
+    label: Claude Max · Sonnet 5
+  - <<: [*claude-max, *sonnet-4-6]
+    id: claude-max-sonnet-4-6
+    label: Claude Max · Sonnet 4.6
+  - <<: [*claude-max, *haiku-5-5]
+    id: claude-max-haiku-5-5
+    label: Claude Max · Haiku 5.5
+  - <<: [*claude-max, *haiku-4-5]
+    id: claude-max-haiku-4-5
+    label: Claude Max · Haiku 4.5
+
+  # Claude Pro: every Claude model Claude Code accepts.
+  - <<: [*claude-pro, *fable-5-2]
+    id: claude-pro-fable-5-2
+    label: Claude Pro · Fable 5.2
+  - <<: [*claude-pro, *fable-5-1]
+    id: claude-pro-fable-5-1
+    label: Claude Pro · Fable 5.1
+  - <<: [*claude-pro, *fable-5]
+    id: claude-pro-fable-5
+    label: Claude Pro · Fable 5
+  - <<: [*claude-pro, *opus-5-5]
+    id: claude-pro-opus-5-5
+    label: Claude Pro · Opus 5.5
+  - <<: [*claude-pro, *opus-5]
+    id: claude-pro-opus-5
+    label: Claude Pro · Opus 5
+  - <<: [*claude-pro, *opus-4-8]
+    id: claude-pro-opus-4-8
+    label: Claude Pro · Opus 4.8
+  - <<: [*claude-pro, *opus-4-7]
+    id: claude-pro-opus-4-7
+    label: Claude Pro · Opus 4.7
+  - <<: [*claude-pro, *opus-4-6]
+    id: claude-pro-opus-4-6
+    label: Claude Pro · Opus 4.6
+  - <<: [*claude-pro, *sonnet-5-5]
+    id: claude-pro-sonnet-5-5
+    label: Claude Pro · Sonnet 5.5
+  - <<: [*claude-pro, *sonnet-5]
+    id: claude-pro-sonnet-5
+    label: Claude Pro · Sonnet 5
+  - <<: [*claude-pro, *sonnet-4-6]
+    id: claude-pro-sonnet-4-6
+    label: Claude Pro · Sonnet 4.6
+  - <<: [*claude-pro, *haiku-5-5]
+    id: claude-pro-haiku-5-5
+    label: Claude Pro · Haiku 5.5
+  - <<: [*claude-pro, *haiku-4-5]
+    id: claude-pro-haiku-4-5
+    label: Claude Pro · Haiku 4.5
+
+  # Claude API: every Claude model. Mythos models need a verified organization.
+  - <<: [*claude-api, *fable-5-2]
+    id: claude-api-fable-5-2
+    label: Claude API · Fable 5.2
+    price: { input: 8, output: 40 }
+    skills: { <<: *fable-5-2-skills, vision: 9, document: 10 }
+  - <<: [*claude-api, *fable-5-1]
+    id: claude-api-fable-5-1
+    label: Claude API · Fable 5.1
+    price: { input: 10, output: 50 }
+    skills: { <<: *fable-5-1-skills, vision: 9, document: 10 }
+  - <<: [*claude-api, *fable-5]
+    id: claude-api-fable-5
+    label: Claude API · Fable 5
+    price: { input: 10, output: 50 }
+    skills: { <<: *fable-5-skills, vision: 9, document: 10 }
+  - <<: [*claude-api, *opus-5-5]
+    id: claude-api-opus-5-5
+    label: Claude API · Opus 5.5
+    price: { input: 4, output: 20 }
+    skills: { <<: *opus-5-5-skills, vision: 9, document: 10 }
+  - <<: [*claude-api, *opus-5]
+    id: claude-api-opus-5
+    label: Claude API · Opus 5
+    price: { input: 5, output: 25 }
+    skills: { <<: *opus-5-skills, vision: 9, document: 10 }
+  - <<: [*claude-api, *opus-4-8]
+    id: claude-api-opus-4-8
+    label: Claude API · Opus 4.8
+    price: { input: 5, output: 25 }
+    skills: { <<: *opus-4-8-skills, vision: 9, document: 10 }
+  - <<: [*claude-api, *opus-4-7]
+    id: claude-api-opus-4-7
+    label: Claude API · Opus 4.7
+    price: { input: 5, output: 25 }
+    skills: { <<: *opus-4-7-skills, vision: 9, document: 10 }
+  - <<: [*claude-api, *opus-4-6]
+    id: claude-api-opus-4-6
+    label: Claude API · Opus 4.6
+    price: { input: 5, output: 25 }
+    skills: { <<: *opus-4-6-skills, vision: 9, document: 10 }
+  - <<: [*claude-api, *sonnet-5-5]
+    id: claude-api-sonnet-5-5
+    label: Claude API · Sonnet 5.5
+    price: { input: 2, output: 10 }
+    skills: { <<: *sonnet-5-5-skills, vision: 9, document: 10 }
+  - <<: [*claude-api, *sonnet-5]
+    id: claude-api-sonnet-5
+    label: Claude API · Sonnet 5
+    price: { input: 2, output: 10 }
+    skills: { <<: *sonnet-5-skills, vision: 9, document: 10 }
+  - <<: [*claude-api, *sonnet-4-6]
+    id: claude-api-sonnet-4-6
+    label: Claude API · Sonnet 4.6
+    price: { input: 3, output: 15 }
+    skills: { <<: *sonnet-4-6-skills, vision: 9, document: 8 }
+  - <<: [*claude-api, *haiku-5-5]
+    id: claude-api-haiku-5-5
+    label: Claude API · Haiku 5.5
+    price: { input: 0.1, output: 0.5 }
+    skills: { <<: *haiku-5-5-skills, vision: 9, document: 8 }
+  - <<: [*claude-api, *haiku-4-5]
+    id: claude-api-haiku-4-5
+    label: Claude API · Haiku 4.5
+    price: { input: 1, output: 5 }
+    skills: { <<: *haiku-4-5-skills, vision: 6, document: 6 }
+
+  # Gemini API free tier: every text model it serves for free.
+  - <<: [*gemini-api, *gemini-4-hydrogen]
+    id: gemini-api-4-hydrogen
+    label: Gemini API · 4 Hydrogen
+    skills: { <<: *gemini-4-hydrogen-skills, vision: 8, document: 8, audio: 8 }
+  - <<: [*gemini-api, *gemini-3-8-flash]
+    id: gemini-api-3.8-flash
+    label: Gemini API · 3.8 Flash
+    skills: { <<: *gemini-3-8-flash-skills, vision: 8, document: 8, audio: 8 }
+  - <<: [*gemini-api, *gemini-3-6-flash]
+    id: gemini-api-3.6-flash
+    label: Gemini API · 3.6 Flash
+    skills: { <<: *gemini-3-6-flash-skills, vision: 8, document: 8, audio: 8 }
+  - <<: [*gemini-api, *gemini-3-5-flash-lite]
+    id: gemini-api-3.5-flash-lite
+    label: Gemini API · 3.5 Flash-Lite
+    skills: { <<: *gemini-3-5-flash-lite-skills, vision: 7, document: 7, audio: 7 }
+  - <<: [*gemini-api, *gemini-3-1-flash-lite]
+    id: gemini-api-3.1-flash-lite
+    label: Gemini API · 3.1 Flash-Lite
+    skills: { <<: *gemini-3-1-flash-lite-skills, vision: 7, document: 7, audio: 7 }
+  - <<: [*gemini-api, *gemini-2-5-flash-lite]
+    id: gemini-api-2.5-flash-lite
+    label: Gemini API · 2.5 Flash-Lite
+    skills: { <<: *gemini-2-5-flash-lite-skills, vision: 6, document: 6, audio: 6 }
+
+  # Gemini API paid tier: models with no free tier. Off until GEMINI_PAID_API_KEY is set.
+  - <<: [*gemini-paid, *gemini-4-carbon]
+    id: gemini-paid-4-carbon
+    label: Gemini API paid · 4 Carbon
+    price: { input: 4, output: 20 }
+    skills: { <<: *gemini-4-carbon-skills, vision: 9, document: 9, audio: 9 }
+  - <<: [*gemini-paid, *gemini-4-neon]
+    id: gemini-paid-4-neon
+    label: Gemini API paid · 4 Neon
+    price: { input: 3, output: 15 }
+    skills: { <<: *gemini-4-neon-skills, vision: 9, document: 9, audio: 9 }
+  - <<: [*gemini-paid, *gemini-4-argon]
+    id: gemini-paid-4-argon
+    label: Gemini API paid · 4 Argon
+    price: { input: 4, output: 20 }
+    skills: { <<: *gemini-4-argon-skills, vision: 8, document: 8, audio: 8 }
+  - <<: [*gemini-paid, *gemini-3-1-pro-preview]
+    id: gemini-paid-3.1-pro-preview
+    label: Gemini API paid · 3.1 Pro Preview
+    price: { input: 2, output: 12 }
+    skills: { <<: *gemini-3-1-pro-preview-skills, vision: 8, document: 8, audio: 8 }
+  # Image output is priced per image token, so these prices are the image rates.
+  - <<: *gemini-paid
+    id: gemini-paid-nano-banana-2.1
+    label: Gemini API paid · Nano Banana 2.1
+    model: gemini-nano-banana-2.1
+    speed: 5
+    price: { input: 1.5, output: 30 }
+    skills: { image-gen: 9 }
+  - <<: *gemini-paid
+    id: gemini-paid-3-pro-image
+    label: Gemini API paid · 3 Pro Image
+    model: gemini-3-pro-image
+    speed: 4
+    price: { input: 2, output: 120 }
+    skills: { image-gen: 9 }
+  - <<: *gemini-paid
+    id: gemini-paid-3.1-flash-image
+    label: Gemini API paid · 3.1 Flash Image
+    model: gemini-3.1-flash-image
+    speed: 6
+    price: { input: 0.5, output: 60 }
+    skills: { image-gen: 8 }
+  - <<: *gemini-paid
+    id: gemini-paid-3.1-flash-lite-image
+    label: Gemini API paid · 3.1 Flash-Lite Image
+    model: gemini-3.1-flash-lite-image
+    efforts: [minimal, high]
+    speed: 8
+    price: { input: 0.25, output: 30 }
+    skills: { image-gen: 7 }
+
+  # DeepSeek: both current models. Prices are the weekday peak rates; off-peak is half.
+  - <<: *deepseek
+    id: deepseek-flash
+    label: DeepSeek · V4.1 Flash
+    model: deepseek-flash
+    efforts: *deepseek-efforts
+    speed: 7
+    price: { input: 0.3, output: 1.2 }
+    skills: { chat: 7, code: 8, reasoning: 8, writing: 6, summarize: 7, vision: 6 }
+  - <<: *deepseek
+    id: deepseek-v4-pro
+    label: DeepSeek · V4 Pro
+    model: deepseek-v4-pro
+    efforts: *deepseek-efforts
+    speed: 5
+    price: { input: 1.32, output: 3.96 }
+    skills: { chat: 8, code: 9, reasoning: 9, writing: 7, summarize: 8 }
+
+  # OpenRouter hosts hundreds of open models. Add any by id with another entry like these.
+  - <<: *openrouter
+    id: openrouter-llama
+    label: OpenRouter · Llama
+    model: "${OPENROUTER_LLAMA_MODEL:-meta-llama/llama-4-maverick}"
     speed: 7
     price: { input: 0.2, output: 0.6 }
     skills: { chat: 6, code: 6, reasoning: 6, writing: 6, summarize: 7 }
-  - id: openrouter-qwen
+  - <<: *openrouter
+    id: openrouter-qwen
     label: OpenRouter · Qwen
-    account: openrouter
-    adapter: openai
     model: "${OPENROUTER_QWEN_MODEL:-qwen/qwen3-coder}"
-    baseUrl: https://openrouter.ai/api/v1
-    apiKeyEnv: OPENROUTER_API_KEY
-    trust: low
     speed: 7
     price: { input: 0.3, output: 1.2 }
     skills: { chat: 6, code: 8, reasoning: 7, writing: 5, summarize: 6 }

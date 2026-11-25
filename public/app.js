@@ -7,6 +7,19 @@ const state = {
   selectedPrompt: null,
   controller: null,
   backendsLoaded: false,
+  backends: [],
+};
+
+/** Lowest first, matching the server's levels. */
+const EFFORTS = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+const EFFORT_LABELS = {
+  none: "None",
+  minimal: "Minimal",
+  low: "Low",
+  medium: "Medium",
+  high: "High",
+  xhigh: "Extra high",
+  max: "Max",
 };
 
 function el(tag, className, text) {
@@ -209,29 +222,75 @@ function renderMcp(status) {
   }
 }
 
+/** Backends grouped under their account, in config order. */
+function byAccount(status, backends) {
+  return status.accounts
+    .map((account) => ({ account, backends: backends.filter((b) => b.account === account.id) }))
+    .filter((group) => group.backends.length);
+}
+
 function renderBackends(status) {
   const container = $("backends");
+  const open = new Set(
+    [...container.querySelectorAll("details[open]")].map((node) => node.dataset.account),
+  );
   container.replaceChildren();
-  const ordered = [...status.backends].sort((a, b) => Number(b.ready) - Number(a.ready));
-  for (const backend of ordered) {
-    const row = el("div", "row");
-    row.append(
-      el("span", "", backend.label),
-      backend.ready
-        ? el("span", "status good", "Ready")
-        : el("span", "why", backend.reason || "Unavailable"),
+  for (const group of byAccount(status, status.backends)) {
+    const ready = group.backends.filter((backend) => backend.ready).length;
+    const details = el("details", "backend-group");
+    details.dataset.account = group.account.id;
+    details.open = open.has(group.account.id);
+    details.append(
+      el("summary", "", `${group.account.label}: ${ready} of ${group.backends.length} ready`),
     );
-    container.append(row);
+    const ordered = [...group.backends].sort((a, b) => Number(b.ready) - Number(a.ready));
+    for (const backend of ordered) {
+      const row = el("div", "row");
+      row.append(
+        el("span", "", backend.label),
+        backend.ready
+          ? el("span", "status good", "Ready")
+          : el("span", "why", backend.reason || "Unavailable"),
+      );
+      details.append(row);
+    }
+    container.append(details);
   }
   if (!state.backendsLoaded) {
+    state.backends = status.backends;
     const select = $("backend");
-    for (const backend of status.backends.filter((b) => b.available)) {
-      const option = el("option", "", backend.label);
-      option.value = backend.id;
-      select.append(option);
+    const available = status.backends.filter((backend) => backend.available);
+    for (const group of byAccount(status, available)) {
+      const optgroup = el("optgroup");
+      optgroup.label = group.account.label;
+      for (const backend of group.backends) {
+        const option = el("option", "", backend.label);
+        option.value = backend.id;
+        optgroup.append(option);
+      }
+      select.append(optgroup);
     }
+    renderEffortOptions();
     state.backendsLoaded = true;
   }
+}
+
+/** Every level for Auto route, otherwise only the levels the picked model accepts. */
+function renderEffortOptions() {
+  const select = $("effort");
+  const previous = select.value;
+  const picked = state.backends.find((backend) => backend.id === $("backend").value);
+  const levels = picked ? picked.efforts : EFFORTS;
+  select.replaceChildren(el("option", "", "Auto"));
+  select.firstChild.value = "auto";
+  for (const level of levels) {
+    const option = el("option", "", EFFORT_LABELS[level] ?? level);
+    option.value = level;
+    select.append(option);
+  }
+  select.value = levels.includes(previous) ? previous : "auto";
+  select.disabled = Boolean(picked) && !levels.length;
+  select.title = select.disabled ? "This model has no effort setting" : "";
 }
 
 function renderRecent(status) {
@@ -258,7 +317,8 @@ function renderDecision(decision) {
   );
   const tags = el("div", "tags");
   const decider = decision.decidedBy === "heuristic" ? "Scored locally" : decision.decidedBy;
-  for (const text of [decision.task, `complexity ${decision.complexity}`, decider]) {
+  const effort = decision.effort ? `${EFFORT_LABELS[decision.effort]} effort` : "default effort";
+  for (const text of [decision.task, `complexity ${decision.complexity}`, effort, decider]) {
     tags.append(el("span", "tag", text));
   }
   if (decision.private) tags.append(el("span", "tag", "private"));
@@ -370,7 +430,9 @@ async function send() {
         renderDecision(event.decision);
         break;
       case "attempt":
-        reply.metaNode.textContent = event.label;
+        reply.metaNode.textContent = event.effort
+          ? `${event.label} · ${EFFORT_LABELS[event.effort]} effort`
+          : event.label;
         $("composer-status").textContent = `Waiting on ${event.label}…`;
         break;
       case "fallback":
@@ -417,6 +479,7 @@ async function send() {
         hints: {
           priority: $("priority").value,
           backend: $("backend").value,
+          effort: $("effort").value,
           private: $("private").checked,
         },
       }),
@@ -533,6 +596,7 @@ $("new-chat").addEventListener("click", () => {
   $("thread").replaceChildren();
   $("route").replaceChildren(el("p", "muted", "No prompt routed yet."));
 });
+$("backend").addEventListener("change", renderEffortOptions);
 $("open-prompts").addEventListener("click", openPrompts);
 $("close-prompts").addEventListener("click", () => $("prompt-dialog").close());
 $("prompt-search").addEventListener("input", renderPromptList);
