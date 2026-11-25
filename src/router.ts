@@ -70,6 +70,13 @@ export function canHandle(backend: Backend, task: Task, modes: InputMode[]): boo
   return (backend.skills[task] ?? 0) > 0 && modes.every((mode) => (backend.skills[mode] ?? 0) > 0);
 }
 
+/** Only the CLI backends have tools of their own, so only they can work in a folder. */
+export function canWorkInFolder(backend: Backend): boolean {
+  return (
+    backend.adapter === "claude-cli" || backend.adapter === "copilot" || backend.adapter === "agy"
+  );
+}
+
 function costClass(backend: Backend, account: Account): Candidate["costClass"] {
   if (account.kind === "free") return "free";
   if (account.kind === "subscription") return "subscription";

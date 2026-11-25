@@ -1,0 +1,342 @@
+import { randomUUID } from "node:crypto";
+import { mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import path from "node:path";
+import { checkFolder } from "./engine.ts";
+import type { Engine } from "./engine.ts";
+import type { Attachment, ChatMessage, Decision, Effort, RunEvent, RunHints } from "./types.ts";
+
+const TITLE_LENGTH = 60;
+const ID = /^[\w-]+$/;
+
+export class SessionError extends Error {
+  readonly status: 404 | 409;
+
+  constructor(status: 404 | 409, message: string) {
+    super(message);
+    this.name = "SessionError";
+    this.status = status;
+  }
+}
+
+export interface StoredMessage {
+  role: "user" | "assistant";
+  content: string;
+  /** User turns: the names of attached files. Their contents are not kept. */
+  attachments?: string[];
+  /** Assistant turns: the backend that answered, and at what effort. */
+  label?: string;
+  effort?: Effort | null;
+  images?: { mime: string; data: string }[];
+  stats?: { latencyMs: number; outputTokens: number; usd: number; estimated: boolean };
+  error?: string;
+  /** Both turns of a failed exchange are kept for you to read but never sent to a model. */
+  failed?: boolean;
+}
+
+export type SessionStatus = "idle" | "running" | "failed";
+
+export interface SessionSummary {
+  id: string;
+  title: string;
+  /** The folder an agent works in, or null for a tool-free chat. Fixed when it is created. */
+  folder: string | null;
+  createdAt: number;
+  updatedAt: number;
+  status: SessionStatus;
+  /** A run finished since you last looked at the session. */
+  unread: boolean;
+}
+
+export interface Session extends SessionSummary {
+  messages: StoredMessage[];
+  /** The latest routing decision, for the side panel. */
+  decision: Decision | null;
+}
+
+export interface SendInput {
+  text: string;
+  attachments?: Attachment[];
+  hints?: RunHints;
+}
+
+interface ActiveRun {
+  events: RunEvent[];
+  controller: AbortController;
+  done: boolean;
+  finished: Promise<void>;
+  wake: Set<() => void>;
+}
+
+function summary(session: Session): SessionSummary {
+  const { id, title, folder, createdAt, updatedAt, status, unread } = session;
+  return { id, title, folder, createdAt, updatedAt, status, unread };
+}
+
+function titleFrom(text: string, attachments: string[]): string {
+  const line = text
+    .split("\n")
+    .map((part) => part.replace(/\s+/g, " ").trim())
+    .find(Boolean);
+  const title = line ?? attachments.join(", ");
+  if (!title) return "New session";
+  return title.length > TITLE_LENGTH ? `${title.slice(0, TITLE_LENGTH - 1).trimEnd()}…` : title;
+}
+
+/** What the model sees: every turn that did not fail. */
+function history(messages: StoredMessage[]): ChatMessage[] {
+  return messages
+    .filter((message) => !message.failed)
+    .map((message) => ({ role: message.role, content: message.content }));
+}
+
+/**
+ * Sessions and the runs inside them. The server owns each run, so it keeps going when the page
+ * that started it closes, and any page can follow it. Each session is saved as one JSON file.
+ */
+export class SessionStore {
+  private readonly engine: Pick<Engine, "run">;
+  private readonly dir: string | null;
+  private readonly now: () => number;
+  private readonly sessions = new Map<string, Session>();
+  private readonly runs = new Map<string, ActiveRun>();
+
+  /** With no folder, sessions live only in memory. */
+  constructor(engine: Pick<Engine, "run">, dir: string | null, now: () => number = Date.now) {
+    this.engine = engine;
+    this.dir = dir;
+    this.now = now;
+    if (dir) {
+      mkdirSync(dir, { recursive: true });
+      this.load(dir);
+    }
+  }
+
+  private load(dir: string): void {
+    for (const file of readdirSync(dir)) {
+      if (!file.endsWith(".json")) continue;
+      let session: Session;
+      try {
+        session = JSON.parse(readFileSync(path.join(dir, file), "utf8")) as Session;
+        if (!ID.test(session.id) || !Array.isArray(session.messages)) continue;
+      } catch {
+        continue;
+      }
+      if (session.status === "running") {
+        // The server stopped mid-run, so whatever the model was doing ended with it.
+        const last = session.messages.at(-1);
+        if (last?.role === "user") last.failed = true;
+        session.messages.push({
+          role: "assistant",
+          content: "",
+          error: "Stopped when the server restarted.",
+          failed: true,
+        });
+        session.status = "failed";
+        session.unread = true;
+        this.save(session);
+      }
+      this.sessions.set(session.id, session);
+    }
+  }
+
+  private save(session: Session): void {
+    if (!this.dir) return;
+    const file = path.join(this.dir, `${session.id}.json`);
+    const temporary = `${file}.tmp`;
+    writeFileSync(temporary, JSON.stringify(session));
+    renameSync(temporary, file);
+  }
+
+  private find(id: string): Session {
+    const session = this.sessions.get(id);
+    if (!session) throw new SessionError(404, "Session not found");
+    return session;
+  }
+
+  list(): SessionSummary[] {
+    return [...this.sessions.values()].sort((a, b) => b.updatedAt - a.updatedAt).map(summary);
+  }
+
+  get(id: string): Session {
+    return structuredClone(this.find(id));
+  }
+
+  /** Folders that sessions work in, most recently used first. */
+  recentFolders(): string[] {
+    const folders = this.list()
+      .map((session) => session.folder)
+      .filter((folder): folder is string => folder !== null);
+    return [...new Set(folders)];
+  }
+
+  create(folder: string | null): Session {
+    const now = this.now();
+    const session: Session = {
+      id: randomUUID(),
+      title: "New session",
+      folder: folder === null ? null : checkFolder(folder),
+      createdAt: now,
+      updatedAt: now,
+      status: "idle",
+      unread: false,
+      messages: [],
+      decision: null,
+    };
+    this.sessions.set(session.id, session);
+    this.save(session);
+    return structuredClone(session);
+  }
+
+  /** Starts a run on the session's next prompt. It runs on whether or not anyone follows it. */
+  send(id: string, input: SendInput): void {
+    const session = this.find(id);
+    if (this.runs.has(id)) throw new SessionError(409, "This session is already running");
+    const attachments = input.attachments ?? [];
+    const names = attachments.map((file) => String(file?.name ?? "file"));
+    const user: StoredMessage = { role: "user", content: String(input.text ?? "") };
+    if (names.length) user.attachments = names;
+    if (!session.messages.length) session.title = titleFrom(user.content, names);
+    session.messages.push(user);
+    session.status = "running";
+    session.updatedAt = this.now();
+    this.save(session);
+
+    const run: ActiveRun = {
+      events: [],
+      controller: new AbortController(),
+      done: false,
+      finished: Promise.resolve(),
+      wake: new Set(),
+    };
+    this.runs.set(id, run);
+    run.finished = this.execute(session, user, run, {
+      messages: history(session.messages),
+      attachments,
+      hints: input.hints,
+      folder: session.folder ?? undefined,
+    });
+  }
+
+  private async execute(
+    session: Session,
+    user: StoredMessage,
+    run: ActiveRun,
+    request: Parameters<Engine["run"]>[0],
+  ): Promise<void> {
+    const reply: StoredMessage = { role: "assistant", content: "" };
+    let completed = false;
+    const push = (event: RunEvent) => {
+      run.events.push(event);
+      for (const wake of run.wake) wake();
+      run.wake.clear();
+    };
+    try {
+      for await (const event of this.engine.run(request, run.controller.signal)) {
+        switch (event.type) {
+          case "injected":
+            user.content = event.text;
+            break;
+          case "decision":
+            session.decision = event.decision;
+            break;
+          case "attempt":
+            reply.label = event.label;
+            reply.effort = event.effort;
+            break;
+          case "text":
+            reply.content += event.text;
+            break;
+          case "image":
+            (reply.images ??= []).push({ mime: event.mime, data: event.data });
+            break;
+          case "done":
+            completed = true;
+            reply.label = event.label;
+            reply.stats = {
+              latencyMs: event.latencyMs,
+              outputTokens: event.outputTokens,
+              usd: event.usd,
+              estimated: event.estimated,
+            };
+            break;
+          case "error":
+            reply.error = event.message;
+            break;
+        }
+        push(event);
+      }
+    } catch (error) {
+      reply.error = error instanceof Error ? error.message : "The run failed";
+      push({ type: "error", message: reply.error });
+    }
+    if (run.controller.signal.aborted) reply.error = "Stopped.";
+    else if (!completed && !reply.error) reply.error = "The run ended before the model finished.";
+    if (reply.error) {
+      user.failed = true;
+      reply.failed = true;
+    }
+    session.messages.push(reply);
+    session.status = reply.error ? "failed" : "idle";
+    session.unread = true;
+    session.updatedAt = this.now();
+    try {
+      this.save(session);
+    } catch (error) {
+      // The run still ends: the result stays in memory, and is saved with the next change.
+      console.error(`Could not save session ${session.id}:`, error);
+    } finally {
+      this.runs.delete(session.id);
+      run.done = true;
+      for (const wake of run.wake) wake();
+      run.wake.clear();
+    }
+  }
+
+  /**
+   * The events of the session's running run from index `from` on, as they happen. Ends when the
+   * run does, or at once when nothing is running, after which the saved session has the result.
+   */
+  async *follow(id: string, from = 0, signal?: AbortSignal): AsyncGenerator<RunEvent> {
+    this.find(id);
+    const run = this.runs.get(id);
+    if (!run) return;
+    let index = Math.max(0, from);
+    while (!signal?.aborted) {
+      while (index < run.events.length) yield run.events[index++] as RunEvent;
+      if (run.done) return;
+      await new Promise<void>((resolve) => {
+        run.wake.add(resolve);
+        signal?.addEventListener("abort", () => resolve(), { once: true });
+      });
+    }
+  }
+
+  stop(id: string): void {
+    this.find(id);
+    this.runs.get(id)?.controller.abort();
+  }
+
+  /** Stops every run, for shutdown. */
+  stopAll(): void {
+    for (const run of this.runs.values()) run.controller.abort();
+  }
+
+  markSeen(id: string): void {
+    const session = this.find(id);
+    if (!session.unread) return;
+    session.unread = false;
+    this.save(session);
+  }
+
+  remove(id: string): void {
+    this.find(id);
+    if (this.runs.has(id)) throw new SessionError(409, "Stop this session before deleting it");
+    this.sessions.delete(id);
+    if (this.dir) rmSync(path.join(this.dir, `${id}.json`), { force: true });
+  }
+
+  /** Resolves once no session is running. */
+  async idle(): Promise<void> {
+    while (this.runs.size) await Promise.all([...this.runs.values()].map((run) => run.finished));
+  }
+}

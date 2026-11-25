@@ -35,7 +35,8 @@ A local dashboard that routes each prompt to the best available AI model, using 
 - Don't add a dependency without a one-line reason in the PR.
 - Code must work on Windows, macOS and Linux: use path helpers, not hard-coded separators or shell-specific scripts.
 - TypeScript must stay erasable (no enums or parameter properties), because Node runs `src/` directly.
-- Keep the server loopback-only, CLI backends tool-free, and API keys out of CLI and MCP child environments.
+- Keep the server loopback-only, and API keys out of CLI and MCP child environments.
+- Keep CLI backends tool-free in the empty sandbox folder. The one exception is agent mode: a session where the user picked a folder, where only CLI backends run, inside that folder, with tools on.
 - Never store prompt text in the usage database.
 
 ## Learned conventions

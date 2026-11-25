@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { mkdtempSync, realpathSync, rmSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { afterEach, test } from "node:test";
 import {
   buildInvocation,
@@ -145,6 +148,36 @@ test("Codex runs one tool-free turn that reads the prompt from stdin", () => {
   assert.ok(configs.includes("service_tier=default"));
 });
 
+test("agent invocations turn tools on and skip approvals", () => {
+  const agent = (adapter: Backend["adapter"]) =>
+    buildInvocation(makeBackend({ id: "c", adapter }), "hi", undefined, true).args;
+
+  const copilot = agent("copilot");
+  assert.ok(copilot.includes("--allow-all-tools"));
+  assert.ok(!copilot.some((arg) => arg.startsWith("--available-tools")));
+
+  const claude = agent("claude-cli");
+  assert.ok(claude.includes("--dangerously-skip-permissions"));
+  assert.ok(!claude.includes("--tools"));
+  assert.ok(claude.includes("--no-session-persistence"));
+
+  const agy = agent("agy");
+  assert.ok(agy.includes("--dangerously-skip-permissions"));
+  assert.ok(!agy.includes("--settings"));
+  assert.equal(agy.at(-1), "hi");
+
+  // Codex uses its own config and rules, as by hand, but still spends credits at standard speed.
+  const codex = agent("codex");
+  assert.ok(codex.includes("--dangerously-bypass-approvals-and-sandbox"));
+  for (const flag of ["--sandbox", "--ignore-user-config", "--ignore-rules"]) {
+    assert.ok(!codex.includes(flag), flag);
+  }
+  assert.ok(!codex.some((arg) => arg.startsWith("features.") || arg.startsWith("web_search")));
+  assert.ok(codex.includes("service_tier=default"));
+  assert.ok(codex.includes("--ephemeral"));
+  assert.equal(codex.at(-1), "-");
+});
+
 test("CLI invocations pass effort in each CLI's own flag", () => {
   const flagValue = (args: string[], flag: string) =>
     args.includes(flag) ? args[args.indexOf(flag) + 1] : undefined;
@@ -245,6 +278,36 @@ test("CLI adapter stops on timeout", async () => {
     drain(adapter, makeBackend({ id: "c", adapter: "copilot" })),
     (error: BackendError) => error.kind === "timeout",
   );
+});
+
+test("CLI adapter runs chats in the empty sandbox and agents in their folder", async () => {
+  const folder = mkdtempSync(path.join(os.tmpdir(), "switchboard-folder-"));
+  try {
+    const adapter = createCliAdapter(fakeCli("process.stdout.write(process.cwd())"));
+    const backend = makeBackend({ id: "c", adapter: "claude-cli" });
+    const chat = textOf(await drain(adapter, backend));
+    assert.equal(path.basename(chat), "model-switchboard-sandbox");
+    const agent = textOf(await drain(adapter, backend, input({ folder })));
+    assert.equal(realpathSync(agent), realpathSync(folder));
+  } finally {
+    rmSync(folder, { recursive: true, force: true });
+  }
+});
+
+test("agent runs get their own, longer timeout", async () => {
+  const folder = mkdtempSync(path.join(os.tmpdir(), "switchboard-folder-"));
+  try {
+    const slow = "setTimeout(() => process.stdout.write('done'), 400)";
+    const adapter = createCliAdapter(fakeCli(slow), 150, 10_000);
+    const backend = makeBackend({ id: "c", adapter: "copilot" });
+    await assert.rejects(
+      drain(adapter, backend),
+      (error: BackendError) => error.kind === "timeout",
+    );
+    assert.equal(textOf(await drain(adapter, backend, input({ folder }))), "done");
+  } finally {
+    rmSync(folder, { recursive: true, force: true });
+  }
 });
 
 test("HTTP statuses map to failure kinds", () => {

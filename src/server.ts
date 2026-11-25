@@ -3,8 +3,11 @@ import http from "node:http";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import path from "node:path";
 import { Engine, RequestError } from "./engine.ts";
+import { folderName, listFolders } from "./folders.ts";
 import type { McpHub } from "./mcp.ts";
-import type { RunRequest } from "./types.ts";
+import { SessionError } from "./sessions.ts";
+import type { SessionStore } from "./sessions.ts";
+import type { Attachment, RunHints, RunRequest } from "./types.ts";
 
 const MAX_BODY_BYTES = 32 * 1024 * 1024;
 const LOOPBACK = new Set(["localhost", "127.0.0.1", "[::1]"]);
@@ -99,15 +102,110 @@ async function streamRun(engine: Engine, body: unknown, res: ServerResponse): Pr
   res.end();
 }
 
-export function createServer(engine: Engine, mcp: McpHub | undefined, publicDir: string) {
+/** Streams a session's run events as NDJSON. Closing the stream leaves the run going. */
+async function streamSession(
+  sessions: SessionStore,
+  id: string,
+  from: number,
+  res: ServerResponse,
+): Promise<void> {
+  const controller = new AbortController();
+  res.on("close", () => controller.abort());
+  const events = sessions.follow(id, from, controller.signal);
+  // Reading the first event checks the session exists before any headers go out.
+  const first = await events.next();
+  res.writeHead(200, {
+    "content-type": "application/x-ndjson",
+    "cache-control": "no-store",
+    ...SECURITY_HEADERS,
+  });
+  if (!first.done) res.write(`${JSON.stringify(first.value)}\n`);
+  if (!first.done) {
+    for await (const event of events) {
+      if (res.destroyed) break;
+      res.write(`${JSON.stringify(event)}\n`);
+    }
+  }
+  res.end();
+}
+
+function folderEntry(folder: string) {
+  return { path: folder, name: folderName(folder) };
+}
+
+export interface ServerExtras {
+  sessions?: SessionStore;
+  /** Folders whose subfolders are offered when picking a folder to work in. */
+  workspaceRoots?: string[];
+}
+
+export function createServer(
+  engine: Engine,
+  mcp: McpHub | undefined,
+  publicDir: string,
+  extras: ServerExtras = {},
+) {
+  const { sessions, workspaceRoots = [] } = extras;
+  const sessionRoutes = async (req: IncomingMessage, res: ServerResponse, url: URL) => {
+    if (!sessions) throw new HttpError(404, "Not found");
+    const key = `${req.method} ${url.pathname}`;
+    if (key === "GET /api/sessions") return sendJson(res, 200, { sessions: sessions.list() });
+    if (key === "POST /api/sessions") {
+      const body = await readJson(req);
+      const folder = body.folder === undefined || body.folder === null ? null : body.folder;
+      return sendJson(res, 200, sessions.create(folder as string | null));
+    }
+    const match = url.pathname.match(/^\/api\/sessions\/([\w-]+)(?:\/(\w+))?$/);
+    if (!match) throw new HttpError(404, "Not found");
+    const id = match[1] as string;
+    const action = `${req.method} ${match[2] ?? ""}`;
+    switch (action) {
+      case "GET ":
+        return sendJson(res, 200, sessions.get(id));
+      case "DELETE ":
+        sessions.remove(id);
+        return sendJson(res, 200, { ok: true });
+      case "GET events":
+        return streamSession(sessions, id, Number(url.searchParams.get("from")) || 0, res);
+      case "POST messages": {
+        const body = await readJson(req);
+        if (typeof body.text !== "string") throw new HttpError(400, "text must be a string");
+        sessions.send(id, {
+          text: body.text,
+          attachments: body.attachments as Attachment[] | undefined,
+          hints: body.hints as RunHints | undefined,
+        });
+        return sendJson(res, 202, { ok: true });
+      }
+      case "POST stop":
+        sessions.stop(id);
+        return sendJson(res, 200, { ok: true });
+      case "POST seen":
+        sessions.markSeen(id);
+        return sendJson(res, 200, { ok: true });
+    }
+    throw new HttpError(404, "Not found");
+  };
+
   const handle = async (req: IncomingMessage, res: ServerResponse) => {
     if (!isAllowedRequest(req.headers.host, req.headers.origin)) {
       throw new HttpError(403, "Only local requests are allowed");
     }
-    const url = new URL(req.url ?? "/", "http://localhost").pathname;
+    const parsed = new URL(req.url ?? "/", "http://localhost");
+    const url = parsed.pathname;
     const key = `${req.method} ${url}`;
 
     if (req.method === "GET" && (await sendStatic(res, publicDir, url))) return;
+    if (url === "/api/sessions" || url.startsWith("/api/sessions/")) {
+      return sessionRoutes(req, res, parsed);
+    }
+    if (key === "GET /api/folders") {
+      return sendJson(res, 200, {
+        roots: workspaceRoots,
+        folders: listFolders(workspaceRoots),
+        recent: (sessions?.recentFolders() ?? []).map(folderEntry),
+      });
+    }
     if (key === "GET /api/status") {
       await engine.refreshUsage();
       return sendJson(res, 200, engine.status());
@@ -152,7 +250,11 @@ export function createServer(engine: Engine, mcp: McpHub | undefined, publicDir:
         return;
       }
       const status =
-        error instanceof HttpError ? error.status : error instanceof RequestError ? 400 : 500;
+        error instanceof HttpError || error instanceof SessionError
+          ? error.status
+          : error instanceof RequestError
+            ? 400
+            : 500;
       const message = error instanceof Error ? error.message : "Server error";
       sendJson(res, status, { error: message });
     });
