@@ -3,7 +3,8 @@ import http from "node:http";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import path from "node:path";
 import { Engine, RequestError } from "./engine.ts";
-import { folderName, listFolders } from "./folders.ts";
+import { canPickFolder, FolderPickerError, pickFolder } from "./folder-picker.ts";
+import { firstExistingFolder, folderName, listFolders } from "./folders.ts";
 import type { McpHub } from "./mcp.ts";
 import { SessionError } from "./sessions.ts";
 import type { SessionStore } from "./sessions.ts";
@@ -142,13 +143,27 @@ function folderEntry(folder: string) {
   return { path: folder, name: folderName(folder) };
 }
 
+/** The native folder picker on the machine the server runs on, which is the user's. */
+export interface FolderPicker {
+  /** False when there is no screen to show one on, such as over SSH. */
+  available: boolean;
+  /** The folder chosen, or null when the user cancels. Aborting closes the picker. */
+  pick(start: string | undefined, signal: AbortSignal): Promise<string | null>;
+}
+
 export interface ServerExtras {
   sessions?: SessionStore;
   /** Folders whose subfolders are offered when picking a folder to work in. */
   workspaceRoots?: string[];
+  folderPicker?: FolderPicker;
   /** First-run setup: linking accounts, instructions and MCP servers. */
   setup?: SetupService;
 }
+
+const nativeFolderPicker: FolderPicker = {
+  available: canPickFolder(process.platform, process.env),
+  pick: (start, signal) => pickFolder({ start, signal }),
+};
 
 export function createServer(
   engine: Engine,
@@ -156,7 +171,7 @@ export function createServer(
   publicDir: string,
   extras: ServerExtras = {},
 ) {
-  const { sessions, workspaceRoots = [], setup } = extras;
+  const { sessions, workspaceRoots = [], folderPicker = nativeFolderPicker, setup } = extras;
   const setupRoutes = async (req: IncomingMessage, res: ServerResponse, url: string) => {
     if (!setup) throw new HttpError(404, "Not found");
     const key = `${req.method} ${url}`;
@@ -185,6 +200,28 @@ export function createServer(
       return sendJson(res, 200, setup.complete((await readJson(req)).instructions));
     }
     throw new HttpError(404, "Not found");
+  };
+  let picking = false;
+
+  /** Opens the folder picker in the folder asked for, or the first root, until it closes. */
+  const pickRoute = async (req: IncomingMessage, res: ServerResponse) => {
+    const body = await readJson(req);
+    if (picking) throw new HttpError(409, "A folder picker is already open.");
+    picking = true;
+    const controller = new AbortController();
+    // Leaving or reloading the page closes the picker it opened.
+    res.on("close", () => {
+      if (!res.writableFinished) controller.abort();
+    });
+    try {
+      const start = firstExistingFolder([body.start, ...workspaceRoots]);
+      return sendJson(res, 200, { path: await folderPicker.pick(start, controller.signal) });
+    } catch (error) {
+      if (!(error instanceof FolderPickerError)) throw error;
+      throw new HttpError(error.unavailable ? 501 : 500, error.message);
+    } finally {
+      picking = false;
+    }
   };
   const sessionRoutes = async (req: IncomingMessage, res: ServerResponse, url: URL) => {
     if (!sessions) throw new HttpError(404, "Not found");
@@ -245,8 +282,10 @@ export function createServer(
         roots: workspaceRoots,
         folders: listFolders(workspaceRoots),
         recent: (sessions?.recentFolders() ?? []).map(folderEntry),
+        canPick: folderPicker.available,
       });
     }
+    if (key === "POST /api/folders/pick") return pickRoute(req, res);
     if (key === "GET /api/status") {
       await engine.refreshUsage();
       return sendJson(res, 200, engine.status());
