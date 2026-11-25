@@ -1,4 +1,5 @@
-import { menuPosition, sessionMenuItems } from "/menu.js";
+import { menuPosition, sessionMenuItems } from "./menu.js";
+import { folderLabel, groupSessions, newSessionLabel } from "./sidebar.js";
 
 const $ = (id) => document.getElementById(id);
 
@@ -640,15 +641,6 @@ function renderRoute(decision) {
   else $("route").replaceChildren(el("p", "muted", "No prompt routed yet."));
 }
 
-function folderLabel(folder) {
-  return (
-    folder
-      .split(/[\\/]+/)
-      .filter(Boolean)
-      .at(-1) ?? folder
-  );
-}
-
 function renderFolder() {
   const button = $("folder");
   const folder = state.activeFolder;
@@ -707,11 +699,12 @@ async function openSession(id) {
   }
 }
 
-function newSession() {
+/** A blank session, saved on its first prompt. `folder` picks where it works; null is a chat. */
+function newSession(folder = null) {
   stopFollowing();
   state.activeId = null;
   state.activeStatus = "idle";
-  state.activeFolder = null;
+  state.activeFolder = folder;
   history.replaceState(null, "", location.pathname);
   $("thread").replaceChildren(EMPTY.cloneNode(true));
   renderRoute(null);
@@ -772,30 +765,6 @@ function dotState(session) {
   if (session.status === "failed") return "failed";
   if (session.unread && session.id !== state.activeId) return "unread";
   return "idle";
-}
-
-/** Sessions under their folder, the most recently active folder first. Chats go last. */
-function groupSessions(sessions) {
-  const groups = new Map();
-  for (const session of sessions) {
-    const key = session.folder ?? "";
-    if (!groups.has(key)) groups.set(key, []);
-    groups.get(key).push(session);
-  }
-  const counts = new Map();
-  for (const folder of groups.keys()) {
-    if (folder) counts.set(folderLabel(folder), (counts.get(folderLabel(folder)) ?? 0) + 1);
-  }
-  const named = [...groups].map(([folder, list]) => {
-    if (!folder)
-      return { key: "", name: "Chats", title: "No folder: models only write text", list };
-    const parts = folder.split(/[\\/]+/).filter(Boolean);
-    // Two folders with the same name are told apart by their parent.
-    const name =
-      counts.get(folderLabel(folder)) > 1 ? parts.slice(-2).join("/") : folderLabel(folder);
-    return { key: folder, name, title: folder, list };
-  });
-  return [...named.filter((group) => group.key), ...named.filter((group) => !group.key)];
 }
 
 function sessionItem(session) {
@@ -914,10 +883,21 @@ function renderSessions() {
       localStorage.setItem(COLLAPSED_KEY, JSON.stringify([...collapsed]));
       renderSessions();
     });
+    // Beside the fold toggle, not inside it, so starting a session never folds the group.
+    const add = el("button", "quiet group-add", "+");
+    add.type = "button";
+    add.title = newSessionLabel(group);
+    add.setAttribute("aria-label", newSessionLabel(group));
+    add.addEventListener("click", () => {
+      newSession(group.folder);
+      $("prompt").focus();
+    });
+    const bar = el("div", "group-bar");
+    bar.append(head, add);
     const items = el("ul", "session-items");
     items.hidden = !open;
     items.append(...group.list.map(sessionItem));
-    section.append(head, items);
+    section.append(bar, items);
     container.append(section);
   }
 }

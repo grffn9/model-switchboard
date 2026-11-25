@@ -15,6 +15,7 @@ const STATIC_FILES: Record<string, [string, string]> = {
   "/": ["index.html", "text/html; charset=utf-8"],
   "/app.js": ["app.js", "text/javascript; charset=utf-8"],
   "/menu.js": ["menu.js", "text/javascript; charset=utf-8"],
+  "/sidebar.js": ["sidebar.js", "text/javascript; charset=utf-8"],
   "/styles.css": ["styles.css", "text/css; charset=utf-8"],
 };
 const SECURITY_HEADERS = {
