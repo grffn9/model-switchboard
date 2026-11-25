@@ -501,6 +501,26 @@ select {
   text-align: right;
 }
 
+.backend-group {
+  border-top: 1px solid var(--line);
+  padding: 4px 0;
+}
+
+.backend-group:first-child {
+  border-top: 0;
+}
+
+.backend-group > summary {
+  cursor: pointer;
+  color: var(--ink-secondary);
+  font-size: 0.82rem;
+  padding: 2px 0;
+}
+
+.backend-group > .row {
+  padding-left: 14px;
+}
+
 .table-wrap {
   overflow-x: auto;
 }
