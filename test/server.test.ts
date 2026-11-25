@@ -65,6 +65,14 @@ test("isAllowedRequest accepts loopback only", () => {
   assert.equal(isAllowedRequest(undefined), false);
 });
 
+test("the front end's scripts are served as JavaScript", async () => {
+  for (const url of ["/app.js", "/menu.js"]) {
+    const res = await request("GET", url);
+    assert.equal(res.status, 200, url);
+    assert.equal(res.headers["content-type"], "text/javascript; charset=utf-8", url);
+  }
+});
+
 test("a rebinding Host header is rejected", async () => {
   const res = await request("GET", "/api/status", { headers: { host: "evil.test" } });
   assert.equal(res.status, 403);

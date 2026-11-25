@@ -1,0 +1,47 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { menuPosition, sessionMenuItems } from "../public/menu.js";
+
+const menu = { width: 160, height: 40 };
+const view = { width: 800, height: 600 };
+
+test("a menu opens at the pointer when it fits", () => {
+  assert.deepEqual(menuPosition({ x: 100, y: 50 }, menu, view), { left: 100, top: 50 });
+});
+
+test("a menu opens left of the pointer near the window's right edge", () => {
+  assert.deepEqual(menuPosition({ x: 780, y: 50 }, menu, view), { left: 620, top: 50 });
+});
+
+test("a menu opens above the pointer near the window's bottom edge", () => {
+  assert.deepEqual(menuPosition({ x: 100, y: 590 }, menu, view), { left: 100, top: 550 });
+});
+
+test("a menu with no room on either side of the pointer keeps to the window", () => {
+  const small = { width: 200, height: 60 };
+  assert.deepEqual(menuPosition({ x: 120, y: 30 }, menu, small), { left: 36, top: 16 });
+  assert.deepEqual(menuPosition({ x: 10, y: 10 }, { width: 300, height: 90 }, small), {
+    left: 4,
+    top: 4,
+  });
+});
+
+test("a session's menu offers Delete", () => {
+  for (const status of ["idle", "failed"]) {
+    assert.deepEqual(sessionMenuItems({ status }), [
+      { action: "delete", label: "Delete", danger: true, disabled: false, note: "" },
+    ]);
+  }
+});
+
+test("a running session's Delete is disabled until it is stopped", () => {
+  assert.deepEqual(sessionMenuItems({ status: "running" }), [
+    {
+      action: "delete",
+      label: "Delete",
+      danger: true,
+      disabled: true,
+      note: "Stop this session to delete it.",
+    },
+  ]);
+});
