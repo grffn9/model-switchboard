@@ -110,13 +110,13 @@ export class Engine {
 
   /**
    * An account's usage. The provider's own numbers win when they can be read; otherwise the
-   * ledger checks calls made here against the config estimates. Cooldowns apply either way.
+   * ledger checks calls made here against any caps set in the config. Cooldowns apply either way.
    */
   private usage(account: Account, now: number): AccountUsage {
     const ledger = this.deps.ledger.headroom(account, now);
     const live = account.liveUsage ? this.deps.liveUsage?.get(account.id) : undefined;
     const base = { checkedAt: live?.checkedAt ?? null, liveError: live?.error ?? null };
-    if (!live?.limits) return { ...ledger, ...base, source: "estimate" };
+    if (!live?.limits) return { ...ledger, ...base, source: "config" };
     return {
       ...ledger,
       ...base,
