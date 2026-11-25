@@ -1,4 +1,5 @@
 import { menuPosition, sessionMenuItems } from "./menu.js";
+import { pastedImages } from "./paste.js";
 import { folderLabel, groupSessions, newSessionLabel } from "./sidebar.js";
 
 const $ = (id) => document.getElementById(id);
@@ -720,7 +721,9 @@ function renderFolder() {
   // CLIs cannot read attachments, and only CLIs work in folders.
   $("attach").disabled = Boolean(folder);
   $("attach-label").classList.toggle("disabled", Boolean(folder));
-  $("attach-label").title = folder ? "Agents in a folder cannot read attachments" : "";
+  $("attach-label").title = folder
+    ? "Agents in a folder cannot read attachments"
+    : "Attach files, or paste a screenshot into the message";
   if (folder && state.files.length) {
     state.files = [];
     renderFiles();
@@ -1104,6 +1107,25 @@ $("attach").addEventListener("change", async (event) => {
     showStatusError(error);
   }
   event.target.value = "";
+});
+// Ctrl+V (Cmd+V) of a screenshot attaches it, the same as picking it with Attach.
+$("composer").addEventListener("paste", async (event) => {
+  const images = pastedImages(
+    event.clipboardData,
+    state.files.map((file) => file.name),
+  );
+  if (!images.length) return;
+  event.preventDefault();
+  if ($("attach").disabled) {
+    $("composer-status").textContent = "Agents in a folder cannot read attachments";
+    return;
+  }
+  try {
+    state.files.push(...(await Promise.all(images.map(readFile))));
+    renderFiles();
+  } catch (error) {
+    showStatusError(error);
+  }
 });
 $("new-session").addEventListener("click", () => {
   newSession();
