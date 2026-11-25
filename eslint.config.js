@@ -12,6 +12,7 @@ export default tseslint.config(
         document: "readonly",
         window: "readonly",
         fetch: "readonly",
+        File: "readonly",
         FileReader: "readonly",
         TextDecoder: "readonly",
         AbortController: "readonly",
