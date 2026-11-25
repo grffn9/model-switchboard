@@ -131,6 +131,11 @@ export interface RunHints {
   task?: Task;
   private?: boolean;
   useDecisionModel?: boolean;
+  /**
+   * A library prompt the page put into the prompt, so the router can tell it apart from your
+   * own words. Ignored unless the prompt still contains `text` unchanged.
+   */
+  library?: { name: string; text: string };
 }
 
 export interface RunRequest {

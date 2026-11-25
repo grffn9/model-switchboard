@@ -7,7 +7,9 @@ import {
   canWorkInFolder,
   classify,
   DECISION_SHORTLIST,
+  earlierDigest,
   estimateComplexity,
+  excerpt,
   fallbackOrder,
   inputModes,
   parseDecisionAnswers,
@@ -207,7 +209,7 @@ test("the decision prompt lists only the top candidates, best first", () => {
     0.05,
   );
   const prompt = buildDecisionPrompt(
-    "hi",
+    { request: "hi" },
     ranked,
     new Map(backends.map((b) => [b.id, b])),
     "balanced",
@@ -230,7 +232,7 @@ test("the decision model's options are this app's own candidates", () => {
     0.05,
   );
   const request = buildDecisionQuestions(
-    "x".repeat(5000),
+    { request: "x".repeat(5000) },
     ranked,
     new Map(backends.map((backend) => [backend.id, backend])),
     "cheap",
@@ -244,7 +246,7 @@ test("the decision model's options are this app's own candidates", () => {
   assert.equal(questions.task?.type, "choice");
   assert.ok(!("vision" in (questions.task?.criteria as object)));
   assert.equal(questions.complexity?.type, "score");
-  assert.equal((request.state as { prompt: string }).prompt.length, 4000);
+  assert.equal((request.state as { request: string }).request.length, 3000);
 });
 
 test("the decision model is told the task's size and which accounts report no usage", () => {
@@ -267,7 +269,13 @@ test("the decision model is told the task's size and which accounts report no us
   );
   const backends = new Map([known, unknown].map((backend) => [backend.id, backend]));
 
-  const typed = buildDecisionQuestions("Add a login form", ranked, backends, "balanced", true);
+  const typed = buildDecisionQuestions(
+    { request: "Add a login form" },
+    ranked,
+    backends,
+    "balanced",
+    true,
+  );
   const question = (typed.questions as Record<string, { instructions: string; criteria: object }>)
     .backend;
   const options = question?.criteria as Record<string, string>;
@@ -278,7 +286,7 @@ test("the decision model is told the task's size and which accounts report no us
   assert.match(question?.instructions ?? "", /This prompt is agent work in a folder/);
   assert.doesNotMatch(
     (
-      buildDecisionQuestions("hi", ranked, backends, "balanced").questions as Record<
+      buildDecisionQuestions({ request: "hi" }, ranked, backends, "balanced").questions as Record<
         string,
         { instructions: string }
       >
@@ -286,10 +294,101 @@ test("the decision model is told the task's size and which accounts report no us
     /agent work in a folder\./,
   );
 
-  const prompt = buildDecisionPrompt("Add a login form", ranked, backends, "balanced", true);
+  const prompt = buildDecisionPrompt(
+    { request: "Add a login form" },
+    ranked,
+    backends,
+    "balanced",
+    true,
+  );
   assert.match(prompt, /- unknown \| subscription \| quota not reported \|/);
   assert.match(prompt, /- known \| subscription \| quota left 40% \|/);
   assert.match(prompt, /This prompt is agent work in a folder/);
+});
+
+test("excerpt keeps the start and end of long text within its budget", () => {
+  assert.equal(excerpt("  short  ", 100), "short");
+  const long = `START ${"x".repeat(5000)} END`;
+  const cut = excerpt(long, 300);
+  assert.ok(cut.length <= 300);
+  assert.ok(cut.startsWith("START"));
+  assert.ok(cut.endsWith("END"));
+  assert.match(cut, /\[…\]/);
+});
+
+test("the earlier conversation digest keeps the newest turns within budget", () => {
+  const messages = Array.from({ length: 30 }, (_, index) => ({
+    role: index % 2 ? ("assistant" as const) : ("user" as const),
+    content: `turn ${index} ${"y".repeat(400)}`,
+  }));
+  const digest = earlierDigest(messages, 1500);
+  assert.ok(digest.length <= 1600);
+  assert.match(digest, /^\(\d+ earlier messages left out\)/);
+  assert.match(digest, /Assistant: turn 29 /);
+  assert.doesNotMatch(digest, /turn 0 /);
+  assert.equal(earlierDigest([]), "");
+  assert.equal(earlierDigest([{ role: "user", content: "Hi\n\nthere" }]), "User: Hi there");
+});
+
+test("the decision model reads your words apart from a long library prompt and the conversation", () => {
+  const backends = [makeBackend({ id: "a", skills: { code: 9 } }), makeBackend({ id: "b" })];
+  const ranked = rankCandidates(
+    backends.map((backend) => ({ backend, account: makeAccount("main"), headroom: 1 })),
+    "code",
+    "balanced",
+    2,
+    0.05,
+  );
+  const byId = new Map(backends.map((backend) => [backend.id, backend]));
+  const input = {
+    request: "Port the billing module to the new API",
+    library: { name: "deep-review", text: `Be thorough. ${"rule ".repeat(2000)}` },
+    earlier: [
+      { role: "user" as const, content: "We're migrating the payments service" },
+      { role: "assistant" as const, content: "Here's a migration plan" },
+    ],
+  };
+
+  const state = buildDecisionQuestions(input, ranked, byId, "balanced").state as {
+    request: string;
+    libraryPrompt: { name: string; text: string };
+    earlierConversation: string;
+  };
+  assert.equal(state.request, "Port the billing module to the new API");
+  assert.equal(state.libraryPrompt.name, "deep-review");
+  assert.ok(state.libraryPrompt.text.startsWith("Be thorough."));
+  assert.ok(state.libraryPrompt.text.length <= 1500);
+  assert.equal(
+    state.earlierConversation,
+    "User: We're migrating the payments service\nAssistant: Here's a migration plan",
+  );
+
+  const prompt = buildDecisionPrompt(input, ranked, byId, "balanced");
+  assert.match(prompt, /<user_prompt>\nPort the billing module to the new API\n<\/user_prompt>/);
+  assert.match(prompt, /"deep-review" from their prompt library:\n<library_prompt>\nBe thorough/);
+  assert.match(prompt, /<earlier_conversation>\nUser: We're migrating/);
+
+  // A library prompt sent on its own is the request, and nothing extra is added for a new chat.
+  const alone = buildDecisionQuestions(
+    { request: "  ", library: { name: "standup", text: "Write my standup" } },
+    ranked,
+    byId,
+    "balanced",
+  ).state;
+  assert.deepEqual(alone, {
+    request: "Write my standup",
+    libraryPrompt: { name: "standup" },
+    work: "chat",
+  });
+  assert.match(
+    buildDecisionPrompt(
+      { request: "", library: { name: "standup", text: "Write my standup" } },
+      ranked,
+      byId,
+      "balanced",
+    ),
+    /<user_prompt>\nWrite my standup\n<\/user_prompt>\nThe prompt is "standup" from the user's prompt library\./,
+  );
 });
 
 test("parseDecisionAnswers reads typed answers and rejects refusals", () => {

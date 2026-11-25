@@ -21,7 +21,7 @@ import {
   rankCandidates,
   taskSize,
 } from "./router.ts";
-import type { RankInput, Verdict } from "./router.ts";
+import type { DecisionInput, RankInput, Verdict } from "./router.ts";
 import { BackendError, EFFORTS, PRIORITIES, TASKS } from "./types.ts";
 import type {
   Account,
@@ -76,6 +76,8 @@ interface Prepared {
   attachments: Attachment[];
   hints: NonNullable<RunRequest["hints"]>;
   lastText: string;
+  /** What the decision model reads: your words, any library prompt, the conversation so far. */
+  decisionInput: DecisionInput;
   injected: boolean;
   /** Set for agent mode: the folder the CLI works in. */
   folder?: string;
@@ -290,15 +292,45 @@ export class Engine {
 
     const folder = request.folder === undefined ? undefined : checkFolder(request.folder);
 
+    const library = hints.library;
+    if (
+      library !== undefined &&
+      (typeof library?.name !== "string" || typeof library.text !== "string")
+    ) {
+      throw new RequestError("library needs a prompt name and text");
+    }
+
+    // The decision model reads your own words apart from any library prompt framing them.
+    const decisionInput: DecisionInput = {
+      request: last.content,
+      earlier: messages.slice(0, -1),
+    };
     let injected = false;
     if (this.deps.mcp && last.content.startsWith("/")) {
       const expanded = await this.deps.mcp.expandSlash(last.content);
       if (expanded !== null) {
-        last.content = expanded;
+        last.content = expanded.text;
         injected = true;
+        decisionInput.request = expanded.request;
+        decisionInput.library = { name: expanded.name, text: expanded.template };
+      }
+    } else if (library?.text.trim()) {
+      const text = library.text.trim();
+      const at = last.content.indexOf(text);
+      if (at >= 0) {
+        decisionInput.request = last.content.slice(0, at) + last.content.slice(at + text.length);
+        decisionInput.library = { name: library.name, text };
       }
     }
-    return { messages, attachments, hints, lastText: last.content, injected, folder };
+    return {
+      messages,
+      attachments,
+      hints,
+      lastText: last.content,
+      decisionInput,
+      injected,
+      folder,
+    };
   }
 
   private rank(
@@ -341,7 +373,7 @@ export class Engine {
   }
 
   private async askDecisionModel(
-    text: string,
+    input: DecisionInput,
     ranked: Candidate[],
     priority: Priority,
     isPrivate: boolean,
@@ -359,9 +391,9 @@ export class Engine {
       // Decision models answer typed questions; chat models get the same question as a prompt.
       const typed = backend.adapter === "decisions";
       const decision = typed
-        ? buildDecisionQuestions(text, ranked, this.byId, priority, inFolder)
+        ? buildDecisionQuestions(input, ranked, this.byId, priority, inFolder)
         : undefined;
-      const prompt = typed ? "" : buildDecisionPrompt(text, ranked, this.byId, priority, inFolder);
+      const prompt = typed ? "" : buildDecisionPrompt(input, ranked, this.byId, priority, inFolder);
       const timeout = AbortSignal.timeout(decisionTimeoutMs);
       const callSignal = AbortSignal.any([signal, timeout]);
       let output = "";
@@ -449,7 +481,7 @@ export class Engine {
 
     if (ranked.length > 1 && hints.useDecisionModel !== false) {
       const answer = await this.askDecisionModel(
-        lastText,
+        prepared.decisionInput,
         ranked,
         priority,
         isPrivate,

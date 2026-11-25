@@ -11,6 +11,8 @@ const state = {
   files: [],
   prompts: [],
   selectedPrompt: null,
+  /** The library prompt last put in the composer, so the router can tell it from your words. */
+  library: null,
   /** The models the Model menu lists, so it is rebuilt only when linking changes them. */
   modelOptions: null,
   backends: [],
@@ -996,6 +998,8 @@ async function send() {
       state.activeId = session.id;
       history.replaceState(null, "", `#${session.id}`);
     }
+    // Sent only while the library prompt is still in the composer unchanged.
+    const library = state.library?.text && text.includes(state.library.text) ? state.library : null;
     await api(`/api/sessions/${state.activeId}/messages`, {
       text,
       attachments: state.files,
@@ -1004,9 +1008,11 @@ async function send() {
         backend: $("backend").value,
         effort: $("effort").value,
         private: $("private").checked,
+        ...(library && { library }),
       },
     });
     input.value = "";
+    state.library = null;
     state.files = [];
     renderFiles();
     refreshSessions();
@@ -1431,6 +1437,7 @@ $("prompt-form").addEventListener("submit", async (event) => {
     });
     const composer = $("prompt");
     composer.value = composer.value ? `${composer.value}\n\n${text}` : text;
+    state.library = { name: prompt.name, text: text.trim() };
     $("prompt-dialog").close();
     composer.focus();
   } catch (error) {
