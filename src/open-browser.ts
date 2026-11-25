@@ -6,6 +6,15 @@ type Env = Record<string, string | undefined>;
 /** A browser started from here keeps its environment, so it never gets the dashboard's keys. */
 const SECRET_ENV = /(_API_KEY$|^ANTHROPIC_|^(GH|GITHUB|COPILOT_GITHUB)_TOKEN$)/i;
 
+/** The environment for a desktop app started from here: everything but API keys and tokens. */
+export function launcherEnv(env: Env): Record<string, string> {
+  const childEnv: Record<string, string> = {};
+  for (const [key, value] of Object.entries(env)) {
+    if (value !== undefined && !SECRET_ENV.test(key)) childEnv[key] = value;
+  }
+  return childEnv;
+}
+
 export interface OpenBrowserOptions {
   platform?: NodeJS.Platform;
   env?: Env;
@@ -29,12 +38,12 @@ export function openBrowser(url: string, options: OpenBrowserOptions = {}): void
   };
 
   const { command, args } = browserCommand(url, platform);
-  const childEnv: Record<string, string> = {};
-  for (const [key, value] of Object.entries(env)) {
-    if (value !== undefined && !SECRET_ENV.test(key)) childEnv[key] = value;
-  }
   try {
-    const child = spawn(command, args, { env: childEnv, stdio: "ignore", windowsHide: true });
+    const child = spawn(command, args, {
+      env: launcherEnv(env),
+      stdio: "ignore",
+      windowsHide: true,
+    });
     child.on("error", (error) => fail(error.message));
     child.on("exit", (code) => {
       if (code) fail(`${command} ended with exit code ${code}`);
@@ -55,8 +64,12 @@ const OFF = new Set(["false", "0", "no", "off"]);
 export function shouldOpenBrowser(argv: string[], env: Env, platform: NodeJS.Platform): boolean {
   if (!argv.includes("--open")) return false;
   if (OFF.has(env.SWITCHBOARD_OPEN_BROWSER?.trim().toLowerCase() ?? "")) return false;
+  return hasScreen(platform, env);
+}
+
+/** Windows and macOS always have one; elsewhere it takes X11 or Wayland, which SSH lacks. */
+export function hasScreen(platform: NodeJS.Platform, env: Env): boolean {
   if (platform === "win32" || platform === "darwin") return true;
-  // Elsewhere a browser needs X11 or Wayland; a VPS reached over SSH has neither.
   return Boolean(env.DISPLAY || env.WAYLAND_DISPLAY);
 }
 

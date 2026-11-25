@@ -57,7 +57,7 @@ function el(tag, className, text) {
   return node;
 }
 
-async function api(url, body, method) {
+async function api(url, body, method, signal) {
   const options = body
     ? {
         method: method ?? "POST",
@@ -65,7 +65,7 @@ async function api(url, body, method) {
         body: JSON.stringify(body),
       }
     : { method: method ?? "GET" };
-  const response = await fetch(url, options);
+  const response = await fetch(url, { ...options, signal });
   const data = await response.json().catch(() => ({}));
   if (!response.ok) throw new Error(data.error || `Request failed (${response.status})`);
   return data;
@@ -1111,9 +1111,43 @@ async function openFolders() {
   }
   $("folder-search").value = "";
   $("folder-path").value = state.activeFolder ?? "";
+  // The picker opens on the machine running the server, so it is offered only where it can show.
+  $("browse-folder").hidden = !state.folders.canPick;
+  $("folder-path-label").textContent = state.folders.canPick
+    ? "Or browse for a folder, or enter its full path"
+    : "Or enter a folder's full path";
+  $("folder-error").hidden = true;
   renderFolderList();
   $("folder-dialog").showModal();
   $("folder-search").focus();
+}
+
+/** Aborting this closes the open folder picker. */
+let folderPick = null;
+
+/** Opens the system's folder picker and uses the folder chosen there. */
+async function browseFolder() {
+  const button = $("browse-folder");
+  const error = $("folder-error");
+  error.hidden = true;
+  button.disabled = true;
+  button.textContent = "Choosing…";
+  folderPick = new AbortController();
+  try {
+    const start = $("folder-path").value.trim() || null;
+    const { path } = await api("/api/folders/pick", { start }, "POST", folderPick.signal);
+    // A folder chosen after this dialog closed belongs to no session, so it is dropped.
+    if (path && $("folder-dialog").open) chooseFolder(path);
+  } catch (caught) {
+    if (caught.name !== "AbortError") {
+      error.textContent = caught.message;
+      error.hidden = false;
+    }
+  } finally {
+    folderPick = null;
+    button.disabled = false;
+    button.textContent = "Browse…";
+  }
 }
 
 function chooseFolder(folder) {
@@ -1238,6 +1272,9 @@ document.addEventListener("scroll", () => closeSessionMenu(), { capture: true, p
 window.addEventListener("resize", () => closeSessionMenu());
 window.addEventListener("blur", () => closeSessionMenu());
 $("close-folders").addEventListener("click", () => $("folder-dialog").close());
+$("browse-folder").addEventListener("click", browseFolder);
+// Closing the dialog, by Close or Escape, closes a folder picker it opened.
+$("folder-dialog").addEventListener("close", () => folderPick?.abort());
 $("folder-search").addEventListener("input", renderFolderList);
 $("folder-form").addEventListener("submit", (event) => {
   event.preventDefault();

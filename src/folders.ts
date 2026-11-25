@@ -1,4 +1,4 @@
-import { readdirSync } from "node:fs";
+import { readdirSync, statSync } from "node:fs";
 import path from "node:path";
 
 export interface FolderEntry {
@@ -12,6 +12,16 @@ const SKIPPED = new Set(["node_modules"]);
 /** A folder's last part, or the whole path for a drive or file system root. */
 export function folderName(folder: string): string {
   return path.basename(folder) || folder;
+}
+
+/** The first candidate that is a full path to a folder that exists, if any. */
+export function firstExistingFolder(candidates: unknown[]): string | undefined {
+  return candidates.find(
+    (candidate): candidate is string =>
+      typeof candidate === "string" &&
+      path.isAbsolute(candidate) &&
+      (statSync(candidate, { throwIfNoEntry: false })?.isDirectory() ?? false),
+  );
 }
 
 /**

@@ -1477,14 +1477,20 @@ dialog input[type="text"] {
   font-size: var(--text-small);
 }
 
+/* On a narrow screen the buttons wrap below the path, so it keeps room to be read. */
 .folder-form-row {
   display: flex;
+  flex-wrap: wrap;
   gap: var(--space-2);
 }
 
 .folder-form-row input {
-  flex: 1;
+  flex: 1 1 12rem;
   min-width: 0;
+}
+
+#browse-folder[hidden] {
+  display: none;
 }
 
 #prompt-form h3 {
