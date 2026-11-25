@@ -33,12 +33,15 @@ export interface LimitRule {
   usd?: number;
 }
 
-export type LiveUsageSource = "copilot" | "claude";
+export type LiveUsageSource = "copilot" | "claude" | "codex";
 
 /** Where to read an account's real usage from its provider, instead of estimating it. */
 export interface LiveUsageConfig {
   source: LiveUsageSource;
-  /** Claude only: the CLAUDE_CONFIG_DIR folder whose sign-in to read. Empty means ~/.claude. */
+  /**
+   * Claude and Codex: the CLAUDE_CONFIG_DIR or CODEX_HOME folder whose sign-in to read.
+   * Empty means the CLI's default, ~/.claude or ~/.codex.
+   */
   configDir?: string;
 }
 
@@ -166,8 +169,14 @@ export class BackendError extends Error {
   }
 }
 
+/**
+ * A provider limit's window. "balance" is a prepaid credit balance with no total, such as Codex
+ * credits: limit is the amount left, nothing counts as used, and remaining is 1 until it is gone.
+ */
+export type UsageWindow = LimitWindow | "balance";
+
 export interface LimitUsage {
-  window: LimitWindow;
+  window: UsageWindow;
   /** credits and percent come only from providers; the ledger counts requests, tokens and usd. */
   metric: "requests" | "tokens" | "usd" | "credits" | "percent";
   used: number;

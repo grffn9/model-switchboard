@@ -335,7 +335,11 @@ test("accounts can read live usage from their provider", () => {
     configDir: "profiles/max",
   });
   assert.deepEqual(usage('{ source: claude, configDir: "${DIR}" }'), { source: "claude" });
-  assert.throws(() => usage("{ source: openai }"), /liveUsage.source must be copilot or claude/);
+  assert.deepEqual(usage('{ source: codex, configDir: "${CODEX_HOME}" }'), { source: "codex" });
+  assert.throws(
+    () => usage("{ source: openai }"),
+    /liveUsage.source must be copilot, claude or codex/,
+  );
 });
 
 test("the shipped config guesses no provider limits, only sets dollar budgets", () => {

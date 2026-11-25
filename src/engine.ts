@@ -1,5 +1,6 @@
 import { checkBackend } from "./availability.ts";
 import { chooseEffort, EFFORT_SLOT } from "./effort.ts";
+import { providerHeadroom } from "./live-usage.ts";
 import type { LiveUsage } from "./live-usage.ts";
 import type { McpHub } from "./mcp.ts";
 import { detectSensitive } from "./privacy.ts";
@@ -124,7 +125,7 @@ export class Engine {
       ...base,
       source: "provider",
       limits: live.limits,
-      headroom: live.limits.length ? Math.min(...live.limits.map((limit) => limit.remaining)) : 1,
+      headroom: providerHeadroom(live.limits),
     };
   }
 
