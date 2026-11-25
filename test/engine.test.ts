@@ -542,6 +542,34 @@ test("a picked API model cannot work in a folder", async () => {
   }
 });
 
+test("an agent's steps stream through, and are progress rather than output", async () => {
+  const { engine, calls, folder } = agentSetup({
+    claude: async function* () {
+      yield { type: "step", tool: "Edit", summary: "Edited src/login.ts" };
+      throw new BackendError("unavailable", "claude exited with 1: crashed");
+    },
+    copilot: async function* () {
+      yield { type: "step", tool: "powershell", summary: "Ran `npm test`" };
+      yield { type: "text", text: "Added the form." };
+    },
+  });
+  try {
+    const events = await collect(engine, { ...ask("Add a login form"), folder });
+    assert.deepEqual(
+      events.filter((event) => event.type !== "decision").map((event) => event.type),
+      ["attempt", "step", "fallback", "attempt", "step", "text", "done"],
+    );
+    assert.equal(typeof eventOf(events, "attempt")?.startedAt, "number");
+    assert.deepEqual(
+      calls.map((call) => call.backend),
+      ["claude", "copilot"],
+    );
+    assert.equal(outputOf(events), "Added the form.");
+  } finally {
+    rmSync(folder, { recursive: true, force: true });
+  }
+});
+
 test("an agent that times out is not restarted on another backend", async () => {
   const { engine, calls, folder } = agentSetup({
     claude: fails(new BackendError("timeout", "claude timed out")),

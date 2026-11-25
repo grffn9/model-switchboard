@@ -547,6 +547,41 @@ select {
   font-size: 0.8rem;
 }
 
+.steps {
+  margin-bottom: 8px;
+  color: var(--ink-secondary);
+  font-size: 0.82rem;
+}
+
+.steps summary {
+  width: fit-content;
+  color: var(--ink-muted);
+  cursor: pointer;
+}
+
+.steps ol {
+  max-height: 260px;
+  margin: 4px 0 0;
+  padding: 2px 0 2px 12px;
+  overflow-y: auto;
+  border-left: 2px solid var(--line);
+  list-style: none;
+}
+
+.steps li {
+  padding: 1px 0;
+  overflow-wrap: anywhere;
+}
+
+.steps li.said {
+  color: var(--ink-muted);
+  font-style: italic;
+}
+
+.steps li.fallback {
+  color: var(--critical);
+}
+
 .message .foot {
   margin-top: 5px;
   color: var(--ink-muted);

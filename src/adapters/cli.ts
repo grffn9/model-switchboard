@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import crossSpawn from "cross-spawn";
 import { applyEffort } from "../effort.ts";
+import { AgentStream } from "./agent-stream.ts";
 import { BackendError } from "../types.ts";
 import type { Adapter, Backend, ChatMessage, Effort } from "../types.ts";
 
@@ -93,6 +94,7 @@ export function flatten(messages: ChatMessage[]): string {
  * A chat invocation disables tools, so a routed prompt can only produce text. An agent
  * invocation runs in a folder the user picked, with tools on and approvals skipped, since no
  * one is there to approve them; it uses the CLI's own setup, as running it there by hand would.
+ * Agents print JSON lines, so each step can be shown as it happens (see agent-stream.ts).
  */
 export function buildInvocation(
   backend: Backend,
@@ -106,7 +108,7 @@ export function buildInvocation(
     case "copilot":
       return {
         args: [
-          "-s",
+          ...(agent ? ["--output-format", "json"] : ["-s"]),
           "--no-auto-update",
           ...(agent
             ? ["--allow-all-tools"]
@@ -124,11 +126,16 @@ export function buildInvocation(
           "--model",
           model,
           ...effortArgs("--effort"),
-          "--output-format",
-          "text",
           ...(agent
-            ? ["--dangerously-skip-permissions"]
-            : ["--tools", "", "--strict-mcp-config", "--disable-slash-commands"]),
+            ? ["--output-format", "stream-json", "--verbose", "--dangerously-skip-permissions"]
+            : [
+                "--output-format",
+                "text",
+                "--tools",
+                "",
+                "--strict-mcp-config",
+                "--disable-slash-commands",
+              ]),
           // Keeps these runs out of the user's own Claude Code session list.
           "--no-session-persistence",
         ],
@@ -143,7 +150,7 @@ export function buildInvocation(
           model,
           ...(effort ? ["-c", `model_reasoning_effort=${effort}`] : []),
           ...(agent
-            ? ["--dangerously-bypass-approvals-and-sandbox"]
+            ? ["--json", "--dangerously-bypass-approvals-and-sandbox"]
             : [
                 ...CODEX_TOOLS_OFF.flatMap((setting) => ["-c", setting]),
                 "--sandbox",
@@ -174,7 +181,7 @@ export function buildInvocation(
           model,
           ...effortArgs("--effort"),
           ...(agent
-            ? ["--dangerously-skip-permissions"]
+            ? ["--output-format", "stream-json", "--dangerously-skip-permissions"]
             : ["--disable-slash-commands", "--settings", AGY_DENY_ALL_TOOLS]),
           "-p",
           prompt,
@@ -274,12 +281,17 @@ export function createCliAdapter(
     input.signal.addEventListener("abort", stop, { once: true });
     if (input.signal.aborted) stop();
 
+    const stream = agent ? new AgentStream(backend.adapter, input.folder) : null;
     let held = "";
     let released = false;
     try {
       child.stdout.setEncoding("utf8");
       for await (const chunk of child.stdout as AsyncIterable<string>) {
         const clean = chunk.replace(ANSI, "");
+        if (stream) {
+          yield* stream.push(clean);
+          continue;
+        }
         if (released) {
           yield { type: "text", text: clean };
           continue;
@@ -295,6 +307,20 @@ export function createCliAdapter(
       if (input.signal.aborted) throw new BackendError("cancelled", "Request cancelled");
       if (timedOut) throw new BackendError("timeout", `${command} timed out`);
       if (spawnError) throw new BackendError("unavailable", `Could not start ${command}`);
+      if (stream) {
+        const outcome = stream.finish();
+        yield* outcome.steps;
+        const { text } = outcome;
+        if (code !== 0 || outcome.fatal || (!text.trim() && outcome.errors.length)) {
+          throw classifyFailure(`${outcome.errors.join("\n")}\n${stderr}\n${text}`, command, code);
+        }
+        if (text.length <= HOLD_BACK_CHARS && RATE_LIMIT.test(text)) {
+          throw classifyFailure(text, command, code);
+        }
+        if (!text.trim()) throw new BackendError("unavailable", `${command} returned no output`);
+        yield { type: "text", text };
+        return;
+      }
       if (code !== 0) throw classifyFailure(`${stderr}\n${held}`, command, code);
       if (!released) {
         if (RATE_LIMIT.test(held)) throw classifyFailure(held, command, code);
