@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import os from "node:os";
@@ -91,6 +92,18 @@ test("serves the dashboard with a strict content policy", async () => {
   assert.equal(res.status, 200);
   assert.match(res.body, /Model Switchboard/);
   assert.match(String(res.headers["content-security-policy"]), /script-src 'self'/);
+});
+
+test("serves the sidebar module, and every module the page imports, as JavaScript", async () => {
+  const app = await readFile(path.resolve(import.meta.dirname, "..", "public", "app.js"), "utf8");
+  const imported = [...app.matchAll(/^import [^;]+ from "\.(\/[\w.-]+\.js)";/gm)].map(
+    (match) => match[1] as string,
+  );
+  for (const url of new Set(["/sidebar.js", ...imported])) {
+    const res = await request("GET", url);
+    assert.equal(res.status, 200, `${url} is not served`);
+    assert.match(String(res.headers["content-type"]), /^text\/javascript/);
+  }
 });
 
 test("does not serve files outside the allowlist", async () => {
