@@ -47,7 +47,9 @@ const RATE_LIMIT_COOLDOWN_MS = 15 * 60_000;
 const CLI_RATE_LIMIT_COOLDOWN_MS = 60 * 60_000;
 const AUTH_COOLDOWN_MS = 60 * 60_000;
 const MODEL_BLOCK_MS = 6 * 60 * 60_000;
-const MODEL_MISSING = /model\b.*\b(?:not available|not found|does not exist)|HTTP 404/i;
+/** Includes Codex's "model is not supported when using Codex with a ChatGPT account". */
+const MODEL_MISSING =
+  /model\b.*\b(?:not available|not found|does not exist|not supported)|HTTP 404/i;
 /** A provider turning down the effort level rather than the prompt. */
 const EFFORT_REJECTED = /\beffort\b|thinking.?level/i;
 const FAILS_OVER: FailureKind[] = ["rate_limit", "auth", "unavailable", "timeout"];

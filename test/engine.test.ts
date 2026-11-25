@@ -282,6 +282,18 @@ test("a model the account cannot use is skipped without pausing the account", as
   assert.equal(calls.filter((call) => call.backend === "best").length, 1);
 });
 
+test("a model Codex does not support for the sign-in is skipped on later prompts", async () => {
+  const message =
+    "codex exited with 1: The 'gpt-6.1-sol' model is not supported when using Codex with a ChatGPT account.";
+  const { engine, calls } = setup(makeConfig(twoBackends()), {
+    best: fails(new BackendError("unavailable", message)),
+    next: replies("rescued"),
+  });
+  assert.equal(outputOf(await collect(engine, ask("Fix this bug"))), "rescued");
+  assert.equal(outputOf(await collect(engine, ask("Fix this bug"))), "rescued");
+  assert.equal(calls.filter((call) => call.backend === "best").length, 1);
+});
+
 test("bad requests return a clear error", async () => {
   const { engine } = setup(makeConfig(twoBackends()), {});
   const events = await collect(engine, { messages: [] });
