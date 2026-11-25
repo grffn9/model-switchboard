@@ -18,6 +18,9 @@ router:
   decisionTimeoutMs: 30000
   # Accounts below this share of remaining quota are used only when nothing else is left.
   reserve: 0.05
+  # Failures that may repeat (an outage, a crash) stop a prompt after this many fallbacks. A limit
+  # pauses its account or model instead, and never counts, so it never stops a prompt while
+  # another backend is left.
   maxFallbacks: 3
 
 mcpServers:

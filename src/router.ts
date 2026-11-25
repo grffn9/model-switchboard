@@ -143,6 +143,34 @@ export function rankCandidates(
   });
 }
 
+/**
+ * The order to try the other candidates in if the chosen one fails. Most failures (a limit, a
+ * sign-in, a broken CLI) take a whole account down, so the best of each other account comes
+ * first, then the rest in rank order. Accounts under the reserve stay last.
+ */
+export function fallbackOrder(candidates: Candidate[], chosen: string, reserve: number): string[] {
+  const chosenAccount = candidates.find((candidate) => candidate.id === chosen)?.account;
+  const spread = (group: Candidate[]) => {
+    const seen = new Set([chosenAccount]);
+    const first: string[] = [];
+    const rest: string[] = [];
+    for (const candidate of group) {
+      if (candidate.id === chosen) continue;
+      if (seen.has(candidate.account)) {
+        rest.push(candidate.id);
+      } else {
+        seen.add(candidate.account);
+        first.push(candidate.id);
+      }
+    }
+    return [...first, ...rest];
+  };
+  return [
+    ...spread(candidates.filter((candidate) => candidate.headroom >= reserve)),
+    ...spread(candidates.filter((candidate) => candidate.headroom < reserve)),
+  ];
+}
+
 /** How many top-scored candidates the decision model chooses between, to keep its prompt short. */
 export const DECISION_SHORTLIST = 15;
 

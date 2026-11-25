@@ -13,6 +13,7 @@ import {
   canWorkInFolder,
   classify,
   estimateComplexity,
+  fallbackOrder,
   inputModes,
   parseDecisionAnswers,
   parseVerdict,
@@ -96,6 +97,17 @@ export function checkFolder(value: unknown): string {
 }
 
 const estimateTokens = (text: string) => Math.ceil(text.length / 4);
+
+const HANDOFF_NOTE =
+  "Note from Model Switchboard: another agent started this task in this folder and stopped " +
+  "partway through, so some of the work may already be done. Check the folder's current state " +
+  "first, for example with git status and git diff, then finish the task rather than starting over.";
+
+/** The prompt for an agent taking over from one that stopped partway, in the same folder. */
+function withHandoffNote(messages: ChatMessage[]): ChatMessage[] {
+  const last = messages.at(-1) as ChatMessage;
+  return [...messages.slice(0, -1), { ...last, content: `${last.content}\n\n${HANDOFF_NOTE}` }];
+}
 
 type Emit = (event: Exclude<OutputEvent, { type: "usage" }>) => void;
 
@@ -440,7 +452,7 @@ export class Engine {
       }
     }
 
-    const { maxFallbacks } = this.deps.config.router;
+    const { maxFallbacks, reserve } = this.deps.config.router;
     const backend = this.byId.get(chosen.id) as Backend;
     return {
       task,
@@ -453,10 +465,7 @@ export class Engine {
       decidedBy,
       private: isPrivate,
       privateReasons,
-      fallbacks: ranked
-        .filter((entry) => entry.id !== chosen.id)
-        .slice(0, maxFallbacks)
-        .map((entry) => entry.id),
+      fallbacks: fallbackOrder(ranked, chosen.id, reserve).slice(0, maxFallbacks),
       candidates: ranked,
       excluded,
     };
@@ -577,20 +586,28 @@ export class Engine {
     }
     yield { type: "decision", decision };
 
-    const order = [decision.backend, ...decision.fallbacks];
+    // A model you picked runs alone. Otherwise every other candidate is a fallback, so a limit
+    // never stops the prompt while a backend is left.
+    const { maxFallbacks, reserve } = this.deps.config.router;
+    const order =
+      decision.decidedBy === "manual"
+        ? [decision.backend]
+        : [decision.backend, ...fallbackOrder(decision.candidates, decision.backend, reserve)];
     let lastFailure: BackendError | null = null;
+    let attempt = 0;
+    let counted = 0;
+    let messages = prepared.messages;
 
-    for (const [index, id] of order.entries()) {
+    for (const id of order) {
       if (signal.aborted) {
         yield { type: "error", message: "Cancelled", kind: "cancelled" };
         return;
       }
       const backend = this.byId.get(id) as Backend;
-      // An earlier failure may have put this account on cooldown.
-      if (index > 0) {
-        const usage = this.usage(this.account(backend), this.now());
-        if (this.blockedReason(backend, usage)) continue;
-      }
+      // An earlier failure may have paused this account or model.
+      if (attempt > 0 && this.blockedReason(backend, this.usage(this.account(backend), this.now())))
+        continue;
+      attempt += 1;
       const effort = chooseEffort(
         backend,
         decision.complexity,
@@ -601,7 +618,7 @@ export class Engine {
         type: "attempt",
         backend: id,
         label: backend.label,
-        attempt: index + 1,
+        attempt,
         effort: effort ?? null,
         startedAt: this.now(),
       };
@@ -609,10 +626,11 @@ export class Engine {
       const queue: RunEvent[] = [];
       let wake: (() => void) | null = null;
       let finished = false;
+      let steps = 0;
       const pending = this.call(
         backend,
         {
-          messages: prepared.messages,
+          messages,
           attachments: prepared.attachments,
           task: decision.task,
           complexity: decision.complexity,
@@ -621,6 +639,7 @@ export class Engine {
           folder: prepared.folder,
         },
         (event) => {
+          if (event.type === "step") steps += 1;
           queue.push(event);
           wake?.();
         },
@@ -663,6 +682,13 @@ export class Engine {
         yield { type: "error", message: result.failure.message, kind: result.failure.kind };
         return;
       }
+      // A failure that paused its account or model, such as a limit, takes it out of routing, so
+      // it costs nothing from the fallback budget. Other failures could repeat, so they count.
+      const paused = this.blockedReason(backend, this.usage(this.account(backend), this.now()));
+      if (!paused) counted += 1;
+      if (counted > maxFallbacks) break;
+      // The next agent may find this one's half-done changes in the folder.
+      if (prepared.folder && steps > 0) messages = withHandoffNote(prepared.messages);
       yield { type: "fallback", from: id, reason: result.failure.message };
     }
 

@@ -138,6 +138,116 @@ test("a rate limit fails over and pauses that account", async () => {
   assert.ok(again.excluded.some((entry) => entry.id === "best"));
 });
 
+test("a limit on the top account moves the chat to another account, not its paused models", async () => {
+  const accounts = [makeAccount("agy"), makeAccount("other")];
+  const backends = [
+    ...[10, 9, 8, 7].map((skill) =>
+      makeBackend({ id: `agy-${skill}`, account: "agy", skills: { code: skill } }),
+    ),
+    makeBackend({ id: "other", account: "other", skills: { code: 5 } }),
+  ];
+  const { engine, calls } = setup(makeConfig(backends, accounts), {
+    "agy-10": fails(new BackendError("rate_limit", "Individual quota reached")),
+    other: replies("rescued"),
+  });
+  const events = await collect(engine, ask("Fix this bug"));
+  assert.equal(eventOf(events, "decision")?.decision.fallbacks[0], "other");
+  assert.equal(outputOf(events), "rescued");
+  assert.deepEqual(
+    calls.map((call) => call.backend),
+    ["agy-10", "other"],
+  );
+});
+
+test("after a failure, other accounts are tried before the same account's other models", async () => {
+  const accounts = [makeAccount("a"), makeAccount("b")];
+  const backends = [
+    makeBackend({ id: "a-best", account: "a", skills: { code: 10 } }),
+    makeBackend({ id: "a-next", account: "a", skills: { code: 9 } }),
+    makeBackend({ id: "b-only", account: "b", skills: { code: 5 } }),
+  ];
+  const { engine, calls } = setup(makeConfig(backends, accounts), {
+    "a-best": fails(new BackendError("unavailable", "agy exited with 1: crashed")),
+    "b-only": replies("from b"),
+  });
+  const events = await collect(engine, ask("Fix this bug"));
+  assert.equal(outputOf(events), "from b");
+  assert.deepEqual(
+    calls.map((call) => call.backend),
+    ["a-best", "b-only"],
+  );
+  assert.deepEqual(
+    events.filter((event) => event.type === "attempt").map((event) => event.attempt),
+    [1, 2],
+  );
+});
+
+test("limits never use up the fallback budget, so the chat goes on while a backend is left", async () => {
+  const ids = ["a", "b", "c", "d", "e", "f"];
+  const accounts = ids.map((id) => makeAccount(id));
+  const backends = ids.map((id, index) =>
+    makeBackend({ id, account: id, skills: { code: 10 - index } }),
+  );
+  const scripts: Record<string, Script> = Object.fromEntries(
+    ids.map((id) => [id, fails(new BackendError("rate_limit", `${id} is out of quota`))]),
+  );
+  scripts.f = replies("from f");
+  const { engine, calls } = setup(makeConfig(backends, accounts), scripts);
+  const events = await collect(engine, ask("Fix this bug"));
+  assert.equal(outputOf(events), "from f");
+  assert.equal(calls.length, 6);
+});
+
+test("other failures still stop after the configured number of fallbacks", async () => {
+  const ids = ["a", "b", "c", "d", "e", "f"];
+  const accounts = ids.map((id) => makeAccount(id));
+  const backends = ids.map((id, index) =>
+    makeBackend({ id, account: id, skills: { code: 10 - index } }),
+  );
+  const scripts: Record<string, Script> = Object.fromEntries(
+    ids.map((id) => [id, fails(new BackendError("unavailable", `${id} crashed`))]),
+  );
+  const { engine, calls } = setup(makeConfig(backends, accounts), scripts);
+  const events = await collect(engine, ask("Fix this bug"));
+  // One try plus maxFallbacks (3).
+  assert.equal(calls.length, 4);
+  assert.match(eventOf(events, "error")?.message ?? "", /Last error: d crashed/);
+});
+
+test("on a per-model account, a limit pauses only the model that hit it, until its reset", async () => {
+  const accounts = [makeAccount("agy", { limitScope: "model" }), makeAccount("other")];
+  const backends = [
+    makeBackend({ id: "flash", account: "agy", skills: { code: 10 } }),
+    makeBackend({ id: "opus", account: "agy", skills: { code: 9 } }),
+    makeBackend({ id: "other", account: "other", skills: { code: 5 } }),
+  ];
+  const resetMs = 2 * 3_600_000;
+  const { engine, ledger } = setup(makeConfig(backends, accounts), {
+    flash: fails(new BackendError("rate_limit", "Individual quota reached", resetMs)),
+    opus: replies("from opus"),
+    other: replies("from other"),
+  });
+  const events = await collect(engine, ask("Fix this bug"));
+  assert.equal(eventOf(events, "fallback")?.from, "flash");
+  assert.equal(ledger.headroom(accounts[0]!, NOW).cooldownUntil, null);
+  assert.equal(ledger.modelCooldown("flash", NOW)?.until, NOW + resetMs);
+
+  const again = await engine.route(ask("Fix this bug"));
+  assert.equal(again.backend, "opus");
+  assert.equal(
+    again.excluded.find((entry) => entry.id === "flash")?.reason,
+    "Provider limit reached",
+  );
+  const flash = engine.status().backends.find((backend) => backend.id === "flash");
+  assert.equal(flash?.available, true);
+  assert.equal(flash?.ready, false);
+  assert.equal(flash?.pausedUntil, NOW + resetMs);
+
+  // Resuming the account clears its models' pauses too.
+  engine.setCooldown("agy", null);
+  assert.equal((await engine.route(ask("Fix this bug"))).backend, "flash");
+});
+
 test("an exhausted account is not routed to", async () => {
   const accounts = [
     makeAccount("a", { limits: [{ window: "day", requests: 1 }] }),
@@ -577,6 +687,31 @@ test("an agent's steps stream through, and are progress rather than output", asy
       ["claude", "copilot"],
     );
     assert.equal(outputOf(events), "Added the form.");
+  } finally {
+    rmSync(folder, { recursive: true, force: true });
+  }
+});
+
+test("an agent that takes over partway is told the folder may already hold changes", async () => {
+  const backends = [
+    makeBackend({ id: "claude", account: "max", adapter: "claude-cli", skills: { code: 8 } }),
+    makeBackend({ id: "copilot", account: "ghcp", adapter: "copilot", skills: { code: 6 } }),
+  ];
+  const { engine, calls } = setup(makeConfig(backends, [makeAccount("max"), makeAccount("ghcp")]), {
+    claude: async function* () {
+      yield { type: "step", tool: "Edit", summary: "Edited src/login.ts" };
+      throw new BackendError("rate_limit", "claude exited with 1: You've hit your limit");
+    },
+    copilot: replies("Finished the form."),
+  });
+  const folder = mkdtempSync(path.join(os.tmpdir(), "switchboard-work-"));
+  try {
+    const events = await collect(engine, { ...ask("Add a login form"), folder });
+    assert.equal(outputOf(events), "Finished the form.");
+    assert.equal(calls[0]?.input.messages.at(-1)?.content, "Add a login form");
+    const handedOver = calls[1]?.input.messages.at(-1)?.content ?? "";
+    assert.ok(handedOver.startsWith("Add a login form"));
+    assert.match(handedOver, /another agent started this task in this folder/);
   } finally {
     rmSync(folder, { recursive: true, force: true });
   }
