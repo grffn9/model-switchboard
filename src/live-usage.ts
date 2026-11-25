@@ -285,12 +285,15 @@ export class LiveUsage {
     this.now = options.now ?? Date.now;
   }
 
-  /** Reads every stale account. Failures are kept per account, never thrown. */
-  async refresh(accounts: Account[]): Promise<void> {
-    await Promise.all(accounts.map((account) => this.refreshOne(account)));
+  /**
+   * Reads every stale account, or every account with force, such as right after the user
+   * switches a billing source. Failures are kept per account, never thrown.
+   */
+  async refresh(accounts: Account[], force = false): Promise<void> {
+    await Promise.all(accounts.map((account) => this.refreshOne(account, force)));
   }
 
-  private refreshOne(account: Account): Promise<void> {
+  private refreshOne(account: Account, force: boolean): Promise<void> {
     const source = account.liveUsage?.source;
     const reader = source ? this.readers[source] : undefined;
     if (!reader) return Promise.resolve();
@@ -303,7 +306,7 @@ export class LiveUsage {
       pending: null,
     };
     if (entry.pending) return entry.pending;
-    if (now - entry.attemptedAt < this.ttlMs) return Promise.resolve();
+    if (!force && now - entry.attemptedAt < this.ttlMs) return Promise.resolve();
 
     entry.attemptedAt = now;
     this.entries.set(account.id, entry);
