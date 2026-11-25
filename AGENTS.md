@@ -38,6 +38,7 @@ A local dashboard that routes each prompt to the best available AI model, using 
 - Keep the server loopback-only, and API keys out of CLI and MCP child environments.
 - Keep CLI backends tool-free in the empty sandbox folder. The one exception is agent mode: a session where the user picked a folder, where only CLI backends run, inside that folder, with tools on.
 - Never store prompt text in the usage database.
+- Match the UI to [`DESIGN.md`](DESIGN.md): use its tokens in `public/styles.css` and its rules for new screens.
 
 ## Learned conventions
 

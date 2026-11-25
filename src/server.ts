@@ -17,10 +17,13 @@ const STATIC_FILES: Record<string, [string, string]> = {
   "/menu.js": ["menu.js", "text/javascript; charset=utf-8"],
   "/sidebar.js": ["sidebar.js", "text/javascript; charset=utf-8"],
   "/styles.css": ["styles.css", "text/css; charset=utf-8"],
+  "/fonts/ibm-plex-sans-latin-wght.woff2": ["fonts/ibm-plex-sans-latin-wght.woff2", "font/woff2"],
+  "/fonts/ibm-plex-mono-latin-400.woff2": ["fonts/ibm-plex-mono-latin-400.woff2", "font/woff2"],
+  "/fonts/ibm-plex-mono-latin-500.woff2": ["fonts/ibm-plex-mono-latin-500.woff2", "font/woff2"],
 };
 const SECURITY_HEADERS = {
   "content-security-policy":
-    "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+    "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
   "x-content-type-options": "nosniff",
   "referrer-policy": "no-referrer",
 };
