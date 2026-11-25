@@ -72,6 +72,73 @@ test("the decision model's valid pick is used", async () => {
   );
 });
 
+test("a decision model's pick that is running low is overruled for a large task only", async () => {
+  const accounts = [
+    makeAccount("low", { limits: [{ window: "day", requests: 10 }] }),
+    makeAccount("full"),
+  ];
+  const backends = [
+    makeBackend({ id: "strong", account: "low", adapter: "claude-cli", skills: { code: 10 } }),
+    makeBackend({ id: "steady", account: "full", adapter: "copilot", skills: { code: 8 } }),
+    makeBackend({ id: "router", account: "full", skills: { chat: 1 } }),
+  ];
+  const engineFor = (complexity: number) => {
+    const verdict = { task: "code", complexity, backend: "strong", reason: "best coder" };
+    const made = setup(makeConfig(backends, accounts, ["router"]), {
+      router: replies(JSON.stringify(verdict)),
+    });
+    // Nine of the ten requests a day used, so 10% is left.
+    for (let index = 0; index < 9; index += 1) {
+      made.ledger.record({
+        ts: NOW,
+        account: "low",
+        backend: "strong",
+        task: "code",
+        status: "ok",
+        inputTokens: 1,
+        outputTokens: 1,
+        usd: 0,
+        weight: 1,
+        latencyMs: 1,
+        estimated: false,
+      });
+    }
+    return made.engine;
+  };
+  const folder = mkdtempSync(path.join(os.tmpdir(), "switchboard-work-"));
+  try {
+    const large = await engineFor(3).route({ ...ask("Refactor the login flow"), folder });
+    assert.equal(large.backend, "steady");
+    assert.match(large.reason, /running low on quota for a large task/);
+
+    const small = await engineFor(1).route(ask("Fix this bug"));
+    assert.equal(small.backend, "strong");
+    assert.equal(small.decidedBy, "router");
+  } finally {
+    rmSync(folder, { recursive: true, force: true });
+  }
+});
+
+test("the decision model hears which accounts report no usage", async () => {
+  const accounts = [makeAccount("capped", { limits: [{ window: "month", usd: 5 }] })];
+  const backends = [
+    makeBackend({ id: "capped", account: "capped", skills: { code: 9 } }),
+    makeBackend({ id: "unknown", skills: { code: 9 } }),
+    makeBackend({ id: "jev", adapter: "decisions", trust: "low", skills: {} }),
+  ];
+  const { engine, calls } = setup(
+    makeConfig(backends, [...accounts, makeAccount("main")], ["jev"]),
+    { jev: fails(new BackendError("unavailable", "down")) },
+  );
+  const decision = await engine.route(ask("Fix this bug"));
+  const byId = new Map(decision.candidates.map((candidate) => [candidate.id, candidate]));
+  assert.equal(byId.get("capped")?.quotaKnown, true);
+  assert.equal(byId.get("unknown")?.quotaKnown, false);
+  const options = (calls[0]?.input.decision?.questions as Record<string, { criteria: object }>)
+    .backend?.criteria as Record<string, string>;
+  assert.match(options.unknown ?? "", /usage not reported/);
+});
+
 test("a decision model's typed answers pick the backend", async () => {
   const backends = [
     ...twoBackends(),

@@ -17,7 +17,9 @@ import {
   inputModes,
   parseDecisionAnswers,
   parseVerdict,
+  quotaFloor,
   rankCandidates,
+  taskSize,
 } from "./router.ts";
 import type { RankInput, Verdict } from "./router.ts";
 import { BackendError, EFFORTS, PRIORITIES, TASKS } from "./types.ts";
@@ -308,7 +310,11 @@ export class Engine {
         reason = "Not trusted with private data";
       if (!reason && !canHandle(backend, task, modes)) reason = `Cannot do ${task}`;
       if (reason) excluded.push({ id: backend.id, label: backend.label, reason });
-      else inputs.push({ backend, account, headroom: usage.headroom });
+      else {
+        // No numbers from the provider and no cap of yours: available, but nothing is known.
+        const quotaKnown = usage.source === "provider" || usage.limits.length > 0;
+        inputs.push({ backend, account, headroom: usage.headroom, quotaKnown });
+      }
     }
     const ranked = rankCandidates(
       inputs,
@@ -316,6 +322,7 @@ export class Engine {
       priority,
       complexity,
       this.deps.config.router.reserve,
+      inFolder,
     );
     return { ranked, excluded };
   }
@@ -325,6 +332,7 @@ export class Engine {
     ranked: Candidate[],
     priority: Priority,
     isPrivate: boolean,
+    inFolder: boolean,
     signal: AbortSignal,
   ): Promise<{ verdict: Verdict; backend: Backend } | null> {
     const { decisionBackends, decisionTimeoutMs } = this.deps.config.router;
@@ -338,9 +346,9 @@ export class Engine {
       // Decision models answer typed questions; chat models get the same question as a prompt.
       const typed = backend.adapter === "decisions";
       const decision = typed
-        ? buildDecisionQuestions(text, ranked, this.byId, priority)
+        ? buildDecisionQuestions(text, ranked, this.byId, priority, inFolder)
         : undefined;
-      const prompt = typed ? "" : buildDecisionPrompt(text, ranked, this.byId, priority);
+      const prompt = typed ? "" : buildDecisionPrompt(text, ranked, this.byId, priority, inFolder);
       const timeout = AbortSignal.timeout(decisionTimeoutMs);
       const callSignal = AbortSignal.any([signal, timeout]);
       let output = "";
@@ -427,7 +435,14 @@ export class Engine {
     let reason = `Top score for ${task} at current quota`;
 
     if (ranked.length > 1 && hints.useDecisionModel !== false) {
-      const answer = await this.askDecisionModel(lastText, ranked, priority, isPrivate, signal);
+      const answer = await this.askDecisionModel(
+        lastText,
+        ranked,
+        priority,
+        isPrivate,
+        inFolder,
+        signal,
+      );
       if (answer) {
         const { verdict, backend: decider } = answer;
         const nextTask = fixedTask ?? verdict.task;
@@ -438,13 +453,16 @@ export class Engine {
           ranked = next.ranked;
           excluded = next.excluded;
           chosen = ranked[0] as Candidate;
-          const reserve = this.deps.config.router.reserve;
+          // A large task needs more quota left than a small one, unless nothing has it.
+          const floor = quotaFloor(taskSize(complexity, inFolder), this.deps.config.router.reserve);
           const pick = ranked.find((entry) => entry.id === verdict.backend);
-          const hasHealthy = ranked.some((entry) => entry.headroom >= reserve);
-          if (pick && (pick.headroom >= reserve || !hasHealthy)) {
+          const hasHealthy = ranked.some((entry) => entry.headroom >= floor);
+          if (pick && (pick.headroom >= floor || !hasHealthy)) {
             chosen = pick;
             decidedBy = decider.id;
             reason = verdict.reason || `Chosen by ${decider.label}`;
+          } else if (pick) {
+            reason = `Top score for ${task}; ${decider.label} picked a backend running low on quota for a large task`;
           } else {
             reason = `Top score for ${task}; ${decider.label} picked an ineligible backend`;
           }

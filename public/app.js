@@ -546,7 +546,10 @@ function renderDecision(decision) {
       el("span", "value", candidate.score.toFixed(2)),
       bar,
     );
-    row.title = `Skill ${candidate.skill}/10, ${Math.round(candidate.headroom * 100)}% quota left, ${candidate.costClass}`;
+    const quota = candidate.quotaKnown
+      ? `${Math.round(candidate.headroom * 100)}% quota left`
+      : "usage not reported";
+    row.title = `Skill ${candidate.skill}/10, ${quota}, ${candidate.costClass}`;
     container.append(row);
   }
 }

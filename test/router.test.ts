@@ -8,6 +8,7 @@ import {
   classify,
   DECISION_SHORTLIST,
   estimateComplexity,
+  fallbackOrder,
   inputModes,
   parseDecisionAnswers,
   parseVerdict,
@@ -101,6 +102,65 @@ test("accounts under the reserve always sort last", () => {
   );
 });
 
+test("a small task may use a strong account running low, a large task saves it", () => {
+  const strong = makeBackend({ id: "strong", account: "low", skills: { code: 10 } });
+  const steady = makeBackend({ id: "steady", account: "full", skills: { code: 6 } });
+  const top = (complexity: 1 | 2 | 3, agent = false) =>
+    rankCandidates(
+      [
+        { backend: strong, account: makeAccount("low"), headroom: 0.3 },
+        { backend: steady, account: makeAccount("full"), headroom: 0.9 },
+      ],
+      "code",
+      "balanced",
+      complexity,
+      0.05,
+      agent,
+    )[0]?.id;
+  assert.equal(top(1), "strong");
+  assert.equal(top(3), "steady");
+  // Agent work makes many model calls for one prompt, so it counts as a size larger.
+  assert.equal(top(2), "strong");
+  assert.equal(top(2, true), "steady");
+});
+
+test("an account with no usage numbers is ranked as available but marked unknown", () => {
+  const backend = makeBackend({ id: "agy", skills: { code: 8 } });
+  const [candidate] = rankCandidates(
+    [{ backend, account: makeAccount("main"), headroom: 1, quotaKnown: false }],
+    "code",
+    "balanced",
+    2,
+    0.05,
+  );
+  assert.equal(candidate?.headroom, 1);
+  assert.equal(candidate?.quotaKnown, false);
+});
+
+test("fallbacks try each other account's best first, and accounts under the reserve last", () => {
+  const candidate = (id: string, account: string, headroom = 1) => ({
+    id,
+    label: id,
+    account,
+    score: 0,
+    skill: 0,
+    headroom,
+    quotaKnown: true,
+    costClass: "subscription" as const,
+  });
+  const ranked = [
+    candidate("a1", "a"),
+    candidate("a2", "a"),
+    candidate("b1", "b"),
+    candidate("b2", "b"),
+    candidate("c1", "c"),
+    candidate("low1", "low", 0.01),
+    candidate("low2", "low", 0.01),
+  ];
+  assert.deepEqual(fallbackOrder(ranked, "a1", 0.05), ["b1", "c1", "a2", "b2", "low1", "low2"]);
+  assert.deepEqual(fallbackOrder(ranked, "b2", 0.05), ["a1", "c1", "a2", "b1", "low1", "low2"]);
+});
+
 test("the cheap priority favors a free model over a metered one", () => {
   const free = makeAccount("free", { kind: "free" });
   const paid = makeAccount("paid", { kind: "api" });
@@ -185,6 +245,51 @@ test("the decision model's options are this app's own candidates", () => {
   assert.ok(!("vision" in (questions.task?.criteria as object)));
   assert.equal(questions.complexity?.type, "score");
   assert.equal((request.state as { prompt: string }).prompt.length, 4000);
+});
+
+test("the decision model is told the task's size and which accounts report no usage", () => {
+  const known = makeBackend({ id: "known", label: "Known", account: "a", skills: { code: 9 } });
+  const unknown = makeBackend({
+    id: "unknown",
+    label: "Unknown",
+    account: "b",
+    skills: { code: 9 },
+  });
+  const ranked = rankCandidates(
+    [
+      { backend: known, account: makeAccount("a"), headroom: 0.4 },
+      { backend: unknown, account: makeAccount("b"), headroom: 1, quotaKnown: false },
+    ],
+    "code",
+    "balanced",
+    2,
+    0.05,
+  );
+  const backends = new Map([known, unknown].map((backend) => [backend.id, backend]));
+
+  const typed = buildDecisionQuestions("Add a login form", ranked, backends, "balanced", true);
+  const question = (typed.questions as Record<string, { instructions: string; criteria: object }>)
+    .backend;
+  const options = question?.criteria as Record<string, string>;
+  assert.match(options.known ?? "", /40% quota left/);
+  assert.match(options.unknown ?? "", /usage not reported/);
+  assert.doesNotMatch(options.unknown ?? "", /100%/);
+  assert.match(question?.instructions ?? "", /big task .* plenty of quota left/);
+  assert.match(question?.instructions ?? "", /This prompt is agent work in a folder/);
+  assert.doesNotMatch(
+    (
+      buildDecisionQuestions("hi", ranked, backends, "balanced").questions as Record<
+        string,
+        { instructions: string }
+      >
+    ).backend?.instructions ?? "",
+    /agent work in a folder\./,
+  );
+
+  const prompt = buildDecisionPrompt("Add a login form", ranked, backends, "balanced", true);
+  assert.match(prompt, /- unknown \| subscription \| quota not reported \|/);
+  assert.match(prompt, /- known \| subscription \| quota left 40% \|/);
+  assert.match(prompt, /This prompt is agent work in a folder/);
 });
 
 test("parseDecisionAnswers reads typed answers and rejects refusals", () => {
