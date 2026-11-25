@@ -14,6 +14,7 @@
   --warning: #fab219;
   --serious: #ec835a;
   --critical: #d03b3b;
+  --danger-ink: #b83232;
   font-family:
     Inter,
     "Segoe UI",
@@ -36,6 +37,7 @@
     --accent: #6f9ceb;
     --accent-ink: #10131a;
     --meter: #6f9ceb;
+    --danger-ink: #f08585;
   }
 }
 
@@ -368,6 +370,51 @@ select {
   border: 0;
   opacity: 0;
   transform: translateY(-50%);
+}
+
+.session-item.menu-open .session-row {
+  background: var(--surface-raised);
+}
+
+.context-menu {
+  inset: auto;
+  min-width: 168px;
+  margin: 0;
+  padding: 4px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface-raised);
+  color: var(--ink);
+  box-shadow: 0 8px 24px rgb(0 0 0 / 18%);
+}
+
+.menu-item {
+  width: 100%;
+  min-height: 30px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--ink);
+  font-size: 0.88rem;
+  font-weight: 500;
+}
+
+.menu-item:hover:not(:disabled),
+.menu-item:focus-visible {
+  background: var(--surface-sunken);
+  filter: none;
+}
+
+.menu-item.danger {
+  color: var(--danger-ink);
+}
+
+.menu-note {
+  max-width: 220px;
+  padding: 2px 10px 4px;
+  color: var(--ink-muted);
+  font-size: 0.78rem;
 }
 
 .session-item:hover .session-delete,
