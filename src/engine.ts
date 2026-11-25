@@ -5,10 +5,12 @@ import type { McpHub } from "./mcp.ts";
 import { detectSensitive } from "./privacy.ts";
 import {
   buildDecisionPrompt,
+  buildDecisionQuestions,
   canHandle,
   classify,
   estimateComplexity,
   inputModes,
+  parseDecisionAnswers,
   parseVerdict,
   rankCandidates,
 } from "./router.ts";
@@ -275,7 +277,12 @@ export class Engine {
       const usage = this.usage(this.account(backend), now);
       if (this.blockedReason(backend, usage)) continue;
 
-      const prompt = buildDecisionPrompt(text, ranked, this.byId, priority);
+      // Decision models answer typed questions; chat models get the same question as a prompt.
+      const typed = backend.adapter === "decisions";
+      const decision = typed
+        ? buildDecisionQuestions(text, ranked, this.byId, priority)
+        : undefined;
+      const prompt = typed ? "" : buildDecisionPrompt(text, ranked, this.byId, priority);
       const timeout = AbortSignal.timeout(decisionTimeoutMs);
       const callSignal = AbortSignal.any([signal, timeout]);
       let output = "";
@@ -291,6 +298,7 @@ export class Engine {
             effort: backend.efforts[0],
             signal: callSignal,
             maxOutputTokens: 300,
+            decision,
           },
           (event) => {
             if (event.type === "text") output += event.text;
@@ -300,7 +308,7 @@ export class Engine {
       } catch {
         continue;
       }
-      const verdict = parseVerdict(output);
+      const verdict = typed ? parseDecisionAnswers(output) : parseVerdict(output);
       if (verdict) return { verdict, backend };
     }
     return null;

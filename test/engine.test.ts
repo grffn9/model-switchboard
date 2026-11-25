@@ -69,6 +69,30 @@ test("the decision model's valid pick is used", async () => {
   );
 });
 
+test("a decision model's typed answers pick the backend", async () => {
+  const backends = [
+    ...twoBackends(),
+    makeBackend({ id: "jev", adapter: "decisions", trust: "low", skills: {} }),
+  ];
+  const answers = {
+    backend: { type: "choice", choice: "next", confidence: 0.8 },
+    task: { type: "choice", choice: "code" },
+    complexity: { type: "score", score: 0.2 },
+  };
+  const { engine, calls } = setup(makeConfig(backends, undefined, ["jev"]), {
+    jev: replies(JSON.stringify(answers)),
+    next: replies("from next"),
+  });
+  const events = await collect(engine, ask("Fix this bug"));
+  const decision = eventOf(events, "decision")?.decision;
+  assert.equal(decision?.backend, "next");
+  assert.equal(decision?.decidedBy, "jev");
+  assert.equal(decision?.complexity, 1);
+  const sent = calls[0]?.input.decision?.questions as Record<string, { criteria: object }>;
+  assert.deepEqual(Object.keys(sent.backend?.criteria ?? {}).sort(), ["best", "next"]);
+  assert.equal(outputOf(events), "from next");
+});
+
 test("an unknown pick from the decision model falls back to the top score", async () => {
   const backends = [...twoBackends(), makeBackend({ id: "router", skills: { chat: 1 } })];
   const { engine } = setup(makeConfig(backends, undefined, ["router"]), {

@@ -35,13 +35,6 @@ test("the shipped config is valid and covers every subscription", () => {
   assert.equal(config.mcpServers[0]?.name, "prompt-library");
 });
 
-test("decision backends are all trusted", () => {
-  const config = parseConfig(shipped, {});
-  for (const id of config.router.decisionBackends) {
-    assert.equal(config.backends.find((backend) => backend.id === id)?.trust, "high", id);
-  }
-});
-
 /** Every Claude model Claude Code and the API accept, as of 2026-11. Mythos needs verification. */
 const CLAUDE_MODELS = [
   "claude-fable-5-2",
@@ -167,6 +160,62 @@ test("paid Gemini API models stay off until their own key is set", () => {
       reason: "Set GEMINI_PAID_API_KEY",
     });
   }
+});
+
+test("private prompts always have a trusted decision backend", () => {
+  // The engine skips trust: low deciders for private prompts, so one must be trusted.
+  const config = parseConfig(shipped, {});
+  const trust = (id: string) => config.backends.find((backend) => backend.id === id)?.trust;
+  assert.ok(config.router.decisionBackends.some((id) => trust(id) === "high"));
+});
+
+test("Jev decides first, and decision models never take prompts or keep data", () => {
+  const config = parseConfig(shipped, {});
+  assert.equal(config.router.decisionBackends[0], "decide-jev");
+  const deciders = config.backends.filter((backend) => backend.adapter === "decisions");
+  assert.ok(deciders.length >= 2);
+  for (const backend of deciders) {
+    assert.deepEqual(backend.skills, {}, backend.id);
+    assert.equal(backend.trust, "low", backend.id);
+    assert.deepEqual(backend.extraBody, { provider: { data_collection: "deny" } }, backend.id);
+    assert.equal(backend.baseUrl, "https://openrouter.ai/api/alpha", backend.id);
+  }
+  assert.equal(deciders.find((backend) => backend.id === "decide-jev")?.model, "typesafe/jev-1.14");
+});
+
+test("a decision model with skills is rejected", () => {
+  const source = `
+accounts: { a: { kind: api } }
+backends:
+  - id: d
+    account: a
+    adapter: decisions
+    apiKeyEnv: KEY
+    baseUrl: https://example.test
+    skills: { chat: 5 }
+`;
+  assert.throws(() => parseConfig(source, {}), /decision model, so its skills must be empty/);
+});
+
+test("extraBody is only accepted for HTTP API backends", () => {
+  const config = (adapter: string) => `
+accounts: { a: { kind: api } }
+backends:
+  - id: b
+    account: a
+    adapter: ${adapter}
+    apiKeyEnv: KEY
+    baseUrl: https://example.test
+    extraBody: { reasoning: { enabled: false } }
+    skills: { chat: 5 }
+`;
+  assert.deepEqual(parseConfig(config("openai"), {}).backends[0]?.extraBody, {
+    reasoning: { enabled: false },
+  });
+  assert.throws(
+    () => parseConfig(config("gemini"), {}),
+    /extraBody only works with the openai and decisions/,
+  );
 });
 
 test("environment variables and defaults expand", () => {
