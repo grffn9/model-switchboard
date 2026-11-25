@@ -35,6 +35,7 @@ import type {
   FailureKind,
   GenerateInput,
   InputMode,
+  OutputEvent,
   Priority,
   RunEvent,
   RunRequest,
@@ -94,9 +95,7 @@ export function checkFolder(value: unknown): string {
 
 const estimateTokens = (text: string) => Math.ceil(text.length / 4);
 
-type Emit = (
-  event: { type: "text"; text: string } | { type: "image"; mime: string; data: string },
-) => void;
+type Emit = (event: Exclude<OutputEvent, { type: "usage" }>) => void;
 
 export class Engine {
   private readonly deps: EngineDeps;
@@ -494,6 +493,11 @@ export class Engine {
           reported = { inputTokens: event.inputTokens, outputTokens: event.outputTokens };
           continue;
         }
+        // Progress, not output: an agent that fails after some steps can still fail over.
+        if (event.type === "step") {
+          emit(event);
+          continue;
+        }
         hasOutput = true;
         if (event.type === "text") outputText += event.text;
         emit(event);
@@ -587,6 +591,7 @@ export class Engine {
         label: backend.label,
         attempt: index + 1,
         effort: effort ?? null,
+        startedAt: this.now(),
       };
 
       const queue: RunEvent[] = [];

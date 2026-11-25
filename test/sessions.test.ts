@@ -105,6 +105,43 @@ test("a session with a folder runs in agent mode in that folder", async () => {
   assert.deepEqual(store.recentFolders(), [folder]);
 });
 
+test("an agent's steps replay to a page that opens mid-run, and are saved with the reply", async () => {
+  const folder = tempDir("switchboard-repo-");
+  let release = () => {};
+  const gate = new Promise<void>((resolve) => (release = resolve));
+  const { store } = setup({
+    cli: async function* () {
+      yield { type: "step", tool: "Read", summary: "Read README.md" };
+      yield { type: "step", tool: "Edit", summary: "Edited src/login.ts" };
+      await gate;
+      yield { type: "text", text: "Added the form." };
+    },
+  });
+  const session = store.create(folder);
+  store.send(session.id, { text: "Add a login form" });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+
+  const late = store.follow(session.id, 0);
+  const seen: RunEvent[] = [];
+  for await (const event of late) {
+    seen.push(event);
+    if (seen.filter((item) => item.type === "step").length === 2) break;
+  }
+  assert.deepEqual(
+    seen.map((event) => event.type),
+    ["decision", "attempt", "step", "step"],
+  );
+  release();
+  await store.idle();
+
+  const reply = store.get(session.id).messages[1];
+  assert.equal(reply?.content, "Added the form.");
+  assert.deepEqual(reply?.steps, [
+    { tool: "Read", summary: "Read README.md" },
+    { tool: "Edit", summary: "Edited src/login.ts" },
+  ]);
+});
+
 test("a folder that is not an existing absolute path is refused", () => {
   const { store } = setup({});
   assert.throws(() => store.create("relative/path"), RequestError);
