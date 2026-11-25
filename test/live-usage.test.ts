@@ -319,6 +319,17 @@ test("live usage is read at most once per refresh interval", async () => {
   assert.equal(live.get("ghcp").limits?.[0]?.used, 20);
 });
 
+test("a forced read skips the interval, as after switching billing source", async () => {
+  const time = clock();
+  const { reader, calls } = scriptedReader([credits(5000), credits(0)]);
+  const live = new LiveUsage({ copilot: reader }, { ttlMs: 60_000, now: time.now });
+  await live.refresh([copilotAccount]);
+  time.advance(5_000);
+  await live.refresh([copilotAccount], true);
+  assert.equal(calls(), 2);
+  assert.equal(live.get("ghcp").limits?.[0]?.used, 0);
+});
+
 test("a failed read keeps the last good numbers for a while and says why", async () => {
   const time = clock();
   const { reader } = scriptedReader([credits(10), new LiveUsageError("GitHub returned HTTP 502")]);

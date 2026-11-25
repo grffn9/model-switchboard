@@ -81,7 +81,7 @@ To add a model from an OpenAI-compatible host, add a backend with `adapter: open
 
 Accounts with `liveUsage` show the provider's own numbers, including usage from other apps, checked at most once a minute:
 
-- **`copilot`** reads the AI credits used this month with the GitHub sign-in the Copilot CLI uses: `COPILOT_GITHUB_TOKEN`, `GH_TOKEN` or `GITHUB_TOKEN` if set, otherwise `gh auth token`. GitHub reports only the billing source selected under "Usage billed to" in your Copilot settings. If you have more than one source, switch it there when one runs out, and the dashboard follows on its next check.
+- **`copilot`** reads the AI credits used this month with the GitHub sign-in the Copilot CLI uses: `COPILOT_GITHUB_TOKEN`, `GH_TOKEN` or `GITHUB_TOKEN` if set, otherwise `gh auth token`. GitHub reports only the billing source selected under "Usage billed to" in your Copilot settings, and has no API to change it. If you have more than one source, use **Change billing source** on the Copilot card to open that setting, switch it, then press **Check now** to read the new source's credits straight away.
 - **`claude`** reads the percent used of the 5-hour and weekly limits with the Claude Code sign-in in `configDir`, or `~/.claude` when that is empty. On macOS the default sign-in is read from the keychain. The dashboard never refreshes this sign-in; Claude Code does that whenever it runs, so if it has been idle for a while the panel asks you to run `claude` once.
 
 Both read endpoints that GitHub's and Claude's own apps use. They are not documented APIs, so if one changes or a sign-in is missing, the panel shows no numbers and says why. It never fills the gap with a guess.

@@ -141,6 +141,16 @@ export class Engine {
     await this.deps.liveUsage.refresh(accounts);
   }
 
+  /** Reads one account's provider usage now, skipping the once-a-minute limit. */
+  async checkUsageNow(accountId: string): Promise<void> {
+    const account = this.deps.config.accounts.get(accountId);
+    if (!account) throw new RequestError(`Unknown account: ${accountId}`);
+    if (!account.liveUsage || !this.deps.liveUsage) {
+      throw new RequestError(`${account.label} has no provider usage to read`);
+    }
+    await this.deps.liveUsage.refresh([account], true);
+  }
+
   status() {
     const now = this.now();
     const usage = new Map(

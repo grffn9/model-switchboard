@@ -159,3 +159,58 @@ test("status reads live usage before answering", async () => {
     liveLedger.close();
   }
 });
+
+test("Check now re-reads an account's usage at once", async () => {
+  const liveLedger = new UsageLedger(":memory:");
+  let reads = 0;
+  const engine = new Engine({
+    config: makeConfig(
+      [makeBackend({ id: "only", skills: { chat: 8 } })],
+      [makeAccount("main", { liveUsage: { source: "copilot" } })],
+    ),
+    ledger: liveLedger,
+    adapters: scriptedAdapters({}).adapters,
+    liveUsage: new LiveUsage({
+      copilot: async () => {
+        reads += 1;
+        const used = reads === 1 ? 100 : 0;
+        return [
+          {
+            window: "month",
+            metric: "credits",
+            used,
+            limit: 100,
+            remaining: 1 - used / 100,
+            resetsAt: null,
+          },
+        ];
+      },
+    }),
+    env: {},
+  });
+  const liveServer = createServer(
+    engine,
+    undefined,
+    path.resolve(import.meta.dirname, "..", "public"),
+  );
+  await new Promise<void>((resolve) => liveServer.listen(0, "127.0.0.1", resolve));
+  try {
+    const { port: livePort } = liveServer.address() as AddressInfo;
+    const base = `http://localhost:${livePort}`;
+    await fetch(`${base}/api/status`);
+    const post = (account: string) =>
+      fetch(`${base}/api/accounts/${account}/usage`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: "{}",
+      });
+    const res = await post("main");
+    const status = (await res.json()) as { accounts: { headroom: number }[] };
+    assert.equal(reads, 2);
+    assert.equal(status.accounts[0]?.headroom, 1);
+    assert.equal((await post("nope")).status, 400);
+  } finally {
+    await new Promise((resolve) => liveServer.close(resolve));
+    liveLedger.close();
+  }
+});

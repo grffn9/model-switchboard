@@ -137,6 +137,11 @@ export function createServer(engine: Engine, mcp: McpHub | undefined, publicDir:
       );
       return sendJson(res, 200, { ok: true });
     }
+    const usage = url.match(/^\/api\/accounts\/([\w-]+)\/usage$/);
+    if (usage && req.method === "POST") {
+      await engine.checkUsageNow(usage[1] as string);
+      return sendJson(res, 200, engine.status());
+    }
     throw new HttpError(404, "Not found");
   };
 
