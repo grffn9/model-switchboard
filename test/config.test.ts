@@ -289,6 +289,17 @@ test("accounts can read live usage from their provider", () => {
   assert.throws(() => usage("{ source: openai }"), /liveUsage.source must be copilot or claude/);
 });
 
+test("the shipped config guesses no provider limits, only sets dollar budgets", () => {
+  const config = parseConfig(shipped, {});
+  for (const account of config.accounts.values()) {
+    for (const rule of account.limits) {
+      assert.equal(rule.requests, undefined, `${account.id} guesses a request limit`);
+      assert.equal(rule.tokens, undefined, `${account.id} guesses a token limit`);
+    }
+    if (account.kind === "subscription") assert.deepEqual(account.limits, [], account.id);
+  }
+});
+
 test("the shipped config reads live usage for Copilot and the Claude subscriptions", () => {
   const accounts = parseConfig(shipped, { CLAUDE_PRO_CONFIG_DIR: "profiles/pro" }).accounts;
   assert.deepEqual(accounts.get("ghcp-pro")?.liveUsage, { source: "copilot" });

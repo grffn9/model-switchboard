@@ -3,7 +3,7 @@
 A local dashboard that sends each prompt to the best AI model you have access to. A small decision model reads the prompt, weighs each model's strengths, cost and remaining quota, and picks one. If that model fails or hits a limit, the prompt moves to the next best.
 
 - **Routes across subscriptions and APIs:** GitHub Copilot, Gemini, two Claude accounts, the Claude, Gemini and DeepSeek APIs, and cheap open models through OpenRouter. Every model each one offers is configured, at every effort level it accepts.
-- **Tracks usage limits:** reads real usage from GitHub Copilot (AI credits this month) and Claude subscriptions (percent of the 5-hour and weekly limits). Other accounts use a local ledger of requests, tokens and dollars. Low quota lowers a model's score, an exhausted account is skipped, and real provider limit errors pause that account automatically.
+- **Tracks usage limits:** reads real usage from GitHub Copilot (AI credits this month) and Claude subscriptions (percent of the 5-hour and weekly limits), and checks API spend against the budgets you set. Nothing is estimated: an account without real numbers says so. Low quota lowers a model's score, an exhausted account is skipped, and real provider limit errors pause that account automatically.
 - **Injects MCP prompts:** connects to your prompt library over MCP. Type `/prompt-name key=value` or use the Prompts button.
 - **Handles more than text:** routes images, PDFs and audio to models that can read them, and image requests to an image model.
 - **Protects private prompts:** text that looks like a key, password or ID stays on backends marked `trust: high`.
@@ -70,7 +70,7 @@ The right panel shows why a model was chosen, the runner-up scores, each account
 
 Everything personal is in [`config/switchboard.yaml`](config/switchboard.yaml):
 
-- `accounts`: `liveUsage` to read real usage from the provider, and estimated limits per window (`minute`, `hour`, `5h`, `day`, `week`, `month`) in requests, tokens or USD.
+- `accounts`: `liveUsage` to read real usage from the provider, and optional caps of your own per window (`minute`, `hour`, `5h`, `day`, `week`, `month`) in requests, tokens or USD, such as a monthly API budget.
 - `backends`: model, adapter, trust level, price, 0-10 skill scores per task, and `efforts`, the reasoning effort levels the model accepts. Shared fields live under `templates` and merge into each backend with YAML `<<` merge keys. A model id with `{effort}` names the level itself, as Antigravity's ids do.
 - `router.decisionBackends`: which models make the routing decision, in order.
 - `mcpServers`: any stdio MCP servers. The default expects `prompt-library-mcp` in the folder beside this repo.
@@ -84,9 +84,9 @@ Accounts with `liveUsage` show the provider's own numbers, including usage from 
 - **`copilot`** reads the AI credits used this month with the GitHub sign-in the Copilot CLI uses: `COPILOT_GITHUB_TOKEN`, `GH_TOKEN` or `GITHUB_TOKEN` if set, otherwise `gh auth token`. GitHub reports only the billing source selected under "Usage billed to" in your Copilot settings. If you have more than one source, switch it there when one runs out, and the dashboard follows on its next check.
 - **`claude`** reads the percent used of the 5-hour and weekly limits with the Claude Code sign-in in `configDir`, or `~/.claude` when that is empty. On macOS the default sign-in is read from the keychain. The dashboard never refreshes this sign-in; Claude Code does that whenever it runs, so if it has been idle for a while the panel asks you to run `claude` once.
 
-Both read endpoints that GitHub's and Claude's own apps use. They are not documented APIs, so if one changes or a sign-in is missing, the panel says why and falls back to the estimates.
+Both read endpoints that GitHub's and Claude's own apps use. They are not documented APIs, so if one changes or a sign-in is missing, the panel shows no numbers and says why. It never fills the gap with a guess.
 
-Every other account, and any `liveUsage` account whose provider can't be read, uses the limits in the config. Those are estimates you can tune, and the ledger only counts calls made through this app. Usage in other apps is invisible until the provider returns a limit error, and then the account is paused until its reset.
+Limits in the config are caps you choose, such as the monthly API budgets, and the ledger counts only calls made through this app against them. An account with neither live usage nor a cap of yours, like Gemini Pro (Antigravity) or the free Gemini API, shows no numbers and is treated as available. Usage there, and in other apps, is invisible until the provider returns a limit error, and then the account is paused until its reset.
 
 Paid overage is never used automatically: an account at its included allowance is skipped even if the provider would bill extra usage.
 
