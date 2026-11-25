@@ -37,6 +37,8 @@ export const openaiAdapter: Adapter = async function* (backend, input) {
       method: "POST",
       headers: { "content-type": "application/json", authorization: `Bearer ${apiKey}` },
       body: JSON.stringify({
+        // Extras go first so they can add fields but never replace the ones below.
+        ...backend.extraBody,
         model,
         messages: buildMessages(input),
         stream: true,

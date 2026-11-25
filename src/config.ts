@@ -21,7 +21,17 @@ type Env = Record<string, string | undefined>;
 type Raw = Record<string, unknown>;
 
 const VARIABLE = /\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}/g;
-const ADAPTERS: AdapterName[] = ["copilot", "agy", "claude-cli", "openai", "gemini", "anthropic"];
+const ADAPTERS: AdapterName[] = [
+  "copilot",
+  "agy",
+  "claude-cli",
+  "openai",
+  "gemini",
+  "anthropic",
+  "decisions",
+];
+/** Adapters that call an HTTP API with a key and a base URL. */
+const HTTP_ADAPTERS = new Set<AdapterName>(["openai", "decisions"]);
 const WINDOWS = ["minute", "hour", "5h", "day", "week", "month"];
 const DEFAULT_COMMANDS: Partial<Record<AdapterName, string>> = {
   copilot: "copilot",
@@ -158,10 +168,17 @@ function parseBackend(value: unknown, index: number, accounts: Map<string, Accou
     throw new ConfigError(`${where}.adapter must be one of ${ADAPTERS.join(", ")}`);
   }
   const apiKeyEnv = raw.apiKeyEnv === undefined ? undefined : text(raw.apiKeyEnv, where);
-  if ((adapter === "openai" || adapter === "gemini") && !apiKeyEnv) {
+  if ((HTTP_ADAPTERS.has(adapter) || adapter === "gemini") && !apiKeyEnv) {
     throw new ConfigError(`${where} needs apiKeyEnv`);
   }
-  if (adapter === "openai" && !raw.baseUrl) throw new ConfigError(`${where} needs baseUrl`);
+  if (HTTP_ADAPTERS.has(adapter) && !raw.baseUrl) throw new ConfigError(`${where} needs baseUrl`);
+  if (raw.extraBody !== undefined && !HTTP_ADAPTERS.has(adapter)) {
+    throw new ConfigError(`${where}.extraBody only works with the openai and decisions adapters`);
+  }
+  // A decision model only answers routing questions, so it must never be routed a prompt.
+  if (adapter === "decisions" && raw.skills && Object.keys(asRecord(raw.skills, where)).length) {
+    throw new ConfigError(`${where} is a decision model, so its skills must be empty`);
+  }
   const requiresEnv = asList(raw.requiresEnv, `${where}.requiresEnv`).map(String);
   // Claude API backends can run on an `ant auth login` sign-in instead, checked at availability.
   if (apiKeyEnv && adapter !== "anthropic" && !requiresEnv.includes(apiKeyEnv)) {
@@ -199,6 +216,8 @@ function parseBackend(value: unknown, index: number, accounts: Map<string, Accou
     command: raw.command === undefined ? DEFAULT_COMMANDS[adapter] : String(raw.command),
     baseUrl: raw.baseUrl === undefined ? undefined : String(raw.baseUrl).replace(/\/+$/, ""),
     apiKeyEnv,
+    extraBody:
+      raw.extraBody === undefined ? undefined : asRecord(raw.extraBody, `${where}.extraBody`),
   };
 }
 

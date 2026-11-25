@@ -72,10 +72,10 @@ Everything personal is in [`config/switchboard.yaml`](config/switchboard.yaml):
 
 - `accounts`: `liveUsage` to read real usage from the provider, and optional caps of your own per window (`minute`, `hour`, `5h`, `day`, `week`, `month`) in requests, tokens or USD, such as a monthly API budget.
 - `backends`: model, adapter, trust level, price, 0-10 skill scores per task, and `efforts`, the reasoning effort levels the model accepts. Shared fields live under `templates` and merge into each backend with YAML `<<` merge keys. A model id with `{effort}` names the level itself, as Antigravity's ids do.
-- `router.decisionBackends`: which models make the routing decision, in order.
+- `router.decisionBackends`: which models make the routing decision, in order. The first is [TypeSafe Jev](https://openrouter.ai/docs/guides/community/jev), a decision model on OpenRouter's Decisions API: it answers typed questions with probabilities instead of writing text, takes about 150 ms and costs about $0.00006 a decision. Microsoft-Decision-1.1, Gemini Decision 1, GPT-6 Luna Decisions and the Perplexity Decider are set up too (`decide-*` backends); put one first to use it instead. Decision models have no skills, so they are never routed a prompt, and being third-party hosts they are skipped for private prompts, which the trusted chat deciders after them handle.
 - `mcpServers`: any stdio MCP servers. The default expects `prompt-library-mcp` in the folder beside this repo.
 
-To add a model from an OpenAI-compatible host, add a backend with `adapter: openai`, a `baseUrl` and an `apiKeyEnv`.
+To add a model from an OpenAI-compatible host, add a backend with `adapter: openai`, a `baseUrl` and an `apiKeyEnv`. To add another decision model, add a backend with `adapter: decisions`, `baseUrl: https://openrouter.ai/api/alpha`, an `apiKeyEnv` and empty `skills`. On either adapter, `extraBody` adds request fields the host understands, such as OpenRouter's `provider` settings.
 
 ### What the limits can and cannot see
 
@@ -96,7 +96,7 @@ Paid overage is never used automatically: an account at its included allowance i
 2. Read live usage for accounts that have it, if the last check is over a minute old.
 3. Drop backends that are missing, paused, out of quota, untrusted for this prompt, or unable to do the task.
 4. Score the rest on skill, remaining quota, cost, speed and your priority.
-5. Ask the decision model to choose from the 15 top scores. An invalid answer falls back to the top score.
+5. Ask the decision model to choose from the 15 top scores, along with the task type and how hard the prompt is. An invalid or refused answer falls back to the top score.
 6. Pick each backend's effort: your choice, or one matched to complexity (low, medium, high), a step higher for Best quality and lower for Save quota or Fastest, clamped to a level the model accepts. A level the provider turns down is retried once at the model's default.
 7. Run the choice and fail over on limits, auth errors and outages.
 

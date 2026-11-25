@@ -9,9 +9,10 @@
 # real numbers shows none, and pauses itself when the provider reports a limit.
 
 router:
-  # Tried in order. These see an excerpt of every prompt, so keep them trust: high.
-  # They run at their lowest effort level and choose between the 15 top-scored candidates.
-  decisionBackends: [agy-gemini-3.8-flash, copilot-gpt-6-luna]
+  # Tried in order. These see an excerpt of every prompt and choose between the 15 top-scored
+  # candidates; chat deciders run at their lowest effort level. A trust: low decider is skipped
+  # for private prompts, so keep at least one trust: high decider in the list.
+  decisionBackends: [decide-jev, decide-microsoft, agy-gemini-3.8-flash, copilot-gpt-6-luna]
   decisionTimeoutMs: 30000
   # Accounts below this share of remaining quota are used only when nothing else is left.
   reserve: 0.05
@@ -131,6 +132,15 @@ templates:
     baseUrl: https://openrouter.ai/api/v1
     apiKeyEnv: OPENROUTER_API_KEY
     trust: low
+  # extraBody keeps decision prompts on OpenRouter providers that don't collect data.
+  decider: &decider
+    account: openrouter
+    adapter: decisions
+    baseUrl: https://openrouter.ai/api/alpha
+    apiKeyEnv: OPENROUTER_API_KEY
+    trust: low
+    extraBody: { provider: { data_collection: deny } }
+    skills: {}
 
   # Models more than one account offers: id, effort levels, speed and text skills.
   fable-5-2: &fable-5-2
@@ -705,3 +715,34 @@ backends:
     speed: 7
     price: { input: 0.3, output: 1.2 }
     skills: { chat: 6, code: 8, reasoning: 7, writing: 5, summarize: 6 }
+
+  # Decision models answer typed questions with probabilities instead of writing text, so they
+  # only make routing decisions and are never routed a prompt (no skills). They run on
+  # OpenRouter's Decisions API, charge only for input (about $0.00006 a decision) and are
+  # third-party hosts, so private prompts skip them. List the one you want first in
+  # router.decisionBackends.
+  - <<: *decider
+    id: decide-jev
+    label: Decision · TypeSafe Jev
+    model: typesafe/jev-1.14
+    price: { input: 0.042, output: 0 }
+  - <<: *decider
+    id: decide-microsoft
+    label: Decision · Microsoft-Decision-1.1
+    model: microsoft/microsoft-decision-1.1
+    price: { input: 0.042, output: 0 }
+  - <<: *decider
+    id: decide-google
+    label: Decision · Gemini Decision 1
+    model: google/gemini-decision-1
+    price: { input: 0.1, output: 0 }
+  - <<: *decider
+    id: decide-openai
+    label: Decision · GPT-6 Luna Decisions
+    model: openai/gpt-6-luna-decisions
+    price: { input: 0.1, output: 0 }
+  - <<: *decider
+    id: decide-perplexity
+    label: Decision · Perplexity Decider
+    model: perplexity/pplx-decider-v1.2
+    price: { input: 0.02, output: 0 }

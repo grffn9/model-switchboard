@@ -268,7 +268,10 @@ function renderBackends(status) {
   if (!state.backendsLoaded) {
     state.backends = status.backends;
     const select = $("backend");
-    const available = status.backends.filter((backend) => backend.available);
+    // A backend with no tasks only makes routing decisions, so it cannot be picked here.
+    const available = status.backends.filter(
+      (backend) => backend.available && backend.tasks.length,
+    );
     for (const group of byAccount(status, available)) {
       const optgroup = el("optgroup");
       optgroup.label = group.account.label;

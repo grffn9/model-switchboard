@@ -2,11 +2,13 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
   buildDecisionPrompt,
+  buildDecisionQuestions,
   canHandle,
   classify,
   DECISION_SHORTLIST,
   estimateComplexity,
   inputModes,
+  parseDecisionAnswers,
   parseVerdict,
   rankCandidates,
 } from "../src/router.ts";
@@ -151,4 +153,56 @@ test("the decision prompt lists only the top candidates, best first", () => {
   const rows = prompt.split("\n").filter((line) => line.startsWith("- "));
   assert.equal(rows.length, DECISION_SHORTLIST);
   assert.ok(rows[0]?.startsWith(`- ${ranked[0]?.id} |`));
+});
+
+test("the decision model's options are this app's own candidates", () => {
+  const backends = [
+    makeBackend({ id: "cheap", label: "Cheap", skills: { code: 5 } }),
+    makeBackend({ id: "strong", label: "Strong", skills: { code: 10 } }),
+  ];
+  const ranked = rankCandidates(
+    backends.map((backend) => ({ backend, account: makeAccount("main"), headroom: 0.4 })),
+    "code",
+    "balanced",
+    2,
+    0.05,
+  );
+  const request = buildDecisionQuestions(
+    "x".repeat(5000),
+    ranked,
+    new Map(backends.map((backend) => [backend.id, backend])),
+    "cheap",
+  );
+  const questions = request.questions as Record<string, { type: string; criteria: unknown }>;
+  assert.deepEqual(Object.keys(questions.backend?.criteria as object).sort(), ["cheap", "strong"]);
+  assert.match(
+    (questions.backend?.criteria as Record<string, string>).strong ?? "",
+    /Strong: .*40% quota left.*code 10/,
+  );
+  assert.equal(questions.task?.type, "choice");
+  assert.ok(!("vision" in (questions.task?.criteria as object)));
+  assert.equal(questions.complexity?.type, "score");
+  assert.equal((request.state as { prompt: string }).prompt.length, 4000);
+});
+
+test("parseDecisionAnswers reads typed answers and rejects refusals", () => {
+  const answers = (backend: unknown, task: unknown = { type: "choice", choice: "code" }) =>
+    JSON.stringify({ backend, task, complexity: { type: "score", score: 1.84 } });
+  assert.deepEqual(
+    parseDecisionAnswers(answers({ type: "choice", choice: "strong", confidence: 0.62 })),
+    {
+      task: "code",
+      complexity: 3,
+      backend: "strong",
+      reason: "Decision model is 62% confident in this pick",
+    },
+  );
+  assert.equal(parseDecisionAnswers(answers({ type: "refusal" })), null);
+  assert.equal(
+    parseDecisionAnswers(
+      answers({ type: "choice", choice: "a" }, { type: "choice", choice: "vision" }),
+    ),
+    null,
+  );
+  assert.equal(parseDecisionAnswers("not json"), null);
 });

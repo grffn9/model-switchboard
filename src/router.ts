@@ -5,6 +5,7 @@ import type {
   Backend,
   Candidate,
   Complexity,
+  DecisionRequest,
   InputMode,
   Priority,
   Task,
@@ -187,5 +188,111 @@ export function parseVerdict(output: string): Verdict | null {
     complexity,
     backend: raw.backend,
     reason: typeof raw.reason === "string" ? raw.reason.slice(0, 200) : "",
+  };
+}
+
+/**
+ * Tasks a decision model may pick. Image, document and audio input are left out: attachments
+ * decide those, and ranking still requires them whatever task is picked.
+ */
+const DECISION_TASKS: Partial<Record<Task, string>> = {
+  chat: "Conversation, quick questions and general help.",
+  code: "Writing, fixing, reviewing or explaining code.",
+  reasoning: "Math, logic, analysis or multi-step problem solving.",
+  writing: "Creative or long-form writing, editing and tone.",
+  summarize: "Condensing or extracting from text the user gives.",
+  "image-gen": "Creating a new image.",
+};
+
+const COMPLEXITY_LEVELS = [
+  "Simple: a quick answer or a small, routine change.",
+  "Moderate: several steps, some care or domain knowledge.",
+  "Hard: deep reasoning, large code changes or expert-level work.",
+];
+
+const COST_TEXT: Record<Candidate["costClass"], string> = {
+  free: "free",
+  subscription: "included in a subscription",
+  metered: "paid per token",
+};
+
+/**
+ * The routing question for a decision model: which of the top candidates should answer, what task
+ * the prompt is, and how hard it is. The options are this app's own candidates.
+ */
+export function buildDecisionQuestions(
+  prompt: string,
+  candidates: Candidate[],
+  backends: Map<string, Backend>,
+  priority: Priority,
+): DecisionRequest {
+  const options = Object.fromEntries(
+    candidates.slice(0, DECISION_SHORTLIST).map((candidate) => {
+      const skills = Object.entries(backends.get(candidate.id)?.skills ?? {})
+        .map(([task, score]) => `${task} ${score}`)
+        .join(", ");
+      const quota = Math.round(candidate.headroom * 100);
+      return [
+        candidate.id,
+        `${candidate.label}: ${COST_TEXT[candidate.costClass]}, ${quota}% quota left. ` +
+          `Strengths out of 10: ${skills}.`,
+      ];
+    }),
+  );
+  return {
+    state: { prompt: prompt.slice(0, 4000) },
+    questions: {
+      backend: {
+        type: "choice",
+        instructions:
+          "Pick the cheapest backend that will answer this prompt well. A simple prompt can go " +
+          "to any capable backend; a hard prompt needs the strongest backend for its task. " +
+          `The user's priority is "${priority}". Avoid backends with little quota left.`,
+        criteria: options,
+      },
+      task: {
+        type: "choice",
+        instructions: "What kind of task is this prompt?",
+        criteria: DECISION_TASKS,
+      },
+      complexity: {
+        type: "score",
+        instructions: "How hard is this prompt to answer well?",
+        criteria: COMPLEXITY_LEVELS,
+      },
+    },
+  };
+}
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  Boolean(value) && typeof value === "object" && !Array.isArray(value);
+
+/** Reads a decision model's answers. Returns null when any of them is missing or refused. */
+export function parseDecisionAnswers(output: string): Verdict | null {
+  let answers: unknown;
+  try {
+    answers = JSON.parse(output);
+  } catch {
+    return null;
+  }
+  if (!isRecord(answers)) return null;
+  const { backend, task, complexity } = answers;
+  if (!isRecord(backend) || backend.type !== "choice" || typeof backend.choice !== "string") {
+    return null;
+  }
+  if (!isRecord(task) || task.type !== "choice" || !(String(task.choice) in DECISION_TASKS)) {
+    return null;
+  }
+  const score =
+    isRecord(complexity) && complexity.type === "score" ? Number(complexity.score) : NaN;
+  if (!Number.isFinite(score)) return null;
+  const confidence = Number(backend.confidence);
+  return {
+    task: task.choice as Task,
+    complexity: Math.min(3, Math.max(1, Math.round(score) + 1)) as Complexity,
+    backend: backend.choice,
+    reason: Number.isFinite(confidence)
+      ? `Decision model is ${Math.round(confidence * 100)}% confident in this pick`
+      : "",
   };
 }

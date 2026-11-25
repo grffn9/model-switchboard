@@ -23,7 +23,8 @@ export type Effort = (typeof EFFORTS)[number];
 
 export type Complexity = 1 | 2 | 3;
 export type LimitWindow = "minute" | "hour" | "5h" | "day" | "week" | "month";
-export type AdapterName = "copilot" | "agy" | "claude-cli" | "openai" | "gemini" | "anthropic";
+export type AdapterName =
+  "copilot" | "agy" | "claude-cli" | "openai" | "gemini" | "anthropic" | "decisions";
 
 export interface LimitRule {
   window: LimitWindow;
@@ -70,6 +71,8 @@ export interface Backend {
   command?: string;
   baseUrl?: string;
   apiKeyEnv?: string;
+  /** OpenAI-compatible and Decisions only: extra request fields, such as OpenRouter's provider. */
+  extraBody?: Record<string, unknown>;
 }
 
 export interface McpServerConfig {
@@ -131,6 +134,14 @@ export interface GenerateInput {
   effort?: Effort;
   signal: AbortSignal;
   maxOutputTokens?: number;
+  /** Decision models only: the typed questions to answer, in place of messages. */
+  decision?: DecisionRequest;
+}
+
+/** A Decisions API request body without the model: context plus typed questions. */
+export interface DecisionRequest {
+  state: unknown;
+  questions: Record<string, unknown>;
 }
 
 export type OutputEvent =

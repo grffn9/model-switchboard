@@ -10,6 +10,7 @@ import {
 } from "../src/adapters/cli.ts";
 import type { SpawnFn } from "../src/adapters/cli.ts";
 import { anthropicAdapter } from "../src/adapters/anthropic.ts";
+import { decisionsAdapter } from "../src/adapters/decisions.ts";
 import { geminiAdapter } from "../src/adapters/gemini.ts";
 import { errorFromStatus, parseRetryAfter, readSse } from "../src/adapters/http.ts";
 import { openaiAdapter } from "../src/adapters/openai.ts";
@@ -277,6 +278,78 @@ test("Gemini adapter sends the effort as a thinking level", async () => {
   const config = (index: number) => bodies[index]?.generationConfig as Record<string, unknown>;
   assert.deepEqual(config(0).thinkingConfig, { thinkingLevel: "minimal" });
   assert.equal(config(1).thinkingConfig, undefined);
+});
+
+test("OpenAI-compatible adapter adds extraBody without overriding core fields", async () => {
+  process.env.TEST_KEY = "key";
+  let body: Record<string, unknown> | undefined;
+  globalThis.fetch = (async (_url: string, init: RequestInit) => {
+    body = JSON.parse(String(init.body)) as Record<string, unknown>;
+    return sseResponse(["[DONE]"]);
+  }) as typeof fetch;
+
+  const backend = makeBackend({
+    id: "r",
+    model: "real-model",
+    baseUrl: "https://example.test",
+    apiKeyEnv: "TEST_KEY",
+    extraBody: { reasoning: { enabled: false }, model: "sneaky", stream: false },
+  });
+  await drain(openaiAdapter, backend);
+  assert.deepEqual(body?.reasoning, { enabled: false });
+  assert.equal(body?.model, "real-model");
+  assert.equal(body?.stream, true);
+});
+
+test("Decisions adapter sends typed questions and returns the answers as JSON", async () => {
+  process.env.TEST_KEY = "key";
+  let sent: { url: string; body: Record<string, unknown> } | undefined;
+  globalThis.fetch = (async (url: string, init: RequestInit) => {
+    sent = { url, body: JSON.parse(String(init.body)) as Record<string, unknown> };
+    return Response.json({
+      answers: { backend: { type: "choice", choice: "a", confidence: 0.9 } },
+      usage: { input_tokens: 120, output_tokens: 0, cost: 0.000005 },
+    });
+  }) as typeof fetch;
+
+  const backend = makeBackend({
+    id: "jev",
+    adapter: "decisions",
+    model: "typesafe/jev-1.14",
+    baseUrl: "https://example.test/api/alpha",
+    apiKeyEnv: "TEST_KEY",
+    extraBody: { provider: { data_collection: "deny" }, model: "sneaky" },
+  });
+  const decision = { state: { prompt: "hi" }, questions: { backend: { type: "choice" } } };
+  const events = await drain(decisionsAdapter, backend, input({ decision }));
+  assert.equal(sent?.url, "https://example.test/api/alpha/decisions");
+  assert.equal(sent?.body.model, "typesafe/jev-1.14");
+  assert.deepEqual(sent?.body.state, { prompt: "hi" });
+  assert.deepEqual(sent?.body.provider, { data_collection: "deny" });
+  assert.deepEqual(JSON.parse(textOf(events)), {
+    backend: { type: "choice", choice: "a", confidence: 0.9 },
+  });
+  assert.deepEqual(events.at(-1), { type: "usage", inputTokens: 120, outputTokens: 0 });
+});
+
+test("Decisions adapter refuses chat prompts and maps rate limits", async () => {
+  process.env.TEST_KEY = "key";
+  const backend = makeBackend({
+    id: "jev",
+    adapter: "decisions",
+    baseUrl: "https://example.test",
+    apiKeyEnv: "TEST_KEY",
+  });
+  await assert.rejects(
+    drain(decisionsAdapter, backend),
+    (error: BackendError) => error.kind === "bad_request",
+  );
+  globalThis.fetch = (async () =>
+    new Response('{"error":"slow down"}', { status: 429 })) as unknown as typeof fetch;
+  await assert.rejects(
+    drain(decisionsAdapter, backend, input({ decision: { state: "x", questions: {} } })),
+    (error: BackendError) => error.kind === "rate_limit",
+  );
 });
 
 test("OpenAI-compatible adapter maps an auth failure", async () => {
