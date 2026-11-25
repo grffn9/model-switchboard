@@ -199,10 +199,19 @@ test("headroom is the tightest window, or full with no limits", () => {
   assert.equal(providerHeadroom([window(0.6), window(0.25)]), 0.25);
 });
 
-test("credits keep an account usable once its plan windows run out", () => {
-  assert.equal(providerHeadroom([window(0), balance(2431.5)]), 1);
+test("a used-up plan window means no headroom, whatever credits are left", () => {
+  assert.equal(providerHeadroom([window(0), balance(2431.5)]), 0);
   assert.equal(providerHeadroom([window(0), balance(0)]), 0);
+});
+
+test("credits never make a plan window look fuller than it is", () => {
+  assert.equal(providerHeadroom([window(0.05), balance(2431.5)]), 0.05);
   assert.equal(providerHeadroom([window(0.5), balance(0)]), 0.5);
+});
+
+test("a credit balance alone sets headroom when there are no plan windows", () => {
+  assert.equal(providerHeadroom([balance(2431.5)]), 1);
+  assert.equal(providerHeadroom([balance(0)]), 0);
 });
 
 const NOW = Date.UTC(2026, 10, 23, 12);

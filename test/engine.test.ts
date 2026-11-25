@@ -600,31 +600,56 @@ test("an account the provider reports exhausted is not routed to or shown as rea
   assert.equal(best?.reason, "Usage limit reached");
 });
 
-test("credits keep a Codex account routable once its plan windows run out", async () => {
-  const accounts = [makeAccount("a", { liveUsage: { source: "codex" } }), makeAccount("b")];
+/** A Codex account whose plan window is the given percent used, with the given credits left. */
+function codexSetup(usedPercent: number, credits: string, decisions: Script = replies("")) {
+  const accounts = [
+    makeAccount("a", { liveUsage: { source: "codex" } }),
+    makeAccount("b"),
+    makeAccount("judge"),
+  ];
   const backends = [
     makeBackend({ id: "best", account: "a", skills: { code: 10 } }),
     makeBackend({ id: "next", account: "b", skills: { code: 6 } }),
+    makeBackend({ id: "decide", account: "judge", skills: { chat: 5 } }),
   ];
-  const usage = (credits: string) => async () =>
+  const config = makeConfig(backends, accounts, ["decide"]);
+  const usage = async () =>
     parseCodexUsage({
       rate_limit: {
-        primary_window: { used_percent: 100, limit_window_seconds: 18_000, reset_at: 0 },
+        primary_window: { used_percent: usedPercent, limit_window_seconds: 2_592_000, reset_at: 0 },
       },
       credits: { has_credits: credits !== "0", unlimited: false, balance: credits },
     });
+  return setup(config, { decide: decisions }, undefined, live({ codex: usage }));
+}
 
-  const withCredits = setup(
-    makeConfig(backends, accounts),
-    {},
-    undefined,
-    live({ codex: usage("2431") }),
+test("a Codex account at 100% of its plan is not routed to, even with credits left", async () => {
+  const { engine } = codexSetup(100, "2447.24");
+  const decision = await engine.route(ask("Fix this bug"));
+  assert.equal(decision.backend, "next");
+  assert.equal(
+    decision.excluded.find((entry) => entry.id === "best")?.reason,
+    "Usage limit reached",
   );
-  assert.equal((await withCredits.engine.route(ask("Fix this bug"))).backend, "best");
-  assert.equal(withCredits.engine.status().accounts[0]?.headroom, 1);
+  assert.equal(engine.status().accounts[0]?.headroom, 0);
+  assert.equal(engine.status().backends.find((backend) => backend.id === "best")?.ready, false);
+});
 
-  const spent = setup(makeConfig(backends, accounts), {}, undefined, live({ codex: usage("0") }));
-  assert.equal((await spent.engine.route(ask("Fix this bug"))).backend, "next");
+test("the decision model cannot pick a Codex backend whose plan is used up", async () => {
+  const verdict = '{"task":"code","complexity":1,"backend":"best","reason":"strongest coder"}';
+  const { engine, calls } = codexSetup(100, "2447.24", replies(verdict));
+  const decision = await engine.route(ask("Fix this bug"));
+  assert.equal(decision.backend, "next");
+  const prompt = calls.find((call) => call.backend === "decide")?.input.messages[0]?.content ?? "";
+  assert.doesNotMatch(prompt, /- best \|/);
+});
+
+test("credits do not count as quota left while a Codex plan window is running low", async () => {
+  const { engine } = codexSetup(95, "2447.24");
+  await engine.refreshUsage();
+  const [codex] = engine.status().accounts;
+  assert.equal(codex?.source, "provider");
+  assert.equal(codex?.headroom, 0.05);
 });
 
 const signedOut = () =>
