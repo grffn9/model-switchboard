@@ -533,6 +533,40 @@ function showError(node, message, hasOutput) {
   else renderText(node.body, message);
 }
 
+/** An agent's steps, between the reply's label and its answer. */
+function stepsList(node, open) {
+  if (node.steps) return node.steps;
+  const details = el("details", "steps");
+  details.open = open;
+  const summary = el("summary");
+  const list = el("ol");
+  details.append(summary, list);
+  node.wrapper.insertBefore(details, node.body);
+  node.steps = { details, summary, list, count: 0 };
+  return node.steps;
+}
+
+const STEP_CLASSES = { message: "said", fallback: "fallback" };
+
+function addStep(node, step, open) {
+  const steps = stepsList(node, open);
+  const item = el("li", STEP_CLASSES[step.tool] ?? "", step.summary);
+  if (!STEP_CLASSES[step.tool]) item.title = step.tool;
+  steps.list.append(item);
+  steps.count += 1;
+  steps.summary.textContent = `${steps.count} step${steps.count === 1 ? "" : "s"}`;
+  steps.list.scrollTop = steps.list.scrollHeight;
+}
+
+function elapsed(ms) {
+  const seconds = Math.max(0, Math.floor(ms / 1000));
+  const minutes = Math.floor(seconds / 60);
+  if (!minutes) return `${seconds}s`;
+  const hours = Math.floor(minutes / 60);
+  const rest = `${minutes % 60}m ${String(seconds % 60).padStart(2, "0")}s`;
+  return hours ? `${hours}h ${rest}` : rest;
+}
+
 /** Draws a saved turn. Failed turns stay visible but are never sent back to a model. */
 function renderStored(message) {
   if (message.role === "user") {
@@ -542,17 +576,38 @@ function renderStored(message) {
     return node;
   }
   const node = addMessage("assistant", message.content, replyMeta(message.label, message.effort));
+  for (const step of message.steps ?? []) addStep(node, step, false);
   for (const image of message.images ?? []) appendImage(node.body, image.mime, image.data);
   if (message.stats) node.foot.textContent = statsText(message.stats);
   if (message.error) showError(node, message.error, Boolean(message.content));
   return node;
 }
 
-/** A reply drawn from a run's events as they arrive. */
+/**
+ * A reply drawn from a run's events as they arrive. While a model works, the status line counts
+ * up how long it has been working; an agent's steps appear as it takes them. Call stop() when
+ * the run ends or the page stops following it.
+ */
 function liveReply(userNode) {
   const reply = addMessage("assistant", "", "Routing…");
   let output = "";
-  return (event) => {
+  let timer = null;
+  const stop = () => {
+    clearInterval(timer);
+    timer = null;
+  };
+  const wait = (label, startedAt) => {
+    stop();
+    const tick = () => {
+      const steps = reply.steps?.count;
+      const note = steps ? ` · ${steps} step${steps === 1 ? "" : "s"}` : "";
+      $("composer-status").textContent =
+        `Waiting on ${label}… ${elapsed(Date.now() - startedAt)}${note}`;
+    };
+    tick();
+    timer = setInterval(tick, 1000);
+  };
+  const handle = (event) => {
     switch (event.type) {
       case "injected":
         if (userNode) renderText(userNode.body, event.text);
@@ -562,10 +617,18 @@ function liveReply(userNode) {
         break;
       case "attempt":
         reply.metaNode.textContent = replyMeta(event.label, event.effort);
-        $("composer-status").textContent = `Waiting on ${event.label}…`;
+        wait(event.label, event.startedAt ?? Date.now());
         break;
       case "fallback":
+        stop();
+        if (reply.steps) {
+          addStep(reply, { tool: "fallback", summary: `${event.from} failed: ${event.reason}` });
+        }
         $("composer-status").textContent = `${event.from} failed, trying the next model…`;
+        break;
+      case "step":
+        addStep(reply, event, true);
+        scrollThread();
         break;
       case "text":
         output += event.text;
@@ -577,13 +640,16 @@ function liveReply(userNode) {
         scrollThread();
         break;
       case "done":
+        stop();
         reply.foot.textContent = statsText(event);
         break;
       case "error":
+        stop();
         showError(reply, event.message, Boolean(output));
         break;
     }
   };
+  return { handle, stop };
 }
 
 async function readEvents(body, handle) {
@@ -612,7 +678,7 @@ function stopFollowing() {
 async function followRun(id, userNode) {
   const controller = new AbortController();
   state.follow = controller;
-  const handle = liveReply(userNode);
+  const live = liveReply(userNode);
   $("composer-status").textContent = "Choosing a model…";
   try {
     const response = await fetch(`/api/sessions/${id}/events?from=0`, {
@@ -622,11 +688,12 @@ async function followRun(id, userNode) {
       const data = await response.json().catch(() => ({}));
       throw new Error(data.error || `Request failed (${response.status})`);
     }
-    await readEvents(response.body, handle);
+    await readEvents(response.body, live.handle);
   } catch (error) {
     if (error.name !== "AbortError") showStatusError(error);
     return;
   } finally {
+    live.stop();
     if (state.follow === controller) state.follow = null;
   }
   if (state.activeId === id) await openSession(id);

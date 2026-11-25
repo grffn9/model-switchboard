@@ -77,6 +77,8 @@ The left sidebar lists your sessions under the folder each one works in, newest 
 
 **Folder** under the prompt picks where a new session works: one of your folders, one a session used before, or any full path. Leave it on **No folder** for a chat where models only write text. In a folder the session is in agent mode: only the CLI backends (Claude Code, Copilot CLI and Antigravity) take it, and they run inside that folder with tools on and approvals skipped, since no one is there to approve them, so they can read and edit files, run commands and use git. A session's folder is fixed once it starts.
 
+While an agent works, its reply lists each step as it happens, such as "Read src/login.ts", "Edited src/login.ts" or "Ran `npm test`", along with what the agent says between steps. The steps are kept with the reply, folded away once it finishes, and a page that opens the session mid-run sees every step so far. Every run, chat or agent, shows how long the model has been working under the prompt. Each CLI's JSON output is read for this: `claude --output-format stream-json`, `copilot --output-format json`, `codex exec --json` and `agy --output-format stream-json`.
+
 The right panel shows why a model was chosen, the runner-up scores, each account's usage and the MCP connection. **Priority** shifts routing toward quality, cost or speed. **Model** overrides the router, grouped by account. **Effort** sets how hard the model thinks; Auto matches it to the prompt, and picking a model narrows the list to the levels that model accepts. **Private** keeps a prompt on trusted backends. **Pause** takes an account out of routing for an hour.
 
 ## Configure
