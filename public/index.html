@@ -16,7 +16,7 @@
   <body>
     <header class="topbar">
       <h1>Model Switchboard</h1>
-      <div class="controls">
+      <div id="controls" class="controls">
         <label>
           Priority
           <select id="priority">
@@ -42,10 +42,97 @@
           <input id="private" type="checkbox" />
           Private
         </label>
+        <button
+          id="open-setup"
+          type="button"
+          class="quiet"
+          title="Link more accounts, add API keys, and set instructions and MCP servers"
+        >
+          Setup
+        </button>
       </div>
     </header>
 
-    <main class="layout">
+    <main id="setup" class="setup" hidden>
+      <div class="setup-column">
+        <ol class="setup-steps" aria-label="Setup steps">
+          <li id="setup-step-1"><span class="step-number">1</span> Link accounts</li>
+          <li id="setup-step-2"><span class="step-number">2</span> Instructions and MCP servers</li>
+        </ol>
+
+        <section id="setup-accounts-step" aria-labelledby="setup-title">
+          <h2 id="setup-title" class="setup-title" tabindex="-1">Link your accounts</h2>
+          <p class="setup-lede">
+            Link every account you have, and each prompt goes to the best model among them. Keys are
+            saved to <code id="setup-env-file">.env</code> on this machine and work straight away.
+            Subscriptions sign in through their own CLI, so nothing is stored here for them.
+          </p>
+          <div id="setup-providers" class="setup-providers"></div>
+          <div class="setup-actions">
+            <span id="setup-summary" class="muted" role="status"></span>
+            <button id="setup-recheck" type="button" class="quiet">Check again</button>
+            <button id="setup-next" type="button">Done</button>
+          </div>
+        </section>
+
+        <section id="setup-extras-step" aria-labelledby="setup-extras-title" hidden>
+          <h2 id="setup-extras-title" class="setup-title" tabindex="-1">
+            Instructions and MCP servers
+          </h2>
+          <p class="setup-lede">
+            Both are optional, and you can change them later from Setup in the top bar.
+          </p>
+
+          <h3 class="setup-section">Custom instructions</h3>
+          <label for="setup-instructions" class="setup-label">
+            Sent to every model with each prompt, such as how you like answers written or what you
+            work on. Leave it empty for none.
+          </label>
+          <textarea id="setup-instructions" rows="5" maxlength="20000"></textarea>
+
+          <h3 class="setup-section">MCP servers</h3>
+          <p class="setup-label">
+            Each server's prompts appear under Prompts and as <code>/prompt-name</code> commands.
+            Give its folder or script, or a command such as <code>npx</code> with its arguments.
+          </p>
+          <div id="setup-mcp" class="setup-mcp"></div>
+          <form id="setup-mcp-form" class="setup-mcp-form">
+            <div class="mcp-fields">
+              <div class="mcp-field">
+                <label for="mcp-name">Name</label>
+                <input id="mcp-name" type="text" placeholder="notes" spellcheck="false" required />
+              </div>
+              <div class="mcp-field">
+                <label for="mcp-location">Location</label>
+                <input
+                  id="mcp-location"
+                  type="text"
+                  placeholder="Folder or script path, or a command such as npx"
+                  spellcheck="false"
+                  required
+                />
+              </div>
+              <div class="mcp-field">
+                <label for="mcp-args">Arguments (optional)</label>
+                <input id="mcp-args" type="text" spellcheck="false" />
+              </div>
+            </div>
+            <div class="mcp-form-actions">
+              <button type="submit" class="quiet">Add server</button>
+              <span id="setup-mcp-status" class="muted" role="status"></span>
+            </div>
+          </form>
+
+          <div class="setup-actions">
+            <button id="setup-back" type="button" class="quiet">Back</button>
+            <span id="setup-finish-status" class="muted" role="status"></span>
+            <button id="setup-finish" type="button">Finish</button>
+          </div>
+        </section>
+      </div>
+    </main>
+
+    <main id="dashboard" class="layout">
       <nav class="sidebar" aria-labelledby="sessions-title">
         <div class="sidebar-head">
           <h2 id="sessions-title">Sessions</h2>

@@ -291,6 +291,7 @@ textarea {
 select,
 input[type="search"],
 input[type="text"],
+input[type="password"],
 textarea {
   border: 1px solid var(--line-strong);
   border-radius: var(--radius);
@@ -301,6 +302,7 @@ textarea {
 select:hover:not(:disabled),
 input[type="search"]:hover,
 input[type="text"]:hover,
+input[type="password"]:hover,
 textarea:hover {
   border-color: var(--ink-secondary);
 }
@@ -1300,7 +1302,8 @@ h1::before {
   border-top: 0;
 }
 
-.backend-group > summary {
+.backend-group > summary,
+.cli-help > summary {
   display: flex;
   align-items: center;
   gap: var(--space-2);
@@ -1311,11 +1314,13 @@ h1::before {
   cursor: pointer;
 }
 
-.backend-group > summary::-webkit-details-marker {
+.backend-group > summary::-webkit-details-marker,
+.cli-help > summary::-webkit-details-marker {
   display: none;
 }
 
-.backend-group > summary::before {
+.backend-group > summary::before,
+.cli-help > summary::before {
   content: "";
   flex: none;
   width: 6px;
@@ -1326,12 +1331,14 @@ h1::before {
   transform: rotate(-45deg);
 }
 
-.backend-group[open] > summary::before {
+.backend-group[open] > summary::before,
+.cli-help[open] > summary::before {
   margin-top: -3px;
   transform: rotate(45deg);
 }
 
-.backend-group > summary:hover {
+.backend-group > summary:hover,
+.cli-help > summary:hover {
   color: var(--ink);
 }
 
@@ -1374,6 +1381,292 @@ td {
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
   text-align: right;
+}
+
+/* Setup: link accounts, then instructions and MCP servers. It replaces the dashboard while open. */
+
+.layout[hidden],
+.controls[hidden],
+.setup[hidden] {
+  display: none;
+}
+
+.setup {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: var(--space-6) var(--space-4) 0;
+}
+
+.setup-column {
+  max-width: var(--column);
+  margin: 0 auto;
+}
+
+.setup-steps {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2) var(--space-5);
+  margin: 0 0 var(--space-5);
+  padding: 0;
+  list-style: none;
+  color: var(--ink-muted);
+  font-family: var(--font-mono);
+  font-size: var(--text-label);
+  letter-spacing: var(--tracking-label);
+  text-transform: uppercase;
+}
+
+.setup-steps li {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.step-number {
+  display: inline-grid;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius);
+}
+
+.setup-steps [aria-current="step"] {
+  color: var(--ink);
+}
+
+.setup-steps [aria-current="step"] .step-number {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: var(--accent-ink);
+}
+
+.setup-title {
+  margin-bottom: var(--space-2);
+  color: var(--ink);
+  font-family: var(--font-sans);
+  font-size: var(--text-display);
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  text-transform: none;
+}
+
+.setup-lede {
+  max-width: 62ch;
+  margin-bottom: var(--space-5);
+  color: var(--ink-secondary);
+}
+
+.provider-group {
+  margin-bottom: var(--space-5);
+}
+
+.provider-group-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--space-1) var(--space-3);
+  padding-bottom: var(--space-2);
+  border-bottom: 1px solid var(--line);
+  font-size: var(--text-meta);
+}
+
+.provider,
+.mcp-server {
+  padding: var(--space-3) 0;
+  border-bottom: 1px solid var(--line);
+}
+
+.provider-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-1) var(--space-3);
+}
+
+.provider-name {
+  margin: 0;
+  font-size: var(--text-body);
+  font-weight: 600;
+}
+
+.provider-reason,
+.field-note {
+  margin-top: var(--space-1);
+  color: var(--ink-muted);
+  font-size: var(--text-meta);
+}
+
+.provider-field,
+.provider-cli {
+  margin-top: var(--space-3);
+}
+
+.field-label {
+  display: block;
+  margin-bottom: var(--space-1);
+  color: var(--ink-secondary);
+  font-family: var(--font-mono);
+  font-size: var(--text-meta);
+}
+
+.field-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.field-row input,
+.mcp-fields input {
+  min-width: 0;
+  min-height: var(--control);
+  padding: 0 var(--space-2);
+}
+
+.field-row input {
+  flex: 1 1 240px;
+}
+
+.cli-steps {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: var(--space-1) var(--space-3);
+  margin: var(--space-2) 0 0;
+  font-size: var(--text-small);
+}
+
+.cli-steps dt {
+  padding-top: 2px;
+  color: var(--ink-muted);
+  font-family: var(--font-mono);
+  font-size: var(--text-label);
+  letter-spacing: var(--tracking-label);
+  text-transform: uppercase;
+}
+
+.cli-steps dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+a.field-note {
+  display: inline-block;
+  color: var(--accent-text);
+}
+
+.cli-help {
+  margin-top: var(--space-1);
+}
+
+.cli-help > summary {
+  width: fit-content;
+  font-size: var(--text-meta);
+}
+
+/* The way on stays in view however long the list of accounts gets. */
+.setup-actions {
+  position: sticky;
+  bottom: 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--space-2) var(--space-3);
+  margin-top: var(--space-5);
+  padding: var(--space-3) 0 var(--space-4);
+  border-top: 1px solid var(--line);
+  background: var(--surface);
+}
+
+.setup-actions [role="status"] {
+  margin-right: auto;
+  font-size: var(--text-small);
+}
+
+#setup-next,
+#setup-finish {
+  min-width: 96px;
+}
+
+.setup-section {
+  margin: var(--space-5) 0 var(--space-2);
+}
+
+.setup-label {
+  display: block;
+  max-width: 62ch;
+  margin-bottom: var(--space-2);
+  color: var(--ink-secondary);
+  font-size: var(--text-small);
+}
+
+#setup-instructions {
+  width: 100%;
+  min-height: 120px;
+  padding: var(--space-2) var(--space-3);
+  line-height: 1.5;
+  resize: vertical;
+}
+
+.setup-mcp > .muted {
+  font-size: var(--text-small);
+}
+
+.mcp-server .mcp-command {
+  display: block;
+  margin-top: var(--space-1);
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--ink-secondary);
+  font-size: var(--text-meta);
+  overflow-wrap: anywhere;
+}
+
+.mcp-server > button {
+  margin-top: var(--space-2);
+}
+
+.setup-mcp-form {
+  margin-top: var(--space-3);
+}
+
+.mcp-fields {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 2fr);
+  gap: var(--space-2) var(--space-3);
+}
+
+.mcp-field {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+}
+
+.mcp-field label {
+  color: var(--ink-secondary);
+  font-family: var(--font-mono);
+  font-size: var(--text-meta);
+}
+
+.mcp-field:last-child {
+  grid-column: 1 / -1;
+}
+
+.mcp-fields input {
+  font-family: var(--font-sans);
+}
+
+.mcp-form-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2) var(--space-3);
+  margin-top: var(--space-3);
+  font-size: var(--text-small);
 }
 
 /* Dialogs */
@@ -1569,6 +1862,14 @@ dialog input[type="text"] {
     border-top: 1px solid var(--line);
     border-left: 0;
   }
+
+  .setup {
+    padding: var(--space-5) var(--space-4) 0;
+  }
+
+  .mcp-fields {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }
 
 /* Comfortable targets for fingers. */
@@ -1577,7 +1878,8 @@ dialog input[type="text"] {
   :where(button, .button),
   select,
   input[type="search"],
-  input[type="text"] {
+  input[type="text"],
+  input[type="password"] {
     min-height: 44px;
   }
 

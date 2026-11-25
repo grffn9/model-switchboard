@@ -2,7 +2,8 @@
 
 A local dashboard that sends each prompt to the best AI model you have access to. A small decision model reads the prompt, weighs each model's strengths, cost and remaining quota, and picks one. If that model fails or hits a limit, the prompt moves to the next best.
 
-- **Routes across subscriptions and APIs:** GitHub Copilot, Codex, Gemini, two Claude accounts, the Claude, Gemini and DeepSeek APIs, and cheap open models through OpenRouter. Every model each one offers is configured, at every effort level it accepts.
+- **Routes across subscriptions and APIs:** GitHub Copilot, Codex, Gemini, two Claude accounts, the Claude, OpenAI, Gemini, xAI, Mistral, Groq and DeepSeek APIs, and cheap open models through OpenRouter. Every model each subscription offers is configured, at every effort level it accepts.
+- **Sets itself up:** the first time it opens, it walks you through linking each account, your custom instructions and your MCP servers. Keys are saved to `.env` for you and work without a restart.
 - **Tracks usage limits:** reads real usage from GitHub Copilot (AI credits this month), Codex (percent of its plan's windows, and your credit balance) and Claude subscriptions (percent of the 5-hour and weekly limits), and checks API spend against the budgets you set. Nothing is estimated: an account without real numbers says so. Low quota lowers a model's score, an exhausted account is skipped, and real provider limit errors pause that account automatically.
 - **Works in your folders:** pick a folder, such as one of your repos, when you start a session, and Claude Code, Copilot CLI, Codex or Antigravity works in it with its tools on, so it can implement a feature end to end. Sessions are grouped by folder in the sidebar and keep running if you close the tab.
 - **Injects MCP prompts:** connects to your prompt library over MCP. Type `/prompt-name key=value` or use the Prompts button.
@@ -17,10 +18,16 @@ Requires Node.js 24 or later.
 git clone https://github.com/grffn9/model-switchboard.git
 cd model-switchboard
 npm ci
-cp .env.example .env
+npm start
 ```
 
-Add whichever keys you have to `.env`. A backend with a missing key or CLI shows as unavailable and is never routed to.
+The first time it opens, the dashboard shows setup:
+
+1. **Link your accounts.** Every provider in the config is listed, grouped into subscriptions, API keys and free tiers, with whether it is linked and how many of its models are ready. Paste a key and press Save: it is written to `.env` (created from `.env.example` if you have none) and works straight away. Subscriptions sign in through their own CLI, so each one shows whether its CLI is installed and the commands to install it and sign in; Check again picks up a sign-in made since. The key itself never goes back to the page, only whether one is set and where.
+2. **Instructions and MCP servers.** Custom instructions are sent to every model you route a prompt to, as its system prompt (or at the top of the prompt for CLIs), but never to the decision models. Add an MCP server by its folder, its script, or a command such as `npx` with arguments: a folder runs the script its `package.json` names (or `server.js`, `index.js` and the like), `.js` and `.ts` files run with Node and `.py` files with Python. It connects straight away and its prompts appear under Prompts.
+3. **Finish** opens the dashboard with every linked model in the Model menu.
+
+**Setup** in the top bar opens the same screens whenever you want to add a key, an account or an MCP server. You can still edit `.env` by hand instead; a backend with a missing key or CLI shows as unavailable and is never routed to.
 
 Gemini models with no free tier, image generation included, use their own `GEMINI_PAID_API_KEY` from a Google Cloud project with billing on, so a free-tier key never hits a paid-only model.
 
@@ -85,15 +92,17 @@ The right panel shows why a model was chosen, the runner-up scores, each account
 
 ## Configure
 
-Everything personal is in [`config/switchboard.yaml`](config/switchboard.yaml):
+Setup saves your instructions, the MCP servers you added and whether setup is done to `data/settings.json` (`SWITCHBOARD_SETTINGS` moves it). Keys never go there, only to `.env`.
+
+Everything else personal is in [`config/switchboard.yaml`](config/switchboard.yaml):
 
 - `accounts`: `liveUsage` to read real usage from the provider, and optional caps of your own per window (`minute`, `hour`, `5h`, `day`, `week`, `month`) in requests, tokens or USD, such as a monthly API budget.
 - `backends`: model, adapter, trust level, price, 0-10 skill scores per task, and `efforts`, the reasoning effort levels the model accepts. Shared fields live under `templates` and merge into each backend with YAML `<<` merge keys. A model id with `{effort}` names the level itself, as Antigravity's ids do.
 - `router.decisionBackends`: which models make the routing decision, in order. The first is [TypeSafe Jev](https://openrouter.ai/docs/guides/community/jev), a decision model on OpenRouter's Decisions API: it answers typed questions with probabilities instead of writing text, takes about 150 ms and costs about $0.00006 a decision. Microsoft-Decision-1.1, Gemini Decision 1, GPT-6 Luna Decisions and the Perplexity Decider are set up too (`decide-*` backends); put one first to use it instead. Decision models have no skills, so they are never routed a prompt, and being third-party hosts they are skipped for private prompts, which the trusted chat deciders after them handle.
 - `workspaces.roots`: folders whose subfolders the folder picker offers. The default, `..`, is the folder this repo sits in, where your other repos usually are. `~` is your home folder.
-- `mcpServers`: any stdio MCP servers. The default expects `prompt-library-mcp` in the folder beside this repo.
+- `mcpServers`: any stdio MCP servers, on top of those added in setup. The default expects `prompt-library-mcp` in the folder beside this repo.
 
-To add a model from an OpenAI-compatible host, add a backend with `adapter: openai`, a `baseUrl` and an `apiKeyEnv`. To add another decision model, add a backend with `adapter: decisions`, `baseUrl: https://openrouter.ai/api/alpha`, an `apiKeyEnv` and empty `skills`. On either adapter, `extraBody` adds request fields the host understands, such as OpenRouter's `provider` settings.
+To add a model from an OpenAI-compatible host, add a backend with `adapter: openai`, a `baseUrl` and an `apiKeyEnv`; its account then shows in setup with a field for that key. To add another decision model, add a backend with `adapter: decisions`, `baseUrl: https://openrouter.ai/api/alpha`, an `apiKeyEnv` and empty `skills`. On either adapter, `extraBody` adds request fields the host understands, such as OpenRouter's `provider` settings.
 
 ### What the limits can and cannot see
 
@@ -124,7 +133,7 @@ A refusal is shown rather than retried on another provider, and a reply that fai
 
 ## Security
 
-The server binds to `127.0.0.1` and rejects other hosts and cross-site requests, because it can spend your quota. On a VPS, reach it through an SSH tunnel:
+The server binds to `127.0.0.1` and rejects other hosts and cross-site requests, because it can spend your quota. Setup can write only the variables the config uses for API keys and sign-in folders to `.env`, one line each, so a request can't set something like `NODE_OPTIONS` that would run code on the next start. `.env` and `data/settings.json` are created readable only by you. On a VPS, reach it through an SSH tunnel:
 
 ```bash
 ssh -L 4319:localhost:4319 your-vps
