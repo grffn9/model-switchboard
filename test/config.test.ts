@@ -123,19 +123,8 @@ const PROVIDER_MODELS: Record<string, string[]> = {
     "gemini-3-pro-image",
   ],
   "deepseek-api": ["deepseek-flash", "deepseek-v4-pro"],
-  // Codex's model picker (`codex debug models`) for a ChatGPT sign-in, as of CLI 0.172.0.
-  codex: [
-    "gpt-6.2-sol",
-    "gpt-6.2-astra",
-    "gpt-6.1-sol",
-    "gpt-6.1-terra",
-    "gpt-6-sol",
-    "gpt-6-astra",
-    "gpt-6-luna",
-    "gpt-5.6-sol",
-    "gpt-5.6-terra",
-    "gpt-5.6-luna",
-  ],
+  // The models this ChatGPT sign-in lists (`codex debug models`, not `--bundled`), CLI 0.172.0.
+  codex: ["gpt-6-luna", "gpt-5.6-terra", "gpt-5.6-luna"],
 };
 
 test("the shipped config has every model each provider offers, at every effort level", () => {
@@ -273,7 +262,7 @@ test("backends without their key or CLI are unavailable", () => {
   );
   assert.equal(checkBackend(backend("claude-pro-sonnet-5-5"), {}, () => true).available, false);
   assert.deepEqual(
-    checkBackend(backend("codex-gpt-6.2-sol"), {}, () => false),
+    checkBackend(backend("codex-gpt-6-luna"), {}, () => false),
     {
       available: false,
       reason: "codex CLI not found",
