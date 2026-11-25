@@ -169,11 +169,13 @@
       <input id="folder-search" type="search" placeholder="Filter folders" aria-label="Filter" />
       <div id="folder-list" class="prompt-list"></div>
       <form id="folder-form" class="folder-form">
-        <label for="folder-path">Or enter a folder's full path</label>
+        <label id="folder-path-label" for="folder-path">Or enter a folder's full path</label>
         <div class="folder-form-row">
           <input id="folder-path" type="text" spellcheck="false" autocomplete="off" />
+          <button id="browse-folder" type="button" class="quiet" hidden>Browse…</button>
           <button type="submit">Use folder</button>
         </div>
+        <p id="folder-error" class="footnote" role="status" hidden></p>
       </form>
     </dialog>
 
