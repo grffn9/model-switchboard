@@ -1,0 +1,106 @@
+import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { parseEnv } from "node:util";
+
+type Env = Record<string, string | undefined>;
+
+/** Characters that never need quoting in a .env value. */
+const PLAIN = /^[\w.\-/:@+=,~%]*$/;
+
+/**
+ * Writes a value the way Node's --env-file reads it back exactly. Single quotes and backticks
+ * are literal there, while double quotes turn \n into a newline, so Windows paths use those.
+ */
+export function formatEnvValue(value: string): string {
+  if (/[\r\n]/.test(value)) throw new Error("A value must be one line");
+  if (PLAIN.test(value)) return value;
+  if (!value.includes("'")) return `'${value}'`;
+  if (!value.includes("`")) return `\`${value}\``;
+  throw new Error("A value cannot hold both a single quote and a backtick");
+}
+
+const lineFor = (name: string) => new RegExp(`^\\s*(?:export\\s+)?${name}\\s*=`);
+const placeholderFor = (name: string) => new RegExp(`^\\s*#\\s*${name}\\s*=`);
+
+/**
+ * Sets one variable in .env text, keeping every other line and comment. The first line for the
+ * name is replaced (or its commented placeholder filled in) and later duplicates are dropped, so
+ * the file says one thing. A new name goes at the end.
+ */
+export function setEnvLine(source: string, name: string, value: string): string {
+  if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) throw new Error(`Invalid variable name: ${name}`);
+  const eol = source.includes("\r\n") ? "\r\n" : "\n";
+  const entry = `${name}=${formatEnvValue(value)}`;
+  const lines = source.length ? source.split(/\r?\n/) : [];
+  // A final newline leaves an empty last entry; it is put back when joining.
+  let endsWithNewline = lines.at(-1) === "";
+  if (endsWithNewline) lines.pop();
+
+  const set = lineFor(name);
+  let index = lines.findIndex((line) => set.test(line));
+  if (index === -1) index = lines.findIndex((line) => placeholderFor(name).test(line));
+  if (index === -1) {
+    lines.push(entry);
+    endsWithNewline = true;
+  } else {
+    lines[index] = entry;
+    for (let later = lines.length - 1; later > index; later--) {
+      if (set.test(lines[later] as string)) lines.splice(later, 1);
+    }
+  }
+  return lines.join(eol) + (endsWithNewline ? eol : "");
+}
+
+/**
+ * The local .env file that `npm start` loads. Setting a value writes it there and into the
+ * running environment, so it applies without a restart.
+ */
+export class EnvFile {
+  readonly file: string;
+  private readonly env: Env;
+  private readonly example?: string;
+
+  constructor(file: string, env: Env = process.env, example?: string) {
+    this.file = file;
+    this.env = env;
+    this.example = example;
+  }
+
+  private read(): string | null {
+    try {
+      return readFileSync(this.file, "utf8");
+    } catch {
+      return null;
+    }
+  }
+
+  /** Values in the file itself, as Node parses it. */
+  values(): Env {
+    const source = this.read();
+    return source === null ? {} : { ...parseEnv(source) };
+  }
+
+  /**
+   * Where a set value comes from: this file, the environment it was started in, or nowhere.
+   * Pass `values` from one read to check many names against the same file.
+   */
+  source(name: string, values: Env = this.values()): "file" | "environment" | null {
+    if (values[name]?.trim()) return "file";
+    return this.env[name]?.trim() ? "environment" : null;
+  }
+
+  /** Saves a value, or clears it when empty. Leading and trailing spaces are dropped. */
+  set(name: string, rawValue: string): void {
+    const value = rawValue.trim();
+    let source = this.read();
+    if (source === null) {
+      source = this.example && existsSync(this.example) ? readFileSync(this.example, "utf8") : "";
+    }
+    const next = setEnvLine(source, name, value);
+    // Write beside the file and rename, so a crash never leaves half a .env behind.
+    const temp = `${this.file}.${process.pid}.tmp`;
+    writeFileSync(temp, next, { mode: 0o600 });
+    renameSync(temp, this.file);
+    if (value) this.env[name] = value;
+    else delete this.env[name];
+  }
+}

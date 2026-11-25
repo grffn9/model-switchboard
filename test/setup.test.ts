@@ -1,0 +1,269 @@
+import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import http from "node:http";
+import type { AddressInfo } from "node:net";
+import os from "node:os";
+import path from "node:path";
+import { after, afterEach, before, test } from "node:test";
+import { parseConfig } from "../src/config.ts";
+import { Engine } from "../src/engine.ts";
+import { EnvFile } from "../src/env-file.ts";
+import { McpHub } from "../src/mcp.ts";
+import { createServer } from "../src/server.ts";
+import { SettingsStore } from "../src/settings.ts";
+import { mcpServerFromLocation, SetupService } from "../src/setup.ts";
+import { UsageLedger } from "../src/usage.ts";
+import { replies, scriptedAdapters } from "./helpers.ts";
+
+const fixture = path.join(import.meta.dirname, "fixtures", "prompt-server.mjs");
+const root = path.resolve(import.meta.dirname, "..");
+const folders: string[] = [];
+
+function tempFolder(): string {
+  const folder = mkdtempSync(path.join(os.tmpdir(), "switchboard-setup-"));
+  folders.push(folder);
+  return folder;
+}
+
+afterEach(() => {
+  for (const folder of folders.splice(0)) rmSync(folder, { recursive: true, force: true });
+});
+
+test("a script's location runs it with the right interpreter", () => {
+  const folder = tempFolder();
+  const script = path.join(folder, "server.mjs");
+  const python = path.join(folder, "server.py");
+  writeFileSync(script, "");
+  writeFileSync(python, "");
+  assert.deepEqual(mcpServerFromLocation({ name: "notes", location: script }, "linux"), {
+    name: "notes",
+    command: "node",
+    args: [script],
+  });
+  assert.deepEqual(
+    mcpServerFromLocation({ name: "py", location: python, args: "--root ~/notes" }, "linux"),
+    { name: "py", command: "python3", args: [python, "--root", "~/notes"] },
+  );
+  assert.equal(mcpServerFromLocation({ name: "py", location: python }, "win32").command, "python");
+});
+
+test("a folder's location runs the server its package names, or a usual entry file", () => {
+  const folder = tempFolder();
+  mkdirSync(path.join(folder, "dist"));
+  writeFileSync(path.join(folder, "dist", "cli.js"), "");
+  writeFileSync(
+    path.join(folder, "package.json"),
+    JSON.stringify({ bin: { notes: "dist/cli.js" } }),
+  );
+  assert.deepEqual(mcpServerFromLocation({ name: "notes", location: folder }, "linux"), {
+    name: "notes",
+    command: "node",
+    args: [path.join(folder, "dist", "cli.js")],
+  });
+
+  const plain = tempFolder();
+  writeFileSync(path.join(plain, "server.js"), "");
+  assert.deepEqual(mcpServerFromLocation({ name: "plain", location: plain }, "linux").args, [
+    path.join(plain, "server.js"),
+  ]);
+
+  assert.throws(
+    () => mcpServerFromLocation({ name: "empty", location: tempFolder() }, "linux"),
+    /No server script found/,
+  );
+});
+
+test("a command's location runs it with the arguments given, quotes respected", () => {
+  assert.deepEqual(
+    mcpServerFromLocation(
+      {
+        name: "files",
+        location: "npx",
+        args: '-y @modelcontextprotocol/server-filesystem "C:\\My Notes"',
+      },
+      "win32",
+    ),
+    {
+      name: "files",
+      command: "npx",
+      args: ["-y", "@modelcontextprotocol/server-filesystem", "C:\\My Notes"],
+    },
+  );
+});
+
+test("a bad name or a missing file is refused with a clear message", () => {
+  assert.throws(
+    () => mcpServerFromLocation({ name: "has space", location: "npx" }, "linux"),
+    /letters, numbers/,
+  );
+  assert.throws(
+    () =>
+      mcpServerFromLocation({ name: "gone", location: path.join(tempFolder(), "x.js") }, "linux"),
+    /not found/,
+  );
+  assert.throws(() => mcpServerFromLocation({ name: "blank", location: " " }, "linux"), /location/);
+});
+
+const CONFIG = `
+mcpServers:
+  - { name: library, command: node, args: ["${fixture.replaceAll("\\", "/")}"] }
+accounts:
+  oa: { label: OpenAI API, kind: api }
+backends:
+  - { id: o1, account: oa, adapter: openai, model: m, baseUrl: https://example.test, apiKeyEnv: TEST_OPENAI_KEY, skills: { chat: 8 } }
+`;
+
+let server: http.Server;
+let port: number;
+let ledger: UsageLedger;
+let mcp: McpHub;
+let calls: ReturnType<typeof scriptedAdapters>["calls"];
+let folder: string;
+const env: Record<string, string | undefined> = {};
+
+before(async () => {
+  folder = mkdtempSync(path.join(os.tmpdir(), "switchboard-setup-server-"));
+  writeFileSync(path.join(folder, ".env.example"), "# Keys\nTEST_OPENAI_KEY=\n");
+  const config = parseConfig(CONFIG, env);
+  ledger = new UsageLedger(":memory:");
+  const scripted = scriptedAdapters({ o1: replies("ok") });
+  calls = scripted.calls;
+  const engine = new Engine({ config, ledger, adapters: scripted.adapters, env });
+  mcp = new McpHub(config.mcpServers, root);
+  await mcp.connectAll();
+  const setup = new SetupService(config, {
+    engine,
+    mcp,
+    settings: new SettingsStore(path.join(folder, "settings.json")),
+    envFile: new EnvFile(path.join(folder, ".env"), env, path.join(folder, ".env.example")),
+    loadConfig: () => parseConfig(CONFIG, env),
+    env,
+    hasCommand: () => false,
+    platform: "linux",
+  });
+  server = createServer(engine, mcp, path.join(root, "public"), { setup });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  port = (server.address() as AddressInfo).port;
+});
+
+after(async () => {
+  await new Promise((resolve) => server.close(resolve));
+  await mcp.close();
+  ledger.close();
+  rmSync(folder, { recursive: true, force: true });
+});
+
+async function call(method: string, url: string, body?: unknown) {
+  const response = await fetch(`http://127.0.0.1:${port}${url}`, {
+    method,
+    headers: body === undefined ? {} : { "content-type": "application/json" },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const text = await response.text();
+  // A run streams one JSON event per line; everything else is one JSON body.
+  const ndjson = response.headers.get("content-type")?.includes("ndjson");
+  return { status: response.status, text, data: ndjson ? null : JSON.parse(text) };
+}
+
+test("a first run reports setup to do, the providers to link and the configured MCP servers", async () => {
+  const { status, data } = await call("GET", "/api/setup");
+  assert.equal(status, 200);
+  assert.equal(data.complete, false);
+  assert.equal(data.instructions, "");
+  assert.deepEqual(
+    data.providers.map((provider: { account: string; linked: boolean }) => [
+      provider.account,
+      provider.linked,
+    ]),
+    [["oa", false]],
+  );
+  assert.deepEqual(data.mcpServers, [
+    {
+      name: "library",
+      command: "node",
+      args: [fixture.replaceAll("\\", "/")],
+      source: "config",
+      connected: true,
+      promptCount: 1,
+      error: null,
+    },
+  ]);
+});
+
+test("saving a key writes .env, links the provider at once and never echoes the key", async () => {
+  const { status, text, data } = await call("POST", "/api/setup/env", {
+    name: "TEST_OPENAI_KEY",
+    value: "sk-very-secret",
+  });
+  assert.equal(status, 200);
+  assert.doesNotMatch(text, /sk-very-secret/);
+  assert.equal(data.providers[0].linked, true);
+  assert.deepEqual(data.providers[0].keys[0], {
+    name: "TEST_OPENAI_KEY",
+    set: true,
+    source: "file",
+    url: null,
+  });
+  assert.equal(
+    readFileSync(path.join(folder, ".env"), "utf8"),
+    "# Keys\nTEST_OPENAI_KEY=sk-very-secret\n",
+  );
+  const status2 = await call("GET", "/api/status");
+  assert.equal(status2.data.backends[0].available, true);
+  assert.doesNotMatch(status2.text, /sk-very-secret/);
+});
+
+test("only the config's key and folder variables can be written, one line each", async () => {
+  const blocked = await call("POST", "/api/setup/env", { name: "NODE_OPTIONS", value: "--x" });
+  assert.equal(blocked.status, 400);
+  assert.match(blocked.data.error, /NODE_OPTIONS/);
+  const twoLines = await call("POST", "/api/setup/env", {
+    name: "TEST_OPENAI_KEY",
+    value: "a\nNODE_OPTIONS=--x",
+  });
+  assert.equal(twoLines.status, 400);
+  assert.doesNotMatch(readFileSync(path.join(folder, ".env"), "utf8"), /NODE_OPTIONS/);
+  const notText = await call("POST", "/api/setup/env", { name: "TEST_OPENAI_KEY", value: 5 });
+  assert.equal(notText.status, 400);
+});
+
+test("an MCP server added by location connects at once, persists, and can be removed", async () => {
+  const added = await call("POST", "/api/setup/mcp", { name: "notes", location: fixture });
+  assert.equal(added.status, 200);
+  const notes = added.data.mcpServers.find((entry: { name: string }) => entry.name === "notes");
+  assert.equal(notes.source, "setup");
+  assert.equal(notes.connected, true);
+  assert.deepEqual(new SettingsStore(path.join(folder, "settings.json")).get().mcpServers, [
+    { name: "notes", command: "node", args: [fixture] },
+  ]);
+
+  const duplicate = await call("POST", "/api/setup/mcp", { name: "library", location: fixture });
+  assert.equal(duplicate.status, 400);
+  assert.match(duplicate.data.error, /already/);
+
+  const fromConfig = await call("DELETE", "/api/setup/mcp/library");
+  assert.equal(fromConfig.status, 400);
+  assert.match(fromConfig.data.error, /switchboard\.yaml/);
+
+  const removed = await call("DELETE", "/api/setup/mcp/notes");
+  assert.equal(removed.status, 200);
+  assert.deepEqual(
+    removed.data.mcpServers.map((entry: { name: string }) => entry.name),
+    ["library"],
+  );
+  assert.deepEqual(new SettingsStore(path.join(folder, "settings.json")).get().mcpServers, []);
+});
+
+test("finishing setup saves the instructions, and every routed prompt then carries them", async () => {
+  const done = await call("POST", "/api/setup/complete", { instructions: "  Answer in French.  " });
+  assert.equal(done.status, 200);
+  assert.equal(done.data.complete, true);
+  assert.equal(done.data.instructions, "Answer in French.");
+  assert.equal((await call("GET", "/api/setup")).data.complete, true);
+
+  await call("POST", "/api/run", { messages: [{ role: "user", content: "hi" }] });
+  assert.equal(calls.at(-1)?.input.instructions, "Answer in French.");
+
+  const tooLong = await call("POST", "/api/setup/complete", { instructions: "x".repeat(20_001) });
+  assert.equal(tooLong.status, 400);
+});
