@@ -5,7 +5,7 @@
 #   copilot  AI credits used this month, with the GitHub sign-in the Copilot CLI uses
 #   claude   percent of the 5-hour and weekly limits, with the account's Claude Code sign-in
 #   codex    percent of the plan's usage windows plus the credit balance, with the ChatGPT
-#            sign-in in CODEX_HOME. Credits pay once a window runs out.
+#            sign-in in CODEX_HOME. Routing follows the windows; credits are never routed to.
 # limits are caps YOU choose, such as a monthly API budget. The ledger counts only calls made
 # through this app against them. Don't put a guess at a provider's limit here: an account with no
 # real numbers shows none, and pauses itself when the provider reports a limit.
@@ -78,8 +78,8 @@ accounts:
     kind: api
     limits:
       - { window: month, usd: 5 }
-  # Codex spends its plan's included usage first, then credits. Both belong to the ChatGPT sign-in
-  # in CODEX_HOME (~/.codex when unset); an API key never spends them.
+  # Codex plan usage and credits belong to the ChatGPT sign-in in CODEX_HOME (~/.codex when unset);
+  # an API key never spends them. Routing skips Codex once a plan window is used up.
   codex:
     label: Codex
     kind: subscription
@@ -466,7 +466,7 @@ backends:
   # Codex: every model this account's ChatGPT sign-in lists (`codex debug models`, as of CLI
   # 0.172.0). Not `--bundled`: that catalog also lists models the sign-in rejects as "not
   # supported when using Codex with a ChatGPT account". Hidden models are left out. Runs spend
-  # plan usage, then credits.
+  # plan usage; routing stops at the plan's limit rather than spending credits.
   - <<: [*codex, *gpt-6-luna]
     id: codex-gpt-6-luna
     label: Codex · GPT-6 Luna
