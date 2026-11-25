@@ -4,8 +4,9 @@
 # liveUsage reads an account's real usage from its provider, in the provider's own units:
 #   copilot  AI credits used this month, with the GitHub sign-in the Copilot CLI uses
 #   claude   percent of the 5-hour and weekly limits, with the account's Claude Code sign-in
-# Limits are YOUR estimates. The ledger counts only calls made through this app against them,
-# so they apply only to accounts without liveUsage, or while live usage cannot be read.
+# limits are caps YOU choose, such as a monthly API budget. The ledger counts only calls made
+# through this app against them. Don't put a guess at a provider's limit here: an account with no
+# real numbers shows none, and pauses itself when the provider reports a limit.
 
 router:
   # Tried in order. These see an excerpt of every prompt, so keep them trust: high.
@@ -27,25 +28,19 @@ accounts:
     label: GitHub Copilot Pro
     kind: subscription
     liveUsage: { source: copilot }
-    limits:
-      - { window: month, requests: 300 }
+  # This app can't read Antigravity usage yet, so this account shows none.
   gemini-pro:
     label: Gemini Pro (Antigravity)
     kind: subscription
-    limits:
-      - { window: day, requests: 300 }
   claude-max:
     label: Claude Max
     kind: subscription
     liveUsage: { source: claude, configDir: "${CLAUDE_MAX_CONFIG_DIR}" }
-    limits:
-      - { window: 5h, requests: 225 }
   claude-pro:
     label: Claude Pro
     kind: subscription
     liveUsage: { source: claude, configDir: "${CLAUDE_PRO_CONFIG_DIR}" }
-    limits:
-      - { window: 5h, requests: 45 }
+  # Monthly budgets you set for metered APIs, counted from calls made here.
   claude-api:
     label: Claude API
     kind: api
@@ -54,9 +49,6 @@ accounts:
   gemini-api:
     label: Gemini API (free)
     kind: free
-    limits:
-      - { window: minute, requests: 10 }
-      - { window: day, requests: 250 }
   gemini-api-paid:
     label: Gemini API (paid)
     kind: api

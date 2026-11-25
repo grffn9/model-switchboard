@@ -348,7 +348,7 @@ const creditsUsed = (used: number): LimitUsage[] => [
   },
 ];
 
-test("provider usage replaces the config estimates", async () => {
+test("provider usage replaces limits set in the config", async () => {
   const account = makeAccount("main", {
     liveUsage: { source: "copilot" },
     limits: [{ window: "5h", requests: 10 }],
@@ -384,22 +384,35 @@ test("an account the provider reports exhausted is not routed to or shown as rea
   assert.equal(best?.reason, "Usage limit reached");
 });
 
-test("when live usage cannot be read, the estimates apply and the reason is shown", async () => {
-  const account = makeAccount("main", {
-    liveUsage: { source: "copilot" },
-    limits: [{ window: "day", requests: 10 }],
-  });
-  const liveUsage = live({
+const signedOut = () =>
+  live({
     copilot: async () => {
       throw new LiveUsageError("Run gh auth login, or set GH_TOKEN, to read Copilot usage");
     },
   });
-  const { engine } = setup(makeConfig(twoBackends(), [account]), {}, undefined, liveUsage);
+
+test("when live usage cannot be read, no numbers are made up and the reason is shown", async () => {
+  const account = makeAccount("main", { liveUsage: { source: "copilot" } });
+  const { engine } = setup(makeConfig(twoBackends(), [account]), {}, undefined, signedOut());
   await engine.refreshUsage();
   const [usage] = engine.status().accounts;
-  assert.equal(usage?.source, "estimate");
-  assert.equal(usage?.limits[0]?.metric, "requests");
+  assert.equal(usage?.source, "config");
+  assert.deepEqual(usage?.limits, []);
+  assert.equal(usage?.headroom, 1);
   assert.match(usage?.liveError ?? "", /gh auth login/);
+  assert.equal((await engine.route(ask("Fix this bug"))).backend, "best");
+});
+
+test("limits you set still apply while live usage cannot be read", async () => {
+  const account = makeAccount("main", {
+    liveUsage: { source: "copilot" },
+    limits: [{ window: "month", usd: 5 }],
+  });
+  const { engine } = setup(makeConfig(twoBackends(), [account]), {}, undefined, signedOut());
+  await engine.refreshUsage();
+  const [usage] = engine.status().accounts;
+  assert.equal(usage?.source, "config");
+  assert.equal(usage?.limits[0]?.metric, "usd");
 });
 
 test("live usage is only read for accounts with a backend that is set up", async () => {

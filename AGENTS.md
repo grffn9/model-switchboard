@@ -41,3 +41,5 @@ A local dashboard that routes each prompt to the best available AI model, using 
 ## Learned conventions
 
 <!-- When an agent gets something wrong in this repo, add a one-line rule here so no agent repeats it. -->
+
+- Never show a guessed limit or usage figure as data, in the UI or the shipped config: show the provider's real numbers, a cap the user set (labelled as theirs), or say there are no numbers and why.

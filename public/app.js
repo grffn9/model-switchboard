@@ -111,23 +111,32 @@ function limitAmount(limit) {
 }
 
 function limitWindow(limit, source) {
-  if (source !== "provider") return `${formatWindow(limit.window)}, estimated`;
+  if (source !== "provider") {
+    return `${formatWindow(limit.window)}, your ${limit.metric === "usd" ? "budget" : "limit"}`;
+  }
   const name = PROVIDER_WINDOWS[limit.window] ?? formatWindow(limit.window);
   return limit.resetsAt ? `${name}, resets in ${formatTime(limit.resetsAt)}` : name;
 }
 
-/** Says where an account's numbers came from, or why its provider could not be read. */
+/**
+ * Says where an account's numbers came from, or why there are none. Nothing is estimated:
+ * an account shows its provider's numbers, caps you set, or says it has no numbers.
+ */
 function usageSource(account) {
   const provider = PROVIDERS[account.liveSource];
-  if (!provider) return null;
+  const own = account.limits.length ? " Showing only the limits you set." : "";
+  if (!provider) {
+    if (account.limits.length) return null;
+    return "No usage numbers: this app can't read this account's usage. It pauses if the provider reports a limit.";
+  }
   if (account.source === "provider") {
     const minutes = Math.round((Date.now() - account.checkedAt) / 60000);
     const checked = minutes < 1 ? "just now" : `${minutes} min ago`;
     const failed = account.liveError ? ` Latest read failed: ${account.liveError}.` : "";
     return `From ${provider}, checked ${checked}.${failed}`;
   }
-  if (!account.liveError) return null;
-  return `Can't read ${provider} usage: ${account.liveError}. Showing estimates from calls made here.`;
+  if (!account.liveError) return `Reading usage from ${provider}…`;
+  return `No usage numbers from ${provider}: ${account.liveError}.${own}`;
 }
 
 function setBar(bar, share, tone) {

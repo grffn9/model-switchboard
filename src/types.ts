@@ -174,9 +174,12 @@ export interface AccountHeadroom {
   cooldownReason: string | null;
 }
 
-/** Headroom with where its limits came from: the provider, or the config estimates. */
+/**
+ * Headroom with where its limits came from: the provider, or caps the user set in the config.
+ * With neither, limits is empty and the account counts as unlimited until the provider says so.
+ */
 export interface AccountUsage extends AccountHeadroom {
-  source: "provider" | "estimate";
+  source: "provider" | "config";
   /** When the provider's numbers were last read successfully. */
   checkedAt: number | null;
   /** Why live usage could not be read, when the account has it configured. */
