@@ -744,25 +744,61 @@ h1::before {
   font-size: var(--text-meta);
 }
 
+/* An agent's steps: a log read off the instrument, in mono. */
 .steps {
-  margin-bottom: 8px;
+  margin-bottom: var(--space-2);
   color: var(--ink-secondary);
-  font-size: 0.82rem;
+  font-family: var(--font-mono);
+  font-size: var(--text-meta);
 }
 
 .steps summary {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
   width: fit-content;
+  min-height: 24px;
   color: var(--ink-muted);
+  font-size: var(--text-label);
+  letter-spacing: var(--tracking-label);
+  text-transform: uppercase;
+  list-style: none;
   cursor: pointer;
+}
+
+.steps summary::-webkit-details-marker {
+  display: none;
+}
+
+.steps summary::before {
+  content: "";
+  flex: none;
+  width: 6px;
+  height: 6px;
+  margin: 0 2px;
+  border-right: 1.5px solid currentcolor;
+  border-bottom: 1.5px solid currentcolor;
+  transform: rotate(-45deg);
+}
+
+.steps[open] summary::before {
+  margin-top: -3px;
+  transform: rotate(45deg);
+}
+
+.steps summary:hover {
+  color: var(--ink);
 }
 
 .steps ol {
   max-height: 260px;
-  margin: 4px 0 0;
-  padding: 2px 0 2px 12px;
+  margin: var(--space-1) 0 0;
+  padding: 2px 0 2px var(--space-3);
   overflow-y: auto;
-  border-left: 2px solid var(--line);
+  border-left: 1px solid var(--line-strong);
   list-style: none;
+  scrollbar-color: var(--line-strong) transparent;
+  scrollbar-width: thin;
 }
 
 .steps li {
@@ -772,6 +808,7 @@ h1::before {
 
 .steps li.said {
   color: var(--ink-muted);
+  font-family: var(--font-sans);
   font-style: italic;
 }
 
