@@ -9,7 +9,11 @@ import { AgentStream } from "./agent-stream.ts";
 import { BackendError } from "../types.ts";
 import type { Adapter, Backend, ChatMessage, Effort } from "../types.ts";
 
-const WINDOWS_ARG_LIMIT = 30_000;
+/**
+ * The longest prompt passed as an argument. Windows caps a whole command line at 32,767
+ * characters and Linux one argument at 128 KiB, so this fits both with room for the flags.
+ */
+const ARG_PROMPT_LIMIT = 30_000;
 const DEFAULT_TIMEOUT_MS = 10 * 60_000;
 /** Working in a folder can mean implementing a feature end to end, so it gets far longer. */
 const AGENT_TIMEOUT_MS = 2 * 60 * 60_000;
@@ -101,14 +105,15 @@ export function flatten(messages: ChatMessage[], instructions?: string): string 
  * A chat invocation disables tools, so a routed prompt can only produce text. An agent
  * invocation runs in a folder the user picked, with tools on and approvals skipped, since no
  * one is there to approve them; it uses the CLI's own setup, as running it there by hand would.
- * Agents print JSON lines, so each step can be shown as it happens (see agent-stream.ts).
+ * Agents print JSON lines, so each step can be shown as it happens (see agent-stream.ts);
+ * `json` says the CLI will print them.
  */
 export function buildInvocation(
   backend: Backend,
   prompt: string,
   requestedEffort?: Effort,
   agent = false,
-): { args: string[]; stdin?: string } {
+): { args: string[]; stdin?: string; json: boolean } {
   const { model, effort } = applyEffort(backend, requestedEffort);
   const effortArgs = (flag: string) => (effort ? [flag, effort] : []);
   switch (backend.adapter) {
@@ -125,6 +130,7 @@ export function buildInvocation(
           ...effortArgs("--reasoning-effort"),
         ],
         stdin: prompt,
+        json: agent,
       };
     case "claude-cli":
       return {
@@ -147,6 +153,7 @@ export function buildInvocation(
           "--no-session-persistence",
         ],
         stdin: prompt,
+        json: agent,
       };
     case "codex":
       // -c values that aren't valid TOML are read as plain strings, so no quotes are needed.
@@ -176,24 +183,31 @@ export function buildInvocation(
           "-",
         ],
         stdin: prompt,
+        json: agent,
       };
-    case "agy":
-      // agy reads its prompt from argv only.
-      if (process.platform === "win32" && prompt.length > WINDOWS_ARG_LIMIT) {
-        throw new BackendError("unavailable", "Prompt is too long for the agy command line");
-      }
+    case "agy": {
+      // agy takes its prompt as an argument, which streams a chat's text as it comes. A longer
+      // prompt, such as a long conversation, goes on stdin as a stream-json message instead,
+      // which agy accepts only with JSON output, so that chat's answer arrives whole.
+      const onStdin = prompt.length > ARG_PROMPT_LIMIT;
+      const json = agent || onStdin;
       return {
         args: [
           "--model",
           model,
           ...effortArgs("--effort"),
+          ...(json ? ["--output-format", "stream-json"] : []),
           ...(agent
-            ? ["--output-format", "stream-json", "--dangerously-skip-permissions"]
+            ? ["--dangerously-skip-permissions"]
             : ["--disable-slash-commands", "--settings", AGY_DENY_ALL_TOOLS]),
-          "-p",
-          prompt,
+          ...(onStdin ? ["--input-format", "stream-json", "-p", ""] : ["-p", prompt]),
         ],
+        ...(onStdin
+          ? { stdin: `${JSON.stringify({ event: "user", message: { content: prompt } })}\n` }
+          : {}),
+        json,
       };
+    }
     default:
       throw new BackendError("bad_request", `${backend.adapter} is not a CLI adapter`);
   }
@@ -260,7 +274,7 @@ export function createCliAdapter(
       throw new BackendError("unavailable", `${backend.label} cannot read attachments`);
     }
     const agent = Boolean(input.folder);
-    const { args, stdin } = buildInvocation(
+    const { args, stdin, json } = buildInvocation(
       backend,
       flatten(input.messages, input.instructions),
       input.effort,
@@ -302,7 +316,7 @@ export function createCliAdapter(
     input.signal.addEventListener("abort", stop, { once: true });
     if (input.signal.aborted) stop();
 
-    const stream = agent ? new AgentStream(backend.adapter, input.folder) : null;
+    const stream = json ? new AgentStream(backend.adapter, input.folder) : null;
     let held = "";
     let released = false;
     try {
