@@ -1,3 +1,4 @@
+import { parseMarkdown } from "./markdown.js";
 import { menuPosition, sessionMenuItems } from "./menu.js";
 import { pastedImages } from "./paste.js";
 import { folderLabel, groupSessions, newSessionLabel } from "./sidebar.js";
@@ -70,7 +71,96 @@ async function api(url, body, method) {
   return data;
 }
 
-/** Renders fenced code and paragraphs with textContent, so model output is never parsed as HTML. */
+/** Renders a model's reply as Markdown, built with createElement so it is never parsed as HTML. */
+function renderMarkdown(container, text) {
+  container.replaceChildren(...parseMarkdown(text).map(blockNode));
+}
+
+const INLINE_TAGS = { strong: "strong", em: "em", del: "del" };
+
+function blockNode(block) {
+  switch (block.type) {
+    case "heading":
+      return withInline(el(`h${block.level}`), block.children);
+    case "paragraph":
+      return withInline(el("p"), block.children);
+    case "code": {
+      const pre = el("pre");
+      pre.append(el("code", "", block.text));
+      return pre;
+    }
+    case "quote": {
+      const quote = el("blockquote");
+      quote.append(...block.children.map(blockNode));
+      return quote;
+    }
+    case "list": {
+      const list = el(block.ordered ? "ol" : "ul");
+      if (block.ordered && block.start !== 1) list.start = block.start;
+      for (const item of block.items) {
+        const li = el("li");
+        for (const child of item) {
+          // A tight list's items hold their text directly, without paragraph spacing.
+          if (block.tight && child.type === "paragraph") li.append(...inlineNodes(child.children));
+          else li.append(blockNode(child));
+        }
+        list.append(li);
+      }
+      return list;
+    }
+    case "table": {
+      const table = el("table");
+      const row = (cells, tag) => {
+        const tr = el("tr");
+        cells.forEach((cell, column) => {
+          const node = withInline(el(tag), cell);
+          if (block.align[column]) node.style.textAlign = block.align[column];
+          tr.append(node);
+        });
+        return tr;
+      };
+      const head = el("thead");
+      head.append(row(block.head, "th"));
+      const body = el("tbody");
+      body.append(...block.rows.map((cells) => row(cells, "td")));
+      table.append(head, body);
+      const wrap = el("div", "table-wrap");
+      wrap.append(table);
+      return wrap;
+    }
+    default:
+      return el("hr");
+  }
+}
+
+function withInline(node, children) {
+  node.append(...inlineNodes(children));
+  return node;
+}
+
+function inlineNodes(children) {
+  return children.map((node) => {
+    switch (node.type) {
+      case "text":
+        return document.createTextNode(node.text);
+      case "break":
+        return el("br");
+      case "code":
+        return el("code", "", node.text);
+      case "link": {
+        const link = withInline(el("a"), node.children);
+        link.href = node.href;
+        link.target = "_blank";
+        link.rel = "noopener noreferrer";
+        return link;
+      }
+      default:
+        return withInline(el(INLINE_TAGS[node.type]), node.children);
+    }
+  });
+}
+
+/** Renders fenced code and paragraphs with textContent, so a prompt is shown as it was typed. */
 function renderText(container, text) {
   container.replaceChildren();
   const parts = text.split(/```[^\n]*\n?/);
@@ -95,7 +185,7 @@ function addMessage(role, text = "", meta = "") {
   const foot = el("div", "foot");
   if (meta) wrapper.append(metaNode);
   wrapper.append(body, foot);
-  if (text) renderText(body, text);
+  if (text) (role === "assistant" ? renderMarkdown : renderText)(body, text);
   $("thread").append(wrapper);
   scrollThread();
   return { wrapper, metaNode, body, foot };
@@ -636,7 +726,7 @@ function liveReply(userNode) {
         break;
       case "text":
         output += event.text;
-        renderText(reply.body, output);
+        renderMarkdown(reply.body, output);
         scrollThread();
         break;
       case "image":
