@@ -8,7 +8,9 @@ import path from "node:path";
 import { after, before, test } from "node:test";
 import { Engine } from "../src/engine.ts";
 import { LiveUsage } from "../src/live-usage.ts";
+import { FolderPickerError } from "../src/folder-picker.ts";
 import { createServer, isAllowedRequest } from "../src/server.ts";
+import type { ServerExtras } from "../src/server.ts";
 import { SessionStore } from "../src/sessions.ts";
 import { BackendError } from "../src/types.ts";
 import type { RunEvent } from "../src/types.ts";
@@ -249,7 +251,7 @@ test("Check now re-reads an account's usage at once", async () => {
   }
 });
 
-async function sessionServer(dir: string) {
+async function sessionServer(dir: string, folderPicker?: ServerExtras["folderPicker"]) {
   const sessionLedger = new UsageLedger(":memory:");
   let release = () => {};
   const gate = new Promise<void>((resolve) => (release = resolve));
@@ -274,6 +276,7 @@ async function sessionServer(dir: string) {
   const app = createServer(engine, undefined, path.resolve(import.meta.dirname, "..", "public"), {
     sessions,
     workspaceRoots: [dir],
+    folderPicker,
   });
   await new Promise<void>((resolve) => app.listen(0, "127.0.0.1", resolve));
   const base = `http://localhost:${(app.address() as AddressInfo).port}`;
@@ -373,6 +376,156 @@ test("folders lists your roots' folders and the ones sessions used, and checks a
     assert.equal(bad.status, 400);
     assert.match(String(bad.body.error), /folder not found/);
     assert.equal((await call("GET", "/api/sessions/nope")).status, 404);
+  } finally {
+    await close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+/** A folder picker the test answers by hand. Each pick waits for `answer` unless told up front. */
+function fakePicker(available = true) {
+  const starts: (string | undefined)[] = [];
+  const signals: AbortSignal[] = [];
+  let answer: (value: string | null | Error) => void = () => {};
+  const picker = {
+    available,
+    pick(start: string | undefined, signal: AbortSignal) {
+      starts.push(start);
+      signals.push(signal);
+      return new Promise<string | null>((resolve, reject) => {
+        answer = (value) => (value instanceof Error ? reject(value) : resolve(value));
+        signal.addEventListener("abort", () => resolve(null));
+      });
+    },
+  };
+  return { picker, starts, signals, answer: (value: string | null | Error) => answer(value) };
+}
+
+/** Waits until `ready` holds, failing the test rather than hanging if it never does. */
+async function until(ready: () => boolean, what: string) {
+  const deadline = Date.now() + 2000;
+  while (!ready()) {
+    if (Date.now() > deadline) throw new Error(`Timed out waiting for ${what}`);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+}
+
+/** Waits until the fake picker has been opened `count` times. */
+function opened(starts: unknown[], count: number) {
+  return until(() => starts.length >= count, `the folder picker to open ${count} time(s)`);
+}
+
+test("folders says whether a folder picker can open on this machine", async () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "switchboard-roots-"));
+  for (const available of [true, false]) {
+    const { call, close } = await sessionServer(dir, fakePicker(available).picker);
+    try {
+      assert.equal((await call("GET", "/api/folders")).body.canPick, available);
+    } finally {
+      await close();
+    }
+  }
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("pick opens the picker in the folder asked for, or the first root, and returns the choice", async () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "switchboard-roots-"));
+  const chosen = path.join(dir, "model-switchboard");
+  mkdirSync(chosen);
+  const { picker, starts, answer } = fakePicker();
+  const { call, close } = await sessionServer(dir, picker);
+  try {
+    const pick = async (body: unknown, value: string | null) => {
+      const response = call("POST", "/api/folders/pick", body);
+      await opened(starts, starts.length + 1);
+      answer(value);
+      return response;
+    };
+    const picked = await pick({ start: chosen }, chosen);
+    assert.equal(picked.status, 200);
+    assert.deepEqual(picked.body, { path: chosen });
+    assert.equal(starts[0], chosen);
+
+    const cancelled = await pick({}, null);
+    assert.deepEqual(cancelled.body, { path: null });
+    assert.equal(starts[1], dir);
+
+    // A start that is relative or gone falls back to the first root.
+    await pick({ start: "model-switchboard" }, null);
+    await pick({ start: path.join(dir, "missing") }, null);
+    assert.deepEqual(starts.slice(2), [dir, dir]);
+  } finally {
+    await close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("only one folder picker opens at a time", async () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "switchboard-roots-"));
+  const { picker, starts, answer } = fakePicker();
+  const { call, close } = await sessionServer(dir, picker);
+  try {
+    const first = call("POST", "/api/folders/pick", {});
+    await opened(starts, 1);
+    const second = await call("POST", "/api/folders/pick", {});
+    assert.equal(second.status, 409);
+    assert.match(String(second.body.error), /already open/);
+    answer(null);
+    assert.equal((await first).status, 200);
+
+    const again = call("POST", "/api/folders/pick", {});
+    await opened(starts, 2);
+    answer(dir);
+    assert.deepEqual((await again).body, { path: dir });
+  } finally {
+    await close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a machine with no folder picker, or a picker that fails, answers with the reason", async () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "switchboard-roots-"));
+  const { picker, starts, answer } = fakePicker();
+  const { call, close } = await sessionServer(dir, picker);
+  try {
+    const missing = call("POST", "/api/folders/pick", {});
+    await opened(starts, 1);
+    answer(new FolderPickerError("No folder picker found. Install zenity or kdialog.", true));
+    assert.equal((await missing).status, 501);
+    assert.match(String((await missing).body.error), /zenity or kdialog/);
+
+    const failed = call("POST", "/api/folders/pick", {});
+    await opened(starts, 2);
+    answer(new FolderPickerError("The folder picker failed: boom"));
+    assert.equal((await failed).status, 500);
+    assert.match(String((await failed).body.error), /boom/);
+  } finally {
+    await close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("closing the page's request closes the folder picker", async () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "switchboard-roots-"));
+  const { picker, starts, signals, answer } = fakePicker();
+  const { base, call, close } = await sessionServer(dir, picker);
+  try {
+    const controller = new AbortController();
+    const request = fetch(`${base}/api/folders/pick`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: "{}",
+      signal: controller.signal,
+    }).catch(() => null);
+    await opened(starts, 1);
+    controller.abort();
+    await request;
+    await until(() => signals[0]?.aborted === true, "the picker to be closed");
+    // Once it has closed, another picker can open.
+    const next = call("POST", "/api/folders/pick", {});
+    await opened(starts, 2);
+    answer(null);
+    assert.equal((await next).status, 200);
   } finally {
     await close();
     rmSync(dir, { recursive: true, force: true });
