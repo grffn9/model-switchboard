@@ -36,10 +36,13 @@ accounts:
     label: GitHub Copilot Pro
     kind: subscription
     liveUsage: { source: copilot }
-  # This app can't read Antigravity usage yet, so this account shows none.
+  # This app can't read Antigravity usage yet, so this account shows none. Antigravity keeps its
+  # own quota per model group, apart from the Gemini app's usage page, each with its own reset, so
+  # a limit error pauses only the model that hit it, until the reset agy reports.
   gemini-pro:
     label: Gemini Pro (Antigravity)
     kind: subscription
+    limitScope: model
   claude-max:
     label: Claude Max
     kind: subscription

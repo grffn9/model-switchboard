@@ -430,11 +430,12 @@ function renderBackends(status) {
     const ordered = [...group.backends].sort((a, b) => Number(b.ready) - Number(a.ready));
     for (const backend of ordered) {
       const row = el("div", "row");
+      const why = backend.pausedUntil
+        ? `${backend.reason}. Back in ${formatTime(backend.pausedUntil)}`
+        : backend.reason || "Unavailable";
       row.append(
         el("span", "", backend.label),
-        backend.ready
-          ? el("span", "status good", "Ready")
-          : el("span", "why", backend.reason || "Unavailable"),
+        backend.ready ? el("span", "status good", "Ready") : el("span", "why", why),
       );
       details.append(row);
     }

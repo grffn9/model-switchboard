@@ -130,6 +130,8 @@ export class Engine {
     const availability = this.availability(backend);
     if (!availability.available) return availability.reason ?? "Unavailable";
     if (usage.cooldownUntil !== null) return usage.cooldownReason ?? "Cooling down";
+    const paused = this.deps.ledger.modelCooldown(backend.id, this.now());
+    if (paused) return paused.reason;
     if (usage.headroom <= 0) return "Usage limit reached";
     return null;
   }
@@ -208,6 +210,8 @@ export class Engine {
         /** Set up and its account can take a prompt right now. */
         ready: blocked === null,
         reason: blocked,
+        /** When a pause of this model alone ends, for accounts with per-model limits. */
+        pausedUntil: this.deps.ledger.modelCooldown(backend.id, now)?.until ?? null,
       };
     });
     return {
@@ -541,7 +545,13 @@ export class Engine {
       const isCli = Boolean(backend.command);
       const wait =
         failure.retryAfterMs ?? (isCli ? CLI_RATE_LIMIT_COOLDOWN_MS : RATE_LIMIT_COOLDOWN_MS);
-      this.deps.ledger.setCooldown(backend.account, this.now() + wait, "Provider limit reached");
+      const until = this.now() + wait;
+      // Some providers keep a quota per model, so their other models stay routable.
+      if (this.account(backend).limitScope === "model") {
+        this.deps.ledger.setModelCooldown(backend.id, until, "Provider limit reached");
+      } else {
+        this.deps.ledger.setCooldown(backend.account, until, "Provider limit reached");
+      }
     } else if (failure.kind === "auth") {
       this.deps.ledger.setCooldown(
         backend.account,
@@ -671,6 +681,11 @@ export class Engine {
     }
     if (minutes === null) {
       this.deps.ledger.clearCooldown(accountId);
+      this.deps.ledger.clearModelCooldowns(
+        this.deps.config.backends
+          .filter((backend) => backend.account === accountId)
+          .map((backend) => backend.id),
+      );
       return;
     }
     if (!Number.isFinite(minutes) || minutes <= 0 || minutes > 60 * 24 * 31) {

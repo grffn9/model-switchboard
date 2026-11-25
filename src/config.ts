@@ -123,6 +123,10 @@ function parseAccounts(value: unknown): Map<string, Account> {
     if (kind !== "subscription" && kind !== "api" && kind !== "free") {
       throw new ConfigError(`accounts.${id}.kind must be subscription, api or free`);
     }
+    const limitScope = String(raw.limitScope ?? "account");
+    if (limitScope !== "account" && limitScope !== "model") {
+      throw new ConfigError(`accounts.${id}.limitScope must be account or model`);
+    }
     const account: Account = {
       id,
       label: text(raw.label ?? id, `accounts.${id}.label`),
@@ -130,6 +134,7 @@ function parseAccounts(value: unknown): Map<string, Account> {
       limits: asList(raw.limits, `accounts.${id}.limits`).map((limit, index) =>
         parseLimit(limit, `accounts.${id}.limits[${index}]`),
       ),
+      limitScope,
     };
     const liveUsage = parseLiveUsage(raw.liveUsage, `accounts.${id}.liveUsage`);
     if (liveUsage) account.liveUsage = liveUsage;

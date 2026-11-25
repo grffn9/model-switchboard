@@ -52,6 +52,11 @@ export interface Account {
   /** Estimates the ledger checks. Used only while live usage is off or unreadable. */
   limits: LimitRule[];
   liveUsage?: LiveUsageConfig;
+  /**
+   * What a provider limit error pauses: the whole account, or only the model that hit it, for
+   * providers that keep a separate quota per model, as Antigravity does.
+   */
+  limitScope: "account" | "model";
 }
 
 export interface Backend {
