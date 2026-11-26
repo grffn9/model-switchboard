@@ -5,7 +5,14 @@ import { rerunDefaults, rerunGroups, rerunState } from "./override.js";
 import { carriesFiles, droppedFiles, pastedImages, thumbnailSource } from "./paste.js";
 import { addToReply, emptyReply } from "./reply.js";
 import { createSetup, modelOptionsKey } from "./setup.js";
-import { filterSessions, folderLabel, groupSessions, newSessionLabel } from "./sidebar.js";
+import {
+  filterSessions,
+  focusAfterRedraw,
+  folderLabel,
+  groupSessions,
+  newSessionLabel,
+  sessionsChanged,
+} from "./sidebar.js";
 
 const $ = (id) => document.getElementById(id);
 
@@ -991,7 +998,7 @@ function showSession(session) {
   if (session.status === "running") followRun(session.id, prompt);
   else if (session.unread) {
     api(`/api/sessions/${session.id}/seen`, {})
-      .then(refreshSessions)
+      .then(() => refreshSessions())
       .catch(() => {});
   }
   renderSessions();
@@ -1111,6 +1118,7 @@ function sessionItem(session) {
   const active = session.id === state.activeId;
   const row = el("button", `session-row${active ? " active" : ""}`);
   row.type = "button";
+  focusStop(row, "session", session.id, "row");
   if (active) row.setAttribute("aria-current", "true");
   const dot = dotState(session);
   const marker = el("span", `dot ${dot}`);
@@ -1132,6 +1140,7 @@ function sessionItem(session) {
   remove.disabled = session.status === "running";
   remove.title = remove.disabled ? "Stop this session to delete it" : "Delete session";
   remove.setAttribute("aria-label", `Delete ${session.title}`);
+  focusStop(remove, "session", session.id, "delete");
   remove.addEventListener("click", () => deleteSession(session));
   item.append(row, remove);
   return item;
@@ -1263,6 +1272,25 @@ function closeSessionMenu(refocus = false) {
   if (refocus && id) sessionElement(id)?.querySelector(".session-row")?.focus();
 }
 
+/** Marks a sidebar control so keyboard focus can find it again after the list is redrawn. */
+function focusStop(button, kind, id, part) {
+  button.dataset.focusKind = kind;
+  button.dataset.focusId = id;
+  button.dataset.focusPart = part;
+}
+
+/** The list's controls that can take keyboard focus now, in order, each with its element. */
+function focusStops(container) {
+  return [...container.querySelectorAll("[data-focus-kind]")]
+    .filter((node) => !node.disabled && !node.closest("[hidden]"))
+    .map((node) => ({
+      kind: node.dataset.focusKind,
+      id: node.dataset.focusId,
+      part: node.dataset.focusPart,
+      node,
+    }));
+}
+
 /** What the sidebar says when the view it shows lists nothing. */
 function emptySessionsText(query, archivedView) {
   if (query) return `No ${archivedView ? "archived " : ""}sessions match “${query}”.`;
@@ -1282,9 +1310,16 @@ function renderSessions() {
   toggle.textContent = archivedView ? "Back to sessions" : `Archived (${archivedCount})`;
 
   const container = $("session-list");
-  // The list is redrawn every few seconds, so keep keyboard focus on the same session's row.
-  const focused = document.activeElement?.closest?.(".session-item");
-  const focusedId = focused && container.contains(focused) ? focused.dataset.id : null;
+  // Redrawing removes the focused control, so focus is put back on it, or near it if it is gone.
+  const before = focusStops(container);
+  const focused = before.find((stop) => stop.node === document.activeElement);
+  drawSessionList(container, query, archivedView);
+  if (!focused) return;
+  const target = focusAfterRedraw(before, focusStops(container), focused);
+  (target?.node ?? $("new-session")).focus();
+}
+
+function drawSessionList(container, query, archivedView) {
   container.replaceChildren();
   const shown = filterSessions(state.sessions, query, archivedView);
   if (!shown.length) {
@@ -1301,6 +1336,7 @@ function renderSessions() {
     head.title = group.title;
     head.setAttribute("aria-label", group.name);
     head.setAttribute("aria-expanded", String(open));
+    focusStop(head, "group", group.key, "head");
     head.append(el("span", "group-name", group.name), el("span", "chevron"));
     head.addEventListener("click", () => {
       if (collapsed.has(group.key)) collapsed.delete(group.key);
@@ -1313,6 +1349,7 @@ function renderSessions() {
     add.type = "button";
     add.title = newSessionLabel(group);
     add.setAttribute("aria-label", newSessionLabel(group));
+    focusStop(add, "group", group.key, "add");
     add.addEventListener("click", () => {
       newSession(group.folder);
       $("prompt").focus();
@@ -1326,12 +1363,16 @@ function renderSessions() {
     section.append(bar, items);
     container.append(section);
   }
-  if (focusedId) sessionElement(focusedId)?.querySelector(".session-row")?.focus();
 }
 
-async function refreshSessions() {
+/**
+ * Fetches the session list and redraws the sidebar. With `onlyIfChanged`, as on the timed poll, an
+ * unchanged list isn't redrawn, so a click or hover in progress on a row isn't interrupted.
+ */
+async function refreshSessions({ onlyIfChanged = false } = {}) {
   try {
     const { sessions } = await api("/api/sessions");
+    if (onlyIfChanged && !sessionsChanged(state.sessions, sessions)) return;
     state.sessions = sessions;
     renderSessions();
   } catch (error) {
@@ -1640,4 +1681,4 @@ refreshSessions().then(() => {
   else newSession();
 });
 // Keeps every session's status dot current, including runs started in another tab.
-setInterval(refreshSessions, 3_000);
+setInterval(() => refreshSessions({ onlyIfChanged: true }), 3_000);
