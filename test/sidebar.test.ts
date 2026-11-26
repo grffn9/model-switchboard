@@ -1,6 +1,12 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { filterSessions, groupSessions, newSessionLabel } from "../public/sidebar.js";
+import {
+  filterSessions,
+  focusAfterRedraw,
+  groupSessions,
+  newSessionLabel,
+  sessionsChanged,
+} from "../public/sidebar.js";
 
 function session(id: string, folder: string | null) {
   return { id, title: id, folder };
@@ -88,4 +94,88 @@ test("every word of the filter must match, in the title or the folder name", () 
 
 test("the filter matches a folder's name, not the rest of its path", () => {
   assert.deepEqual(ids(filterSessions(SAVED, "dev", false)), []);
+});
+
+// The sidebar's keyboard stops, in order: a folder heading, its +, then each session's row and ×.
+const row = (id: string) => ({ kind: "session", id, part: "row" });
+const remove = (id: string) => ({ kind: "session", id, part: "delete" });
+const head = (id: string) => ({ kind: "group", id, part: "head" });
+const add = (id: string) => ({ kind: "group", id, part: "add" });
+const BEFORE = [
+  head("/home/me/dev/app"),
+  add("/home/me/dev/app"),
+  row("a"),
+  remove("a"),
+  row("b"),
+  remove("b"),
+  head(""),
+  add(""),
+  row("c"),
+  remove("c"),
+];
+
+test("after a redraw, focus stays on the same control of the same session or folder", () => {
+  for (const stop of BEFORE) assert.deepEqual(focusAfterRedraw(BEFORE, [...BEFORE], stop), stop);
+});
+
+test("focus goes to the same session's row when the control it was on is gone", () => {
+  // A session that starts running can't be deleted, so its × is no longer focusable.
+  const after = BEFORE.filter((stop) => !(stop.id === "b" && stop.part === "delete"));
+  assert.deepEqual(focusAfterRedraw(BEFORE, after, remove("b")), row("b"));
+});
+
+test("focus goes to a folder's + when its heading can't take focus, as while filtering", () => {
+  const after = BEFORE.filter((stop) => stop.part !== "head");
+  assert.deepEqual(focusAfterRedraw(BEFORE, after, head("")), add(""));
+});
+
+test("when the focused session is deleted, focus moves to the next session", () => {
+  const after = BEFORE.filter((stop) => stop.id !== "a");
+  assert.deepEqual(focusAfterRedraw(BEFORE, after, remove("a")), row("b"));
+});
+
+test("the next session can be in the next folder", () => {
+  const after = BEFORE.filter((stop) => stop.id !== "b");
+  assert.deepEqual(focusAfterRedraw(BEFORE, after, row("b")), row("c"));
+});
+
+test("when the last session is deleted, focus moves to the one before it", () => {
+  const after = BEFORE.filter((stop) => stop.id !== "c" && stop.id !== "");
+  assert.deepEqual(focusAfterRedraw(BEFORE, after, row("c")), row("b"));
+});
+
+test("when a focused folder's last session goes, focus moves to the next folder's heading", () => {
+  const after = BEFORE.filter((stop) => !["/home/me/dev/app", "a", "b"].includes(stop.id));
+  assert.deepEqual(focusAfterRedraw(BEFORE, after, add("/home/me/dev/app")), head(""));
+});
+
+test("with no session or folder left to move to, there is nowhere in the list for focus", () => {
+  assert.equal(focusAfterRedraw(BEFORE, [], row("a")), null);
+  assert.equal(focusAfterRedraw(BEFORE, [head("")], row("a")), null);
+});
+
+test("focus that wasn't on a sidebar control isn't moved", () => {
+  assert.equal(focusAfterRedraw(BEFORE, BEFORE, row("elsewhere")), null);
+});
+
+test("a poll that returns the same sessions doesn't count as a change", () => {
+  const sessions = [
+    { id: "a", title: "A", folder: null, status: "idle", unread: false },
+    { id: "b", title: "B", folder: "/home/me/dev/app", status: "running", unread: false },
+  ];
+  assert.equal(sessionsChanged(sessions, structuredClone(sessions)), false);
+});
+
+test("a new title, status, unread mark or order counts as a change", () => {
+  const before = [
+    { id: "a", title: "A", folder: null, status: "idle", unread: false },
+    { id: "b", title: "B", folder: null, status: "idle", unread: false },
+  ];
+  const edit = (index: number, change: object) =>
+    before.map((session, at) => (at === index ? { ...session, ...change } : session));
+  assert.equal(sessionsChanged(before, edit(0, { title: "A2" })), true);
+  assert.equal(sessionsChanged(before, edit(1, { status: "running" })), true);
+  assert.equal(sessionsChanged(before, edit(1, { unread: true })), true);
+  assert.equal(sessionsChanged(before, [...before].reverse()), true);
+  assert.equal(sessionsChanged(before, before.slice(1)), true);
 });

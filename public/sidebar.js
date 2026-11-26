@@ -86,3 +86,54 @@ export function groupSessions(sessions) {
 export function newSessionLabel(group) {
   return group.folder ? `New session in ${group.name}` : "New chat with no folder";
 }
+
+/**
+ * A control in the sidebar that can hold keyboard focus: a session's row or delete button, or a
+ * folder group's heading or + button. `id` is the session's id or the group's key.
+ * @typedef {{ kind: string, id: string, part: string }} FocusStop
+ */
+
+/**
+ * Where keyboard focus goes after the sidebar is redrawn. `before` and `after` are the focusable
+ * controls in order, before and after the redraw, and `focused` is the one that had focus. Focus
+ * stays on the same control, or another control of the same session or folder. If that session or
+ * folder is gone, it moves to the next one of the same kind, or the one before when there is no
+ * next. Null means the list has nowhere for it, or focus wasn't on the list to begin with.
+ * @template {FocusStop} T
+ * @param {FocusStop[]} before
+ * @param {T[]} after
+ * @param {FocusStop} focused
+ * @returns {T | null}
+ */
+export function focusAfterRedraw(before, after, focused) {
+  /** @param {FocusStop} a @param {FocusStop} b */
+  const sameOwner = (a, b) => a.kind === b.kind && a.id === b.id;
+  const at = before.findIndex((stop) => sameOwner(stop, focused) && stop.part === focused.part);
+  if (at === -1) return null;
+  const exact = after.find((stop) => sameOwner(stop, focused) && stop.part === focused.part);
+  if (exact) return exact;
+  /** @param {FocusStop[]} stops */
+  const firstSurviving = (stops) => {
+    for (const stop of stops) {
+      if (stop.kind !== focused.kind) continue;
+      const found = after.find((next) => sameOwner(next, stop));
+      if (found) return found;
+    }
+    return null;
+  };
+  return (
+    firstSurviving([focused]) ??
+    firstSurviving(before.slice(at + 1)) ??
+    firstSurviving(before.slice(0, at).reverse())
+  );
+}
+
+/**
+ * Whether a poll of the session list returned anything the sidebar would draw differently.
+ * @param {unknown[]} previous
+ * @param {unknown[]} next
+ * @returns {boolean}
+ */
+export function sessionsChanged(previous, next) {
+  return JSON.stringify(previous) !== JSON.stringify(next);
+}
