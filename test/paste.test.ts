@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { pastedImages } from "../public/paste.js";
+import { carriesFiles, droppedFiles, pastedImages, thumbnailSource } from "../public/paste.js";
 
 /** A stand-in for the paste event's DataTransfer: its files and its plain text. */
 function clipboard(files: File[], text = "") {
@@ -52,4 +52,71 @@ test("a copied image file keeps its own name", () => {
     pasted.map((file) => file.name),
     ["checkout-bug.png"],
   );
+});
+
+/** A stand-in for the drop event's DataTransfer: its files, and an item for each saying if it is a folder. */
+function drop(files: File[], folders: string[] = []) {
+  return {
+    files,
+    items: files.map((file) => ({
+      kind: "file",
+      webkitGetAsEntry: () => ({ isDirectory: folders.includes(file.name) }),
+    })),
+  };
+}
+
+test("dropped files attach as they are, with their names and bytes", async () => {
+  const notes = new File(["notes"], "notes.txt", { type: "text/plain" });
+  const dropped = droppedFiles(drop([notes, screenshot("checkout-bug.png")]));
+  assert.deepEqual(
+    dropped.map((file) => file.name),
+    ["notes.txt", "checkout-bug.png"],
+  );
+  assert.equal(await dropped[0]?.text(), "notes");
+});
+
+test("dropping text or a link attaches nothing", () => {
+  assert.deepEqual(droppedFiles({ files: [], items: [{ kind: "string" }] }), []);
+});
+
+test("a dropped folder is left out, since it cannot be read as a file", () => {
+  const folder = new File([], "screenshots", { type: "" });
+  const dropped = droppedFiles(drop([folder, screenshot("a.png")], ["screenshots"]));
+  assert.deepEqual(
+    dropped.map((file) => file.name),
+    ["a.png"],
+  );
+});
+
+test("dropped files are kept when the browser cannot tell files from folders", () => {
+  const dropped = droppedFiles({ files: [screenshot("a.png")] });
+  assert.deepEqual(
+    dropped.map((file) => file.name),
+    ["a.png"],
+  );
+});
+
+test("only a drag that carries files shows the drop state", () => {
+  assert.equal(carriesFiles(["Files"]), true);
+  assert.equal(carriesFiles(["text/uri-list", "Files"]), true);
+  assert.equal(carriesFiles(["text/plain", "text/html"]), false);
+  assert.equal(carriesFiles([]), false);
+});
+
+test("an image attachment's thumbnail is its own data as a data URL", () => {
+  assert.equal(
+    thumbnailSource({ name: "a.png", mime: "image/png", data: "iVBORw0K" }),
+    "data:image/png;base64,iVBORw0K",
+  );
+  assert.equal(
+    thumbnailSource({ name: "b.jpg", mime: "image/jpeg", data: "/9j/" }),
+    "data:image/jpeg;base64,/9j/",
+  );
+});
+
+test("attachments a browser cannot draw as an image get no thumbnail", () => {
+  assert.equal(thumbnailSource({ name: "notes.txt", mime: "text/plain", data: "bm90ZXM=" }), null);
+  assert.equal(thumbnailSource({ name: "scan.tiff", mime: "image/tiff", data: "SUkq" }), null);
+  assert.equal(thumbnailSource({ name: "photo.heic", mime: "image/heic", data: "AAAA" }), null);
+  assert.equal(thumbnailSource({ name: "empty.png", mime: "image/png", data: "" }), null);
 });

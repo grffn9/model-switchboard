@@ -1,4 +1,4 @@
-/** Turning a paste into attachments, kept free of the DOM so it can be tested in Node. */
+/** Turning a paste or a drop into attachments, kept free of the DOM so it can be tested in Node. */
 
 /** Short extensions for image types whose subtype isn't one. */
 const EXTENSIONS = { "image/jpeg": "jpg", "image/svg+xml": "svg" };
@@ -39,4 +39,51 @@ export function pastedImages(clipboard, taken) {
       names.add(name);
       return new File([file], name, { type: file.type });
     });
+}
+
+/**
+ * The files a drop should attach: every dropped file, the same as picking them with Attach, but
+ * not folders, which a browser hands over as empty files that cannot be read. Dropped text or a
+ * link carries no files, so it attaches nothing.
+ * @param {{ files: ArrayLike<File>, items?: ArrayLike<{ kind: string, webkitGetAsEntry?(): { isDirectory: boolean } | null }> }} transfer
+ * @returns {File[]}
+ */
+export function droppedFiles(transfer) {
+  // Browsers list a drop's files in the same order as its file items.
+  const entries = Array.from(transfer.items ?? [])
+    .filter((item) => item.kind === "file")
+    .map((item) => item.webkitGetAsEntry?.());
+  return Array.from(transfer.files).filter((_, index) => !entries[index]?.isDirectory);
+}
+
+/**
+ * Whether a drag carries files, going by its types, which are all a page can see until the drop.
+ * Dragging text or a link does not, so it drops into the message as usual.
+ * @param {ArrayLike<string>} types
+ */
+export function carriesFiles(types) {
+  return Array.from(types).includes("Files");
+}
+
+/** Image types every current browser can draw, so their thumbnails never show as broken. */
+const DRAWABLE = new Set([
+  "image/apng",
+  "image/avif",
+  "image/bmp",
+  "image/gif",
+  "image/jpeg",
+  "image/png",
+  "image/svg+xml",
+  "image/webp",
+]);
+
+/**
+ * A thumbnail for an attachment, as a data: URL of its own bytes, or null for one that is not an
+ * image a browser can draw. An SVG drawn by an <img> runs no scripts.
+ * @param {{ name: string, mime: string, data: string }} attachment
+ * @returns {string | null}
+ */
+export function thumbnailSource(attachment) {
+  if (!DRAWABLE.has(attachment.mime) || !attachment.data) return null;
+  return `data:${attachment.mime};base64,${attachment.data}`;
 }
