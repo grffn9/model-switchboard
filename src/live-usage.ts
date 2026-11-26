@@ -72,25 +72,79 @@ const CLAUDE_WINDOWS: [string, LimitWindow][] = [
   ["seven_day", "week"],
 ];
 
-/** Reads Claude's subscription usage, a percentage of each rolling window. */
+/** Older weekly limits of one Claude model family, each in a field of its own. */
+const CLAUDE_FAMILY_WINDOWS: [string, string][] = [
+  ["seven_day_opus", "Opus"],
+  ["seven_day_sonnet", "Sonnet"],
+];
+
+/** A percent-of-window limit, or null when the provider gave no usable number. */
+function percentLimit(
+  window: LimitWindow,
+  value: unknown,
+  resetsAt: unknown,
+  // Number(null) is 0, so a missing reading must be caught before converting.
+): LimitUsage | null {
+  if (value === null || value === undefined || value === "") return null;
+  const used = Number(value);
+  if (!Number.isFinite(used)) return null;
+  return {
+    window,
+    metric: "percent",
+    used,
+    limit: 100,
+    remaining: share((100 - used) / 100),
+    resetsAt: parseTime(resetsAt),
+  };
+}
+
+/**
+ * Claude's weekly limits for one model family. limits[] lists them as weekly_scoped entries
+ * whose scope names the model: by id when Claude gives one, otherwise by its family name,
+ * such as "Fable". The older seven_day_opus and seven_day_sonnet fields count only when
+ * limits[] has no entry for that family.
+ */
+function parseClaudeModelLimits(body: Raw): LimitUsage[] {
+  const found: LimitUsage[] = [];
+  const add = (limit: LimitUsage | null, model: string, family: boolean) => {
+    const name = model.trim();
+    if (!limit || !name) return;
+    if (found.some((entry) => entry.model?.toLowerCase() === name.toLowerCase())) return;
+    found.push(family ? { ...limit, model: name, modelFamily: true } : { ...limit, model: name });
+  };
+  for (const entry of Array.isArray(body.limits) ? body.limits : []) {
+    if (!isRecord(entry) || entry.kind !== "weekly_scoped" || !isRecord(entry.scope)) continue;
+    const model = entry.scope.model;
+    if (!isRecord(model)) continue;
+    const limit = percentLimit("week", entry.percent, entry.resets_at);
+    if (typeof model.id === "string" && model.id.trim()) add(limit, model.id, false);
+    else if (typeof model.display_name === "string") add(limit, model.display_name, true);
+  }
+  for (const [key, family] of CLAUDE_FAMILY_WINDOWS) {
+    const entry = body[key];
+    if (isRecord(entry))
+      add(percentLimit("week", entry.utilization, entry.resets_at), family, true);
+  }
+  return found;
+}
+
+/**
+ * Reads Claude's subscription usage, a percentage of each rolling window, then any weekly
+ * limit of a single model family.
+ */
 export function parseClaudeUsage(body: unknown): LimitUsage[] {
   const limits: LimitUsage[] = [];
   for (const [key, window] of CLAUDE_WINDOWS) {
     const entry = isRecord(body) ? body[key] : undefined;
     if (!isRecord(entry)) continue;
-    const used = Number(entry.utilization);
-    if (!Number.isFinite(used)) continue;
-    limits.push({
-      window,
-      metric: "percent",
-      used,
-      limit: 100,
-      remaining: share((100 - used) / 100),
-      resetsAt: parseTime(entry.resets_at),
-    });
+    const limit = percentLimit(window, entry.utilization, entry.resets_at);
+    if (limit) limits.push(limit);
   }
-  if (!limits.length) throw new LiveUsageError("Claude's reply had no usage windows");
-  return limits;
+  const modelLimits = isRecord(body) ? parseClaudeModelLimits(body) : [];
+  if (!limits.length && !modelLimits.length) {
+    throw new LiveUsageError("Claude's reply had no usage windows");
+  }
+  return [...limits, ...modelLimits];
 }
 
 /** Window lengths in seconds, for naming a provider's window by its length. */
@@ -191,12 +245,32 @@ export function providerHeadroom(limits: LimitUsage[]): number {
   return accountLimits.find((limit) => limit.window === "balance")?.remaining ?? 1;
 }
 
-/** A model's tightest own limit, matched by model id in any case, or null if it has none. */
+/** The words of a model id or name, so "claude-fable-5.2" and "Fable 5.2" line up. */
+const modelWords = (name: string) =>
+  name
+    .toLowerCase()
+    .split(/[\s._-]+/)
+    .filter(Boolean);
+
+/**
+ * Whether a model limit covers a backend's model id, in any case: the same id, or for a family
+ * limit, an id whose words include the family's, such as Fable for claude-fable-5-2.
+ */
+export function limitCoversModel(limit: LimitUsage, model: string): boolean {
+  if (!limit.model) return false;
+  if (limit.model.toLowerCase() === model.toLowerCase()) return true;
+  if (!limit.modelFamily) return false;
+  const family = modelWords(limit.model);
+  const words = modelWords(model);
+  if (!family.length) return false;
+  return words.some((_word, start) => family.every((part, i) => words[start + i] === part));
+}
+
+/** A model's tightest own limit, or null if it has none. */
 export function modelHeadroom(limits: LimitUsage[], model: string): LimitUsage | null {
-  const wanted = model.toLowerCase();
   return limits.reduce<LimitUsage | null>(
     (tightest, limit) =>
-      limit.model?.toLowerCase() === wanted && (!tightest || limit.remaining < tightest.remaining)
+      limitCoversModel(limit, model) && (!tightest || limit.remaining < tightest.remaining)
         ? limit
         : tightest,
     null,

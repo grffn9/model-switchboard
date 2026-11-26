@@ -2,7 +2,7 @@ import { statSync } from "node:fs";
 import path from "node:path";
 import { checkBackend, findCommand, lookupOnce } from "./availability.ts";
 import { chooseEffort, EFFORT_SLOT } from "./effort.ts";
-import { modelHeadroom, providerHeadroom } from "./live-usage.ts";
+import { limitCoversModel, modelHeadroom, providerHeadroom } from "./live-usage.ts";
 import type { LiveUsage } from "./live-usage.ts";
 import type { McpHub } from "./mcp.ts";
 import { detectSensitive } from "./privacy.ts";
@@ -38,6 +38,7 @@ import type {
   FailureKind,
   GenerateInput,
   InputMode,
+  LimitUsage,
   OutputEvent,
   Priority,
   RunEvent,
@@ -207,9 +208,19 @@ export class Engine {
       ...ledger,
       ...base,
       source: "provider",
-      limits: live.limits,
+      limits: this.usedLimits(account, live.limits),
       headroom: providerHeadroom(live.limits),
     };
+  }
+
+  /** Drops a model's own limits when no backend on the account runs that model. */
+  private usedLimits(account: Account, limits: LimitUsage[]): LimitUsage[] {
+    const models = this.deps.config.backends
+      .filter((backend) => backend.account === account.id)
+      .map((backend) => backend.model);
+    return limits.filter(
+      (limit) => !limit.model || models.some((model) => limitCoversModel(limit, model)),
+    );
   }
 
   /** Reads provider usage for accounts that have a backend set up, when it is due. */
