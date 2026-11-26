@@ -948,3 +948,54 @@ test("a new config takes effect without a restart", async () => {
     ["added"],
   );
 });
+
+/** An engine over `perCommand` CLI backends for each of copilot and codex, counting lookups. */
+function cliEngine(perCommand: number, installed: (command: string) => boolean = () => true) {
+  const backends = ["copilot", "codex"].flatMap((command) =>
+    Array.from({ length: perCommand }, (_, index) =>
+      makeBackend({ id: `${command}-${index}`, command, skills: { code: 10 - index, chat: 5 } }),
+    ),
+  );
+  backends.push(makeBackend({ id: "router", command: "copilot", skills: { chat: 1 } }));
+  const looked: string[] = [];
+  const { adapters } = scriptedAdapters({
+    router: replies('{"task":"code","complexity":2,"backend":"codex-0","reason":"x"}'),
+  });
+  const engine = new Engine({
+    config: makeConfig(backends, undefined, ["router"]),
+    ledger: new UsageLedger(":memory:"),
+    adapters,
+    env: {},
+    now: () => NOW,
+    hasCommand: (command) => (looked.push(command), installed(command)),
+  });
+  return { engine, looked };
+}
+
+test("status looks up each CLI once, however many backends use it", () => {
+  for (const perCommand of [1, 20]) {
+    const { engine, looked } = cliEngine(perCommand);
+    engine.status();
+    assert.deepEqual([...looked].sort(), ["codex", "copilot"], `${perCommand} backends each`);
+  }
+});
+
+test("a routing decision looks up each CLI once, however many backends use it", async () => {
+  for (const perCommand of [1, 20]) {
+    const { engine, looked } = cliEngine(perCommand);
+    const decision = await engine.route(ask("Fix this bug"));
+    assert.equal(decision.decidedBy, "router");
+    assert.deepEqual([...looked].sort(), ["codex", "copilot"], `${perCommand} backends each`);
+  }
+});
+
+test("a CLI installed or removed while the app runs is noticed on the next status", () => {
+  let installed = false;
+  const { engine } = cliEngine(2, () => installed);
+  const available = () => engine.status().backends.filter((backend) => backend.available).length;
+  assert.equal(available(), 0);
+  installed = true;
+  assert.equal(available(), 5);
+  installed = false;
+  assert.equal(available(), 0);
+});
