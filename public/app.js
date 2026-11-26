@@ -1,3 +1,4 @@
+import { limitModelName } from "./limits.js";
 import { parseMarkdown } from "./markdown.js";
 import { menuPosition, sessionMenuItems } from "./menu.js";
 import { rerunDefaults, rerunGroups, rerunState } from "./override.js";
@@ -247,11 +248,13 @@ function limitAmount(limit) {
   return `${formatAmount(limit.used, limit.metric)} / ${formatAmount(limit.limit, limit.metric)}${unit}`;
 }
 
-function limitWindow(limit, source) {
+/** A limit on one model says which, such as "GPT-5.3-Codex-Spark · 5-hour limit". */
+function limitWindow(limit, source, model) {
   if (source !== "provider") {
     return `${formatWindow(limit.window)}, your ${limit.metric === "usd" ? "budget" : "limit"}`;
   }
-  const name = PROVIDER_WINDOWS[limit.window] ?? formatWindow(limit.window);
+  const length = PROVIDER_WINDOWS[limit.window] ?? formatWindow(limit.window);
+  const name = model ? `${model} · ${length}` : length;
   return limit.resetsAt ? `${name}, resets in ${formatTime(limit.resetsAt)}` : name;
 }
 
@@ -324,7 +327,11 @@ function renderUsage(status) {
       const textRow = el("div", "limit-text");
       textRow.append(
         el("span", "", limitAmount(limit)),
-        el("span", "", limitWindow(limit, account.source)),
+        el(
+          "span",
+          "",
+          limitWindow(limit, account.source, limitModelName(limit, status.backends, account.id)),
+        ),
       );
       // A balance has no total to measure against, so it gets no bar.
       if (limit.window === "balance") {
