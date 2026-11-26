@@ -2,6 +2,7 @@ import { execFile } from "node:child_process";
 import { readFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { withoutSecrets } from "./secret-env.ts";
 import type { Account, LimitUsage, LimitWindow, LiveUsageSource } from "./types.ts";
 
 type Env = Record<string, string | undefined>;
@@ -228,13 +229,12 @@ const CLAUDE_EXPIRED = "Claude sign-in expired. Run claude once to refresh it";
 const CODEX_URL = "https://chatgpt.com/backend-api/wham/usage";
 const CODEX_EXPIRED = "Codex sign-in expired. Run codex once to refresh it";
 const COMMAND_TIMEOUT_MS = 10_000;
-/** These commands only read a sign-in, so they never get API keys. */
-const SECRET_ENV = /(_API_KEY$|^ANTHROPIC_)/i;
-
+/**
+ * These commands only read a stored sign-in, so they get no keys or tokens. gh runs only when
+ * no GitHub token variable is set, so it loses nothing it would read.
+ */
 function runCommand(command: string, args: string[]): Promise<string | null> {
-  const env = Object.fromEntries(
-    Object.entries(process.env).filter(([key]) => !SECRET_ENV.test(key)),
-  );
+  const env = withoutSecrets(process.env);
   return new Promise((resolve) => {
     execFile(
       command,

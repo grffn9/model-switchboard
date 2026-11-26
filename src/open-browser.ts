@@ -1,18 +1,15 @@
 import type { ChildProcess, SpawnOptions } from "node:child_process";
 import { spawn as nodeSpawn } from "node:child_process";
+import { withoutSecrets } from "./secret-env.ts";
 
 type Env = Record<string, string | undefined>;
 
-/** A browser started from here keeps its environment, so it never gets the dashboard's keys. */
-const SECRET_ENV = /(_API_KEY$|^ANTHROPIC_|^(GH|GITHUB|COPILOT_GITHUB)_TOKEN$)/i;
-
-/** The environment for a desktop app started from here: everything but API keys and tokens. */
+/**
+ * The environment for a desktop app started from here: everything but API keys and tokens.
+ * A browser keeps its environment, so it must never get the dashboard's keys.
+ */
 export function launcherEnv(env: Env): Record<string, string> {
-  const childEnv: Record<string, string> = {};
-  for (const [key, value] of Object.entries(env)) {
-    if (value !== undefined && !SECRET_ENV.test(key)) childEnv[key] = value;
-  }
-  return childEnv;
+  return withoutSecrets(env);
 }
 
 export interface OpenBrowserOptions {
