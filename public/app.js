@@ -2,7 +2,13 @@ import { limitModelName } from "./limits.js";
 import { parseMarkdown } from "./markdown.js";
 import { menuPosition, sessionMenuItems } from "./menu.js";
 import { rerunDefaults, rerunGroups, rerunState } from "./override.js";
-import { carriesFiles, droppedFiles, pastedImages, thumbnailSource } from "./paste.js";
+import {
+  carriesFiles,
+  droppedFiles,
+  guardFileDrops,
+  pastedImages,
+  thumbnailSource,
+} from "./paste.js";
 import { addToReply, emptyReply } from "./reply.js";
 import { createSetup, modelOptionsKey } from "./setup.js";
 import { filterSessions, folderLabel, groupSessions, newSessionLabel } from "./sidebar.js";
@@ -1559,6 +1565,11 @@ $("composer").addEventListener("drop", (event) => {
   const files = droppedFiles(event.dataTransfer);
   if (files.length || $("attach").disabled) attachFiles(files);
   else $("composer-status").textContent = "Folders cannot be attached, only the files in them";
+});
+// A file dropped anywhere else would open in this tab in place of the dashboard, so it is stopped
+// and the status line points at the composer. The composer's own listeners run first.
+guardFileDrops(window, () => {
+  $("composer-status").textContent = "Drop files on the message box to attach them";
 });
 $("new-session").addEventListener("click", () => {
   newSession();
