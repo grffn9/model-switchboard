@@ -104,6 +104,75 @@ test("Claude usage over 100% leaves no headroom", () => {
   assert.equal(limit?.resetsAt, null);
 });
 
+/** A weekly limit of one Claude model family, as Claude's limits[] lists it. */
+const scopedLimit = (name: unknown, percent: unknown, id: unknown = null) => ({
+  kind: "weekly_scoped",
+  group: "weekly",
+  percent,
+  severity: "normal",
+  resets_at: "2026-11-28T02:00:00+00:00",
+  scope: { model: { id, display_name: name }, surface: null },
+  is_active: false,
+});
+
+test("Claude's model-scoped weekly limits are read with the model each one covers", () => {
+  const body = {
+    ...claudeUsage,
+    seven_day_opus: { utilization: 40, resets_at: "2026-11-28T02:00:00+00:00" },
+    seven_day_sonnet: { utilization: 100, resets_at: "2026-11-28T02:00:00+00:00" },
+    limits: [
+      { kind: "session", percent: 6, resets_at: null, scope: null },
+      { kind: "weekly_all", percent: 19, resets_at: null, scope: null },
+      scopedLimit("Fable", 75),
+      scopedLimit("Haiku 5.5", 10, "claude-haiku-5-5"),
+    ],
+  };
+  const scoped = parseClaudeUsage(body).filter((limit) => limit.model);
+  assert.deepEqual(scoped[0], {
+    window: "week",
+    metric: "percent",
+    used: 75,
+    limit: 100,
+    remaining: 0.25,
+    resetsAt: Date.parse("2026-11-28T02:00:00Z"),
+    model: "Fable",
+    modelFamily: true,
+  });
+  assert.deepEqual(
+    scoped.map((limit) => [limit.model, limit.modelFamily, limit.remaining]),
+    [
+      ["Fable", true, 0.25],
+      ["claude-haiku-5-5", undefined, 0.9],
+      ["Opus", true, 0.6],
+      ["Sonnet", true, 0],
+    ],
+  );
+});
+
+test("Claude's scoped limits with no usage or no model are left out, and none is read twice", () => {
+  const body = {
+    ...claudeUsage,
+    seven_day_opus: { utilization: 30, resets_at: null },
+    seven_day_sonnet: { utilization: null, resets_at: null },
+    limits: [
+      scopedLimit("Fable", null),
+      scopedLimit(" ", 50),
+      { ...scopedLimit("Fable", 50), scope: null },
+      { ...scopedLimit("Fable", 50), kind: "weekly_all" },
+      scopedLimit("opus", 20),
+      "junk",
+    ],
+  };
+  assert.deepEqual(
+    parseClaudeUsage(body).map((limit) => [limit.model, limit.used]),
+    [
+      [undefined, 6],
+      [undefined, 19],
+      ["opus", 20],
+    ],
+  );
+});
+
 test("a Claude reply without usage windows is rejected", () => {
   assert.throws(() => parseClaudeUsage({ error: "nope" }), LiveUsageError);
 });
@@ -309,6 +378,20 @@ test("a model's headroom is its tightest own limit, matched without case, or nul
   assert.equal(modelHeadroom(limits, "gpt-5.3-codex-spark")?.remaining, 0.1);
   assert.equal(modelHeadroom(limits, "gpt-6-luna")?.remaining, 0);
   assert.equal(modelHeadroom(limits, "gpt-5.6-terra"), null);
+});
+
+test("a model family's limit covers every model id that names the family", () => {
+  const fable = { ...modelWindow("Fable", 0), modelFamily: true };
+  const limits = [window(0.5), fable, modelWindow("claude-haiku-5-5", 0.3)];
+  assert.equal(modelHeadroom(limits, "claude-fable-5-2"), fable);
+  assert.equal(modelHeadroom(limits, "CLAUDE-FABLE-5"), fable);
+  assert.equal(modelHeadroom(limits, "claude-fable-5.2"), fable);
+  assert.equal(modelHeadroom(limits, "claude-opus-5-5"), null);
+  assert.equal(modelHeadroom(limits, "claude-fables-5"), null);
+  assert.equal(modelHeadroom(limits, "claude-haiku-5-5")?.remaining, 0.3);
+  assert.equal(providerHeadroom(limits), 0.5);
+  // Without modelFamily, a one-word name must still match the whole id.
+  assert.equal(modelHeadroom([modelWindow("spark", 0)], "gpt-5.3-codex-spark"), null);
 });
 
 const NOW = Date.UTC(2026, 10, 23, 12);

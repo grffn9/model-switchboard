@@ -224,6 +224,11 @@ export interface LimitUsage {
    * Codex's per-model limits. It stops only that model; unset, it covers the whole account.
    */
   model?: string;
+  /**
+   * Set when model is a family name rather than an id, such as Claude's "Fable" weekly limit.
+   * It then covers every model whose id names that family, such as claude-fable-5-2.
+   */
+  modelFamily?: boolean;
 }
 
 export interface AccountHeadroom {

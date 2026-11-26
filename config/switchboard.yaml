@@ -3,7 +3,9 @@
 #
 # liveUsage reads an account's real usage from its provider, in the provider's own units:
 #   copilot  AI credits used this month, with the GitHub sign-in the Copilot CLI uses
-#   claude   percent of the 5-hour and weekly limits, with the account's Claude Code sign-in
+#   claude   percent of the 5-hour and weekly limits, and any weekly limit of one model family
+#            (such as Fable), with the account's Claude Code sign-in. A used-up family limit
+#            skips only that family's models.
 #   codex    percent of the plan's usage windows, any per-model limits, and the credit balance,
 #            with the ChatGPT sign-in in CODEX_HOME. Routing follows the windows; a model's own
 #            limit skips only that model; credits are never routed to.

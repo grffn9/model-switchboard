@@ -4,7 +4,13 @@ import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { Engine, RequestError } from "../src/engine.ts";
-import { LiveUsage, LiveUsageError, parseCodexUsage, RateLimitError } from "../src/live-usage.ts";
+import {
+  LiveUsage,
+  LiveUsageError,
+  parseClaudeUsage,
+  parseCodexUsage,
+  RateLimitError,
+} from "../src/live-usage.ts";
 import type { McpHub } from "../src/mcp.ts";
 import { BackendError } from "../src/types.ts";
 import type { Backend, Config, Effort, LimitUsage, RunEvent, RunRequest } from "../src/types.ts";
@@ -775,6 +781,77 @@ test("a Codex model running low on its own limit is ranked by what that limit ha
   );
   assert.equal(headroom.spark?.toFixed(2), "0.10");
   assert.equal(headroom.luna, 0.6);
+});
+
+/**
+ * A Claude subscription with a Fable and an Opus model, Claude's weekly Fable limit at the given
+ * percent, and a model on another account. The reply also has a scoped limit no backend uses.
+ */
+function claudeModelSetup(fableUsed: number | null) {
+  const accounts = [makeAccount("claude", { liveUsage: { source: "claude" } }), makeAccount("b")];
+  const backends = [
+    makeBackend({
+      id: "fable",
+      account: "claude",
+      model: "claude-fable-5-2",
+      skills: { code: 10 },
+    }),
+    makeBackend({ id: "opus", account: "claude", model: "claude-opus-5-5", skills: { code: 9 } }),
+    makeBackend({ id: "other", account: "b", skills: { code: 5 } }),
+  ];
+  const scoped = (name: string, percent: number | null) => ({
+    kind: "weekly_scoped",
+    percent,
+    resets_at: "2026-11-28T02:00:00+00:00",
+    scope: { model: { id: null, display_name: name } },
+  });
+  const usage = async () =>
+    parseClaudeUsage({
+      five_hour: { utilization: 10, resets_at: null },
+      seven_day: { utilization: 40, resets_at: null },
+      seven_day_sonnet: { utilization: 100, resets_at: null },
+      limits: [scoped("Fable", fableUsed)],
+    });
+  return setup(makeConfig(backends, accounts), {}, undefined, live({ claude: usage }));
+}
+
+test("a Claude model whose scoped weekly limit is used up is skipped, and the account's other models are not", async () => {
+  const { engine } = claudeModelSetup(100);
+  const decision = await engine.route(ask("Fix this bug"));
+  assert.equal(decision.backend, "opus");
+  assert.equal(
+    decision.excluded.find((entry) => entry.id === "fable")?.reason,
+    "Usage limit for Fable reached",
+  );
+  const status = engine.status();
+  assert.equal(status.accounts[0]?.headroom, 0.6);
+  const ready = Object.fromEntries(status.backends.map((backend) => [backend.id, backend.ready]));
+  assert.deepEqual(ready, { fable: false, opus: true, other: true });
+});
+
+test("a Claude model running low on its scoped weekly limit is ranked by what that limit has left", async () => {
+  const { engine } = claudeModelSetup(90);
+  const decision = await engine.route(ask("Fix this bug"));
+  const headroom = Object.fromEntries(
+    decision.candidates.map((candidate) => [candidate.id, candidate.headroom]),
+  );
+  assert.equal(headroom.fable?.toFixed(2), "0.10");
+  assert.equal(headroom.opus, 0.6);
+});
+
+test("Claude's scoped limits for models no backend there uses, or with no usage, are left out", async () => {
+  for (const [fableUsed, models] of [
+    [20, ["Fable"]],
+    [null, []],
+  ] as const) {
+    const { engine } = claudeModelSetup(fableUsed);
+    await engine.refreshUsage();
+    const limits = engine.status().accounts[0]?.limits ?? [];
+    assert.deepEqual(
+      limits.flatMap((limit) => (limit.model ? [limit.model] : [])),
+      models,
+    );
+  }
 });
 
 test("a usage limit error that names a model pauses only that model, not the account", async () => {

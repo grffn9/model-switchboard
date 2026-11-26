@@ -22,6 +22,14 @@ test("a model limit with no backend here keeps the provider's name for it", () =
   assert.equal(limitModelName(limit("gpt-6-luna"), backends, "codex"), "gpt-6-luna");
 });
 
+test("a model family's limit is named by the provider's family name", () => {
+  const claude = [
+    { account: "claude", model: "claude-fable-5-2", label: "Claude Max · Fable 5.2" },
+  ];
+  const fable = { window: "week", model: "Fable", modelFamily: true };
+  assert.equal(limitModelName(fable, claude, "claude"), "Fable");
+});
+
 test("an account-wide limit has no model name", () => {
   assert.equal(limitModelName(limit(), backends, "codex"), null);
 });
