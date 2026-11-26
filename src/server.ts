@@ -20,6 +20,7 @@ const STATIC_FILES: Record<string, [string, string]> = {
   "/menu.js": ["menu.js", "text/javascript; charset=utf-8"],
   "/override.js": ["override.js", "text/javascript; charset=utf-8"],
   "/paste.js": ["paste.js", "text/javascript; charset=utf-8"],
+  "/reply.js": ["reply.js", "text/javascript; charset=utf-8"],
   "/sidebar.js": ["sidebar.js", "text/javascript; charset=utf-8"],
   "/setup.js": ["setup.js", "text/javascript; charset=utf-8"],
   "/styles.css": ["styles.css", "text/css; charset=utf-8"],
