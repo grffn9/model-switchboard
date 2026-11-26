@@ -3,6 +3,7 @@ import { parseMarkdown } from "./markdown.js";
 import { menuPosition, sessionMenuItems } from "./menu.js";
 import { rerunDefaults, rerunGroups, rerunState } from "./override.js";
 import { pastedImages } from "./paste.js";
+import { addToReply, emptyReply } from "./reply.js";
 import { createSetup, modelOptionsKey } from "./setup.js";
 import { folderLabel, groupSessions, newSessionLabel } from "./sidebar.js";
 
@@ -262,6 +263,9 @@ function limitWindow(limit, source, model) {
  * Says where an account's numbers came from, or why there are none. Nothing is estimated:
  * an account shows its provider's numbers, caps you set, or says it has no numbers.
  */
+/** The provider is turning usage reads away for now, so asking again would only extend it. */
+const rateLimited = (account) => Boolean(account.liveRetryAt && account.liveRetryAt > Date.now());
+
 function usageSource(account) {
   const provider = PROVIDERS[account.liveSource];
   const own = account.limits.length ? " Showing only the limits you set." : "";
@@ -269,14 +273,15 @@ function usageSource(account) {
     if (account.limits.length) return null;
     return "No usage numbers: this app can't read this account's usage. It pauses if the provider reports a limit.";
   }
+  const next = rateLimited(account) ? ` Checking again in ${formatTime(account.liveRetryAt)}.` : "";
   if (account.source === "provider") {
     const minutes = Math.round((Date.now() - account.checkedAt) / 60000);
     const checked = minutes < 1 ? "just now" : `${minutes} min ago`;
     const failed = account.liveError ? ` Latest read failed: ${account.liveError}.` : "";
-    return `From ${provider}, checked ${checked}.${failed}`;
+    return `From ${provider}, checked ${checked}.${failed}${next}`;
   }
   if (!account.liveError) return `Reading usage from ${provider}…`;
-  return `No usage numbers from ${provider}: ${account.liveError}.${own}`;
+  return `No usage numbers from ${provider}: ${account.liveError}.${next}${own}`;
 }
 
 function setBar(bar, share, tone) {
@@ -392,6 +397,10 @@ function usageActions(account) {
   const check = el("button", "quiet mini", "Check now");
   check.type = "button";
   check.setAttribute("aria-label", `Check ${account.label} usage now`);
+  if (rateLimited(account)) {
+    check.disabled = true;
+    check.title = `${PROVIDERS[account.liveSource]} is limiting usage checks. Try again in ${formatTime(account.liveRetryAt)}.`;
+  }
   check.addEventListener("click", async () => {
     check.disabled = true;
     check.textContent = "Checking…";
@@ -714,11 +723,27 @@ function statsText(stats) {
   return `${(stats.latencyMs / 1000).toFixed(1)}s, ${approx}${stats.outputTokens.toLocaleString()} tokens out${cost}`;
 }
 
-function appendImage(body, mime, data) {
-  const image = el("img");
-  image.src = `data:${mime};base64,${data}`;
-  image.alt = "Generated image";
-  body.append(image);
+/** Each image's element, kept so a redraw moves it instead of decoding it again. */
+const imageNodes = new WeakMap();
+
+function imageNode(image) {
+  let node = imageNodes.get(image);
+  if (!node) {
+    node = el("img");
+    node.src = `data:${image.mime};base64,${image.data}`;
+    node.alt = "Generated image";
+    imageNodes.set(image, node);
+  }
+  return node;
+}
+
+/**
+ * Draws a reply's text, then its images in the order they arrived. The live reply and the
+ * reopened session both draw through here, so an image never moves or vanishes between them.
+ */
+function drawReply(body, reply) {
+  renderMarkdown(body, reply.text);
+  body.append(...reply.images.map(imageNode));
 }
 
 function showError(node, message, hasOutput) {
@@ -771,11 +796,12 @@ function renderStored(message) {
     if (message.content && names.length) node.foot.textContent = `Attached: ${names.join(", ")}`;
     return node;
   }
-  const node = addMessage("assistant", message.content, replyMeta(message.label, message.effort));
+  const node = addMessage("assistant", "", replyMeta(message.label, message.effort));
   for (const step of message.steps ?? []) addStep(node, step, false);
-  for (const image of message.images ?? []) appendImage(node.body, image.mime, image.data);
+  drawReply(node.body, { text: message.content ?? "", images: message.images ?? [] });
   if (message.stats) node.foot.textContent = statsText(message.stats);
-  if (message.error) showError(node, message.error, Boolean(message.content));
+  const hasOutput = Boolean(message.content || message.images?.length);
+  if (message.error) showError(node, message.error, hasOutput);
   if (message.superseded) foldReplaced(node, message);
   return node;
 }
@@ -796,7 +822,7 @@ function foldReplaced(node, message) {
  */
 function liveReply(userNode) {
   const reply = addMessage("assistant", "", "Routing…");
-  let output = "";
+  let content = emptyReply();
   let timer = null;
   const stop = () => {
     clearInterval(timer);
@@ -837,12 +863,9 @@ function liveReply(userNode) {
         scrollThread();
         break;
       case "text":
-        output += event.text;
-        renderMarkdown(reply.body, output);
-        scrollThread();
-        break;
       case "image":
-        appendImage(reply.body, event.mime, event.data);
+        content = addToReply(content, event);
+        drawReply(reply.body, content);
         scrollThread();
         break;
       case "done":
@@ -851,7 +874,7 @@ function liveReply(userNode) {
         break;
       case "error":
         stop();
-        showError(reply, event.message, Boolean(output));
+        showError(reply, event.message, Boolean(content.text || content.images.length));
         break;
     }
   };

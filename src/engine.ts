@@ -1,6 +1,6 @@
 import { statSync } from "node:fs";
 import path from "node:path";
-import { checkBackend } from "./availability.ts";
+import { checkBackend, findCommand, lookupOnce } from "./availability.ts";
 import { chooseEffort, EFFORT_SLOT } from "./effort.ts";
 import { modelHeadroom, providerHeadroom } from "./live-usage.ts";
 import type { LiveUsage } from "./live-usage.ts";
@@ -118,6 +118,9 @@ function withHandoffNote(messages: ChatMessage[]): ChatMessage[] {
   return [...messages.slice(0, -1), { ...last, content: `${last.content}\n\n${HANDOFF_NOTE}` }];
 }
 
+/** Whether a CLI is on PATH, answered once per command within one check. */
+type Lookup = (command: string) => boolean;
+
 type Emit = (event: Exclude<OutputEvent, { type: "usage" }>) => void;
 
 export class Engine {
@@ -152,16 +155,25 @@ export class Engine {
     return this.deps.config.accounts.get(backend.account) as Account;
   }
 
-  private availability(backend: Backend): { available: boolean; reason?: string } {
+  /**
+   * A fresh CLI lookup for one status check or routing decision. Each command is searched for
+   * once within it, and again in the next one, so installing or removing a CLI is noticed.
+   */
+  private lookup(): Lookup {
+    const env = this.deps.env ?? process.env;
+    return lookupOnce(this.deps.hasCommand ?? ((command) => findCommand(command, env) !== null));
+  }
+
+  private availability(backend: Backend, has: Lookup): { available: boolean; reason?: string } {
     if ((this.modelBlocks.get(backend.id) ?? 0) > this.now()) {
       return { available: false, reason: "Model not available on this account" };
     }
-    return checkBackend(backend, this.deps.env ?? process.env, this.deps.hasCommand);
+    return checkBackend(backend, this.deps.env ?? process.env, has);
   }
 
   /** Returns why a backend cannot serve right now, or null if it can. */
-  private blockedReason(backend: Backend, usage: AccountUsage): string | null {
-    const availability = this.availability(backend);
+  private blockedReason(backend: Backend, usage: AccountUsage, has: Lookup): string | null {
+    const availability = this.availability(backend, has);
     if (!availability.available) return availability.reason ?? "Unavailable";
     if (usage.cooldownUntil !== null) return usage.cooldownReason ?? "Cooling down";
     const paused = this.deps.ledger.modelCooldown(backend.id, this.now());
@@ -185,7 +197,11 @@ export class Engine {
   private usage(account: Account, now: number): AccountUsage {
     const ledger = this.deps.ledger.headroom(account, now);
     const live = account.liveUsage ? this.deps.liveUsage?.get(account.id) : undefined;
-    const base = { checkedAt: live?.checkedAt ?? null, liveError: live?.error ?? null };
+    const base = {
+      checkedAt: live?.checkedAt ?? null,
+      liveError: live?.error ?? null,
+      liveRetryAt: live?.retryAt ?? null,
+    };
     if (!live?.limits) return { ...ledger, ...base, source: "config" };
     return {
       ...ledger,
@@ -197,19 +213,19 @@ export class Engine {
   }
 
   /** Reads provider usage for accounts that have a backend set up, when it is due. */
-  async refreshUsage(): Promise<void> {
+  async refreshUsage(has: Lookup = this.lookup()): Promise<void> {
     if (!this.deps.liveUsage) return;
     const accounts = [...this.deps.config.accounts.values()].filter(
       (account) =>
         account.liveUsage &&
         this.deps.config.backends.some(
-          (backend) => backend.account === account.id && this.availability(backend).available,
+          (backend) => backend.account === account.id && this.availability(backend, has).available,
         ),
     );
     await this.deps.liveUsage.refresh(accounts);
   }
 
-  /** Reads one account's provider usage now, skipping the once-a-minute limit. */
+  /** Reads one account's provider usage now, skipping the refresh interval but not a rate limit. */
   async checkUsageNow(accountId: string): Promise<void> {
     const account = this.deps.config.accounts.get(accountId);
     if (!account) throw new RequestError(`Unknown account: ${accountId}`);
@@ -221,6 +237,7 @@ export class Engine {
 
   status() {
     const now = this.now();
+    const has = this.lookup();
     const usage = new Map(
       [...this.deps.config.accounts.values()].map((account) => [
         account.id,
@@ -235,8 +252,8 @@ export class Engine {
       ...(usage.get(account.id) as AccountUsage),
     }));
     const backends = this.deps.config.backends.map((backend) => {
-      const availability = this.availability(backend);
-      const blocked = this.blockedReason(backend, usage.get(backend.account) as AccountUsage);
+      const availability = this.availability(backend, has);
+      const blocked = this.blockedReason(backend, usage.get(backend.account) as AccountUsage, has);
       return {
         id: backend.id,
         label: backend.label,
@@ -353,6 +370,7 @@ export class Engine {
     complexity: Complexity,
     isPrivate: boolean,
     inFolder: boolean,
+    has: Lookup,
   ): { ranked: Candidate[]; excluded: Decision["excluded"] } {
     const now = this.now();
     const inputs: RankInput[] = [];
@@ -360,7 +378,7 @@ export class Engine {
     for (const backend of this.deps.config.backends) {
       const account = this.account(backend);
       const usage = this.usage(account, now);
-      let reason = this.blockedReason(backend, usage);
+      let reason = this.blockedReason(backend, usage, has);
       if (!reason && inFolder && !canWorkInFolder(backend)) {
         reason = "Has no tools to work in a folder";
       }
@@ -392,6 +410,7 @@ export class Engine {
     isPrivate: boolean,
     inFolder: boolean,
     signal: AbortSignal,
+    has: Lookup,
   ): Promise<{ verdict: Verdict; backend: Backend } | null> {
     const { decisionBackends, decisionTimeoutMs } = this.deps.config.router;
     const now = this.now();
@@ -399,7 +418,7 @@ export class Engine {
       const backend = this.byId.get(id) as Backend;
       if (isPrivate && backend.trust !== "high") continue;
       const usage = this.usage(this.account(backend), now);
-      if (this.blockedReason(backend, usage)) continue;
+      if (this.blockedReason(backend, usage, has)) continue;
 
       // Decision models answer typed questions; chat models get the same question as a prompt.
       const typed = backend.adapter === "decisions";
@@ -440,7 +459,9 @@ export class Engine {
 
   private async decide(prepared: Prepared, signal: AbortSignal): Promise<Decision> {
     const { hints, attachments, messages, lastText } = prepared;
-    await this.refreshUsage();
+    // One lookup for the whole decision: ranking, the decision model and any re-rank.
+    const has = this.lookup();
+    await this.refreshUsage(has);
     const modes = inputModes(attachments);
     const privateReasons = detectSensitive(messages.map((message) => message.content).join("\n"));
     const isPrivate = Boolean(hints.private) || privateReasons.length > 0;
@@ -450,7 +471,15 @@ export class Engine {
     const fixedTask = hints.task ?? (inFolder ? "code" : undefined);
     let task = fixedTask ?? classify(lastText, modes);
     let complexity = estimateComplexity(lastText);
-    let { ranked, excluded } = this.rank(task, modes, priority, complexity, isPrivate, inFolder);
+    let { ranked, excluded } = this.rank(
+      task,
+      modes,
+      priority,
+      complexity,
+      isPrivate,
+      inFolder,
+      has,
+    );
 
     const forced = hints.backend && hints.backend !== "auto" ? hints.backend : null;
     if (forced) {
@@ -500,11 +529,20 @@ export class Engine {
         isPrivate,
         inFolder,
         signal,
+        has,
       );
       if (answer) {
         const { verdict, backend: decider } = answer;
         const nextTask = fixedTask ?? verdict.task;
-        const next = this.rank(nextTask, modes, priority, verdict.complexity, isPrivate, inFolder);
+        const next = this.rank(
+          nextTask,
+          modes,
+          priority,
+          verdict.complexity,
+          isPrivate,
+          inFolder,
+          has,
+        );
         if (next.ranked.length) {
           task = nextTask;
           complexity = verdict.complexity;
@@ -691,8 +729,7 @@ export class Engine {
       }
       const backend = byId.get(id) as Backend;
       // An earlier failure may have paused this account or model.
-      if (attempt > 0 && this.blockedReason(backend, this.usage(this.account(backend), this.now())))
-        continue;
+      if (attempt > 0 && this.isPaused(backend)) continue;
       attempt += 1;
       const effort = chooseEffort(
         backend,
@@ -771,8 +808,7 @@ export class Engine {
       }
       // A failure that paused its account or model, such as a limit, takes it out of routing, so
       // it costs nothing from the fallback budget. Other failures could repeat, so they count.
-      const paused = this.blockedReason(backend, this.usage(this.account(backend), this.now()));
-      if (!paused) counted += 1;
+      if (!this.isPaused(backend)) counted += 1;
       if (counted > maxFallbacks) break;
       // The next agent may find this one's half-done changes in the folder.
       if (prepared.folder && steps > 0) messages = withHandoffNote(prepared.messages);
@@ -786,6 +822,12 @@ export class Engine {
         : "No backend could take this prompt",
       kind: lastFailure?.kind,
     };
+  }
+
+  /** Whether one backend can take no prompt right now, checked between attempts of a run. */
+  private isPaused(backend: Backend): boolean {
+    const usage = this.usage(this.account(backend), this.now());
+    return this.blockedReason(backend, usage, this.lookup()) !== null;
   }
 
   setCooldown(accountId: string, minutes: number | null): void {

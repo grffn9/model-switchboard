@@ -12,6 +12,7 @@ import {
   modelHeadroom,
   parseCopilotQuota,
   providerHeadroom,
+  RateLimitError,
 } from "../src/live-usage.ts";
 import type { LiveReader } from "../src/live-usage.ts";
 import type { LimitUsage } from "../src/types.ts";
@@ -314,11 +315,11 @@ const NOW = Date.UTC(2026, 10, 23, 12);
 const signal = new AbortController().signal;
 
 /** A fetch that records each request and answers with the given status and JSON body. */
-function fakeFetch(status: number, body: unknown) {
+function fakeFetch(status: number, body: unknown, headers: Record<string, string> = {}) {
   const requests: { url: string; headers: Record<string, string> }[] = [];
   const fetch = (async (url: string | URL, init?: RequestInit) => {
     requests.push({ url: String(url), headers: { ...(init?.headers as Record<string, string>) } });
-    return new Response(JSON.stringify(body), { status });
+    return new Response(JSON.stringify(body), { status, headers });
   }) as typeof globalThis.fetch;
   return { fetch, requests };
 }
@@ -568,6 +569,50 @@ test("a rejected Codex sign-in and an outage are reported plainly", async () => 
   await assert.rejects(read(offline), { message: "Could not reach OpenAI" });
 });
 
+const rateLimited = (headers: Record<string, string> = {}) => fakeFetch(429, {}, headers).fetch;
+
+test("a Claude 429 says usage checks are rate-limited and when to retry", async () => {
+  const readText = claudeFiles({ [path.join("p", ".credentials.json")]: signIn("abc") }).readText;
+  const read = (fetch: typeof globalThis.fetch) =>
+    claudeReader({ fetch, readText, run: fakeRun().run, now: () => NOW })(
+      claudeAccount("p"),
+      signal,
+    );
+
+  const seconds = await read(rateLimited({ "retry-after": "120" })).catch((error) => error);
+  assert.ok(seconds instanceof RateLimitError);
+  assert.ok(seconds instanceof LiveUsageError);
+  assert.match(seconds.message, /Claude is limiting how often usage can be checked/);
+  assert.equal(seconds.retryAfterMs, 120_000);
+
+  const date = new Date(NOW + 300_000).toUTCString();
+  const dated = await read(rateLimited({ "retry-after": date })).catch((error) => error);
+  assert.equal(dated.retryAfterMs, 300_000);
+
+  const bare = await read(rateLimited()).catch((error) => error);
+  assert.ok(bare instanceof RateLimitError);
+  assert.equal(bare.retryAfterMs, null);
+});
+
+test("a 429 from GitHub or OpenAI is a rate limit too", async () => {
+  const copilot = copilotReader({
+    fetch: rateLimited({ "retry-after": "60" }),
+    env: { GH_TOKEN: "t" },
+  });
+  const fromGitHub = await copilot(copilotAccount, signal).catch((error) => error);
+  assert.ok(fromGitHub instanceof RateLimitError);
+  assert.equal(fromGitHub.retryAfterMs, 60_000);
+
+  const codex = codexReader({
+    fetch: rateLimited(),
+    readText: async () => JSON.stringify(codexSignIn()),
+    now: () => NOW,
+  });
+  const fromOpenAI = await codex(codexAccount("c"), signal).catch((error) => error);
+  assert.ok(fromOpenAI instanceof RateLimitError);
+  assert.match(fromOpenAI.message, /OpenAI is limiting/);
+});
+
 /** A reader that answers from a queue, recording each call. */
 function scriptedReader(answers: (LimitUsage[] | Error)[]) {
   let calls = 0;
@@ -602,7 +647,12 @@ test("live usage is read at most once per refresh interval", async () => {
   const live = new LiveUsage({ copilot: reader }, { ttlMs: 60_000, now: time.now });
   await Promise.all([live.refresh([copilotAccount]), live.refresh([copilotAccount])]);
   assert.equal(calls(), 1);
-  assert.deepEqual(live.get("ghcp"), { limits: credits(10), checkedAt: NOW, error: null });
+  assert.deepEqual(live.get("ghcp"), {
+    limits: credits(10),
+    checkedAt: NOW,
+    error: null,
+    retryAt: null,
+  });
 
   time.advance(30_000);
   await live.refresh([copilotAccount]);
@@ -634,10 +684,98 @@ test("a failed read keeps the last good numbers for a while and says why", async
     limits: credits(10),
     checkedAt: NOW,
     error: "GitHub returned HTTP 502",
+    retryAt: null,
   });
 
   time.advance(600_000);
   assert.equal(live.get("ghcp").limits, null);
+});
+
+const limited = (retryAfterMs: number | null = null) =>
+  new RateLimitError("Claude is limiting how often usage can be checked", retryAfterMs);
+
+test("a rate-limited account is not asked again, even when forced, until the retry time", async () => {
+  const time = clock();
+  const { reader, calls } = scriptedReader([credits(10), limited(600_000), credits(20)]);
+  const live = new LiveUsage(
+    { copilot: reader },
+    { ttlMs: 60_000, maxAgeMs: 3_600_000, now: time.now },
+  );
+  await live.refresh([copilotAccount]);
+  time.advance(60_000);
+  await live.refresh([copilotAccount]);
+  assert.deepEqual(live.get("ghcp"), {
+    limits: credits(10),
+    checkedAt: NOW,
+    error: "Claude is limiting how often usage can be checked",
+    retryAt: NOW + 660_000,
+  });
+
+  time.advance(300_000);
+  await live.refresh([copilotAccount], true);
+  assert.equal(calls(), 2);
+
+  time.advance(300_000);
+  await live.refresh([copilotAccount]);
+  assert.equal(calls(), 3);
+  assert.equal(live.get("ghcp").limits?.[0]?.used, 20);
+  assert.equal(live.get("ghcp").retryAt, null);
+  assert.equal(live.get("ghcp").error, null);
+});
+
+test("without a retry time, each 429 in a row doubles the wait, up to a cap", async () => {
+  const time = clock();
+  const { reader, calls } = scriptedReader([
+    limited(),
+    limited(),
+    limited(),
+    credits(1),
+    limited(),
+  ]);
+  const live = new LiveUsage(
+    { copilot: reader },
+    { ttlMs: 60_000, maxBackoffMs: 200_000, now: time.now },
+  );
+  await live.refresh([copilotAccount]);
+  assert.equal(live.get("ghcp").retryAt, NOW + 120_000);
+  time.advance(120_000);
+  await live.refresh([copilotAccount]);
+  assert.equal(live.get("ghcp").retryAt, NOW + 120_000 + 200_000);
+  time.advance(200_000);
+  await live.refresh([copilotAccount]);
+  assert.equal(calls(), 3);
+
+  // A good read starts the doubling over.
+  time.advance(200_000);
+  await live.refresh([copilotAccount]);
+  time.advance(60_000);
+  await live.refresh([copilotAccount]);
+  assert.equal(calls(), 5);
+  assert.equal(live.get("ghcp").retryAt, time.now() + 120_000);
+});
+
+test("a retry time shorter than the refresh interval still waits the interval", async () => {
+  const time = clock();
+  const { reader } = scriptedReader([limited(1_000)]);
+  const live = new LiveUsage({ copilot: reader }, { ttlMs: 60_000, now: time.now });
+  await live.refresh([copilotAccount]);
+  assert.equal(live.get("ghcp").retryAt, NOW + 60_000);
+});
+
+test("Claude usage is read every 5 minutes by default, other providers every minute", async () => {
+  const time = clock();
+  const claude = scriptedReader([credits(1)]);
+  const copilot = scriptedReader([credits(1)]);
+  const live = new LiveUsage({ claude: claude.reader, copilot: copilot.reader }, { now: time.now });
+  const accounts = [claudeAccount("p"), copilotAccount];
+  await live.refresh(accounts);
+  time.advance(60_000);
+  await live.refresh(accounts);
+  assert.equal(claude.calls(), 1);
+  assert.equal(copilot.calls(), 2);
+  time.advance(240_000);
+  await live.refresh(accounts);
+  assert.equal(claude.calls(), 2);
 });
 
 test("a read that never answers times out instead of holding up the dashboard", async () => {
@@ -652,5 +790,10 @@ test("accounts without live usage, or with no reader for it, are never read", as
   const live = new LiveUsage({ copilot: reader });
   await live.refresh([makeAccount("plain"), claudeAccount("p")]);
   assert.equal(calls(), 0);
-  assert.deepEqual(live.get("plain"), { limits: null, checkedAt: null, error: null });
+  assert.deepEqual(live.get("plain"), {
+    limits: null,
+    checkedAt: null,
+    error: null,
+    retryAt: null,
+  });
 });

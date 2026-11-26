@@ -110,14 +110,13 @@ To add a model from an OpenAI-compatible host, add a backend with `adapter: open
 
 ### What the limits can and cannot see
 
-Accounts with `liveUsage` show the provider's own numbers, including usage from other apps, checked at most once a minute:
+Accounts with `liveUsage` show the provider's own numbers, including usage from other apps, checked at most once a minute, or every 5 minutes for Claude:
 
 - **`copilot`** reads the AI credits used this month with the GitHub sign-in the Copilot CLI uses: `COPILOT_GITHUB_TOKEN`, `GH_TOKEN` or `GITHUB_TOKEN` if set, otherwise `gh auth token`. GitHub reports only the billing source selected under "Usage billed to" in your Copilot settings, and has no API to change it. If you have more than one source, use **Change billing source** on the Copilot card to open that setting, switch it, then press **Check now** to read the new source's credits straight away.
-- **`claude`** reads the percent used of the 5-hour and weekly limits with the Claude Code sign-in in `configDir`, or `~/.claude` when that is empty. On macOS the default sign-in is read from the keychain. The dashboard never refreshes this sign-in; Claude Code does that whenever it runs, so if it has been idle for a while the panel asks you to run `claude` once.
-
+- **`claude`** reads the percent used of the 5-hour and weekly limits with the Claude Code sign-in in `configDir`, or `~/.claude` when that is empty. On macOS the default sign-in is read from the keychain. The dashboard never refreshes this sign-in; Claude Code does that whenever it runs, so if it has been idle for a while the panel asks you to run `claude` once. Claude turns usage reads away (HTTP 429) when asked about once a minute, and Claude Code reads the same sign-in's usage too, so it is checked less often.
 - **`codex`** reads the percent used of each Codex plan window, any per-model limits, and the credit balance with the ChatGPT sign-in in `configDir` (`CODEX_HOME`), or `~/.codex` when that is empty. Like the Claude sign-in, the dashboard never refreshes it; running `codex` does. A balance has no total to measure against, so the card shows the credits left without a bar.
 
-All three read endpoints that the providers' own apps use. They are not documented APIs, so if one changes or a sign-in is missing, the panel shows no numbers and says why. It never fills the gap with a guess.
+All three read endpoints that the providers' own apps use. They are not documented APIs, so if one changes or a sign-in is missing, the panel shows no numbers and says why. It never fills the gap with a guess. If a provider rate-limits the reads, the dashboard waits as long as it asks (its `Retry-After`), or doubles the wait after each refusal in a row, up to 30 minutes, before asking again, even when you press **Check now**. The card keeps the last good numbers for up to 15 minutes and says when it checks next.
 
 Limits in the config are caps you choose, such as the monthly API budgets, and the ledger counts only calls made through this app against them. An account with neither live usage nor a cap of yours, like Gemini Pro (Antigravity) or the free Gemini API, shows no numbers and is treated as available; the decision model is told its usage is not reported. Usage there, and in other apps, is invisible until the provider returns a limit error, and then the account is paused until its reset.
 
@@ -128,7 +127,7 @@ Paid overage is never used automatically: an account at its included allowance i
 ## How routing works
 
 1. Detect private content and required input types.
-2. Read live usage for accounts that have it, if the last check is over a minute old.
+2. Read live usage for accounts that have it, if the last check is over a minute old (5 minutes for Claude) and the provider isn't rate-limiting reads.
 3. Drop backends that are missing, paused, out of quota, untrusted for this prompt, or unable to do the task.
 4. Score the rest on skill, remaining quota, cost, speed and your priority. Remaining quota counts more the larger the task: a hard or long prompt, or agent work in a folder, steers clear of accounts running low, while a small prompt barely minds and can use up what is left there.
 5. Ask the decision model to choose from the 15 top scores, along with the task type and how hard the prompt is. It sees each account's quota left, or that the account reports none, and whether the prompt is agent work. An invalid or refused answer falls back to the top score, and so does a pick under 20% quota left for a large task while another backend has more.

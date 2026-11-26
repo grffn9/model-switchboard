@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { Engine, RequestError } from "../src/engine.ts";
-import { LiveUsage, LiveUsageError, parseCodexUsage } from "../src/live-usage.ts";
+import { LiveUsage, LiveUsageError, parseCodexUsage, RateLimitError } from "../src/live-usage.ts";
 import type { McpHub } from "../src/mcp.ts";
 import { BackendError } from "../src/types.ts";
 import type { Backend, Config, Effort, LimitUsage, RunEvent, RunRequest } from "../src/types.ts";
@@ -642,6 +642,7 @@ test("provider usage replaces limits set in the config", async () => {
   assert.equal(usage?.headroom, 0.7);
   assert.equal(usage?.checkedAt, NOW);
   assert.equal(usage?.liveError, null);
+  assert.equal(usage?.liveRetryAt, null);
 });
 
 test("an account the provider reports exhausted is not routed to or shown as ready", async () => {
@@ -834,6 +835,20 @@ test("when live usage cannot be read, no numbers are made up and the reason is s
   assert.equal(usage?.headroom, 1);
   assert.match(usage?.liveError ?? "", /gh auth login/);
   assert.equal((await engine.route(ask("Fix this bug"))).backend, "best");
+});
+
+test("while a provider is rate-limiting usage reads, the status says when it is asked next", async () => {
+  const account = makeAccount("main", { liveUsage: { source: "copilot" } });
+  const liveUsage = live({
+    copilot: async () => {
+      throw new RateLimitError("GitHub is limiting how often usage can be checked", 600_000);
+    },
+  });
+  const { engine } = setup(makeConfig(twoBackends(), [account]), {}, undefined, liveUsage);
+  await engine.refreshUsage();
+  const [usage] = engine.status().accounts;
+  assert.match(usage?.liveError ?? "", /limiting how often/);
+  assert.equal(usage?.liveRetryAt, NOW + 600_000);
 });
 
 test("limits you set still apply while live usage cannot be read", async () => {
@@ -1033,4 +1048,55 @@ test("a new config takes effect without a restart", async () => {
     calls.map((call) => call.backend),
     ["added"],
   );
+});
+
+/** An engine over `perCommand` CLI backends for each of copilot and codex, counting lookups. */
+function cliEngine(perCommand: number, installed: (command: string) => boolean = () => true) {
+  const backends = ["copilot", "codex"].flatMap((command) =>
+    Array.from({ length: perCommand }, (_, index) =>
+      makeBackend({ id: `${command}-${index}`, command, skills: { code: 10 - index, chat: 5 } }),
+    ),
+  );
+  backends.push(makeBackend({ id: "router", command: "copilot", skills: { chat: 1 } }));
+  const looked: string[] = [];
+  const { adapters } = scriptedAdapters({
+    router: replies('{"task":"code","complexity":2,"backend":"codex-0","reason":"x"}'),
+  });
+  const engine = new Engine({
+    config: makeConfig(backends, undefined, ["router"]),
+    ledger: new UsageLedger(":memory:"),
+    adapters,
+    env: {},
+    now: () => NOW,
+    hasCommand: (command) => (looked.push(command), installed(command)),
+  });
+  return { engine, looked };
+}
+
+test("status looks up each CLI once, however many backends use it", () => {
+  for (const perCommand of [1, 20]) {
+    const { engine, looked } = cliEngine(perCommand);
+    engine.status();
+    assert.deepEqual([...looked].sort(), ["codex", "copilot"], `${perCommand} backends each`);
+  }
+});
+
+test("a routing decision looks up each CLI once, however many backends use it", async () => {
+  for (const perCommand of [1, 20]) {
+    const { engine, looked } = cliEngine(perCommand);
+    const decision = await engine.route(ask("Fix this bug"));
+    assert.equal(decision.decidedBy, "router");
+    assert.deepEqual([...looked].sort(), ["codex", "copilot"], `${perCommand} backends each`);
+  }
+});
+
+test("a CLI installed or removed while the app runs is noticed on the next status", () => {
+  let installed = false;
+  const { engine } = cliEngine(2, () => installed);
+  const available = () => engine.status().backends.filter((backend) => backend.available).length;
+  assert.equal(available(), 0);
+  installed = true;
+  assert.equal(available(), 5);
+  installed = false;
+  assert.equal(available(), 0);
 });

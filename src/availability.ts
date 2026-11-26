@@ -30,6 +30,23 @@ export function findCommand(command: string, env: Env = process.env): string | n
   return null;
 }
 
+/**
+ * Wraps a command lookup so each command is searched for at most once. Searching PATH is slow on
+ * Windows, so make one per check rather than one per backend; never keep one for the app's
+ * lifetime, so a CLI installed or removed while it runs is still noticed.
+ */
+export function lookupOnce(hasCommand: (command: string) => boolean): (command: string) => boolean {
+  const found = new Map<string, boolean>();
+  return (command) => {
+    let result = found.get(command);
+    if (result === undefined) {
+      result = hasCommand(command);
+      found.set(command, result);
+    }
+    return result;
+  };
+}
+
 export function checkBackend(
   backend: Backend,
   env: Env = process.env,
