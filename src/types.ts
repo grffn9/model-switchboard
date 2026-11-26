@@ -240,6 +240,8 @@ export interface AccountUsage extends AccountHeadroom {
   checkedAt: number | null;
   /** Why live usage could not be read, when the account has it configured. */
   liveError: string | null;
+  /** While the provider is rate-limiting usage reads, when it will next be asked. */
+  liveRetryAt: number | null;
 }
 
 export interface Candidate {

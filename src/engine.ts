@@ -172,7 +172,11 @@ export class Engine {
   private usage(account: Account, now: number): AccountUsage {
     const ledger = this.deps.ledger.headroom(account, now);
     const live = account.liveUsage ? this.deps.liveUsage?.get(account.id) : undefined;
-    const base = { checkedAt: live?.checkedAt ?? null, liveError: live?.error ?? null };
+    const base = {
+      checkedAt: live?.checkedAt ?? null,
+      liveError: live?.error ?? null,
+      liveRetryAt: live?.retryAt ?? null,
+    };
     if (!live?.limits) return { ...ledger, ...base, source: "config" };
     return {
       ...ledger,
@@ -196,7 +200,7 @@ export class Engine {
     await this.deps.liveUsage.refresh(accounts);
   }
 
-  /** Reads one account's provider usage now, skipping the once-a-minute limit. */
+  /** Reads one account's provider usage now, skipping the refresh interval but not a rate limit. */
   async checkUsageNow(accountId: string): Promise<void> {
     const account = this.deps.config.accounts.get(accountId);
     if (!account) throw new RequestError(`Unknown account: ${accountId}`);

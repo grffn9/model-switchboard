@@ -260,6 +260,9 @@ function limitWindow(limit, source) {
  * Says where an account's numbers came from, or why there are none. Nothing is estimated:
  * an account shows its provider's numbers, caps you set, or says it has no numbers.
  */
+/** The provider is turning usage reads away for now, so asking again would only extend it. */
+const rateLimited = (account) => Boolean(account.liveRetryAt && account.liveRetryAt > Date.now());
+
 function usageSource(account) {
   const provider = PROVIDERS[account.liveSource];
   const own = account.limits.length ? " Showing only the limits you set." : "";
@@ -267,14 +270,15 @@ function usageSource(account) {
     if (account.limits.length) return null;
     return "No usage numbers: this app can't read this account's usage. It pauses if the provider reports a limit.";
   }
+  const next = rateLimited(account) ? ` Checking again in ${formatTime(account.liveRetryAt)}.` : "";
   if (account.source === "provider") {
     const minutes = Math.round((Date.now() - account.checkedAt) / 60000);
     const checked = minutes < 1 ? "just now" : `${minutes} min ago`;
     const failed = account.liveError ? ` Latest read failed: ${account.liveError}.` : "";
-    return `From ${provider}, checked ${checked}.${failed}`;
+    return `From ${provider}, checked ${checked}.${failed}${next}`;
   }
   if (!account.liveError) return `Reading usage from ${provider}…`;
-  return `No usage numbers from ${provider}: ${account.liveError}.${own}`;
+  return `No usage numbers from ${provider}: ${account.liveError}.${next}${own}`;
 }
 
 function setBar(bar, share, tone) {
@@ -386,6 +390,10 @@ function usageActions(account) {
   const check = el("button", "quiet mini", "Check now");
   check.type = "button";
   check.setAttribute("aria-label", `Check ${account.label} usage now`);
+  if (rateLimited(account)) {
+    check.disabled = true;
+    check.title = `${PROVIDERS[account.liveSource]} is limiting usage checks. Try again in ${formatTime(account.liveRetryAt)}.`;
+  }
   check.addEventListener("click", async () => {
     check.disabled = true;
     check.textContent = "Checking…";

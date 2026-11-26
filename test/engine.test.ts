@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { Engine, RequestError } from "../src/engine.ts";
-import { LiveUsage, LiveUsageError, parseCodexUsage } from "../src/live-usage.ts";
+import { LiveUsage, LiveUsageError, parseCodexUsage, RateLimitError } from "../src/live-usage.ts";
 import type { McpHub } from "../src/mcp.ts";
 import { BackendError } from "../src/types.ts";
 import type { Backend, Config, Effort, LimitUsage, RunEvent, RunRequest } from "../src/types.ts";
@@ -642,6 +642,7 @@ test("provider usage replaces limits set in the config", async () => {
   assert.equal(usage?.headroom, 0.7);
   assert.equal(usage?.checkedAt, NOW);
   assert.equal(usage?.liveError, null);
+  assert.equal(usage?.liveRetryAt, null);
 });
 
 test("an account the provider reports exhausted is not routed to or shown as ready", async () => {
@@ -733,6 +734,20 @@ test("when live usage cannot be read, no numbers are made up and the reason is s
   assert.equal(usage?.headroom, 1);
   assert.match(usage?.liveError ?? "", /gh auth login/);
   assert.equal((await engine.route(ask("Fix this bug"))).backend, "best");
+});
+
+test("while a provider is rate-limiting usage reads, the status says when it is asked next", async () => {
+  const account = makeAccount("main", { liveUsage: { source: "copilot" } });
+  const liveUsage = live({
+    copilot: async () => {
+      throw new RateLimitError("GitHub is limiting how often usage can be checked", 600_000);
+    },
+  });
+  const { engine } = setup(makeConfig(twoBackends(), [account]), {}, undefined, liveUsage);
+  await engine.refreshUsage();
+  const [usage] = engine.status().accounts;
+  assert.match(usage?.liveError ?? "", /limiting how often/);
+  assert.equal(usage?.liveRetryAt, NOW + 600_000);
 });
 
 test("limits you set still apply while live usage cannot be read", async () => {
