@@ -2,7 +2,7 @@ import { statSync } from "node:fs";
 import path from "node:path";
 import { checkBackend, findCommand, lookupOnce } from "./availability.ts";
 import { chooseEffort, EFFORT_SLOT } from "./effort.ts";
-import { providerHeadroom } from "./live-usage.ts";
+import { modelHeadroom, providerHeadroom } from "./live-usage.ts";
 import type { LiveUsage } from "./live-usage.ts";
 import type { McpHub } from "./mcp.ts";
 import { detectSensitive } from "./privacy.ts";
@@ -53,6 +53,11 @@ const MODEL_BLOCK_MS = 6 * 60 * 60_000;
 /** Includes Codex's "model is not supported when using Codex with a ChatGPT account". */
 const MODEL_MISSING =
   /model\b.*\b(?:not available|not found|does not exist|not supported)|HTTP 404/i;
+/**
+ * A limit on one model, as in Codex's "You've hit your usage limit for {model}. Switch to another
+ * model now". Codex uses the name "codex" for the plan's own limit, which covers every model.
+ */
+const MODEL_LIMIT = /usage limit for (?!codex\b)(\S+?)[.,]?\s+switch to another model/i;
 /** A provider turning down the effort level rather than the prompt. */
 const EFFORT_REJECTED = /\beffort\b|thinking.?level/i;
 const FAILS_OVER: FailureKind[] = ["rate_limit", "auth", "unavailable", "timeout"];
@@ -174,7 +179,15 @@ export class Engine {
     const paused = this.deps.ledger.modelCooldown(backend.id, this.now());
     if (paused) return paused.reason;
     if (usage.headroom <= 0) return "Usage limit reached";
+    const own = modelHeadroom(usage.limits, backend.model);
+    if (own && own.remaining <= 0) return `Usage limit for ${own.model} reached`;
     return null;
+  }
+
+  /** What a backend has left: its account's headroom, or less if its model's own limit is lower. */
+  private headroom(backend: Backend, usage: AccountUsage): number {
+    const own = modelHeadroom(usage.limits, backend.model);
+    return own ? Math.min(usage.headroom, own.remaining) : usage.headroom;
   }
 
   /**
@@ -376,7 +389,7 @@ export class Engine {
       else {
         // No numbers from the provider and no cap of yours: available, but nothing is known.
         const quotaKnown = usage.source === "provider" || usage.limits.length > 0;
-        inputs.push({ backend, account, headroom: usage.headroom, quotaKnown });
+        inputs.push({ backend, account, headroom: this.headroom(backend, usage), quotaKnown });
       }
     }
     const ranked = rankCandidates(
@@ -656,8 +669,16 @@ export class Engine {
       const wait =
         failure.retryAfterMs ?? (isCli ? CLI_RATE_LIMIT_COOLDOWN_MS : RATE_LIMIT_COOLDOWN_MS);
       const until = this.now() + wait;
-      // Some providers keep a quota per model, so their other models stay routable.
-      if (this.account(backend).limitScope === "model") {
+      // A limit that names one model stops only that model, whatever the account's scope.
+      const limitedModel = MODEL_LIMIT.exec(failure.message)?.[1];
+      if (limitedModel) {
+        this.deps.ledger.setModelCooldown(
+          backend.id,
+          until,
+          `Usage limit for ${limitedModel} reached`,
+        );
+      } else if (this.account(backend).limitScope === "model") {
+        // Some providers keep a quota per model, so their other models stay routable.
         this.deps.ledger.setModelCooldown(backend.id, until, "Provider limit reached");
       } else {
         this.deps.ledger.setCooldown(backend.account, until, "Provider limit reached");

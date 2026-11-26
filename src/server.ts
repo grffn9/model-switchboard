@@ -16,6 +16,7 @@ const LOOPBACK = new Set(["localhost", "127.0.0.1", "[::1]"]);
 const STATIC_FILES: Record<string, [string, string]> = {
   "/": ["index.html", "text/html; charset=utf-8"],
   "/app.js": ["app.js", "text/javascript; charset=utf-8"],
+  "/limits.js": ["limits.js", "text/javascript; charset=utf-8"],
   "/markdown.js": ["markdown.js", "text/javascript; charset=utf-8"],
   "/menu.js": ["menu.js", "text/javascript; charset=utf-8"],
   "/override.js": ["override.js", "text/javascript; charset=utf-8"],

@@ -127,17 +127,38 @@ function parseCodexWindow(value: unknown): LimitUsage | null {
   };
 }
 
+function parseCodexWindows(rateLimit: unknown): (LimitUsage | null)[] {
+  return isRecord(rateLimit)
+    ? [parseCodexWindow(rateLimit.primary_window), parseCodexWindow(rateLimit.secondary_window)]
+    : [];
+}
+
+/**
+ * Codex's limits for single models, each named by the model id the CLI runs it as. The name
+ * "codex" is the plan itself, which the CLI treats the same way.
+ */
+function parseCodexModelLimits(value: unknown): LimitUsage[] {
+  if (!Array.isArray(value)) return [];
+  return value.flatMap((entry) => {
+    const model = isRecord(entry) && typeof entry.limit_name === "string" ? entry.limit_name : "";
+    if (!model.trim() || model.trim().toLowerCase() === "codex") return [];
+    return parseCodexWindows((entry as Raw).rate_limit)
+      .filter((limit): limit is LimitUsage => limit !== null)
+      .map((limit) => ({ ...limit, model: model.trim() }));
+  });
+}
+
 /**
  * Reads Codex's usage: percent of each plan window, then the credit balance that pays once a
- * window runs out. Unlimited credits mean no limit applies.
+ * window runs out, then any limits a single model has of its own. Unlimited credits mean no
+ * plan limit applies, though a model's own limit still does.
  */
 export function parseCodexUsage(body: unknown): LimitUsage[] {
   const rateLimit = isRecord(body) ? body.rate_limit : undefined;
   const credits = isRecord(body) ? body.credits : undefined;
-  if (isRecord(credits) && credits.unlimited === true) return [];
-  const limits = isRecord(rateLimit)
-    ? [parseCodexWindow(rateLimit.primary_window), parseCodexWindow(rateLimit.secondary_window)]
-    : [];
+  const modelLimits = parseCodexModelLimits(isRecord(body) ? body.additional_rate_limits : null);
+  if (isRecord(credits) && credits.unlimited === true) return modelLimits;
+  const limits = parseCodexWindows(rateLimit);
   const left = isRecord(credits) ? Number.parseFloat(String(credits.balance)) : NaN;
   if (Number.isFinite(left)) {
     const balance = Math.max(0, left);
@@ -151,19 +172,35 @@ export function parseCodexUsage(body: unknown): LimitUsage[] {
     });
   }
   const found = limits.filter((limit): limit is LimitUsage => limit !== null);
-  if (!found.length) throw new LiveUsageError("OpenAI's reply had no Codex usage");
-  return found;
+  if (!found.length && !modelLimits.length) {
+    throw new LiveUsageError("OpenAI's reply had no Codex usage");
+  }
+  return [...found, ...modelLimits];
 }
 
 /**
  * The lowest remaining share across an account's provider limits. Plan windows decide it: a
  * credit balance is paid overflow, so routing never spends it once a window runs out, and it
  * never makes a window look fuller than it is. It counts only for an account with no windows.
+ * A single model's own limit is left out: it stops only that model, as modelHeadroom says.
  */
 export function providerHeadroom(limits: LimitUsage[]): number {
-  const windows = limits.filter((limit) => limit.window !== "balance");
+  const accountLimits = limits.filter((limit) => limit.model === undefined);
+  const windows = accountLimits.filter((limit) => limit.window !== "balance");
   if (windows.length) return Math.min(...windows.map((limit) => limit.remaining));
-  return limits.find((limit) => limit.window === "balance")?.remaining ?? 1;
+  return accountLimits.find((limit) => limit.window === "balance")?.remaining ?? 1;
+}
+
+/** A model's tightest own limit, matched by model id in any case, or null if it has none. */
+export function modelHeadroom(limits: LimitUsage[], model: string): LimitUsage | null {
+  const wanted = model.toLowerCase();
+  return limits.reduce<LimitUsage | null>(
+    (tightest, limit) =>
+      limit.model?.toLowerCase() === wanted && (!tightest || limit.remaining < tightest.remaining)
+        ? limit
+        : tightest,
+    null,
+  );
 }
 
 export type LiveReader = (account: Account, signal: AbortSignal) => Promise<LimitUsage[]>;

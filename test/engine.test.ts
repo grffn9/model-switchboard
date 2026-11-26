@@ -717,6 +717,107 @@ test("credits do not count as quota left while a Codex plan window is running lo
   assert.equal(codex?.headroom, 0.05);
 });
 
+/**
+ * A Codex account with two models, the first of which has its own limit at the given percent,
+ * and a model on another account.
+ */
+function codexModelSetup(sparkUsed: number, scripts: Record<string, Script> = {}) {
+  const accounts = [makeAccount("codex", { liveUsage: { source: "codex" } }), makeAccount("b")];
+  const backends = [
+    makeBackend({
+      id: "spark",
+      label: "Codex · GPT-5.3-Codex-Spark",
+      account: "codex",
+      model: "gpt-5.3-codex-spark",
+      skills: { code: 10 },
+    }),
+    makeBackend({ id: "luna", account: "codex", model: "gpt-6-luna", skills: { code: 9 } }),
+    makeBackend({ id: "other", account: "b", skills: { code: 5 } }),
+  ];
+  const usage = async () =>
+    parseCodexUsage({
+      rate_limit: {
+        primary_window: { used_percent: 40, limit_window_seconds: 18_000, reset_at: 0 },
+      },
+      additional_rate_limits: [
+        {
+          limit_name: "GPT-5.3-Codex-Spark",
+          metered_feature: "codex_bengalfox",
+          rate_limit: {
+            primary_window: { used_percent: sparkUsed, limit_window_seconds: 18_000, reset_at: 0 },
+          },
+        },
+      ],
+    });
+  return setup(makeConfig(backends, accounts), scripts, undefined, live({ codex: usage }));
+}
+
+test("a Codex model whose own limit is used up is skipped, and the account's other models are not", async () => {
+  const { engine } = codexModelSetup(100);
+  const decision = await engine.route(ask("Fix this bug"));
+  assert.equal(decision.backend, "luna");
+  assert.equal(
+    decision.excluded.find((entry) => entry.id === "spark")?.reason,
+    "Usage limit for GPT-5.3-Codex-Spark reached",
+  );
+  const status = engine.status();
+  assert.equal(status.accounts[0]?.headroom, 0.6);
+  assert.equal(status.accounts[0]?.limits.at(-1)?.model, "GPT-5.3-Codex-Spark");
+  const ready = Object.fromEntries(status.backends.map((backend) => [backend.id, backend.ready]));
+  assert.deepEqual(ready, { spark: false, luna: true, other: true });
+});
+
+test("a Codex model running low on its own limit is ranked by what that limit has left", async () => {
+  const { engine } = codexModelSetup(90);
+  const decision = await engine.route(ask("Fix this bug"));
+  const headroom = Object.fromEntries(
+    decision.candidates.map((candidate) => [candidate.id, candidate.headroom]),
+  );
+  assert.equal(headroom.spark?.toFixed(2), "0.10");
+  assert.equal(headroom.luna, 0.6);
+});
+
+test("a usage limit error that names a model pauses only that model, not the account", async () => {
+  const message =
+    "codex exited with 1: ERROR: You’ve hit your usage limit for gpt-5.3-codex-spark. Switch to another model now, or try again at 3:04 PM.";
+  const { engine, ledger } = codexModelSetup(10, {
+    spark: fails(new BackendError("rate_limit", message)),
+    other: replies("from other"),
+    luna: replies("from luna"),
+  });
+  const events = await collect(engine, ask("Fix this bug"));
+  assert.equal(eventOf(events, "fallback")?.from, "spark");
+  assert.equal(ledger.headroom(makeAccount("codex"), NOW).cooldownUntil, null);
+  assert.equal(
+    ledger.modelCooldown("spark", NOW)?.reason,
+    "Usage limit for gpt-5.3-codex-spark reached",
+  );
+
+  const again = await engine.route(ask("Fix this bug"));
+  assert.equal(again.backend, "luna");
+  assert.equal(
+    again.excluded.find((entry) => entry.id === "spark")?.reason,
+    "Usage limit for gpt-5.3-codex-spark reached",
+  );
+});
+
+test("a usage limit error that names no model still pauses the whole account", async () => {
+  for (const message of [
+    "codex exited with 1: ERROR: You’ve hit your usage limit. Try again at 3:04 PM.",
+    "codex exited with 1: You've hit your usage limit for codex. Switch to another model now.",
+    "copilot exited with 1: You have reached your monthly usage limit for premium requests.",
+  ]) {
+    const { engine, ledger } = codexModelSetup(10, {
+      spark: fails(new BackendError("rate_limit", message)),
+      other: replies("from other"),
+    });
+    await collect(engine, ask("Fix this bug"));
+    const account = ledger.headroom(makeAccount("codex"), NOW);
+    assert.equal(account.cooldownReason, "Provider limit reached", message);
+    assert.equal(ledger.modelCooldown("spark", NOW), null, message);
+  }
+});
+
 const signedOut = () =>
   live({
     copilot: async () => {

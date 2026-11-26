@@ -9,6 +9,7 @@ import {
   LiveUsageError,
   parseClaudeUsage,
   parseCodexUsage,
+  modelHeadroom,
   parseCopilotQuota,
   providerHeadroom,
   RateLimitError,
@@ -174,6 +175,79 @@ test("unlimited Codex credits mean no limit applies", () => {
   assert.deepEqual(parseCodexUsage(body), []);
 });
 
+/** Per-model limits as Codex's usage reply lists them, after the plan's own windows. */
+const sparkLimit = {
+  limit_name: "gpt-5.3-codex-spark",
+  metered_feature: "codex_bengalfox",
+  rate_limit: {
+    allowed: true,
+    limit_reached: false,
+    primary_window: {
+      used_percent: 100,
+      limit_window_seconds: 18_000,
+      reset_after_seconds: 600,
+      reset_at: 1_795_000_600,
+    },
+    secondary_window: { used_percent: 30, limit_window_seconds: 604_800, reset_at: 0 },
+  },
+};
+
+test("Codex's per-model limits are read with the model each one belongs to", () => {
+  const body = { ...codexUsage, additional_rate_limits: [sparkLimit] };
+  const limits = parseCodexUsage(body);
+  assert.deepEqual(
+    limits.map((limit) => [limit.model, limit.window]),
+    [
+      [undefined, "5h"],
+      [undefined, "week"],
+      [undefined, "balance"],
+      ["gpt-5.3-codex-spark", "5h"],
+      ["gpt-5.3-codex-spark", "week"],
+    ],
+  );
+  assert.deepEqual(limits[3], {
+    window: "5h",
+    metric: "percent",
+    used: 100,
+    limit: 100,
+    remaining: 0,
+    resetsAt: 1_795_000_600_000,
+    model: "gpt-5.3-codex-spark",
+  });
+  assert.equal(limits[4]?.resetsAt, null);
+});
+
+test("per-model limits with no name or no windows are left out", () => {
+  const body = {
+    ...codexUsage,
+    additional_rate_limits: [
+      { ...sparkLimit, limit_name: " " },
+      { ...sparkLimit, limit_name: "gpt-6-luna", rate_limit: null },
+      { ...sparkLimit, limit_name: "codex" },
+      "junk",
+    ],
+  };
+  assert.deepEqual(
+    parseCodexUsage(body).map((limit) => limit.model),
+    [undefined, undefined, undefined],
+  );
+});
+
+test("per-model limits still apply when Codex credits are unlimited", () => {
+  const body = {
+    ...codexUsage,
+    credits: { has_credits: true, unlimited: true, balance: null },
+    additional_rate_limits: [sparkLimit],
+  };
+  assert.deepEqual(
+    parseCodexUsage(body).map((limit) => [limit.model, limit.window]),
+    [
+      ["gpt-5.3-codex-spark", "5h"],
+      ["gpt-5.3-codex-spark", "week"],
+    ],
+  );
+});
+
 test("a Codex reply without windows or credits is rejected", () => {
   assert.throws(() => parseCodexUsage({ detail: "Unauthorized" }), LiveUsageError);
 });
@@ -213,6 +287,28 @@ test("credits never make a plan window look fuller than it is", () => {
 test("a credit balance alone sets headroom when there are no plan windows", () => {
   assert.equal(providerHeadroom([balance(2431.5)]), 1);
   assert.equal(providerHeadroom([balance(0)]), 0);
+});
+
+const modelWindow = (model: string, remaining: number): LimitUsage => ({
+  ...window(remaining),
+  model,
+});
+
+test("one model's used-up limit leaves the account's headroom alone", () => {
+  assert.equal(providerHeadroom([window(0.6), modelWindow("gpt-5.3-codex-spark", 0)]), 0.6);
+  assert.equal(providerHeadroom([modelWindow("gpt-5.3-codex-spark", 0)]), 1);
+});
+
+test("a model's headroom is its tightest own limit, matched without case, or null", () => {
+  const limits = [
+    window(0.2),
+    modelWindow("GPT-5.3-Codex-Spark", 0.5),
+    modelWindow("gpt-5.3-codex-spark", 0.1),
+    modelWindow("gpt-6-luna", 0),
+  ];
+  assert.equal(modelHeadroom(limits, "gpt-5.3-codex-spark")?.remaining, 0.1);
+  assert.equal(modelHeadroom(limits, "gpt-6-luna")?.remaining, 0);
+  assert.equal(modelHeadroom(limits, "gpt-5.6-terra"), null);
 });
 
 const NOW = Date.UTC(2026, 10, 23, 12);

@@ -219,6 +219,11 @@ export interface LimitUsage {
   limit: number;
   remaining: number;
   resetsAt: number | null;
+  /**
+   * Set when the limit belongs to one model, by the provider's id for it, such as one of
+   * Codex's per-model limits. It stops only that model; unset, it covers the whole account.
+   */
+  model?: string;
 }
 
 export interface AccountHeadroom {
