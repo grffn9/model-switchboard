@@ -26,7 +26,7 @@ A local dashboard that routes each prompt to the best available AI model, using 
 - Install, test, lint and typecheck commands above all pass.
 - New behavior has a test, or the PR says exactly how it was verified.
 - Every acceptance criterion in the issue is checked off or explained.
-- The PR template is filled in, including anything left undone.
+- The PR template, [`.github/pull_request_template.md`](.github/pull_request_template.md), is filled in, including anything left undone. Fill in every section; write "None" rather than deleting one.
 
 ## Rules
 
