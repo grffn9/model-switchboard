@@ -1,7 +1,7 @@
 import { parseMarkdown } from "./markdown.js";
 import { menuPosition, sessionMenuItems } from "./menu.js";
 import { rerunDefaults, rerunGroups, rerunState } from "./override.js";
-import { pastedImages } from "./paste.js";
+import { carriesFiles, droppedFiles, pastedImages, thumbnailSource } from "./paste.js";
 import { createSetup, modelOptionsKey } from "./setup.js";
 import { folderLabel, groupSessions, newSessionLabel } from "./sidebar.js";
 
@@ -685,9 +685,18 @@ function renderFiles() {
   container.hidden = state.files.length === 0;
   container.replaceChildren();
   state.files.forEach((file, index) => {
-    const chip = el("button", "quiet file-chip", `${file.name} ×`);
+    const chip = el("button", "quiet file-chip");
     chip.type = "button";
     chip.setAttribute("aria-label", `Remove ${file.name}`);
+    // A thumbnail tells pasted screenshots apart, since they share a name but for a number.
+    const source = thumbnailSource(file);
+    if (source) {
+      const thumbnail = el("img", "file-thumbnail");
+      thumbnail.src = source;
+      thumbnail.alt = "";
+      chip.append(thumbnail);
+    }
+    chip.append(el("span", "file-name", file.name), el("span", "", "×"));
     chip.addEventListener("click", () => {
       state.files.splice(index, 1);
       renderFiles();
@@ -919,7 +928,7 @@ function renderFolder() {
   $("attach-label").classList.toggle("disabled", Boolean(folder));
   $("attach-label").title = folder
     ? "Agents in a folder cannot read attachments"
-    : "Attach files, or paste a screenshot into the message";
+    : "Attach files, or paste or drop them into the message";
   if (folder && state.files.length) {
     state.files = [];
     renderFiles();
@@ -1369,24 +1378,66 @@ $("attach").addEventListener("change", async (event) => {
   }
   event.target.value = "";
 });
+/** Attaches pasted or dropped files the same as Attach, or says why a folder session cannot. */
+async function attachFiles(files) {
+  if ($("attach").disabled) {
+    $("composer-status").textContent = "Agents in a folder cannot read attachments";
+    return;
+  }
+  try {
+    state.files.push(...(await Promise.all(files.map(readFile))));
+    renderFiles();
+  } catch (error) {
+    showStatusError(error);
+  }
+}
 // Ctrl+V (Cmd+V) of a screenshot attaches it, the same as picking it with Attach.
-$("composer").addEventListener("paste", async (event) => {
+$("composer").addEventListener("paste", (event) => {
   const images = pastedImages(
     event.clipboardData,
     state.files.map((file) => file.name),
   );
   if (!images.length) return;
   event.preventDefault();
-  if ($("attach").disabled) {
-    $("composer-status").textContent = "Agents in a folder cannot read attachments";
-    return;
-  }
-  try {
-    state.files.push(...(await Promise.all(images.map(readFile))));
-    renderFiles();
-  } catch (error) {
-    showStatusError(error);
-  }
+  attachFiles(images);
+});
+// Dropping files on the composer attaches them. Dragged text or a link drops into the message as
+// usual. Drag events fire on every child the pointer crosses, so a count of entries says when the
+// drag has really left.
+let dragDepth = 0;
+function showDropState(on) {
+  const composer = $("composer");
+  composer.classList.toggle("dropping", on);
+  composer.dataset.drop = $("attach").disabled
+    ? "Agents in a folder cannot read attachments"
+    : "Drop to attach";
+}
+$("composer").addEventListener("dragenter", (event) => {
+  if (!carriesFiles(event.dataTransfer.types)) return;
+  event.preventDefault();
+  dragDepth++;
+  showDropState(true);
+});
+$("composer").addEventListener("dragover", (event) => {
+  if (!carriesFiles(event.dataTransfer.types)) return;
+  // Without this the browser opens the file in place of the dashboard.
+  event.preventDefault();
+  // "copy" even in a folder session, so the drop still happens and the status line says why.
+  event.dataTransfer.dropEffect = "copy";
+});
+$("composer").addEventListener("dragleave", (event) => {
+  if (!carriesFiles(event.dataTransfer.types)) return;
+  dragDepth = Math.max(0, dragDepth - 1);
+  if (!dragDepth) showDropState(false);
+});
+$("composer").addEventListener("drop", (event) => {
+  if (!carriesFiles(event.dataTransfer.types)) return;
+  event.preventDefault();
+  dragDepth = 0;
+  showDropState(false);
+  const files = droppedFiles(event.dataTransfer);
+  if (files.length || $("attach").disabled) attachFiles(files);
+  else $("composer-status").textContent = "Folders cannot be attached, only the files in them";
 });
 $("new-session").addEventListener("click", () => {
   newSession();

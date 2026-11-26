@@ -989,8 +989,41 @@ h1::before {
 /* Composer */
 
 .composer {
+  position: relative;
   padding: var(--space-3) max(var(--space-5), calc((100% - var(--column)) / 2)) var(--space-4);
   border-top: 1px solid var(--line);
+}
+
+/* A file dragged over the composer: a dashed rule and a label over it, faded in. */
+.composer::after {
+  content: attr(data-drop);
+  position: absolute;
+  inset: var(--space-2);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: var(--space-3);
+  border: 1px dashed var(--line-strong);
+  border-radius: var(--radius);
+  background: color-mix(in srgb, var(--surface) 94%, transparent);
+  color: var(--ink-secondary);
+  font-family: var(--font-mono);
+  font-size: var(--text-label);
+  font-weight: 500;
+  letter-spacing: var(--tracking-label);
+  text-align: center;
+  text-transform: uppercase;
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  transition:
+    opacity var(--duration) var(--ease),
+    visibility var(--duration) var(--ease);
+}
+
+.composer.dropping::after {
+  opacity: 1;
+  visibility: visible;
 }
 
 .folder-row {
@@ -1059,10 +1092,32 @@ h1::before {
 }
 
 .file-chip {
+  gap: var(--space-1);
+  max-width: 100%;
   min-height: 28px;
   padding: 0 var(--space-2);
   font-family: var(--font-mono);
   font-size: var(--text-meta);
+}
+
+/* An image attachment's own picture, so screenshots can be told apart before sending. */
+.file-thumbnail {
+  flex: none;
+  width: 20px;
+  height: 20px;
+  margin-left: calc(var(--space-1) - var(--space-2));
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--surface-sunken);
+  object-fit: cover;
+}
+
+/* A long name ends in an ellipsis rather than pushing the chip past a phone's width. */
+.file-name {
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
 }
 
 .composer textarea {
