@@ -230,6 +230,60 @@ test("Codex models run at every effort level Codex accepts, rated as on Copilot"
   }
 });
 
+/** Each shared GPT model's skills and speed, wherever the shipped config offers it. */
+function gptRating(model: string) {
+  const backends = parseConfig(shipped, {}).backends.filter((entry) => entry.model === model);
+  assert.ok(backends.length > 0, model);
+  const [first] = backends;
+  for (const backend of backends) {
+    assert.deepEqual(backend.skills, first?.skills, backend.id);
+    assert.equal(backend.speed, first?.speed, backend.id);
+  }
+  return { skills: first?.skills ?? {}, speed: first?.speed ?? 0 };
+}
+
+/** Every skill of `lower` is at most `higher`'s, and at least one is below it. */
+function assertRatedBelow(lower: string, higher: string) {
+  const low = gptRating(lower).skills;
+  const high = gptRating(higher).skills;
+  assert.deepEqual(Object.keys(low).sort(), Object.keys(high).sort(), `${lower} vs ${higher}`);
+  for (const [task, score] of Object.entries(low)) {
+    assert.ok(score <= (high[task as keyof typeof high] ?? 0), `${lower} ${task} > ${higher}`);
+  }
+  const total = (skills: typeof low) => Object.values(skills).reduce((sum, n) => sum + n, 0);
+  assert.ok(total(low) < total(high), `${lower} should rate below ${higher}`);
+}
+
+test("Astra out-rates Sol and Sol runs faster, as OpenAI describes them", () => {
+  // Codex's catalog: Astra is for "complex coding and professional work", Sol is the "fast,
+  // go-to model" for "coding and everyday work".
+  for (const [sol, astra] of [
+    ["gpt-6.2-sol", "gpt-6.2-astra"],
+    ["gpt-6-sol", "gpt-6-astra"],
+  ] as const) {
+    assertRatedBelow(sol, astra);
+    assert.ok(gptRating(sol).speed > gptRating(astra).speed, `${sol} faster than ${astra}`);
+  }
+});
+
+test("an older GPT model never out-rates the one that replaced it", () => {
+  // Codex's catalog calls these "previous generation" or "legacy" next to their successors.
+  for (const [older, newer] of [
+    ["gpt-6.1-sol", "gpt-6.2-sol"],
+    ["gpt-6-sol", "gpt-6.1-sol"],
+    ["gpt-5.6-sol", "gpt-6-sol"],
+    ["gpt-6-astra", "gpt-6.2-astra"],
+    ["gpt-5.6-terra", "gpt-6.1-terra"],
+    ["gpt-5.6-luna", "gpt-6-luna"],
+  ] as const) {
+    const low = gptRating(older).skills;
+    const high = gptRating(newer).skills;
+    for (const [task, score] of Object.entries(low)) {
+      assert.ok(score <= (high[task as keyof typeof high] ?? 0), `${older} ${task} > ${newer}`);
+    }
+  }
+});
+
 test("paid Gemini API models stay off until their own key is set", () => {
   const config = parseConfig(shipped, {});
   for (const backend of config.backends.filter((entry) => entry.account === "gemini-api-paid")) {
