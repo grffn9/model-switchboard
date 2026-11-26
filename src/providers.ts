@@ -1,4 +1,4 @@
-import { checkBackend } from "./availability.ts";
+import { checkBackend, lookupOnce } from "./availability.ts";
 import type { Account, Backend, Config } from "./types.ts";
 
 type Env = Record<string, string | undefined>;
@@ -122,11 +122,7 @@ const routable = (backend: Backend) => backend.adapter !== "decisions";
  */
 export function describeProviders(config: Config, deps: ProviderDeps): Provider[] {
   // Finding a CLI searches PATH, so each command is looked up once, not once per model.
-  const found = new Map<string, boolean>();
-  const hasCommand = (command: string) => {
-    if (!found.has(command)) found.set(command, deps.hasCommand(command));
-    return found.get(command) as boolean;
-  };
+  const hasCommand = lookupOnce(deps.hasCommand);
   return [...config.accounts.values()].map((account) => {
     const backends = config.backends.filter((backend) => backend.account === account.id);
     const models = backends.filter(routable);

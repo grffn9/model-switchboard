@@ -15,6 +15,18 @@ export class LiveUsageError extends Error {
   }
 }
 
+/** The provider is turning reads away for asking too often (HTTP 429). */
+export class RateLimitError extends LiveUsageError {
+  /** How long the provider asked us to wait, from its Retry-After header, if it said. */
+  readonly retryAfterMs: number | null;
+
+  constructor(message: string, retryAfterMs: number | null) {
+    super(message);
+    this.name = "RateLimitError";
+    this.retryAfterMs = retryAfterMs;
+  }
+}
+
 const isRecord = (value: unknown): value is Raw =>
   Boolean(value) && typeof value === "object" && !Array.isArray(value);
 
@@ -204,18 +216,34 @@ async function readText(file: string): Promise<string | null> {
   }
 }
 
+/** How long a Retry-After header asks to wait: seconds, or an HTTP date. Null if unreadable. */
+function retryAfterMs(header: string | null, now: number): number | null {
+  const value = header?.trim();
+  if (!value) return null;
+  if (/^\d+$/.test(value)) return Number(value) * 1000;
+  const time = Date.parse(value);
+  return Number.isFinite(time) ? Math.max(0, time - now) : null;
+}
+
 async function getJson(
   fetchFn: typeof fetch,
   url: string,
   headers: Record<string, string>,
   signal: AbortSignal,
   provider: string,
+  now: () => number = Date.now,
 ): Promise<{ status: number; body: unknown }> {
   let response: Response;
   try {
     response = await fetchFn(url, { headers, signal });
   } catch {
     throw new LiveUsageError(`Could not reach ${provider}`);
+  }
+  if (response.status === 429) {
+    throw new RateLimitError(
+      `${provider} is limiting how often usage can be checked`,
+      retryAfterMs(response.headers.get("retry-after"), now()),
+    );
   }
   const body: unknown = response.ok ? await response.json().catch(() => null) : null;
   return { status: response.status, body };
@@ -226,6 +254,7 @@ export function copilotReader(deps: ReaderDeps = {}): LiveReader {
   const fetchFn = deps.fetch ?? fetch;
   const env = deps.env ?? process.env;
   const run = deps.run ?? runCommand;
+  const now = deps.now ?? Date.now;
   return async (_account, signal) => {
     const envName = GITHUB_TOKEN_ENV.find((name) => env[name]?.trim());
     const token = envName ? env[envName]?.trim() : await run("gh", ["auth", "token"]);
@@ -238,6 +267,7 @@ export function copilotReader(deps: ReaderDeps = {}): LiveReader {
       { authorization: `token ${token}`, accept: "application/json" },
       signal,
       "GitHub",
+      now,
     );
     if (status === 401) {
       throw new LiveUsageError(
@@ -295,6 +325,7 @@ export function claudeReader(deps: ReaderDeps = {}): LiveReader {
       { authorization: `Bearer ${signIn.token}`, "anthropic-beta": "oauth-2025-04-20" },
       signal,
       "Claude",
+      now,
     );
     if (status === 401 || status === 403) throw new LiveUsageError(CLAUDE_EXPIRED);
     if (status !== 200) throw new LiveUsageError(`Claude returned HTTP ${status}`);
@@ -356,7 +387,7 @@ export function codexReader(deps: ReaderDeps = {}): LiveReader {
       accept: "application/json",
     };
     if (signIn.accountId) headers["chatgpt-account-id"] = signIn.accountId;
-    const { status, body } = await getJson(fetchFn, CODEX_URL, headers, signal, "OpenAI");
+    const { status, body } = await getJson(fetchFn, CODEX_URL, headers, signal, "OpenAI", now);
     if (status === 401 || status === 403) throw new LiveUsageError(CODEX_EXPIRED);
     if (status !== 200) throw new LiveUsageError(`OpenAI returned HTTP ${status}`);
     return parseCodexUsage(body);
@@ -368,11 +399,23 @@ export interface LiveReading {
   limits: LimitUsage[] | null;
   checkedAt: number | null;
   error: string | null;
+  /** While the provider is rate-limiting reads, when it will next be asked. */
+  retryAt: number | null;
 }
+
+/**
+ * Claude's usage endpoint turns reads away (HTTP 429) when asked about once a minute, and
+ * Claude Code itself reads the same sign-in's usage, so Claude is asked less often.
+ */
+const SOURCE_TTL_MS: Partial<Record<LiveUsageSource, number>> = { claude: 5 * 60_000 };
 
 export interface LiveUsageOptions {
   /** How long a reading is reused before the provider is asked again. */
   ttlMs?: number;
+  /** A refresh interval per source, overriding ttlMs. Defaults to slower reads of Claude. */
+  sourceTtlMs?: Partial<Record<LiveUsageSource, number>>;
+  /** The longest wait after repeated 429s when the provider gives no Retry-After. */
+  maxBackoffMs?: number;
   /** How long the last good reading still counts while new reads fail. */
   maxAgeMs?: number;
   /** How long one read may take. */
@@ -383,6 +426,8 @@ export interface LiveUsageOptions {
 interface Entry extends LiveReading {
   attemptedAt: number;
   pending: Promise<void> | null;
+  /** 429s in a row, to double the wait when the provider doesn't say how long. */
+  rateLimits: number;
 }
 
 export function defaultReaders(): Record<LiveUsageSource, LiveReader> {
@@ -407,6 +452,8 @@ export class LiveUsage {
   private readonly readers: Partial<Record<LiveUsageSource, LiveReader>>;
   private readonly entries = new Map<string, Entry>();
   private readonly ttlMs: number;
+  private readonly sourceTtlMs: Partial<Record<LiveUsageSource, number>>;
+  private readonly maxBackoffMs: number;
   private readonly maxAgeMs: number;
   private readonly timeoutMs: number;
   private readonly now: () => number;
@@ -417,6 +464,8 @@ export class LiveUsage {
   ) {
     this.readers = readers;
     this.ttlMs = options.ttlMs ?? 60_000;
+    this.sourceTtlMs = options.sourceTtlMs ?? SOURCE_TTL_MS;
+    this.maxBackoffMs = options.maxBackoffMs ?? 30 * 60_000;
     this.maxAgeMs = options.maxAgeMs ?? 15 * 60_000;
     this.timeoutMs = options.timeoutMs ?? 10_000;
     this.now = options.now ?? Date.now;
@@ -424,7 +473,9 @@ export class LiveUsage {
 
   /**
    * Reads every stale account, or every account with force, such as right after the user
-   * switches a billing source. Failures are kept per account, never thrown.
+   * switches a billing source. Failures are kept per account, never thrown. An account whose
+   * provider is rate-limiting reads waits out the limit even when forced, since asking again
+   * early only extends it.
    */
   async refresh(accounts: Account[], force = false): Promise<void> {
     await Promise.all(accounts.map((account) => this.refreshOne(account, force)));
@@ -439,11 +490,15 @@ export class LiveUsage {
       limits: null,
       checkedAt: null,
       error: null,
+      retryAt: null,
       attemptedAt: -Infinity,
       pending: null,
+      rateLimits: 0,
     };
     if (entry.pending) return entry.pending;
-    if (!force && now - entry.attemptedAt < this.ttlMs) return Promise.resolve();
+    if (entry.retryAt !== null && now < entry.retryAt) return Promise.resolve();
+    const ttl = this.sourceTtlMs[source as LiveUsageSource] ?? this.ttlMs;
+    if (!force && now - entry.attemptedAt < ttl) return Promise.resolve();
 
     entry.attemptedAt = now;
     this.entries.set(account.id, entry);
@@ -453,9 +508,19 @@ export class LiveUsage {
           entry.limits = limits;
           entry.checkedAt = this.now();
           entry.error = null;
+          entry.retryAt = null;
+          entry.rateLimits = 0;
         },
         (error: unknown) => {
           entry.error = error instanceof Error ? error.message : "Could not read usage";
+          entry.retryAt = null;
+          if (error instanceof RateLimitError) {
+            entry.rateLimits += 1;
+            const backoff = Math.min(ttl * 2 ** entry.rateLimits, this.maxBackoffMs);
+            entry.retryAt = this.now() + Math.max(ttl, error.retryAfterMs ?? backoff);
+          } else {
+            entry.rateLimits = 0;
+          }
         },
       )
       .finally(() => {
@@ -466,8 +531,14 @@ export class LiveUsage {
 
   get(accountId: string): LiveReading {
     const entry = this.entries.get(accountId);
-    if (!entry) return { limits: null, checkedAt: null, error: null };
-    const recent = entry.checkedAt !== null && this.now() - entry.checkedAt < this.maxAgeMs;
-    return { limits: recent ? entry.limits : null, checkedAt: entry.checkedAt, error: entry.error };
+    if (!entry) return { limits: null, checkedAt: null, error: null, retryAt: null };
+    const now = this.now();
+    const recent = entry.checkedAt !== null && now - entry.checkedAt < this.maxAgeMs;
+    return {
+      limits: recent ? entry.limits : null,
+      checkedAt: entry.checkedAt,
+      error: entry.error,
+      retryAt: entry.retryAt !== null && entry.retryAt > now ? entry.retryAt : null,
+    };
   }
 }
