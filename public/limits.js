@@ -1,7 +1,7 @@
 /**
  * Names the model a provider limit belongs to, or null for a limit on the whole account. It uses
  * the account's own backend for that model, without the account part of its label, and falls
- * back to the provider's id for the model when no backend here runs it.
+ * back to the provider's name for the model, such as its id or a family like "Fable".
  */
 export function limitModelName(limit, backends, accountId) {
   if (!limit.model) return null;
