@@ -48,6 +48,17 @@ test("the launcher gets no API keys or GitHub tokens", () => {
   assert.deepEqual(calls[0]?.options.env, { PATH: "/usr/bin", DISPLAY: ":0" });
 });
 
+test("the launcher gets no CLI sign-in tokens either", () => {
+  const { calls, spawn } = fakeSpawn();
+  const env = {
+    PATH: "/usr/bin",
+    CODEX_ACCESS_TOKEN: "secret",
+    CLAUDE_CODE_OAUTH_TOKEN: "secret",
+  };
+  openBrowser(URL, { platform: "darwin", env, spawn, log: () => {} });
+  assert.deepEqual(calls[0]?.options.env, { PATH: "/usr/bin" });
+});
+
 test("a launcher that is missing or fails is logged with the URL, not thrown", () => {
   const logged: string[] = [];
   const log = (message: string) => logged.push(message);

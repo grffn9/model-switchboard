@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import crossSpawn from "cross-spawn";
 import { applyEffort } from "../effort.ts";
+import { withoutSecrets } from "../secret-env.ts";
 import { AgentStream } from "./agent-stream.ts";
 import { BackendError } from "../types.ts";
 import type { Adapter, Backend, ChatMessage, Effort } from "../types.ts";
@@ -29,13 +30,6 @@ const RESETS_IN = /resets in (?=\d)(?:(\d+)h)?(?:(\d+)m(?!s))?(?:(\d+(?:\.\d+)?)
 const AUTH =
   /not logged in|please log ?in|sign in again|run .*login|unauthori[sz]ed|authentication (?:failed|required)|invalid api key/i;
 
-/**
- * Keys that would switch a CLI from its subscription login to API billing or another account.
- * CODEX_ACCESS_TOKEN would replace the sign-in in CODEX_HOME, which live usage reads.
- */
-const ALWAYS_STRIPPED =
-  /(_API_KEY$|^ANTHROPIC_|^CLAUDECODE$|^CLAUDE_CODE_|^CLAUDE_CONFIG_DIR$|^CODEX_ACCESS_TOKEN$)/i;
-const GITHUB_TOKENS = /^(GH_TOKEN|GITHUB_TOKEN|COPILOT_GITHUB_TOKEN)$/i;
 /** agy has no flag to disable tools and auto-approves edits in -p runs, so deny them per session. */
 const AGY_DENY_ALL_TOOLS = JSON.stringify({
   permissions: {
@@ -73,16 +67,15 @@ export type SpawnFn = (
   options: SpawnOptionsWithoutStdio,
 ) => ChildProcessWithoutNullStreams;
 
+/** A CLI's environment: no secrets (Copilot keeps its GitHub token), then the backend's own. */
 export function childEnv(
   backend: Backend,
   base: Record<string, string | undefined> = process.env,
 ): Record<string, string> {
-  const env: Record<string, string> = { NO_COLOR: "1" };
-  for (const [key, value] of Object.entries(base)) {
-    if (value === undefined || ALWAYS_STRIPPED.test(key)) continue;
-    if (backend.adapter !== "copilot" && GITHUB_TOKENS.test(key)) continue;
-    env[key] = value;
-  }
+  const env: Record<string, string> = {
+    NO_COLOR: "1",
+    ...withoutSecrets(base, { keepGithubTokens: backend.adapter === "copilot" }),
+  };
   for (const [key, value] of Object.entries(backend.env)) {
     if (value) env[key] = value;
   }
