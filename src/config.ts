@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { parse } from "yaml";
+import { mainCheckoutRoot } from "./checkout.ts";
 import { EFFORT_SLOT } from "./effort.ts";
 import { EFFORTS, TASKS } from "./types.ts";
 import type {
@@ -18,6 +19,16 @@ import type {
 } from "./types.ts";
 
 export const REPO_ROOT = path.resolve(import.meta.dirname, "..");
+
+let mainCheckout: string | undefined;
+/**
+ * Where relative paths in the config resolve from: the main checkout, also when this runs from
+ * a git worktree, so ".." is the folder your repos are in and not .claude/worktrees.
+ */
+export function checkoutRoot(): string {
+  mainCheckout ??= mainCheckoutRoot(REPO_ROOT);
+  return mainCheckout;
+}
 
 type Env = Record<string, string | undefined>;
 type Raw = Record<string, unknown>;
@@ -248,7 +259,12 @@ function parseMcpServer(value: unknown, index: number): McpServerConfig {
   };
 }
 
-export function parseConfig(source: string, env: Env = process.env): Config {
+/** `base` is where relative paths resolve from. */
+export function parseConfig(
+  source: string,
+  env: Env = process.env,
+  base: string = checkoutRoot(),
+): Config {
   // Merge keys (<<: *anchor) let backends share fields written once. The alias cap stays as a
   // guard against runaway expansion, raised so a config with every model fits under it.
   const root = asRecord(expand(parse(source, { merge: true, maxAliasCount: 1000 }), env), "config");
@@ -280,21 +296,21 @@ export function parseConfig(source: string, env: Env = process.env): Config {
     accounts,
     backends,
     mcpServers: asList(root.mcpServers, "mcpServers").map(parseMcpServer),
-    workspaces: parseWorkspaces(root.workspaces),
+    workspaces: parseWorkspaces(root.workspaces, base),
   };
 }
 
-/** A root folder: ~ is your home folder, and a relative path resolves from this repo. */
-function resolveRoot(root: string): string {
+/** A root folder: ~ is your home folder, and a relative path resolves from `base`. */
+function resolveRoot(root: string, base: string): string {
   if (root === "~" || /^~[\\/]/.test(root)) return path.join(os.homedir(), root.slice(1));
-  return path.resolve(REPO_ROOT, root);
+  return path.resolve(base, root);
 }
 
-function parseWorkspaces(value: unknown): WorkspacesConfig {
+function parseWorkspaces(value: unknown, base: string): WorkspacesConfig {
   const raw = value === undefined ? {} : asRecord(value, "workspaces");
-  // By default, the folder this repo sits in, where sibling repos usually are.
+  // By default, the folder the main checkout sits in, where sibling repos usually are.
   const roots = raw.roots === undefined ? [".."] : asList(raw.roots, "workspaces.roots");
-  return { roots: roots.map((root) => resolveRoot(text(root, "workspaces.roots[]"))) };
+  return { roots: roots.map((root) => resolveRoot(text(root, "workspaces.roots[]"), base)) };
 }
 
 export function loadConfig(env: Env = process.env): Config {

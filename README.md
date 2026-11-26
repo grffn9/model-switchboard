@@ -106,6 +106,8 @@ Everything else personal is in [`config/switchboard.yaml`](config/switchboard.ya
 - `workspaces.roots`: folders whose subfolders the folder picker offers. The default, `..`, is the folder this repo sits in, where your other repos usually are. `~` is your home folder.
 - `mcpServers`: any stdio MCP servers, on top of those added in setup. The default expects `prompt-library-mcp` in the folder beside this repo.
 
+Relative paths in the config, such as `..` and `../prompt-library-mcp/server.js`, resolve from the main checkout. So run from a git worktree, such as one under `.claude/worktrees`, they still point at your other repos rather than at the other worktrees. Without git, or outside a git repo, they resolve from the folder the app runs from. The usage database, settings and sessions under `data/` stay per checkout, so worktrees don't share them.
+
 To add a model from an OpenAI-compatible host, add a backend with `adapter: openai`, a `baseUrl` and an `apiKeyEnv`; its account then shows in setup with a field for that key. To add another decision model, add a backend with `adapter: decisions`, `baseUrl: https://openrouter.ai/api/alpha`, an `apiKeyEnv` and empty `skills`. On either adapter, `extraBody` adds request fields the host understands, such as OpenRouter's `provider` settings.
 
 ### What the limits can and cannot see

@@ -27,7 +27,8 @@ router:
   maxFallbacks: 3
 
 mcpServers:
-  # Relative paths resolve from this repo, so a sibling checkout works on every OS.
+  # Relative paths resolve from this repo's main checkout, also from a git worktree, so a sibling
+  # checkout works on every OS.
   - name: prompt-library
     command: node
     args: ["../prompt-library-mcp/server.js"]
