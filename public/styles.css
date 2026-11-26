@@ -995,22 +995,32 @@ h1::before {
 
 .folder-row {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: var(--space-3);
+  gap: var(--space-2) var(--space-3);
   margin-bottom: var(--space-2);
   font-size: var(--text-meta);
 }
 
+/* The chip keeps its width so the agent-mode note wraps beside it, and only
+   ends in an ellipsis when the row itself is narrower than the name. */
 .folder-chip {
+  flex: none;
   justify-content: flex-start;
-  max-width: 260px;
+  max-width: min(260px, 100%);
   min-height: 28px;
   padding: 0 var(--space-3);
   overflow: hidden;
   white-space: nowrap;
-  text-overflow: ellipsis;
   font-family: var(--font-mono);
   font-size: var(--text-meta);
+}
+
+/* The button is a flex box, so the ellipsis has to sit on the label. */
+#folder-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .folder-chip::before {
@@ -1030,7 +1040,10 @@ h1::before {
   cursor: default;
 }
 
+/* The note wraps beside the chip, and drops below it rather than becoming a
+   column too narrow to read. */
 #agent-note {
+  flex: 1 1 160px;
   min-width: 0;
 }
 
