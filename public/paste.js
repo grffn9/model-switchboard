@@ -65,6 +65,25 @@ export function carriesFiles(types) {
   return Array.from(types).includes("Files");
 }
 
+/**
+ * Stops files dropped anywhere on `target` (the window) from opening in the dashboard's tab,
+ * which would close it along with any unsent message. Only drags that carry files are stopped,
+ * so text or a link still drops into a text field. A drop the composer already took is left
+ * alone; any other file drop calls `onMiss`.
+ * @param {EventTarget} target
+ * @param {() => void} onMiss
+ */
+export function guardFileDrops(target, onMiss) {
+  /** @param {Event & { dataTransfer?: { types: ArrayLike<string> } | null }} event */
+  const guard = (event) => {
+    if (event.defaultPrevented || !carriesFiles(event.dataTransfer?.types ?? [])) return;
+    event.preventDefault();
+    if (event.type === "drop") onMiss();
+  };
+  target.addEventListener("dragover", guard);
+  target.addEventListener("drop", guard);
+}
+
 /** Image types every current browser can draw, so their thumbnails never show as broken. */
 const DRAWABLE = new Set([
   "image/apng",

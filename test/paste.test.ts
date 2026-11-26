@@ -1,6 +1,12 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { carriesFiles, droppedFiles, pastedImages, thumbnailSource } from "../public/paste.js";
+import {
+  carriesFiles,
+  droppedFiles,
+  guardFileDrops,
+  pastedImages,
+  thumbnailSource,
+} from "../public/paste.js";
 
 /** A stand-in for the paste event's DataTransfer: its files and its plain text. */
 function clipboard(files: File[], text = "") {
@@ -101,6 +107,47 @@ test("only a drag that carries files shows the drop state", () => {
   assert.equal(carriesFiles(["text/uri-list", "Files"]), true);
   assert.equal(carriesFiles(["text/plain", "text/html"]), false);
   assert.equal(carriesFiles([]), false);
+});
+
+/** A cancelable drag event carrying `types`, as the browser fires it on the window. */
+function drag(type: "dragover" | "drop", types: string[]) {
+  return Object.assign(new Event(type, { cancelable: true }), { dataTransfer: { types } });
+}
+
+test("a file dropped outside the composer is stopped, so the browser does not open it", () => {
+  const page = new EventTarget();
+  let misses = 0;
+  guardFileDrops(page, () => misses++);
+  const over = drag("dragover", ["Files"]);
+  const dropped = drag("drop", ["Files"]);
+  page.dispatchEvent(over);
+  page.dispatchEvent(dropped);
+  assert.equal(over.defaultPrevented, true);
+  assert.equal(dropped.defaultPrevented, true);
+  assert.equal(misses, 1);
+});
+
+test("dragged text or a link is left to the browser, so it still drops into a text field", () => {
+  const page = new EventTarget();
+  let misses = 0;
+  guardFileDrops(page, () => misses++);
+  const over = drag("dragover", ["text/plain", "text/uri-list"]);
+  const dropped = drag("drop", ["text/plain", "text/uri-list"]);
+  page.dispatchEvent(over);
+  page.dispatchEvent(dropped);
+  assert.equal(over.defaultPrevented, false);
+  assert.equal(dropped.defaultPrevented, false);
+  assert.equal(misses, 0);
+});
+
+test("a drop the composer already handled is not reported as a miss", () => {
+  const page = new EventTarget();
+  let misses = 0;
+  guardFileDrops(page, () => misses++);
+  const dropped = drag("drop", ["Files"]);
+  dropped.preventDefault();
+  page.dispatchEvent(dropped);
+  assert.equal(misses, 0);
 });
 
 test("an image attachment's thumbnail is its own data as a data URL", () => {
