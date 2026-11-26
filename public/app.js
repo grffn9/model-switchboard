@@ -908,7 +908,7 @@ function renderRoute(decision) {
 function renderFolder() {
   const button = $("folder");
   const folder = state.activeFolder;
-  button.textContent = folder ? folderLabel(folder) : "No folder";
+  $("folder-name").textContent = folder ? folderLabel(folder) : "No folder";
   button.title = folder ?? "Chat only: models get no tools";
   button.setAttribute("aria-label", folder ? `Folder: ${folder}` : "Folder: none, chat only");
   // A session's folder is fixed once it starts.
