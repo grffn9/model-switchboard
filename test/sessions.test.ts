@@ -256,6 +256,105 @@ test("sessions list newest first, and removing one deletes its file", async () =
   );
 });
 
+test("a renamed session keeps its new title across a restart, without moving in the list", async () => {
+  const dir = tempDir("switchboard-sessions-");
+  let clock = 1000;
+  const { engine } = setup({ api: replies("ok") });
+  const store = new SessionStore(engine, dir, () => (clock += 1000));
+  const older = store.create(null);
+  store.send(older.id, { text: "first prompt" });
+  await store.idle();
+  const newer = store.create(null);
+
+  const renamed = store.rename(older.id, "  Login   bug\nfix ");
+  assert.equal(renamed.title, "Login bug fix");
+  assert.deepEqual(
+    store.list().map((session) => [session.id, session.title]),
+    [
+      [newer.id, "New session"],
+      [older.id, "Login bug fix"],
+    ],
+  );
+
+  const reloaded = new SessionStore(engine, dir);
+  assert.equal(reloaded.get(older.id).title, "Login bug fix");
+});
+
+test("a session renamed before its first prompt keeps the name you gave it", async () => {
+  const { store } = setup({ api: replies("ok") });
+  const session = store.create(null);
+  store.rename(session.id, "Planning");
+  store.send(session.id, { text: "what next?" });
+  await store.idle();
+  assert.equal(store.get(session.id).title, "Planning");
+});
+
+test("a rename to a blank or overlong title, or of a missing session, is refused", () => {
+  const { store } = setup({});
+  const session = store.create(null);
+  assert.throws(() => store.rename(session.id, "   "), RequestError);
+  assert.throws(() => store.rename(session.id, "x".repeat(121)), RequestError);
+  assert.equal(store.rename(session.id, "x".repeat(120)).title.length, 120);
+  assert.throws(
+    () => store.rename("missing", "Title"),
+    (error: SessionError) => error.status === 404,
+  );
+});
+
+test("an archived session stays saved and marked as archived until it is restored", async () => {
+  const dir = tempDir("switchboard-sessions-");
+  const { engine } = setup({ api: replies("ok") });
+  const store = new SessionStore(engine, dir);
+  const session = store.create(null);
+  assert.equal(store.list()[0]?.archived, false);
+
+  store.setArchived(session.id, true);
+  assert.equal(store.list()[0]?.archived, true);
+  assert.equal(new SessionStore(engine, dir).get(session.id).archived, true);
+
+  store.setArchived(session.id, false);
+  assert.equal(store.get(session.id).archived, false);
+  assert.equal(new SessionStore(engine, dir).get(session.id).archived, false);
+});
+
+test("sessions saved before archiving existed load as not archived", () => {
+  const dir = tempDir("switchboard-sessions-");
+  const { engine } = setup({});
+  const old = {
+    id: "old-one",
+    title: "From before",
+    folder: null,
+    createdAt: 1,
+    updatedAt: 1,
+    status: "idle",
+    unread: false,
+    messages: [],
+    decision: null,
+  };
+  writeFileSync(path.join(dir, "old-one.json"), JSON.stringify(old));
+  const store = new SessionStore(engine, dir);
+  assert.equal(store.list()[0]?.archived, false);
+});
+
+test("a running session can't be archived, and a prompt to an archived one restores it", async () => {
+  const { script, release } = gated();
+  const { store } = setup({ api: script });
+  const session = store.create(null);
+  store.send(session.id, { text: "go" });
+  assert.throws(
+    () => store.setArchived(session.id, true),
+    (error: SessionError) => error.status === 409,
+  );
+  release();
+  await store.idle();
+
+  store.setArchived(session.id, true);
+  store.send(session.id, { text: "again" });
+  assert.equal(store.get(session.id).archived, false);
+  release();
+  await store.idle();
+});
+
 /** Two models, each at three effort levels, that say which one answered. */
 function overrideSetup(api: Script = replies("from api")) {
   const backends = [

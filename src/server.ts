@@ -266,6 +266,15 @@ export function createServer(
       case "POST seen":
         sessions.markSeen(id);
         return sendJson(res, 200, { ok: true });
+      case "POST rename": {
+        const body = await readJson(req);
+        if (typeof body.title !== "string") throw new HttpError(400, "title must be a string");
+        return sendJson(res, 200, sessions.rename(id, body.title));
+      }
+      case "POST archive":
+        return sendJson(res, 200, sessions.setArchived(id, true));
+      case "POST restore":
+        return sendJson(res, 200, sessions.setArchived(id, false));
     }
     throw new HttpError(404, "Not found");
   };
