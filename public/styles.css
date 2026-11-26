@@ -448,6 +448,35 @@ h1::before {
 .sidebar-empty {
   margin: 0 var(--space-2);
   font-size: var(--text-small);
+  overflow-wrap: anywhere;
+}
+
+.sidebar-filter {
+  display: block;
+  width: calc(100% - var(--space-2));
+  min-height: var(--control);
+  margin: 0 0 var(--space-3) var(--space-1);
+  padding: 0 var(--space-2);
+  font-size: var(--text-small);
+}
+
+.sidebar-archive {
+  margin: var(--space-1) 0 0 var(--space-1);
+}
+
+/* While a session is renamed, its row and × give way to the title field. */
+.session-item > [hidden] {
+  display: none;
+}
+
+.session-rename {
+  width: 100%;
+  min-height: var(--control);
+  padding: 0 var(--space-2) 0 var(--space-3);
+  border: 1px solid var(--accent-text);
+  border-radius: var(--radius);
+  background: var(--surface-raised);
+  font-size: var(--text-small);
 }
 
 .session-group {
@@ -503,6 +532,16 @@ h1::before {
 .group-head[aria-expanded="false"] .chevron {
   margin-top: 0;
   transform: rotate(-45deg);
+}
+
+/* While the list is filtered every group stays open, so its head is a plain label. */
+.group-head:disabled {
+  opacity: 1;
+  cursor: default;
+}
+
+.group-head:disabled .chevron {
+  display: none;
 }
 
 /* A group's +, which starts a new session in its folder. Shown on hover, like the delete ×. */

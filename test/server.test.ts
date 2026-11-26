@@ -343,6 +343,37 @@ test("sessions run on the server, outlive the page that started them, and can be
   }
 });
 
+test("a session can be renamed, archived and restored over the API", async () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "switchboard-roots-"));
+  const { call, release, sessions, close } = await sessionServer(dir);
+  try {
+    const id = String((await call("POST", "/api/sessions", {})).body.id);
+
+    const renamed = await call("POST", `/api/sessions/${id}/rename`, { title: "Release notes" });
+    assert.deepEqual([renamed.status, renamed.body.title], [200, "Release notes"]);
+    assert.equal((await call("GET", `/api/sessions/${id}`)).body.title, "Release notes");
+    assert.equal((await call("POST", `/api/sessions/${id}/rename`, { title: " " })).status, 400);
+    assert.equal((await call("POST", `/api/sessions/${id}/rename`, { title: 5 })).status, 400);
+    assert.equal((await call("POST", "/api/sessions/nope/rename", { title: "x" })).status, 404);
+
+    const archived = await call("POST", `/api/sessions/${id}/archive`, {});
+    assert.deepEqual([archived.status, archived.body.archived], [200, true]);
+    const listed = (await call("GET", "/api/sessions")).body.sessions as { archived: boolean }[];
+    assert.equal(listed[0]?.archived, true);
+    const restored = await call("POST", `/api/sessions/${id}/restore`, {});
+    assert.deepEqual([restored.status, restored.body.archived], [200, false]);
+
+    await call("POST", `/api/sessions/${id}/messages`, { text: "hi" });
+    assert.equal((await call("POST", `/api/sessions/${id}/archive`, {})).status, 409);
+    release();
+    await sessions.idle();
+  } finally {
+    release();
+    await close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("stop ends a session's run", async () => {
   const dir = mkdtempSync(path.join(os.tmpdir(), "switchboard-roots-"));
   const { call, sessions, close } = await sessionServer(dir);

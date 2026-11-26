@@ -138,7 +138,18 @@
           <h2 id="sessions-title">Sessions</h2>
           <button id="new-session" type="button" class="quiet mini">New session</button>
         </div>
+        <input
+          id="session-filter"
+          class="sidebar-filter"
+          type="search"
+          placeholder="Filter by title or folder"
+          aria-label="Filter sessions by title or folder"
+          autocomplete="off"
+        />
         <div id="session-list" class="session-list"></div>
+        <button id="archive-toggle" type="button" class="quiet mini sidebar-archive" hidden>
+          Archived
+        </button>
       </nav>
 
       <section class="chat" aria-label="Conversation">

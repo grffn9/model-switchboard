@@ -6,6 +6,8 @@ import type { Engine } from "./engine.ts";
 import type { Attachment, ChatMessage, Decision, Effort, RunEvent, RunHints } from "./types.ts";
 
 const TITLE_LENGTH = 60;
+/** The longest title you can give a session yourself. */
+export const MAX_TITLE = 120;
 /** The latest steps a reply keeps, so an hours-long agent run stays a small file. */
 const MAX_STEPS = 500;
 const ID = /^[\w-]+$/;
@@ -53,12 +55,16 @@ export interface SessionSummary {
   status: SessionStatus;
   /** A run finished since you last looked at the session. */
   unread: boolean;
+  /** Kept out of the sidebar's main list until it is restored. */
+  archived: boolean;
 }
 
 export interface Session extends SessionSummary {
   messages: StoredMessage[];
   /** The latest routing decision, for the side panel. */
   decision: Decision | null;
+  /** You named it, so its first prompt no longer titles it. */
+  renamed?: boolean;
 }
 
 export interface SendInput {
@@ -76,8 +82,8 @@ interface ActiveRun {
 }
 
 function summary(session: Session): SessionSummary {
-  const { id, title, folder, createdAt, updatedAt, status, unread } = session;
-  return { id, title, folder, createdAt, updatedAt, status, unread };
+  const { id, title, folder, createdAt, updatedAt, status, unread, archived } = session;
+  return { id, title, folder, createdAt, updatedAt, status, unread, archived };
 }
 
 function titleFrom(text: string, attachments: string[]): string {
@@ -129,6 +135,8 @@ export class SessionStore {
       } catch {
         continue;
       }
+      // Sessions saved before archiving existed have no flag.
+      session.archived = session.archived === true;
       if (session.status === "running") {
         // The server stopped mid-run, so whatever the model was doing ended with it.
         const last = session.messages.at(-1);
@@ -187,6 +195,7 @@ export class SessionStore {
       updatedAt: now,
       status: "idle",
       unread: false,
+      archived: false,
       messages: [],
       decision: null,
     };
@@ -204,7 +213,9 @@ export class SessionStore {
     const user: StoredMessage = { role: "user", content: String(input.text ?? "") };
     if (names.length) user.attachments = names;
     if (input.hints?.private) user.private = true;
-    if (!session.messages.length) session.title = titleFrom(user.content, names);
+    if (!session.messages.length && !session.renamed) {
+      session.title = titleFrom(user.content, names);
+    }
     session.messages.push(user);
     this.start(session, user, {
       messages: history(session.messages),
@@ -251,6 +262,8 @@ export class SessionStore {
     request: Parameters<Engine["run"]>[0],
   ): void {
     session.status = "running";
+    // A prompt to an archived session brings it back to the main list.
+    session.archived = false;
     session.updatedAt = this.now();
     this.save(session);
 
@@ -396,6 +409,33 @@ export class SessionStore {
     if (!session.unread) return;
     session.unread = false;
     this.save(session);
+  }
+
+  /** Names the session. Its place in the list, which follows activity, stays the same. */
+  rename(id: string, title: string): SessionSummary {
+    const session = this.find(id);
+    const clean = String(title ?? "")
+      .replace(/\s+/g, " ")
+      .trim();
+    if (!clean) throw new RequestError("Give the session a title");
+    if (clean.length > MAX_TITLE) {
+      throw new RequestError(`Keep the title to ${MAX_TITLE} characters or fewer`);
+    }
+    session.title = clean;
+    session.renamed = true;
+    this.save(session);
+    return summary(session);
+  }
+
+  /** Moves the session out of the main list, or back into it. A running one stays put. */
+  setArchived(id: string, archived: boolean): SessionSummary {
+    const session = this.find(id);
+    if (archived && this.runs.has(id)) {
+      throw new SessionError(409, "Stop this session before archiving it");
+    }
+    session.archived = archived;
+    this.save(session);
+    return summary(session);
   }
 
   remove(id: string): void {
