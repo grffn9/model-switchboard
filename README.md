@@ -39,6 +39,8 @@ Install the [Codex CLI](https://github.com/openai/codex) (`npm install -g @opena
 
 The Codex card shows percent used of each plan window and your credit balance. Routing follows the plan windows only: once any window is used up, Codex is skipped until it resets, and a window running low counts as low however many credits are left. The dashboard never routes prompts just to spend credits; the Codex CLI can still spend them when you run it yourself.
 
+Some Codex models also have a limit of their own, which the card lists under the model's name. When one is used up, only that model is skipped and Codex's other models stay routable; a "usage limit for {model}" error from the CLI likewise pauses only that model, not the whole account.
+
 Every model in Codex's picker for a ChatGPT sign-in is configured, from low to max effort. Codex's `ultra` effort, which hands work to subagents, is left out, and runs use the standard speed tier, since Fast spends credits twice as fast.
 
 ### Claude API: key or `ant` sign-in
@@ -113,7 +115,7 @@ Accounts with `liveUsage` show the provider's own numbers, including usage from 
 - **`copilot`** reads the AI credits used this month with the GitHub sign-in the Copilot CLI uses: `COPILOT_GITHUB_TOKEN`, `GH_TOKEN` or `GITHUB_TOKEN` if set, otherwise `gh auth token`. GitHub reports only the billing source selected under "Usage billed to" in your Copilot settings, and has no API to change it. If you have more than one source, use **Change billing source** on the Copilot card to open that setting, switch it, then press **Check now** to read the new source's credits straight away.
 - **`claude`** reads the percent used of the 5-hour and weekly limits with the Claude Code sign-in in `configDir`, or `~/.claude` when that is empty. On macOS the default sign-in is read from the keychain. The dashboard never refreshes this sign-in; Claude Code does that whenever it runs, so if it has been idle for a while the panel asks you to run `claude` once.
 
-- **`codex`** reads the percent used of each Codex plan window and the credit balance with the ChatGPT sign-in in `configDir` (`CODEX_HOME`), or `~/.codex` when that is empty. Like the Claude sign-in, the dashboard never refreshes it; running `codex` does. A balance has no total to measure against, so the card shows the credits left without a bar.
+- **`codex`** reads the percent used of each Codex plan window, any per-model limits, and the credit balance with the ChatGPT sign-in in `configDir` (`CODEX_HOME`), or `~/.codex` when that is empty. Like the Claude sign-in, the dashboard never refreshes it; running `codex` does. A balance has no total to measure against, so the card shows the credits left without a bar.
 
 All three read endpoints that the providers' own apps use. They are not documented APIs, so if one changes or a sign-in is missing, the panel shows no numbers and says why. It never fills the gap with a guess.
 
