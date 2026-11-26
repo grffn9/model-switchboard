@@ -108,3 +108,15 @@ test("a server whose command changes is reconnected with the new one", async () 
     await hub.close();
   }
 });
+
+test("a relative script path, such as a sibling repo's server, resolves from the hub's folder", async () => {
+  // The way config/switchboard.yaml names ../prompt-library-mcp/server.js, from the test folder.
+  const sibling = path.join("..", path.basename(root), "test", "fixtures", "prompt-server.mjs");
+  const hub = new McpHub([{ name: "library", command: "node", args: [sibling] }], root);
+  try {
+    await hub.connectAll();
+    assert.equal(hub.status()[0]?.connected, true);
+  } finally {
+    await hub.close();
+  }
+});

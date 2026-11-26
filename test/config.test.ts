@@ -4,7 +4,8 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, test } from "node:test";
 import { checkBackend } from "../src/availability.ts";
-import { ConfigError, parseConfig } from "../src/config.ts";
+import { mainCheckoutRoot } from "../src/checkout.ts";
+import { checkoutRoot, ConfigError, parseConfig } from "../src/config.ts";
 import { antFolder, removeAntFolders } from "./helpers.ts";
 
 afterEach(removeAntFolders);
@@ -463,20 +464,32 @@ test("the shipped config reads live usage for Copilot, Codex and the Claude subs
   });
 });
 
-test("folder roots resolve from this repo and from your home folder", () => {
+test("folder roots resolve from the main checkout and from your home folder", () => {
   const source = (workspaces: string) =>
-    `${workspaces}accounts: { a: { label: A } }\nbackends:\n  - { id: x, account: a, adapter: agy, model: m, skills: { chat: 5 } }`;
-  const repo = path.resolve(import.meta.dirname, "..");
-  assert.deepEqual(parseConfig(source(""), {}).workspaces.roots, [path.dirname(repo)]);
+    `${workspaces}accounts: { a: { label: A } }
+backends:
+  - { id: x, account: a, adapter: agy, model: m, skills: { chat: 5 } }`;
+  const checkout = path.resolve(os.tmpdir(), "dev", "model-switchboard");
+  assert.deepEqual(parseConfig(source(""), {}, checkout).workspaces.roots, [
+    path.dirname(checkout),
+  ]);
   const absolute = path.resolve(os.tmpdir(), "code");
   const config = parseConfig(
-    source(`workspaces: { roots: ["..", "~/dev", ${JSON.stringify(absolute)}] }\n`),
+    source(`workspaces: { roots: ["..", "~/dev", ${JSON.stringify(absolute)}] }
+`),
     {},
+    checkout,
   );
   assert.deepEqual(config.workspaces.roots, [
-    path.dirname(repo),
+    path.dirname(checkout),
     path.join(os.homedir(), "dev"),
     absolute,
   ]);
-  assert.deepEqual(parseConfig(shipped, {}).workspaces.roots, [path.dirname(repo)]);
+  assert.deepEqual(parseConfig(shipped, {}, checkout).workspaces.roots, [path.dirname(checkout)]);
+});
+
+test("by default, relative paths resolve from the main checkout, even in a worktree", () => {
+  const repo = path.resolve(import.meta.dirname, "..");
+  assert.equal(checkoutRoot(), mainCheckoutRoot(repo));
+  assert.deepEqual(parseConfig(shipped, {}).workspaces.roots, [path.dirname(checkoutRoot())]);
 });

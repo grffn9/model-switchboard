@@ -1,7 +1,7 @@
 import path from "node:path";
 import { defaultAdapters } from "./adapters/index.ts";
 import { findCommand } from "./availability.ts";
-import { ConfigError, loadConfig, REPO_ROOT } from "./config.ts";
+import { checkoutRoot, ConfigError, loadConfig, REPO_ROOT } from "./config.ts";
 import { Engine } from "./engine.ts";
 import { EnvFile } from "./env-file.ts";
 import { defaultReaders, LiveUsage } from "./live-usage.ts";
@@ -30,7 +30,8 @@ async function main(): Promise<void> {
     path.resolve(REPO_ROOT, process.env.SWITCHBOARD_SETTINGS || "data/settings.json"),
   );
   const saved = settings.get();
-  const mcp = new McpHub([...config.mcpServers, ...saved.mcpServers], REPO_ROOT);
+  // Relative MCP script paths resolve from the main checkout, also when run from a worktree.
+  const mcp = new McpHub([...config.mcpServers, ...saved.mcpServers], checkoutRoot());
   await mcp.connectAll();
   const liveUsage = new LiveUsage(defaultReaders());
   const engine = new Engine({ config, ledger, adapters: defaultAdapters(), mcp, liveUsage });
