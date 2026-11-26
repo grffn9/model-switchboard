@@ -247,6 +247,12 @@ textarea {
     opacity var(--duration) var(--ease);
 }
 
+/* The display above overrides the browser's own [hidden] rule, so hidden buttons need this. */
+button[hidden],
+.button[hidden] {
+  display: none;
+}
+
 :where(button:not(:disabled), .button:not(.disabled)):hover {
   border-color: var(--accent-hover);
   background: var(--accent-hover);
@@ -1942,10 +1948,6 @@ dialog input[type="text"] {
 .folder-form-row input {
   flex: 1 1 12rem;
   min-width: 0;
-}
-
-#browse-folder[hidden] {
-  display: none;
 }
 
 #prompt-form h3 {
