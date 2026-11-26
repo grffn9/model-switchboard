@@ -25,6 +25,25 @@ export function folderLabel(folder) {
 }
 
 /**
+ * The sessions one sidebar view lists: the main list or the archived ones, narrowed by a filter.
+ * Every word of the filter must appear, ignoring case, in the session's title or its folder's name.
+ * @template {{ title: string, folder: string | null, archived?: boolean }} T
+ * @param {T[]} sessions
+ * @param {string} query
+ * @param {boolean} archived
+ * @returns {T[]}
+ */
+export function filterSessions(sessions, query, archived) {
+  const words = query.toLowerCase().split(/\s+/).filter(Boolean);
+  return sessions.filter((session) => {
+    if (Boolean(session.archived) !== archived) return false;
+    const folder = session.folder ? folderLabel(session.folder) : "";
+    const haystack = `${session.title}\n${folder}`.toLowerCase();
+    return words.every((word) => haystack.includes(word));
+  });
+}
+
+/**
  * Sessions under their folder, the most recently active folder first. Chats go last. Each group's
  * `folder` is where a new session started from it works, or null for a tool-free chat.
  * @template {{ folder: string | null }} T

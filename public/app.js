@@ -3,7 +3,7 @@ import { menuPosition, sessionMenuItems } from "./menu.js";
 import { rerunDefaults, rerunGroups, rerunState } from "./override.js";
 import { pastedImages } from "./paste.js";
 import { createSetup, modelOptionsKey } from "./setup.js";
-import { folderLabel, groupSessions, newSessionLabel } from "./sidebar.js";
+import { filterSessions, folderLabel, groupSessions, newSessionLabel } from "./sidebar.js";
 
 const $ = (id) => document.getElementById(id);
 
@@ -20,6 +20,8 @@ const state = {
   accounts: [],
   /** Summaries of every session, newest first. */
   sessions: [],
+  /** Which sessions the sidebar lists: the main list, or the archived ones. */
+  showArchived: false,
   /** The open session, or null for a new one that starts on the first prompt. */
   activeId: null,
   activeStatus: "idle",
@@ -1078,6 +1080,11 @@ function sessionItem(session) {
   marker.title = DOTS[dot];
   row.append(el("span", "session-title", session.title), marker);
   row.addEventListener("click", () => openSession(session.id));
+  row.addEventListener("keydown", (event) => {
+    if (event.key !== "F2") return;
+    event.preventDefault();
+    startRename(session);
+  });
   // Right-click, the context-menu key or Shift+F10.
   item.addEventListener("contextmenu", (event) => openSessionMenu(event, session, item));
 
@@ -1100,6 +1107,62 @@ async function deleteSession(session) {
   } catch (error) {
     showStatusError(error);
   }
+}
+
+/** Archiving moves a session out of the main list; restoring brings it back. */
+async function archiveSession(session, archived) {
+  try {
+    await api(`/api/sessions/${session.id}/${archived ? "archive" : "restore"}`, {});
+    if (archived && state.activeId === session.id) newSession();
+    await refreshSessions();
+  } catch (error) {
+    showStatusError(error);
+  }
+}
+
+/** The session being renamed in the sidebar, or null. The list isn't redrawn meanwhile. */
+let renamingId = null;
+
+/** Swaps a session's row for a title field. Enter or leaving the field saves; Escape cancels. */
+function startRename(session) {
+  const item = sessionElement(session.id);
+  if (!item || renamingId) return;
+  renamingId = session.id;
+  const row = item.querySelector(".session-row");
+  const remove = item.querySelector(".session-delete");
+  const input = el("input", "session-rename");
+  input.type = "text";
+  input.value = session.title;
+  input.maxLength = 120;
+  input.setAttribute("aria-label", `New title for ${session.title}`);
+  row.hidden = true;
+  remove.hidden = true;
+  item.prepend(input);
+  input.focus();
+  input.select();
+
+  let finished = false;
+  const finish = async (save, refocus) => {
+    if (finished) return;
+    finished = true;
+    const title = input.value.replace(/\s+/g, " ").trim();
+    if (save && title && title !== session.title) {
+      try {
+        await api(`/api/sessions/${session.id}/rename`, { title });
+      } catch (error) {
+        showStatusError(error);
+      }
+    }
+    renamingId = null;
+    await refreshSessions();
+    if (refocus) sessionElement(session.id)?.querySelector(".session-row")?.focus();
+  };
+  input.addEventListener("keydown", (event) => {
+    if (event.key !== "Enter" && event.key !== "Escape") return;
+    event.preventDefault();
+    finish(event.key === "Enter", true);
+  });
+  input.addEventListener("blur", () => finish(true, false));
 }
 
 /** The session whose right-click menu is open, or null. */
@@ -1125,6 +1188,9 @@ function openSessionMenu(event, session, item) {
     button.disabled = entry.disabled;
     button.addEventListener("click", () => {
       closeSessionMenu(true);
+      if (entry.action === "rename") startRename(session);
+      if (entry.action === "archive") archiveSession(session, true);
+      if (entry.action === "restore") archiveSession(session, false);
       if (entry.action === "delete") deleteSession(session);
     });
     menu.append(button);
@@ -1158,18 +1224,41 @@ function closeSessionMenu(refocus = false) {
   if (refocus && id) sessionElement(id)?.querySelector(".session-row")?.focus();
 }
 
+/** What the sidebar says when the view it shows lists nothing. */
+function emptySessionsText(query, archivedView) {
+  if (query) return `No ${archivedView ? "archived " : ""}sessions match “${query}”.`;
+  if (archivedView) return "No archived sessions.";
+  return state.sessions.length ? "Every session is archived." : "No sessions yet.";
+}
+
 function renderSessions() {
+  // Redrawing would remove the title field mid-rename; finishing it redraws the list.
+  if (renamingId) return;
+  const archivedView = state.showArchived;
+  const query = $("session-filter").value.trim();
+  const archivedCount = state.sessions.filter((session) => session.archived).length;
+  $("sessions-title").textContent = archivedView ? "Archived" : "Sessions";
+  const toggle = $("archive-toggle");
+  toggle.hidden = !archivedView && !archivedCount;
+  toggle.textContent = archivedView ? "Back to sessions" : `Archived (${archivedCount})`;
+
   const container = $("session-list");
+  // The list is redrawn every few seconds, so keep keyboard focus on the same session's row.
+  const focused = document.activeElement?.closest?.(".session-item");
+  const focusedId = focused && container.contains(focused) ? focused.dataset.id : null;
   container.replaceChildren();
-  if (!state.sessions.length) {
-    container.append(el("p", "muted sidebar-empty", "No sessions yet."));
+  const shown = filterSessions(state.sessions, query, archivedView);
+  if (!shown.length) {
+    container.append(el("p", "muted sidebar-empty", emptySessionsText(query, archivedView)));
     return;
   }
-  for (const group of groupSessions(state.sessions)) {
+  for (const group of groupSessions(shown)) {
     const section = el("section", "session-group");
-    const open = !collapsed.has(group.key);
+    // While filtering, every group is open so no match hides in a folded one.
+    const open = Boolean(query) || !collapsed.has(group.key);
     const head = el("button", "group-head");
     head.type = "button";
+    head.disabled = Boolean(query);
     head.title = group.title;
     head.setAttribute("aria-label", group.name);
     head.setAttribute("aria-expanded", String(open));
@@ -1190,13 +1279,15 @@ function renderSessions() {
       $("prompt").focus();
     });
     const bar = el("div", "group-bar");
-    bar.append(head, add);
+    // Archived sessions are for looking back, so their groups start nothing new.
+    bar.append(head, ...(archivedView ? [] : [add]));
     const items = el("ul", "session-items");
     items.hidden = !open;
     items.append(...group.list.map(sessionItem));
     section.append(bar, items);
     container.append(section);
   }
+  if (focusedId) sessionElement(focusedId)?.querySelector(".session-row")?.focus();
 }
 
 async function refreshSessions() {
@@ -1391,6 +1482,11 @@ $("composer").addEventListener("paste", async (event) => {
 $("new-session").addEventListener("click", () => {
   newSession();
   $("prompt").focus();
+});
+$("session-filter").addEventListener("input", renderSessions);
+$("archive-toggle").addEventListener("click", () => {
+  state.showArchived = !state.showArchived;
+  renderSessions();
 });
 $("folder").addEventListener("click", openFolders);
 // The menu closes itself on a click elsewhere. Escape and Tab are handled here to refocus the row.

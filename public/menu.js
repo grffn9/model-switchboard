@@ -25,18 +25,22 @@ export function menuPosition(point, menu, view) {
 }
 
 /**
- * What a session's menu offers. A running session can't be deleted, as the server refuses it.
- * @param {{ status: string }} session
+ * What a session's menu offers. A running session can be renamed, but the server refuses to
+ * archive or delete it until it is stopped.
+ * @param {{ status: string, archived?: boolean }} session
  */
 export function sessionMenuItems(session) {
   const running = session.status === "running";
+  const item = (action, label, disabled = false, note = "") => ({
+    action,
+    label,
+    danger: action === "delete",
+    disabled,
+    note,
+  });
   return [
-    {
-      action: "delete",
-      label: "Delete",
-      danger: true,
-      disabled: running,
-      note: running ? "Stop this session to delete it." : "",
-    },
+    item("rename", "Rename"),
+    session.archived ? item("restore", "Restore") : item("archive", "Archive", running),
+    item("delete", "Delete", running, running ? "Stop this session to archive or delete it." : ""),
   ];
 }

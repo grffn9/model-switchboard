@@ -26,22 +26,34 @@ test("a menu with no room on either side of the pointer keeps to the window", ()
   });
 });
 
-test("a session's menu offers Delete", () => {
+test("a session's menu offers Rename, Archive and Delete", () => {
   for (const status of ["idle", "failed"]) {
-    assert.deepEqual(sessionMenuItems({ status }), [
+    assert.deepEqual(sessionMenuItems({ status, archived: false }), [
+      { action: "rename", label: "Rename", danger: false, disabled: false, note: "" },
+      { action: "archive", label: "Archive", danger: false, disabled: false, note: "" },
       { action: "delete", label: "Delete", danger: true, disabled: false, note: "" },
     ]);
   }
 });
 
-test("a running session's Delete is disabled until it is stopped", () => {
-  assert.deepEqual(sessionMenuItems({ status: "running" }), [
+test("an archived session's menu offers Restore in place of Archive", () => {
+  assert.deepEqual(
+    sessionMenuItems({ status: "idle", archived: true }).map((entry) => entry.action),
+    ["rename", "restore", "delete"],
+  );
+  assert.equal(sessionMenuItems({ status: "idle", archived: true })[1]?.label, "Restore");
+});
+
+test("a running session can be renamed, but not archived or deleted until it is stopped", () => {
+  assert.deepEqual(sessionMenuItems({ status: "running", archived: false }), [
+    { action: "rename", label: "Rename", danger: false, disabled: false, note: "" },
+    { action: "archive", label: "Archive", danger: false, disabled: true, note: "" },
     {
       action: "delete",
       label: "Delete",
       danger: true,
       disabled: true,
-      note: "Stop this session to delete it.",
+      note: "Stop this session to archive or delete it.",
     },
   ]);
 });
