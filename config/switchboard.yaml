@@ -274,53 +274,67 @@ templates:
     model: claude-haiku-4-5
     speed: 9
     skills: &haiku-4-5-skills { chat: 6, code: 6, reasoning: 5, writing: 6, summarize: 7 }
-  # GPT models Copilot and Codex both offer, at the effort levels Copilot lists. Codex backends
-  # take Codex's own levels from the codex template.
+  # GPT models Copilot, Codex and the OpenAI API all offer, at the effort levels Copilot lists.
+  # Codex backends take Codex's own levels from the codex template.
+  # Ratings follow OpenAI's own words in Codex's model catalog (`codex debug models --bundled`,
+  # CLI 0.172.0, quoted above each model) and its API prices per million tokens (2026-11-25):
+  # Astra is the capable, slower model and Sol the fast everyday one, and a "previous
+  # generation" or "legacy" model never rates above the one that replaced it.
+  # "Fast, go-to model for coding and everyday work." $2 / $10.
   gpt-6-2-sol: &gpt-6-2-sol
     model: gpt-6.2-sol
     efforts: *gpt-efforts
-    speed: 5
-    skills: { chat: 9, code: 10, reasoning: 10, writing: 9, summarize: 9 }
+    speed: 7
+    skills: { chat: 8, code: 9, reasoning: 9, writing: 8, summarize: 8 }
+  # "Our most capable model for complex coding and professional work." $8 / $40, 4x Sol.
   gpt-6-2-astra: &gpt-6-2-astra
     model: gpt-6.2-astra
     efforts: *gpt-efforts
-    speed: 6
-    skills: { chat: 8, code: 9, reasoning: 9, writing: 8, summarize: 8 }
+    speed: 5
+    skills: { chat: 9, code: 10, reasoning: 10, writing: 9, summarize: 9 }
+  # "Previous generation model for coding and everyday work." $2 / $10.
   gpt-6-1-sol: &gpt-6-1-sol
     model: gpt-6.1-sol
     efforts: *gpt-efforts
     speed: 6
     skills: { chat: 8, code: 9, reasoning: 9, writing: 8, summarize: 8 }
+  # "Efficient model that excels at visual understanding and computer use." $1 / $5.
   gpt-6-1-terra: &gpt-6-1-terra
     model: gpt-6.1-terra
     efforts: *gpt-efforts
     speed: 7
     skills: { chat: 7, code: 8, reasoning: 7, writing: 7, summarize: 8 }
+  # "Legacy model for coding and everyday work." $2 / $10.
   gpt-6-sol: &gpt-6-sol
     model: gpt-6-sol
     efforts: *gpt-efforts
-    speed: 6
-    skills: { chat: 8, code: 8, reasoning: 8, writing: 8, summarize: 8 }
+    speed: 7
+    skills: { chat: 7, code: 8, reasoning: 8, writing: 7, summarize: 8 }
+  # "Previous generation model for complex coding and professional work." $10 / $50.
   gpt-6-astra: &gpt-6-astra
     model: gpt-6-astra
     efforts: *gpt-efforts
-    speed: 7
-    skills: { chat: 7, code: 8, reasoning: 8, writing: 7, summarize: 8 }
+    speed: 6
+    skills: { chat: 8, code: 8, reasoning: 8, writing: 8, summarize: 8 }
+  # "Fast and affordable model for easier tasks." $0.10 / $0.50.
   gpt-6-luna: &gpt-6-luna
     model: gpt-6-luna
     efforts: *gpt-efforts
     speed: 8
     skills: { chat: 6, code: 6, reasoning: 5, writing: 6, summarize: 7 }
+  # "Legacy model for coding and everyday work." $4 / $20.
   gpt-5-6-sol: &gpt-5-6-sol
     model: gpt-5.6-sol
     efforts: *gpt-efforts
     speed: 6
     skills: { chat: 7, code: 8, reasoning: 8, writing: 7, summarize: 8 }
+  # "Legacy balanced model for agentic coding." $2 / $12.
   gpt-5-6-terra: &gpt-5-6-terra
     model: gpt-5.6-terra
     efforts: *gpt-efforts
     speed: 7
     skills: { chat: 7, code: 7, reasoning: 7, writing: 7, summarize: 7 }
+  # "Legacy fast model for simpler tasks." $0.20 / $1.20.
   gpt-5-6-luna: &gpt-5-6-luna
     model: gpt-5.6-luna
     efforts: *gpt-efforts
