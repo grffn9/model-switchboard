@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { applyEffort, chooseEffort } from "../src/effort.ts";
+import { chooseEffort } from "../src/effort.ts";
 import { makeBackend } from "./helpers.ts";
 
 const claude = makeBackend({ id: "c", efforts: ["low", "medium", "high", "xhigh", "max"] });
@@ -26,12 +26,4 @@ test("a chosen effort is used, clamped to the nearest level the model accepts", 
 
 test("a model without effort levels gets no effort", () => {
   assert.equal(chooseEffort(makeBackend({ id: "n" }), 3, "quality", "max"), undefined);
-});
-
-test("an {effort} slot puts the level in the model id instead of a setting", () => {
-  const agy = makeBackend({ id: "a", model: "gemini-flash-{effort}", efforts: ["low", "high"] });
-  assert.deepEqual(applyEffort(agy, "high"), { model: "gemini-flash-high" });
-  assert.deepEqual(applyEffort(agy, undefined), { model: "gemini-flash-low" });
-  assert.deepEqual(applyEffort(claude, "xhigh"), { model: "test-model", effort: "xhigh" });
-  assert.deepEqual(applyEffort(claude, undefined), { model: "test-model" });
 });

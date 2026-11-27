@@ -12,7 +12,7 @@ import { McpHub } from "../src/mcp.ts";
 import { createServer } from "../src/server.ts";
 import { SettingsStore } from "../src/settings.ts";
 import { mcpServerFromLocation, SetupService } from "../src/setup.ts";
-import { UsageLedger } from "../src/usage.ts";
+import { UsageLedger } from "model-backends";
 import { replies, scriptedAdapters } from "./helpers.ts";
 
 const fixture = path.join(import.meta.dirname, "fixtures", "prompt-server.mjs");

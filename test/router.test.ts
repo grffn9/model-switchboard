@@ -20,7 +20,7 @@ import {
   rankCandidates,
 } from "../src/router.ts";
 import type { OptionGuide } from "../src/router.ts";
-import type { Backend, Candidate } from "../src/types.ts";
+import type { RoutedBackend, Candidate } from "../src/types.ts";
 import { makeAccount, makeBackend } from "./helpers.ts";
 
 test("classify recognizes common task types", () => {
@@ -419,7 +419,8 @@ test("parseDecisionAnswers reads typed answers and rejects refusals", () => {
 });
 
 test("every CLI backend can work in a folder, and no API backend can", () => {
-  const agent = (adapter: Backend["adapter"]) => canWorkInFolder(makeBackend({ id: "b", adapter }));
+  const agent = (adapter: RoutedBackend["adapter"]) =>
+    canWorkInFolder(makeBackend({ id: "b", adapter }));
   for (const adapter of ["claude-cli", "copilot", "codex", "agy"] as const) {
     assert.equal(agent(adapter), true, adapter);
   }

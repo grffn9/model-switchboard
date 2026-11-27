@@ -7,7 +7,7 @@ import { Engine, RequestError } from "../src/engine.ts";
 import { SessionError, SessionStore } from "../src/sessions.ts";
 import { BackendError } from "../src/types.ts";
 import type { RunEvent } from "../src/types.ts";
-import { UsageLedger } from "../src/usage.ts";
+import { UsageLedger } from "model-backends";
 import {
   fails,
   makeAccount,

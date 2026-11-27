@@ -5,8 +5,8 @@ import { RequestError } from "./engine.ts";
 import type { Engine } from "./engine.ts";
 import type { EnvFile } from "./env-file.ts";
 import type { McpHub } from "./mcp.ts";
-import { describeProviders, settableEnv } from "./providers.ts";
-import type { Provider } from "./providers.ts";
+import { describeProviders, settableEnv } from "model-backends";
+import type { Provider } from "model-backends";
 import { MAX_INSTRUCTIONS } from "./settings.ts";
 import type { SettingsStore } from "./settings.ts";
 import type { Config, McpServerConfig } from "./types.ts";
@@ -185,12 +185,19 @@ export class SetupService {
       complete: settings.setupComplete,
       instructions: settings.instructions,
       envFile: this.deps.envFile.file,
-      providers: describeProviders(this.config, {
-        env: this.deps.env,
-        source: (name) => this.deps.envFile.source(name, saved),
-        hasCommand: this.deps.hasCommand,
-        platform: this.deps.platform,
-      }),
+      // Decision models only answer routing questions, so they are not counted as models.
+      providers: describeProviders(
+        {
+          accounts: this.config.accounts,
+          backends: this.config.backends.filter((backend) => backend.adapter !== "decisions"),
+        },
+        {
+          env: this.deps.env,
+          source: (name) => this.deps.envFile.source(name, saved),
+          hasCommand: this.deps.hasCommand,
+          platform: this.deps.platform,
+        },
+      ),
       mcpServers: [
         ...this.config.mcpServers.map((server) => entry(server, "config")),
         ...settings.mcpServers.map((server) => entry(server, "setup")),

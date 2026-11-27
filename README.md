@@ -12,7 +12,7 @@ A local dashboard that sends each prompt to the best AI model you have access to
 
 ## Install
 
-Requires Node.js 24 or later.
+Requires Node.js 24 or later, and git access to the private [`grffn9/model-backends`](https://github.com/grffn9/model-backends) repository, which `npm ci` installs over SSH.
 
 ```bash
 git clone https://github.com/grffn9/model-switchboard.git
@@ -160,3 +160,5 @@ npm run lint
 npm run typecheck
 npm run format
 ```
+
+The connection layer (the adapters, availability checks, live usage, the usage ledger, provider setup and keeping API keys out of CLI environments) comes from [`model-backends`](https://github.com/grffn9/model-backends), pinned to a tag in `package.json`, and its tests live there. This repo keeps the router, the engine, the Decisions API adapter and the dashboard. To change the connection layer, change `model-backends`, tag a release and bump the pin here.
