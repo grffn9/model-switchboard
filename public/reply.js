@@ -13,12 +13,15 @@ export function emptyReply() {
 }
 
 /**
- * The reply after one more run event. Events that carry no text or image leave it as it was.
+ * The reply after one more run event. A fallback that restarts the reply, because a limit cut it
+ * off, clears it for the next model's full answer. Other events that carry no text or image
+ * leave it as it was.
  * @param {ReplyContent} reply
- * @param {{ type: string, text?: string, mime?: string, data?: string }} event
+ * @param {{ type: string, text?: string, mime?: string, data?: string, restart?: boolean }} event
  * @returns {ReplyContent}
  */
 export function addToReply(reply, event) {
+  if (event.type === "fallback" && event.restart) return emptyReply();
   if (event.type === "text") return { ...reply, text: reply.text + (event.text ?? "") };
   if (event.type === "image") {
     const image = { mime: event.mime ?? "", data: event.data ?? "" };

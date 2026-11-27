@@ -147,6 +147,12 @@ export interface RunRequest {
    * they run inside this folder with their tools on. Unset, it is a tool-free chat.
    */
   folder?: string;
+  /**
+   * Runs only the model in hints.backend, with no fallback even on a limit, as a rerun does: you
+   * asked for that model's answer to compare. A model picked in the Model menu falls back on a
+   * limit instead.
+   */
+  alone?: boolean;
 }
 
 export interface GenerateInput {
@@ -296,7 +302,13 @@ export type RunEvent =
       /** So a page that opens mid-run can show how long the model has been working. */
       startedAt: number;
     }
-  | { type: "fallback"; from: string; reason: string }
+  | {
+      type: "fallback";
+      from: string;
+      reason: string;
+      /** The reply so far is dropped: a limit cut it off, and the next model answers in full. */
+      restart?: boolean;
+    }
   | StepEvent
   | { type: "text"; text: string }
   | { type: "image"; mime: string; data: string }

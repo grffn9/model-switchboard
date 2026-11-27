@@ -87,6 +87,8 @@ interface Prepared {
   injected: boolean;
   /** Set for agent mode: the folder the CLI works in. */
   folder?: string;
+  /** A rerun: the model you picked runs with no fallback. */
+  alone: boolean;
 }
 
 /** An agent may have changed files before it timed out, so it is not restarted elsewhere. */
@@ -370,6 +372,7 @@ export class Engine {
       decisionInput,
       injected,
       folder,
+      alone: request.alone === true,
     };
   }
 
@@ -500,6 +503,7 @@ export class Engine {
         const why = excluded.find((entry) => entry.id === forced)?.reason ?? "Unavailable";
         throw new RequestError(`${backend.label} cannot take this prompt: ${why}`);
       }
+      const { maxFallbacks, reserve } = this.deps.config.router;
       return {
         task,
         complexity,
@@ -511,7 +515,10 @@ export class Engine {
         decidedBy: "manual",
         private: isPrivate,
         privateReasons,
-        fallbacks: [],
+        // Your pick falls back only on a limit, to the ranked models; a rerun never does.
+        fallbacks: prepared.alone
+          ? []
+          : fallbackOrder(ranked, forced, reserve).slice(0, maxFallbacks),
         candidates: ranked,
         excluded,
       };
@@ -720,13 +727,20 @@ export class Engine {
 
     // A config reloaded mid-run must not pull a backend out from under this run.
     const byId = this.byId;
-    // A model you picked runs alone. Otherwise every other candidate is a fallback, so a limit
-    // never stops the prompt while a backend is left.
+    // Every other candidate is a fallback, so a limit never stops the prompt while a backend is
+    // left. A rerun runs alone, and a model you picked hands over only when it hits a limit.
     const { maxFallbacks, reserve } = this.deps.config.router;
-    const order =
-      decision.decidedBy === "manual"
-        ? [decision.backend]
-        : [decision.backend, ...fallbackOrder(decision.candidates, decision.backend, reserve)];
+    const manual = decision.decidedBy === "manual";
+    const order = prepared.alone
+      ? [decision.backend]
+      : [decision.backend, ...fallbackOrder(decision.candidates, decision.backend, reserve)];
+    const failsOver: FailureKind[] = prepared.alone
+      ? []
+      : manual
+        ? ["rate_limit"]
+        : prepared.folder
+          ? AGENT_FAILS_OVER
+          : FAILS_OVER;
     let lastFailure: BackendError | null = null;
     let attempt = 0;
     let counted = 0;
@@ -810,9 +824,11 @@ export class Engine {
       }
 
       lastFailure = result.failure;
-      // Never splice two models' output, and never shop a refusal around other providers.
-      const failsOver = prepared.folder ? AGENT_FAILS_OVER : FAILS_OVER;
-      if (result.hasOutput || !failsOver.includes(result.failure.kind)) {
+      // Never shop a refusal around other providers. A reply cut off by a limit is dropped and
+      // answered again in full by the next model, never spliced with it; one cut off by anything
+      // else stops, since that failure could repeat partway through the next reply too.
+      const isLimit = result.failure.kind === "rate_limit";
+      if ((result.hasOutput && !isLimit) || !failsOver.includes(result.failure.kind)) {
         yield { type: "error", message: result.failure.message, kind: result.failure.kind };
         return;
       }
@@ -822,7 +838,12 @@ export class Engine {
       if (counted > maxFallbacks) break;
       // The next agent may find this one's half-done changes in the folder.
       if (prepared.folder && steps > 0) messages = withHandoffNote(prepared.messages);
-      yield { type: "fallback", from: id, reason: result.failure.message };
+      yield {
+        type: "fallback",
+        from: id,
+        reason: result.failure.message,
+        ...(result.hasOutput && { restart: true }),
+      };
     }
 
     yield {
