@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { limitModelName } from "../public/limits.js";
+import { limitModelName, readyGroups, usageGroups } from "../public/limits.js";
 
 const backends = [
   { account: "codex", model: "gpt-5.3-codex-spark", label: "Codex · GPT-5.3-Codex-Spark" },
@@ -32,4 +32,50 @@ test("a model family's limit is named by the provider's family name", () => {
 
 test("an account-wide limit has no model name", () => {
   assert.equal(limitModelName(limit(), backends, "codex"), null);
+});
+
+const setUp = [
+  { account: "claude", available: true },
+  { account: "copilot", available: true },
+  { account: "paused", available: true },
+  { account: "blocked", available: true },
+  { account: "openai", available: false },
+];
+
+const account = (id: string, headroom: number, cooldown?: string) => ({
+  id,
+  headroom,
+  cooldownUntil: cooldown ? Date.now() + 60_000 : null,
+  cooldownReason: cooldown ?? null,
+});
+
+test("the usage panel shows set-up accounts with usage left and drops ones not set up", () => {
+  const accounts = [
+    account("claude", 0.6),
+    account("copilot", 0),
+    account("paused", 0.9, "Paused by you"),
+    account("blocked", 0.5, "Rate limited by the provider"),
+    account("openai", 1),
+    account("unlisted", 1),
+  ];
+  const { shown, usedUp } = usageGroups(accounts, setUp);
+  assert.deepEqual(
+    shown.map((entry) => entry.id),
+    ["claude", "paused"],
+  );
+  assert.deepEqual(
+    usedUp.map((entry) => entry.id),
+    ["copilot", "blocked"],
+  );
+});
+
+test("backend groups with nothing ready are left out", () => {
+  const groups = [
+    { account: { id: "a" }, backends: [{ ready: false }, { ready: true }] },
+    { account: { id: "b" }, backends: [{ ready: false }, { ready: false }] },
+  ];
+  assert.deepEqual(
+    readyGroups(groups).map((group) => group.account.id),
+    ["a"],
+  );
 });

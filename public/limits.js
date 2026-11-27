@@ -11,3 +11,35 @@ export function limitModelName(limit, backends, accountId) {
   );
   return backend ? backend.label.split(" · ").at(-1) : limit.model;
 }
+
+/** True when the account has a backend set up here. */
+export function isSetUp(account, backends) {
+  return backends.some((backend) => backend.account === account.id && backend.available);
+}
+
+/**
+ * Splits accounts for the usage panel. Shown: set up with usage left, or paused by you, so its
+ * Resume button stays in view. Used up: set up but out of usage or blocked by the provider.
+ * Accounts with nothing set up are in neither.
+ */
+export function usageGroups(accounts, backends) {
+  const shown = [];
+  const usedUp = [];
+  for (const account of accounts) {
+    if (!isSetUp(account, backends)) continue;
+    const paused = account.cooldownReason === "Paused by you";
+    const gives = account.cooldownUntil ? paused : account.headroom > 0;
+    (gives ? shown : usedUp).push(account);
+  }
+  return { shown, usedUp };
+}
+
+/**
+ * Keeps the backend groups that have at least one backend ready.
+ * @template {{ backends: { ready: boolean }[] }} T
+ * @param {T[]} groups
+ * @returns {T[]}
+ */
+export function readyGroups(groups) {
+  return groups.filter((group) => group.backends.some((backend) => backend.ready));
+}
