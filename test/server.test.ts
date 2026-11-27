@@ -7,14 +7,14 @@ import os from "node:os";
 import path from "node:path";
 import { after, before, test } from "node:test";
 import { Engine } from "../src/engine.ts";
-import { LiveUsage } from "../src/live-usage.ts";
+import { LiveUsage } from "model-backends";
 import { FolderPickerError } from "../src/folder-picker.ts";
 import { createServer, isAllowedRequest } from "../src/server.ts";
 import type { ServerExtras } from "../src/server.ts";
 import { SessionStore } from "../src/sessions.ts";
 import { BackendError } from "../src/types.ts";
 import type { RunEvent } from "../src/types.ts";
-import { UsageLedger } from "../src/usage.ts";
+import { UsageLedger } from "model-backends";
 import { makeAccount, makeBackend, makeConfig, replies, scriptedAdapters } from "./helpers.ts";
 
 let server: http.Server;

@@ -1,6 +1,6 @@
-import { BackendError } from "../types.ts";
-import type { Adapter } from "../types.ts";
-import { errorFromFetch, errorFromStatus } from "./http.ts";
+import { BackendError, errorFromFetch, errorFromStatus } from "model-backends";
+import type { Adapter } from "model-backends";
+import type { RoutedInput } from "../types.ts";
 
 interface DecisionsReply {
   answers?: unknown;
@@ -13,7 +13,9 @@ interface DecisionsReply {
  * The answers come back as one JSON text event for the router to read.
  */
 export const decisionsAdapter: Adapter = async function* (backend, input) {
-  if (!input.decision) {
+  // The engine passes a RoutedInput; the package's Adapter type only knows GenerateInput.
+  const { decision } = input as Partial<RoutedInput>;
+  if (!decision) {
     throw new BackendError("bad_request", `${backend.label} only makes routing decisions`);
   }
   const apiKey = backend.apiKeyEnv ? process.env[backend.apiKeyEnv] : undefined;
@@ -27,8 +29,8 @@ export const decisionsAdapter: Adapter = async function* (backend, input) {
         // Extras go first so they can add fields but never replace the ones below.
         ...backend.extraBody,
         model: backend.model,
-        state: input.decision.state,
-        questions: input.decision.questions,
+        state: decision.state,
+        questions: decision.questions,
       }),
       signal: input.signal,
     });

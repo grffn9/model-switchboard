@@ -3,15 +3,14 @@ import os from "node:os";
 import path from "node:path";
 import type {
   Account,
-  Adapter,
-  AdapterName,
-  Backend,
   Config,
-  GenerateInput,
   OutputEvent,
+  RoutedAdapter,
+  RoutedBackend,
+  RoutedInput,
 } from "../src/types.ts";
 
-export function makeBackend(overrides: Partial<Backend> & { id: string }): Backend {
+export function makeBackend(overrides: Partial<RoutedBackend> & { id: string }): RoutedBackend {
   return {
     label: overrides.id,
     account: "main",
@@ -35,7 +34,7 @@ export function makeAccount(id: string, overrides: Partial<Account> = {}): Accou
 }
 
 export function makeConfig(
-  backends: Backend[],
+  backends: RoutedBackend[],
   accounts: Account[] = [makeAccount("main")],
   decisionBackends: string[] = [],
 ): Config {
@@ -48,31 +47,22 @@ export function makeConfig(
   };
 }
 
-export type Script = (input: GenerateInput) => AsyncIterable<OutputEvent>;
+export type Script = (input: RoutedInput) => AsyncIterable<OutputEvent>;
 
 /** Routes every adapter to a per-backend script and records which backends were called. */
 export function scriptedAdapters(scripts: Record<string, Script>) {
-  const calls: { backend: string; input: GenerateInput }[] = [];
-  const adapter: Adapter = (backend, input) => {
+  const calls: { backend: string; input: RoutedInput }[] = [];
+  const adapter: RoutedAdapter = (backend, input) => {
     calls.push({ backend: backend.id, input });
     const script = scripts[backend.id];
     if (!script) throw new Error(`No script for ${backend.id}`);
     return script(input);
   };
   const adapters = Object.fromEntries(
-    (
-      [
-        "copilot",
-        "agy",
-        "claude-cli",
-        "codex",
-        "openai",
-        "gemini",
-        "anthropic",
-        "decisions",
-      ] as AdapterName[]
-    ).map((name) => [name, adapter]),
-  ) as Record<AdapterName, Adapter>;
+    ["copilot", "agy", "claude-cli", "codex", "openai", "gemini", "anthropic", "decisions"].map(
+      (name) => [name, adapter],
+    ),
+  ) as Record<string, RoutedAdapter>;
   return { adapters, calls };
 }
 

@@ -1,4 +1,4 @@
-import type { Backend } from "./types.ts";
+import type { RoutedBackend } from "./types.ts";
 
 /** USD per million tokens. */
 export interface Price {
@@ -144,13 +144,14 @@ export class PriceList {
  * pricing the model a subscription runs. Null when nothing prices it.
  */
 export function listPriceFor(
-  backend: Backend,
-  backends: Backend[],
+  backend: RoutedBackend,
+  backends: RoutedBackend[],
   prices?: PriceList,
 ): ListPrice | null {
   const live = prices?.get(backend.model);
   if (live) return { ...live, source: "openrouter" };
-  const priced = (candidate: Backend) => candidate.price.input > 0 || candidate.price.output > 0;
+  const priced = (candidate: RoutedBackend) =>
+    candidate.price.input > 0 || candidate.price.output > 0;
   if (priced(backend)) return { ...backend.price, source: "config" };
   const key = withoutThinking(modelKey(backend.model));
   const same = backends.find(

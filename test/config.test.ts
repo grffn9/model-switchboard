@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, test } from "node:test";
-import { checkBackend } from "../src/availability.ts";
+import { checkBackend } from "model-backends";
 import { mainCheckoutRoot } from "../src/checkout.ts";
 import { checkoutRoot, ConfigError, parseConfig } from "../src/config.ts";
 import { antFolder, removeAntFolders } from "./helpers.ts";
@@ -344,10 +344,7 @@ backends:
   assert.deepEqual(parseConfig(config("openai"), {}).backends[0]?.extraBody, {
     reasoning: { enabled: false },
   });
-  assert.throws(
-    () => parseConfig(config("gemini"), {}),
-    /extraBody only works with the openai and decisions/,
-  );
+  assert.throws(() => parseConfig(config("gemini"), {}), /extraBody only works with HTTP adapters/);
 });
 
 test("environment variables and defaults expand", () => {

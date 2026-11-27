@@ -4,7 +4,7 @@ import { addToReply, emptyReply } from "../public/reply.js";
 import { SessionStore } from "../src/sessions.ts";
 import { Engine } from "../src/engine.ts";
 import type { RunEvent } from "../src/types.ts";
-import { UsageLedger } from "../src/usage.ts";
+import { UsageLedger } from "model-backends";
 import { makeBackend, makeConfig, scriptedAdapters } from "./helpers.ts";
 
 const text = (value: string) => ({ type: "text", text: value });

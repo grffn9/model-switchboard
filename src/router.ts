@@ -4,7 +4,7 @@ import { TASKS } from "./types.ts";
 import type {
   Account,
   Attachment,
-  Backend,
+  RoutedBackend,
   Candidate,
   ChatMessage,
   Complexity,
@@ -69,12 +69,12 @@ export function estimateComplexity(text: string): Complexity {
   return 2;
 }
 
-export function canHandle(backend: Backend, task: Task, modes: InputMode[]): boolean {
+export function canHandle(backend: RoutedBackend, task: Task, modes: InputMode[]): boolean {
   return (backend.skills[task] ?? 0) > 0 && modes.every((mode) => (backend.skills[mode] ?? 0) > 0);
 }
 
 /** Only the CLI backends have tools of their own, so only they can work in a folder. */
-export function canWorkInFolder(backend: Backend): boolean {
+export function canWorkInFolder(backend: RoutedBackend): boolean {
   return (
     backend.adapter === "claude-cli" ||
     backend.adapter === "copilot" ||
@@ -83,7 +83,7 @@ export function canWorkInFolder(backend: Backend): boolean {
   );
 }
 
-function costClass(backend: Backend, account: Account): Candidate["costClass"] {
+function costClass(backend: RoutedBackend, account: Account): Candidate["costClass"] {
   if (account.kind === "free") return "free";
   if (account.kind === "subscription") return "subscription";
   return "metered";
@@ -100,14 +100,14 @@ const heaviness = (price: Price) => Math.min(1, blendedPrice(price) / HEAVY_PRIC
  * per token, but a heavier model uses more of what it allows, so its list price takes off up to
  * half. A model with no known price counts as halfway heavy, so it neither wins nor loses on cost.
  */
-function costScore(backend: Backend, kind: Candidate["costClass"], listPrice: Price | null) {
+function costScore(backend: RoutedBackend, kind: Candidate["costClass"], listPrice: Price | null) {
   if (kind === "free") return 1;
   if (kind === "subscription") return 0.85 * (1 - 0.5 * (listPrice ? heaviness(listPrice) : 0.5));
   return 0.7 * (1 - heaviness(backend.price));
 }
 
 export interface RankInput {
-  backend: Backend;
+  backend: RoutedBackend;
   account: Account;
   headroom: number;
   /** False when the account has no usage numbers; headroom is then 1. Defaults to true. */
@@ -304,7 +304,7 @@ const CONTEXT_NOTE =
 export function buildDecisionPrompt(
   input: DecisionInput,
   candidates: Candidate[],
-  backends: Map<string, Backend>,
+  backends: Map<string, RoutedBackend>,
   priority: Priority,
   agent = false,
 ): string {
@@ -452,7 +452,7 @@ export interface OptionGuide {
  */
 export function optionGuides(
   candidates: Candidate[],
-  backends: Map<string, Backend>,
+  backends: Map<string, RoutedBackend>,
 ): Map<string, OptionGuide> {
   const priced = candidates.filter((candidate) => candidate.listPrice);
   const typical = priced.length
@@ -522,7 +522,7 @@ export function optionGuides(
 export function buildDecisionQuestions(
   input: DecisionInput,
   candidates: Candidate[],
-  backends: Map<string, Backend>,
+  backends: Map<string, RoutedBackend>,
   priority: Priority,
   agent = false,
 ): DecisionRequest {

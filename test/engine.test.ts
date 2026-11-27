@@ -4,18 +4,19 @@ import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { Engine, RequestError } from "../src/engine.ts";
-import {
-  LiveUsage,
-  LiveUsageError,
-  parseClaudeUsage,
-  parseCodexUsage,
-  RateLimitError,
-} from "../src/live-usage.ts";
+import { LiveUsage, LiveUsageError, RateLimitError } from "model-backends";
 import type { McpHub } from "../src/mcp.ts";
 import { PriceList } from "../src/pricing.ts";
 import { BackendError } from "../src/types.ts";
-import type { Backend, Config, Effort, LimitUsage, RunEvent, RunRequest } from "../src/types.ts";
-import { UsageLedger } from "../src/usage.ts";
+import type {
+  RoutedBackend,
+  Config,
+  Effort,
+  LimitUsage,
+  RunEvent,
+  RunRequest,
+} from "../src/types.ts";
+import { UsageLedger } from "model-backends";
 import {
   fails,
   makeAccount,
@@ -65,7 +66,7 @@ const outputOf = (events: RunEvent[]) =>
 const eventOf = <T extends RunEvent["type"]>(events: RunEvent[], type: T) =>
   events.find((event) => event.type === type) as Extract<RunEvent, { type: T }> | undefined;
 
-function twoBackends(): Backend[] {
+function twoBackends(): RoutedBackend[] {
   return [
     makeBackend({ id: "best", skills: { code: 10, chat: 9 } }),
     makeBackend({ id: "next", skills: { code: 6, chat: 6 } }),
@@ -847,6 +848,21 @@ test("an account the provider reports exhausted is not routed to or shown as rea
 });
 
 /** A Codex account whose plan window is the given percent used, with the given credits left. */
+/** A provider limit in percent, as the live usage readers report it. */
+const percent = (
+  window: LimitUsage["window"],
+  used: number,
+  extra: Partial<LimitUsage> = {},
+): LimitUsage => ({
+  window,
+  metric: "percent",
+  used,
+  limit: 100,
+  remaining: (100 - used) / 100,
+  resetsAt: null,
+  ...extra,
+});
+
 function codexSetup(usedPercent: number, credits: string, decisions: Script = replies("")) {
   const accounts = [
     makeAccount("a", { liveUsage: { source: "codex" } }),
@@ -859,13 +875,18 @@ function codexSetup(usedPercent: number, credits: string, decisions: Script = re
     makeBackend({ id: "decide", account: "judge", skills: { chat: 5 } }),
   ];
   const config = makeConfig(backends, accounts, ["decide"]);
-  const usage = async () =>
-    parseCodexUsage({
-      rate_limit: {
-        primary_window: { used_percent: usedPercent, limit_window_seconds: 2_592_000, reset_at: 0 },
-      },
-      credits: { has_credits: credits !== "0", unlimited: false, balance: credits },
-    });
+  // A monthly plan window, plus a prepaid credit balance.
+  const usage = async (): Promise<LimitUsage[]> => [
+    percent("month", usedPercent),
+    {
+      window: "balance",
+      metric: "credits",
+      used: 0,
+      limit: Number(credits),
+      remaining: credits === "0" ? 0 : 1,
+      resetsAt: null,
+    },
+  ];
   return setup(config, { decide: decisions }, undefined, live({ codex: usage }));
 }
 
@@ -915,21 +936,10 @@ function codexModelSetup(sparkUsed: number, scripts: Record<string, Script> = {}
     makeBackend({ id: "luna", account: "codex", model: "gpt-6-luna", skills: { code: 9 } }),
     makeBackend({ id: "other", account: "b", skills: { code: 5 } }),
   ];
-  const usage = async () =>
-    parseCodexUsage({
-      rate_limit: {
-        primary_window: { used_percent: 40, limit_window_seconds: 18_000, reset_at: 0 },
-      },
-      additional_rate_limits: [
-        {
-          limit_name: "GPT-5.3-Codex-Spark",
-          metered_feature: "codex_bengalfox",
-          rate_limit: {
-            primary_window: { used_percent: sparkUsed, limit_window_seconds: 18_000, reset_at: 0 },
-          },
-        },
-      ],
-    });
+  const usage = async (): Promise<LimitUsage[]> => [
+    percent("5h", 40),
+    percent("5h", sparkUsed, { model: "GPT-5.3-Codex-Spark" }),
+  ];
   return setup(makeConfig(backends, accounts), scripts, undefined, live({ codex: usage }));
 }
 
@@ -974,19 +984,23 @@ function claudeModelSetup(fableUsed: number | null) {
     makeBackend({ id: "opus", account: "claude", model: "claude-opus-5-5", skills: { code: 9 } }),
     makeBackend({ id: "other", account: "b", skills: { code: 5 } }),
   ];
-  const scoped = (name: string, percent: number | null) => ({
-    kind: "weekly_scoped",
-    percent,
-    resets_at: "2026-11-28T02:00:00+00:00",
-    scope: { model: { id: null, display_name: name } },
-  });
-  const usage = async () =>
-    parseClaudeUsage({
-      five_hour: { utilization: 10, resets_at: null },
-      seven_day: { utilization: 40, resets_at: null },
-      seven_day_sonnet: { utilization: 100, resets_at: null },
-      limits: [scoped("Fable", fableUsed)],
-    });
+  // A null percent is a scoped limit Claude reports with no number, which is left out.
+  const fable =
+    fableUsed === null
+      ? []
+      : [
+          percent("week", fableUsed, {
+            model: "Fable",
+            modelFamily: true,
+            resetsAt: Date.parse("2026-11-28T02:00:00+00:00"),
+          }),
+        ];
+  const usage = async (): Promise<LimitUsage[]> => [
+    percent("5h", 10),
+    percent("week", 40),
+    ...fable,
+    percent("week", 100, { model: "Sonnet", modelFamily: true }),
+  ];
   return setup(makeConfig(backends, accounts), {}, undefined, live({ claude: usage }));
 }
 
@@ -1351,4 +1365,22 @@ test("a CLI installed or removed while the app runs is noticed on the next statu
   assert.equal(available(), 5);
   installed = false;
   assert.equal(available(), 0);
+});
+
+test("an image-gen prompt asks the backend for images, and a chat prompt does not", async () => {
+  const painter = makeBackend({ id: "paint", adapter: "gemini", skills: { "image-gen": 9 } });
+  const chatter = makeBackend({ id: "chat", skills: { chat: 9 } });
+  const { engine, calls } = setup(makeConfig([painter, chatter]), {
+    paint: replies("drawn"),
+    chat: replies("hi"),
+  });
+  await collect(engine, ask("Draw a fox", { task: "image-gen" }));
+  await collect(engine, ask("Say hi", { task: "chat" }));
+  assert.deepEqual(
+    calls.map((call) => [call.backend, call.input.images]),
+    [
+      ["paint", true],
+      ["chat", false],
+    ],
+  );
 });

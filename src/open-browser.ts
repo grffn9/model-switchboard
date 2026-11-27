@@ -1,6 +1,6 @@
 import type { ChildProcess, SpawnOptions } from "node:child_process";
 import { spawn as nodeSpawn } from "node:child_process";
-import { withoutSecrets } from "./secret-env.ts";
+import { withoutSecrets } from "model-backends";
 
 type Env = Record<string, string | undefined>;
 

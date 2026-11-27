@@ -1,9 +1,16 @@
 import { statSync } from "node:fs";
 import path from "node:path";
-import { checkBackend, findCommand, lookupOnce } from "./availability.ts";
-import { chooseEffort, EFFORT_SLOT } from "./effort.ts";
-import { limitCoversModel, modelHeadroom, providerHeadroom } from "./live-usage.ts";
-import type { LiveUsage } from "./live-usage.ts";
+import {
+  checkBackend,
+  EFFORT_SLOT,
+  findCommand,
+  limitCoversModel,
+  lookupOnce,
+  modelHeadroom,
+  providerHeadroom,
+} from "model-backends";
+import type { LiveUsage, UsageLedger } from "model-backends";
+import { chooseEffort } from "./effort.ts";
 import type { McpHub } from "./mcp.ts";
 import { listPriceFor } from "./pricing.ts";
 import type { PriceList } from "./pricing.ts";
@@ -30,26 +37,24 @@ import { BackendError, EFFORTS, PRIORITIES, TASKS } from "./types.ts";
 import type {
   Account,
   AccountUsage,
-  Adapter,
-  AdapterName,
   Attachment,
-  Backend,
   Candidate,
   ChatMessage,
   Complexity,
   Config,
   Decision,
   FailureKind,
-  GenerateInput,
   InputMode,
   LimitUsage,
   OutputEvent,
   Priority,
+  RoutedAdapter,
+  RoutedBackend,
+  RoutedInput,
   RunEvent,
   RunRequest,
   Task,
 } from "./types.ts";
-import type { UsageLedger } from "./usage.ts";
 
 const RATE_LIMIT_COOLDOWN_MS = 15 * 60_000;
 const CLI_RATE_LIMIT_COOLDOWN_MS = 60 * 60_000;
@@ -73,7 +78,7 @@ export class RequestError extends Error {}
 export interface EngineDeps {
   config: Config;
   ledger: UsageLedger;
-  adapters: Record<AdapterName, Adapter>;
+  adapters: Record<string, RoutedAdapter>;
   mcp?: McpHub;
   liveUsage?: LiveUsage;
   /** Model list prices, read from OpenRouter; the config's prices fill in without it. */
@@ -134,7 +139,7 @@ type Emit = (event: Exclude<OutputEvent, { type: "usage" }>) => void;
 
 export class Engine {
   private readonly deps: EngineDeps;
-  private byId: Map<string, Backend>;
+  private byId: Map<string, RoutedBackend>;
   /** Backends whose model the provider says this account cannot use. */
   private readonly modelBlocks = new Map<string, number>();
   /** Your custom instructions from setup, sent with every prompt. */
@@ -160,7 +165,7 @@ export class Engine {
     return this.deps.now?.() ?? Date.now();
   }
 
-  private account(backend: Backend): Account {
+  private account(backend: RoutedBackend): Account {
     return this.deps.config.accounts.get(backend.account) as Account;
   }
 
@@ -173,7 +178,10 @@ export class Engine {
     return lookupOnce(this.deps.hasCommand ?? ((command) => findCommand(command, env) !== null));
   }
 
-  private availability(backend: Backend, has: Lookup): { available: boolean; reason?: string } {
+  private availability(
+    backend: RoutedBackend,
+    has: Lookup,
+  ): { available: boolean; reason?: string } {
     if ((this.modelBlocks.get(backend.id) ?? 0) > this.now()) {
       return { available: false, reason: "Model not available on this account" };
     }
@@ -181,7 +189,7 @@ export class Engine {
   }
 
   /** Returns why a backend cannot serve right now, or null if it can. */
-  private blockedReason(backend: Backend, usage: AccountUsage, has: Lookup): string | null {
+  private blockedReason(backend: RoutedBackend, usage: AccountUsage, has: Lookup): string | null {
     const availability = this.availability(backend, has);
     if (!availability.available) return availability.reason ?? "Unavailable";
     if (usage.cooldownUntil !== null) return usage.cooldownReason ?? "Cooling down";
@@ -194,7 +202,7 @@ export class Engine {
   }
 
   /** What a backend has left: its account's headroom, or less if its model's own limit is lower. */
-  private headroom(backend: Backend, usage: AccountUsage): number {
+  private headroom(backend: RoutedBackend, usage: AccountUsage): number {
     const own = modelHeadroom(usage.limits, backend.model);
     return own ? Math.min(usage.headroom, own.remaining) : usage.headroom;
   }
@@ -441,11 +449,11 @@ export class Engine {
     inFolder: boolean,
     signal: AbortSignal,
     has: Lookup,
-  ): Promise<{ verdict: Verdict; backend: Backend } | null> {
+  ): Promise<{ verdict: Verdict; backend: RoutedBackend } | null> {
     const { decisionBackends, decisionTimeoutMs } = this.deps.config.router;
     const now = this.now();
     for (const id of decisionBackends) {
-      const backend = this.byId.get(id) as Backend;
+      const backend = this.byId.get(id) as RoutedBackend;
       if (isPrivate && backend.trust !== "high") continue;
       const usage = this.usage(this.account(backend), now);
       if (this.blockedReason(backend, usage, has)) continue;
@@ -615,7 +623,7 @@ export class Engine {
     }
 
     const { maxFallbacks, reserve } = this.deps.config.router;
-    const backend = this.byId.get(chosen.id) as Backend;
+    const backend = this.byId.get(chosen.id) as RoutedBackend;
     return {
       task,
       complexity,
@@ -641,7 +649,7 @@ export class Engine {
    * Runs one backend, records the call, and reports failures instead of throwing them. If the
    * provider turns down the effort level, the call is retried once at the model's default.
    */
-  private async call(backend: Backend, input: GenerateInput, emit: Emit) {
+  private async call(backend: RoutedBackend, input: RoutedInput, emit: Emit) {
     let result = await this.callOnce(backend, input, emit);
     const { failure } = result;
     // An {effort} slot is part of the model id, so there is no setting to drop.
@@ -658,14 +666,16 @@ export class Engine {
     return result;
   }
 
-  private async callOnce(backend: Backend, input: GenerateInput, emit: Emit) {
+  private async callOnce(backend: RoutedBackend, input: RoutedInput, emit: Emit) {
     const started = this.now();
     let outputText = "";
     let hasOutput = false;
     let reported: { inputTokens: number; outputTokens: number } | null = null;
     let failure: BackendError | null = null;
     try {
-      for await (const event of this.deps.adapters[backend.adapter](backend, input)) {
+      const adapter = this.deps.adapters[backend.adapter];
+      if (!adapter) throw new BackendError("unavailable", `No adapter named ${backend.adapter}`);
+      for await (const event of adapter(backend, input)) {
         if (event.type === "usage") {
           reported = { inputTokens: event.inputTokens, outputTokens: event.outputTokens };
           continue;
@@ -711,7 +721,7 @@ export class Engine {
     return { failure, hasOutput, usage, usd, latencyMs, estimated: reported === null };
   }
 
-  private applyCooldown(backend: Backend, failure: BackendError): void {
+  private applyCooldown(backend: RoutedBackend, failure: BackendError): void {
     if (failure.kind === "rate_limit") {
       const isCli = Boolean(backend.command);
       const wait =
@@ -782,7 +792,7 @@ export class Engine {
         yield { type: "error", message: "Cancelled", kind: "cancelled" };
         return;
       }
-      const backend = byId.get(id) as Backend;
+      const backend = byId.get(id) as RoutedBackend;
       // An earlier failure may have paused this account or model.
       if (attempt > 0 && this.isPaused(backend)) continue;
       attempt += 1;
@@ -812,6 +822,7 @@ export class Engine {
           attachments: prepared.attachments,
           task: decision.task,
           complexity: decision.complexity,
+          images: decision.task === "image-gen",
           effort,
           signal,
           folder: prepared.folder,
@@ -887,7 +898,7 @@ export class Engine {
   }
 
   /** Whether one backend can take no prompt right now, checked between attempts of a run. */
-  private isPaused(backend: Backend): boolean {
+  private isPaused(backend: RoutedBackend): boolean {
     const usage = this.usage(this.account(backend), this.now());
     return this.blockedReason(backend, usage, this.lookup()) !== null;
   }
