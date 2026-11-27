@@ -235,6 +235,14 @@ export function createServer(
       const folder = body.folder === undefined || body.folder === null ? null : body.folder;
       return sendJson(res, 200, sessions.create(folder as string | null));
     }
+    if (key === "POST /api/sessions/delete") {
+      const { ids } = await readJson(req);
+      if (!Array.isArray(ids) || !ids.length || !ids.every((id) => typeof id === "string")) {
+        throw new HttpError(400, "ids must be a non-empty list of session ids");
+      }
+      sessions.removeMany(ids);
+      return sendJson(res, 200, { ok: true });
+    }
     const match = url.pathname.match(/^\/api\/sessions\/([\w-]+)(?:\/(\w+))?$/);
     if (!match) throw new HttpError(404, "Not found");
     const id = match[1] as string;

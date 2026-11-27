@@ -343,6 +343,36 @@ test("sessions run on the server, outlive the page that started them, and can be
   }
 });
 
+test("several sessions can be deleted in one request, and a running one stops it", async () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "switchboard-roots-"));
+  const { call, release, sessions, close } = await sessionServer(dir);
+  try {
+    const create = async () => String((await call("POST", "/api/sessions", {})).body.id);
+    const [a, b, c] = [await create(), await create(), await create()];
+    const deleted = await call("POST", "/api/sessions/delete", { ids: [a, b] });
+    assert.deepEqual([deleted.status, deleted.body], [200, { ok: true }]);
+    const left = (await call("GET", "/api/sessions")).body.sessions as { id: string }[];
+    assert.deepEqual(
+      left.map((session) => session.id),
+      [c],
+    );
+
+    for (const body of [{}, { ids: [] }, { ids: "x" }, { ids: [5] }]) {
+      assert.equal((await call("POST", "/api/sessions/delete", body)).status, 400);
+    }
+    assert.equal((await call("POST", "/api/sessions/delete", { ids: ["nope"] })).status, 404);
+
+    await call("POST", `/api/sessions/${c}/messages`, { text: "hi" });
+    assert.equal((await call("POST", "/api/sessions/delete", { ids: [c] })).status, 409);
+    release();
+    await sessions.idle();
+  } finally {
+    release();
+    await close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("a session can be renamed, archived and restored over the API", async () => {
   const dir = mkdtempSync(path.join(os.tmpdir(), "switchboard-roots-"));
   const { call, release, sessions, close } = await sessionServer(dir);
