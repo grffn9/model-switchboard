@@ -18,6 +18,17 @@ const ARG_PROMPT_LIMIT = 30_000;
 const DEFAULT_TIMEOUT_MS = 10 * 60_000;
 /** Working in a folder can mean implementing a feature end to end, so it gets far longer. */
 const AGENT_TIMEOUT_MS = 2 * 60 * 60_000;
+/**
+ * An agent run is one `claude -p` turn: a command left running in the background is never
+ * reported back, because the CLI exits when the turn ends. So Claude Code runs every command in
+ * the foreground, and a long one, such as a full test suite, gets up to an hour to finish.
+ */
+const CLAUDE_COMMAND_TIMEOUT_MS = String(60 * 60_000);
+const CLAUDE_AGENT_ENV = {
+  CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: "1",
+  BASH_DEFAULT_TIMEOUT_MS: CLAUDE_COMMAND_TIMEOUT_MS,
+  BASH_MAX_TIMEOUT_MS: CLAUDE_COMMAND_TIMEOUT_MS,
+};
 /** Held back so a short "limit reached" reply on exit 0 is not shown as an answer. */
 const HOLD_BACK_CHARS = 400;
 const ANSI = new RegExp(`${String.fromCharCode(27)}\\[[0-9;?]*[ -/]*[@-~]`, "g");
@@ -99,14 +110,14 @@ export function flatten(messages: ChatMessage[], instructions?: string): string 
  * invocation runs in a folder the user picked, with tools on and approvals skipped, since no
  * one is there to approve them; it uses the CLI's own setup, as running it there by hand would.
  * Agents print JSON lines, so each step can be shown as it happens (see agent-stream.ts);
- * `json` says the CLI will print them.
+ * `json` says the CLI will print them. `env` is added to the CLI's environment.
  */
 export function buildInvocation(
   backend: Backend,
   prompt: string,
   requestedEffort?: Effort,
   agent = false,
-): { args: string[]; stdin?: string; json: boolean } {
+): { args: string[]; stdin?: string; json: boolean; env?: Record<string, string> } {
   const { model, effort } = applyEffort(backend, requestedEffort);
   const effortArgs = (flag: string) => (effort ? [flag, effort] : []);
   switch (backend.adapter) {
@@ -147,6 +158,7 @@ export function buildInvocation(
         ],
         stdin: prompt,
         json: agent,
+        ...(agent ? { env: CLAUDE_AGENT_ENV } : {}),
       };
     case "codex":
       // -c values that aren't valid TOML are read as plain strings, so no quotes are needed.
@@ -267,7 +279,7 @@ export function createCliAdapter(
       throw new BackendError("unavailable", `${backend.label} cannot read attachments`);
     }
     const agent = Boolean(input.folder);
-    const { args, stdin, json } = buildInvocation(
+    const { args, stdin, json, env } = buildInvocation(
       backend,
       flatten(input.messages, input.instructions),
       input.effort,
@@ -276,7 +288,7 @@ export function createCliAdapter(
     const command = backend.command ?? backend.adapter;
     const child = spawn(command, args, {
       cwd: input.folder || sandboxDir(),
-      env: childEnv(backend),
+      env: { ...childEnv(backend), ...env },
       windowsHide: true,
     });
 

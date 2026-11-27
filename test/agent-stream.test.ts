@@ -219,6 +219,36 @@ test("the CLI adapter streams an agent's steps before its answer", async () => {
   }
 });
 
+test("Claude Code agents run commands in the foreground, since -p exits before background ones finish", async () => {
+  const folder = mkdtempSync(path.join(os.tmpdir(), "switchboard-agent-"));
+  try {
+    const envs: Record<string, string | undefined>[] = [];
+    const recording =
+      (inner: SpawnFn): SpawnFn =>
+      (command, args, options) => {
+        envs.push({ ...options.env });
+        return inner(command, args, options);
+      };
+    await drainAgent(recording(printsSample(sample("claude.jsonl", folder))), "claude-cli", folder);
+    const [claude] = envs;
+    assert.equal(claude?.CLAUDE_CODE_DISABLE_BACKGROUND_TASKS, "1");
+    // A full test suite gets an hour in the foreground, inside the agent's own two hours.
+    assert.equal(claude?.BASH_DEFAULT_TIMEOUT_MS, String(60 * 60_000));
+    assert.equal(claude?.BASH_MAX_TIMEOUT_MS, String(60 * 60_000));
+    assert.equal(claude?.NO_COLOR, "1");
+
+    // Chats have no tools to background, and other CLIs don't read these settings.
+    const chat = buildInvocation(makeBackend({ id: "c", adapter: "claude-cli" }), "hi");
+    assert.equal(chat.env, undefined);
+    for (const adapter of ["agy", "codex", "copilot"] as const) {
+      const agent = buildInvocation(makeBackend({ id: "c", adapter }), "hi", undefined, true);
+      assert.equal(agent.env, undefined, adapter);
+    }
+  } finally {
+    rmSync(folder, { recursive: true, force: true });
+  }
+});
+
 test("an agent out of monthly quota is a rate limit until next month", async () => {
   const folder = mkdtempSync(path.join(os.tmpdir(), "switchboard-agent-"));
   try {
