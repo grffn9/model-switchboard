@@ -6,7 +6,7 @@ A local dashboard that sends each prompt to the best AI model you have access to
 - **Sets itself up:** the first time it opens, it walks you through linking each account, your custom instructions and your MCP servers. Keys are saved to `.env` for you and work without a restart.
 - **Tracks usage limits:** reads real usage from GitHub Copilot (AI credits this month), Codex (percent of its plan's windows, and your credit balance) and Claude subscriptions (percent of the 5-hour and weekly limits), and checks API spend against the budgets you set. Nothing is estimated: an account without real numbers says so. Low quota lowers a model's score, an exhausted account is skipped, and real provider limit errors pause that account automatically.
 - **Works in your folders:** pick a folder, such as one of your repos, when you start a session, and Claude Code, Copilot CLI, Codex or Antigravity works in it with its tools on, so it can implement a feature end to end. Sessions are grouped by folder in the sidebar and keep running if you close the tab.
-- **Injects MCP prompts:** connects to your prompt library over MCP. Type `/prompt-name key=value` or use the Prompts button.
+- **Injects MCP prompts:** connects to your prompt library over MCP. Type `/prompt-name key=value`, start with "Load the prompt name prompt", or use the Prompts button.
 - **Handles more than text:** routes images, PDFs and audio to models that can read them, and image requests to an image model.
 - **Protects private prompts:** text that looks like a key, password or ID stays on backends marked `trust: high`.
 
@@ -80,7 +80,10 @@ The dashboard opens at <http://localhost:4319> in your default browser. To stop 
 Write a Python function that reverses a string.
 /code-review focus=security Check the login handler below.
 /explain topic=recursion level=beginner
+Load the implement feature prompt. Add a dark mode toggle to settings.
 ```
+
+A library prompt named at the very start of a message is put in front of the rest of it, which becomes your request. Name it as a slash command or in words, with load, use, run or apply ("Use my code review prompt on this diff"). Case, hyphens and underscores in the name don't matter, nor do spaces when you use words; a message that names no prompt in the library goes to the model as you typed it.
 
 The left sidebar lists your sessions under the folder each one works in, newest first. Click a folder's name to fold it away, or the **+** beside it to start a new session in that folder. Type in the filter box above the list to narrow it to sessions whose title or folder name holds every word you type. Right-click a session, or press the menu key or Shift+F10 on it, for its menu: **Rename** edits its title in place (or press F2 on it; Enter saves, Escape cancels), **Archive** moves it out of the main list, and **Delete** removes it and its saved transcript. Stop a running session before you archive or delete it. **Archived** at the bottom of the sidebar, shown once a session is archived, lists archived sessions, which you can open, filter and **Restore** from the same menu; sending a prompt in an archived session also restores it. Each session's dot shows whether it is running (pulsing), finished since you last looked (orange), failed (red square) or idle (grey ring). **New session** starts another; sessions run on the server, so several can run at once and a run keeps going if you close or reload the tab.
 
