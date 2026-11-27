@@ -446,10 +446,24 @@ export class SessionStore {
   }
 
   remove(id: string): void {
-    this.find(id);
-    if (this.runs.has(id)) throw new SessionError(409, "Stop this session before deleting it");
-    this.sessions.delete(id);
-    if (this.dir) rmSync(path.join(this.dir, `${id}.json`), { force: true });
+    this.removeMany([id]);
+  }
+
+  /** Deletes every session asked for, or none if any is unknown or still running. */
+  removeMany(ids: string[]): void {
+    for (const id of ids) this.find(id);
+    if (ids.some((id) => this.runs.has(id))) {
+      throw new SessionError(
+        409,
+        ids.length === 1
+          ? "Stop this session before deleting it"
+          : "Stop the running sessions before deleting them",
+      );
+    }
+    for (const id of ids) {
+      this.sessions.delete(id);
+      if (this.dir) rmSync(path.join(this.dir, `${id}.json`), { force: true });
+    }
   }
 
   /** Resolves once no session is running. */

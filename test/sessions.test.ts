@@ -263,6 +263,41 @@ test("sessions list newest first, and removing one deletes its file", async () =
   );
 });
 
+test("several sessions can be removed at once, deleting each one's file", () => {
+  const dir = tempDir("switchboard-sessions-");
+  const { engine } = setup({ api: replies("ok") });
+  const store = new SessionStore(engine, dir);
+  const [a, b, c] = [store.create(null), store.create(null), store.create(null)];
+  store.removeMany([a.id, c.id]);
+  assert.deepEqual(
+    store.list().map((session) => session.id),
+    [b.id],
+  );
+  assert.deepEqual(readdirSync(dir), [`${b.id}.json`]);
+});
+
+test("removing several sessions deletes none if one is running or unknown", async () => {
+  const { script, release } = gated();
+  const dir = tempDir("switchboard-sessions-");
+  const { engine } = setup({ api: script });
+  const store = new SessionStore(engine, dir);
+  const idle = store.create(null);
+  const busy = store.create(null);
+  store.send(busy.id, { text: "go" });
+  assert.throws(
+    () => store.removeMany([idle.id, busy.id]),
+    (error: SessionError) => error.status === 409 && /Stop/.test(error.message),
+  );
+  assert.throws(
+    () => store.removeMany([idle.id, "nope"]),
+    (error: SessionError) => error.status === 404,
+  );
+  assert.equal(store.list().length, 2);
+  assert.equal(readdirSync(dir).length, 2);
+  release();
+  await store.idle();
+});
+
 test("a renamed session keeps its new title across a restart, without moving in the list", async () => {
   const dir = tempDir("switchboard-sessions-");
   let clock = 1000;

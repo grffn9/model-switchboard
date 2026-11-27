@@ -12,12 +12,16 @@ import {
 import { addToReply, emptyReply } from "./reply.js";
 import { createSetup, modelOptionsKey } from "./setup.js";
 import {
+  deleteManyPrompt,
   filterSessions,
   focusAfterRedraw,
   folderLabel,
   groupSessions,
+  keepSelected,
   newSessionLabel,
+  selectableIds,
   sessionsChanged,
+  visibleSessions,
 } from "./sidebar.js";
 
 const $ = (id) => document.getElementById(id);
@@ -37,6 +41,10 @@ const state = {
   sessions: [],
   /** Which sessions the sidebar lists: the main list, or the archived ones. */
   showArchived: false,
+  /** Picking sessions to delete together: clicking a row ticks it instead of opening it. */
+  selecting: false,
+  /** Ids of the sessions ticked while selecting, kept to those on screen and not running. */
+  selected: [],
   /** The open session, or null for a new one that starts on the first prompt. */
   activeId: null,
   activeStatus: "idle",
@@ -1155,6 +1163,21 @@ function sessionItem(session) {
   marker.setAttribute("aria-label", DOTS[dot]);
   marker.title = DOTS[dot];
   row.append(el("span", "session-title", session.title), marker);
+  if (state.selecting) {
+    const running = session.status === "running";
+    row.setAttribute("role", "checkbox");
+    row.setAttribute("aria-checked", String(state.selected.includes(session.id)));
+    if (running) {
+      row.setAttribute("aria-disabled", "true");
+      row.title = "Stop this session to delete it";
+    }
+    row.prepend(el("span", "session-check"));
+    row.addEventListener("click", () => {
+      if (!running) toggleSelected(session.id);
+    });
+    item.append(row);
+    return item;
+  }
   row.addEventListener("click", () => openSession(session.id));
   row.addEventListener("keydown", (event) => {
     if (event.key !== "F2") return;
@@ -1184,6 +1207,66 @@ async function deleteSession(session) {
   } catch (error) {
     showStatusError(error);
   }
+}
+
+/** Starts or stops picking sessions to delete together. Stopping clears the ticks. */
+function setSelecting(on) {
+  state.selecting = on;
+  state.selected = [];
+  renderSessions();
+  if (on) {
+    const first = $("session-list").querySelector(".session-row:not([aria-disabled])");
+    (first ?? $("select-done")).focus();
+  } else {
+    $("select-sessions").focus();
+  }
+}
+
+function toggleSelected(id) {
+  state.selected = state.selected.includes(id)
+    ? state.selected.filter((selected) => selected !== id)
+    : [...state.selected, id];
+  renderSessions();
+}
+
+/** The sessions the sidebar shows on screen now, which are all a selection can hold. */
+function shownSessions() {
+  const query = $("session-filter").value.trim();
+  return visibleSessions(state.sessions, query, state.showArchived, collapsed);
+}
+
+/** Ticks every session on screen that can be deleted, or clears them if all are ticked. */
+function selectAll() {
+  const all = selectableIds(shownSessions());
+  state.selected = state.selected.length === all.length ? [] : all;
+  renderSessions();
+}
+
+async function deleteSelected() {
+  const chosen = state.sessions.filter((session) => state.selected.includes(session.id));
+  if (!chosen.length || !confirm(deleteManyPrompt(chosen))) return;
+  try {
+    await api("/api/sessions/delete", { ids: chosen.map((session) => session.id) });
+    if (chosen.some((session) => session.id === state.activeId)) newSession();
+    state.selecting = false;
+    state.selected = [];
+    await refreshSessions();
+    $("select-sessions").focus();
+  } catch (error) {
+    showStatusError(error);
+  }
+}
+
+/** The Select button and the bar it opens, which say how many are ticked. */
+function renderSelectBar(shown) {
+  const all = selectableIds(shown);
+  $("select-sessions").hidden = state.selecting;
+  $("select-sessions").disabled = !shown.length;
+  $("select-bar").hidden = !state.selecting;
+  $("select-count").textContent = `${state.selected.length} selected`;
+  $("select-all").textContent = all.length && state.selected.length === all.length ? "None" : "All";
+  $("select-all").disabled = !all.length;
+  $("delete-selected").disabled = !state.selected.length;
 }
 
 /** Archiving moves a session out of the main list; restoring brings it back. */
@@ -1337,6 +1420,10 @@ function renderSessions() {
   const toggle = $("archive-toggle");
   toggle.hidden = !archivedView && !archivedCount;
   toggle.textContent = archivedView ? "Back to sessions" : `Archived (${archivedCount})`;
+  const shown = visibleSessions(state.sessions, query, archivedView, collapsed);
+  // A session deleted elsewhere, folded or filtered away, or started running drops out.
+  state.selected = keepSelected(state.selected, shown);
+  renderSelectBar(shown);
 
   const container = $("session-list");
   // Redrawing removes the focused control, so focus is put back on it, or near it if it is gone.
@@ -1640,6 +1727,18 @@ $("new-session").addEventListener("click", () => {
   $("prompt").focus();
 });
 $("session-filter").addEventListener("input", renderSessions);
+$("select-sessions").addEventListener("click", () => setSelecting(true));
+$("select-done").addEventListener("click", () => setSelecting(false));
+$("select-all").addEventListener("click", selectAll);
+$("delete-selected").addEventListener("click", deleteSelected);
+// Escape leaves selecting from the list or its bar; in the filter box it still clears the text.
+for (const id of ["session-list", "select-bar"]) {
+  $(id).addEventListener("keydown", (event) => {
+    if (event.key !== "Escape" || !state.selecting) return;
+    event.preventDefault();
+    setSelecting(false);
+  });
+}
 $("archive-toggle").addEventListener("click", () => {
   state.showArchived = !state.showArchived;
   renderSessions();
