@@ -1,4 +1,4 @@
-import { limitModelName } from "./limits.js";
+import { isSetUp, limitModelName, readyGroups, usageGroups } from "./limits.js";
 import { parseMarkdown } from "./markdown.js";
 import { menuPosition, sessionMenuItems } from "./menu.js";
 import { rerunDefaults, rerunGroups, rerunState } from "./override.js";
@@ -315,72 +315,88 @@ function accountStatus(account, usable) {
   return ["good", "Available"];
 }
 
+/**
+ * Lists the accounts that are set up and have usage left. Accounts that aren't set up are left
+ * out (Setup covers them); used-up ones fold into one closed group, so you can still check them
+ * or switch Copilot's billing source.
+ */
 function renderUsage(status) {
   const container = $("usage");
+  const wasOpen = Boolean(container.querySelector("details[open]"));
   container.replaceChildren();
-  for (const account of status.accounts) {
-    const usable = status.backends.some((b) => b.account === account.id && b.available);
-    const [tone, label] = accountStatus(account, usable);
-    const row = el("div", "account");
-    const head = el("div", "account-head");
-    head.append(el("span", "label", account.label), el("span", `status ${tone}`, label));
+  const { shown, usedUp } = usageGroups(status.accounts, status.backends);
+  if (!shown.length) container.append(el("p", "muted", "No account has usage left right now."));
+  for (const account of shown) container.append(accountRow(account, status));
+  if (!usedUp.length) return;
+  const details = el("details", "backend-group");
+  details.open = wasOpen;
+  details.append(el("summary", "", `Out of usage: ${usedUp.length}`));
+  for (const account of usedUp) details.append(accountRow(account, status));
+  container.append(details);
+}
 
-    if (usable) {
-      const toggle = el("button", "quiet mini", account.cooldownUntil ? "Resume" : "Pause");
-      toggle.type = "button";
-      toggle.setAttribute(
-        "aria-label",
-        `${account.cooldownUntil ? "Resume" : "Pause"} ${account.label}`,
-      );
-      toggle.addEventListener("click", async () => {
-        await api(`/api/accounts/${account.id}/cooldown`, {
-          minutes: account.cooldownUntil ? null : 60,
-        }).catch(showStatusError);
-        refresh();
-      });
-      head.append(toggle);
-    }
-    row.append(head);
+function accountRow(account, status) {
+  const usable = isSetUp(account, status.backends);
+  const [tone, label] = accountStatus(account, usable);
+  const row = el("div", "account");
+  const head = el("div", "account-head");
+  head.append(el("span", "label", account.label), el("span", `status ${tone}`, label));
 
-    for (const limit of account.limits) {
-      const line = el("div", "limit");
-      const textRow = el("div", "limit-text");
-      textRow.append(
-        el("span", "", limitAmount(limit)),
-        el(
-          "span",
-          "",
-          limitWindow(limit, account.source, limitModelName(limit, status.backends, account.id)),
-        ),
-      );
-      // A balance has no total to measure against, so it gets no bar.
-      if (limit.window === "balance") {
-        line.append(textRow);
-        row.append(line);
-        continue;
-      }
-      const bar = el("div", "bar");
-      bar.setAttribute("role", "img");
-      bar.setAttribute("aria-label", `${Math.round((1 - limit.remaining) * 100)}% used`);
-      const barTone = limit.remaining <= 0 ? "critical" : limit.remaining < 0.2 ? "warning" : "";
-      setBar(bar, 1 - limit.remaining, barTone);
-      line.append(textRow, bar);
-      row.append(line);
-    }
-    if (account.cooldownUntil) {
-      row.append(
-        el(
-          "div",
-          "cooldown",
-          `${account.cooldownReason}. Back in ${formatTime(account.cooldownUntil)}.`,
-        ),
-      );
-    }
-    const source = usable ? usageSource(account) : null;
-    if (source) row.append(el("div", "cooldown", source));
-    if (usable && account.liveSource) row.append(...usageActions(account));
-    container.append(row);
+  if (usable) {
+    const toggle = el("button", "quiet mini", account.cooldownUntil ? "Resume" : "Pause");
+    toggle.type = "button";
+    toggle.setAttribute(
+      "aria-label",
+      `${account.cooldownUntil ? "Resume" : "Pause"} ${account.label}`,
+    );
+    toggle.addEventListener("click", async () => {
+      await api(`/api/accounts/${account.id}/cooldown`, {
+        minutes: account.cooldownUntil ? null : 60,
+      }).catch(showStatusError);
+      refresh();
+    });
+    head.append(toggle);
   }
+  row.append(head);
+
+  for (const limit of account.limits) {
+    const line = el("div", "limit");
+    const textRow = el("div", "limit-text");
+    textRow.append(
+      el("span", "", limitAmount(limit)),
+      el(
+        "span",
+        "",
+        limitWindow(limit, account.source, limitModelName(limit, status.backends, account.id)),
+      ),
+    );
+    // A balance has no total to measure against, so it gets no bar.
+    if (limit.window === "balance") {
+      line.append(textRow);
+      row.append(line);
+      continue;
+    }
+    const bar = el("div", "bar");
+    bar.setAttribute("role", "img");
+    bar.setAttribute("aria-label", `${Math.round((1 - limit.remaining) * 100)}% used`);
+    const barTone = limit.remaining <= 0 ? "critical" : limit.remaining < 0.2 ? "warning" : "";
+    setBar(bar, 1 - limit.remaining, barTone);
+    line.append(textRow, bar);
+    row.append(line);
+  }
+  if (account.cooldownUntil) {
+    row.append(
+      el(
+        "div",
+        "cooldown",
+        `${account.cooldownReason}. Back in ${formatTime(account.cooldownUntil)}.`,
+      ),
+    );
+  }
+  const source = usable ? usageSource(account) : null;
+  if (source) row.append(el("div", "cooldown", source));
+  if (usable && account.liveSource) row.append(...usageActions(account));
+  return row;
 }
 
 /** GitHub's Copilot settings, where "Usage billed to" picks which billing source pays. */
@@ -459,7 +475,9 @@ function renderBackends(status) {
     [...container.querySelectorAll("details[open]")].map((node) => node.dataset.account),
   );
   container.replaceChildren();
-  for (const group of byAccount(status, status.backends)) {
+  const groups = readyGroups(byAccount(status, status.backends));
+  if (!groups.length) container.append(el("p", "muted", "No backend is ready."));
+  for (const group of groups) {
     const ready = group.backends.filter((backend) => backend.ready).length;
     const details = el("details", "backend-group");
     details.dataset.account = group.account.id;
