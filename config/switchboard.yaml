@@ -106,6 +106,8 @@ accounts:
 # trust: low backends (free tiers, third-party hosts) never receive prompts flagged as private.
 # bias: small score nudge. Copilot and Gemini lead so Claude quota is spent where it matters.
 # price: USD per million tokens, used for budgets. Check these against your provider's pricing.
+#   Routing reads every model's list price from OpenRouter's model list; price fills in for
+#   models that list doesn't have.
 # efforts: the reasoning effort levels the model accepts (none, minimal, low, medium, high, xhigh,
 #   max). Auto routing picks one from the prompt's complexity and your priority; the Effort menu
 #   picks one yourself. Leave it out for models with no effort setting. A model id with {effort}
