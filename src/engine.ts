@@ -5,13 +5,17 @@ import { chooseEffort, EFFORT_SLOT } from "./effort.ts";
 import { limitCoversModel, modelHeadroom, providerHeadroom } from "./live-usage.ts";
 import type { LiveUsage } from "./live-usage.ts";
 import type { McpHub } from "./mcp.ts";
+import { listPriceFor } from "./pricing.ts";
+import type { PriceList } from "./pricing.ts";
 import { detectSensitive } from "./privacy.ts";
 import {
   buildDecisionPrompt,
+  blendPick,
   buildDecisionQuestions,
   canHandle,
   canWorkInFolder,
   classify,
+  DECISION_SHORTLIST,
   estimateComplexity,
   fallbackOrder,
   inputModes,
@@ -72,6 +76,8 @@ export interface EngineDeps {
   adapters: Record<AdapterName, Adapter>;
   mcp?: McpHub;
   liveUsage?: LiveUsage;
+  /** Model list prices, read from OpenRouter; the config's prices fill in without it. */
+  prices?: PriceList;
   env?: Record<string, string | undefined>;
   hasCommand?: (command: string) => boolean;
   now?: () => number;
@@ -226,7 +232,12 @@ export class Engine {
   }
 
   /** Reads provider usage for accounts that have a backend set up, when it is due. */
+  /** Reads provider usage and, once a day, model list prices. */
   async refreshUsage(has: Lookup = this.lookup()): Promise<void> {
+    await Promise.all([this.deps.prices?.refresh(), this.refreshLiveUsage(has)]);
+  }
+
+  private async refreshLiveUsage(has: Lookup): Promise<void> {
     if (!this.deps.liveUsage) return;
     const accounts = [...this.deps.config.accounts.values()].filter(
       (account) =>
@@ -402,7 +413,13 @@ export class Engine {
       else {
         // No numbers from the provider and no cap of yours: available, but nothing is known.
         const quotaKnown = usage.source === "provider" || usage.limits.length > 0;
-        inputs.push({ backend, account, headroom: this.headroom(backend, usage), quotaKnown });
+        inputs.push({
+          backend,
+          account,
+          headroom: this.headroom(backend, usage),
+          quotaKnown,
+          listPrice: listPriceFor(backend, this.deps.config.backends, this.deps.prices),
+        });
       }
     }
     const ranked = rankCandidates(
@@ -570,7 +587,21 @@ export class Engine {
           const floor = quotaFloor(taskSize(complexity, inFolder), this.deps.config.router.reserve);
           const pick = ranked.find((entry) => entry.id === verdict.backend);
           const hasHealthy = ranked.some((entry) => entry.headroom >= floor);
-          if (pick && (pick.headroom >= floor || !hasHealthy)) {
+          if (verdict.probabilities && verdict.confidence !== undefined) {
+            // The decision model's full view, weighed against the scores by how sure it is.
+            const shortlist = ranked.slice(0, DECISION_SHORTLIST);
+            const healthy = shortlist.filter((entry) => !hasHealthy || entry.headroom >= floor);
+            const pool = healthy.length ? healthy : shortlist;
+            chosen = blendPick(pool, verdict.probabilities, verdict.confidence);
+            const sure = `${Math.round(verdict.confidence * 100)}% confident`;
+            if (chosen.id === verdict.backend) {
+              decidedBy = decider.id;
+              reason = `Chosen by ${decider.label}, ${sure}`;
+            } else {
+              const label = pick?.label ?? verdict.backend;
+              reason = `Top score for ${task}; ${decider.label} was only ${sure} in ${label}`;
+            }
+          } else if (pick && (pick.headroom >= floor || !hasHealthy)) {
             chosen = pick;
             decidedBy = decider.id;
             reason = verdict.reason || `Chosen by ${decider.label}`;

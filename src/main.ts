@@ -5,6 +5,7 @@ import { checkoutRoot, ConfigError, loadConfig, REPO_ROOT } from "./config.ts";
 import { Engine } from "./engine.ts";
 import { EnvFile } from "./env-file.ts";
 import { defaultReaders, LiveUsage } from "./live-usage.ts";
+import { PriceList } from "./pricing.ts";
 import { McpHub } from "./mcp.ts";
 import { openBrowser, shouldOpenBrowser } from "./open-browser.ts";
 import { createServer } from "./server.ts";
@@ -34,7 +35,15 @@ async function main(): Promise<void> {
   const mcp = new McpHub([...config.mcpServers, ...saved.mcpServers], checkoutRoot());
   await mcp.connectAll();
   const liveUsage = new LiveUsage(defaultReaders());
-  const engine = new Engine({ config, ledger, adapters: defaultAdapters(), mcp, liveUsage });
+  const prices = new PriceList();
+  const engine = new Engine({
+    config,
+    ledger,
+    adapters: defaultAdapters(),
+    mcp,
+    liveUsage,
+    prices,
+  });
   engine.setInstructions(saved.instructions);
   // Keys saved in setup go to the .env file npm start loads, and apply without a restart.
   const setup = new SetupService(config, {

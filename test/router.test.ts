@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
+  blendPick,
   buildDecisionPrompt,
   buildDecisionQuestions,
   canHandle,
@@ -12,11 +13,14 @@ import {
   excerpt,
   fallbackOrder,
   inputModes,
+  optionGuides,
   parseDecisionAnswers,
   parseVerdict,
+  priceText,
   rankCandidates,
 } from "../src/router.ts";
-import type { Backend } from "../src/types.ts";
+import type { OptionGuide } from "../src/router.ts";
+import type { Backend, Candidate } from "../src/types.ts";
 import { makeAccount, makeBackend } from "./helpers.ts";
 
 test("classify recognizes common task types", () => {
@@ -149,6 +153,7 @@ test("fallbacks try each other account's best first, and accounts under the rese
     headroom,
     quotaKnown: true,
     costClass: "subscription" as const,
+    listPrice: null,
   });
   const ranked = [
     candidate("a1", "a"),
@@ -239,10 +244,10 @@ test("the decision model's options are this app's own candidates", () => {
   );
   const questions = request.questions as Record<string, { type: string; criteria: unknown }>;
   assert.deepEqual(Object.keys(questions.backend?.criteria as object).sort(), ["cheap", "strong"]);
-  assert.match(
-    (questions.backend?.criteria as Record<string, string>).strong ?? "",
-    /Strong: .*40% quota left.*code 10/,
-  );
+  const strong = (questions.backend?.criteria as Record<string, OptionGuide>).strong;
+  assert.equal(strong?.backend, "Strong");
+  assert.equal(strong?.quota, "40% quota left");
+  assert.match(strong?.strengths ?? "", /code 10/);
   assert.equal(questions.task?.type, "choice");
   assert.ok(!("vision" in (questions.task?.criteria as object)));
   assert.equal(questions.complexity?.type, "score");
@@ -278,10 +283,10 @@ test("the decision model is told the task's size and which accounts report no us
   );
   const question = (typed.questions as Record<string, { instructions: string; criteria: object }>)
     .backend;
-  const options = question?.criteria as Record<string, string>;
-  assert.match(options.known ?? "", /40% quota left/);
-  assert.match(options.unknown ?? "", /usage not reported/);
-  assert.doesNotMatch(options.unknown ?? "", /100%/);
+  const options = question?.criteria as Record<string, OptionGuide>;
+  assert.match(options.known?.quota ?? "", /40% quota left/);
+  assert.match(options.unknown?.quota ?? "", /usage not reported/);
+  assert.doesNotMatch(JSON.stringify(options.unknown), /100%/);
   assert.match(question?.instructions ?? "", /big task .* plenty of quota left/);
   assert.match(question?.instructions ?? "", /This prompt is agent work in a folder/);
   assert.doesNotMatch(
@@ -301,8 +306,8 @@ test("the decision model is told the task's size and which accounts report no us
     "balanced",
     true,
   );
-  assert.match(prompt, /- unknown \| subscription \| quota not reported \|/);
-  assert.match(prompt, /- known \| subscription \| quota left 40% \|/);
+  assert.match(prompt, /- unknown \| subscription \| price unknown \| quota not reported \|/);
+  assert.match(prompt, /- known \| subscription \| price unknown \| quota left 40% \|/);
   assert.match(prompt, /This prompt is agent work in a folder/);
 });
 
@@ -421,4 +426,152 @@ test("every CLI backend can work in a folder, and no API backend can", () => {
   for (const adapter of ["openai", "gemini", "anthropic", "decisions"] as const) {
     assert.equal(agent(adapter), false, adapter);
   }
+});
+
+test("a subscription's heavier models score lower on cost, an unpriced one in between", () => {
+  const same = { skills: { code: 10 }, speed: 4 };
+  const heavy = makeBackend({ id: "heavy", ...same });
+  const light = makeBackend({ id: "light", ...same });
+  const unpriced = makeBackend({ id: "unpriced", ...same });
+  const account = makeAccount("main");
+  const ranked = rankCandidates(
+    [
+      { backend: heavy, account, headroom: 0.5, listPrice: { input: 10, output: 50 } },
+      { backend: unpriced, account, headroom: 0.5, listPrice: null },
+      { backend: light, account, headroom: 0.5, listPrice: { input: 2, output: 10 } },
+    ],
+    "code",
+    "balanced",
+    2,
+    0.05,
+  );
+  assert.deepEqual(
+    ranked.map((entry) => entry.id),
+    ["light", "unpriced", "heavy"],
+  );
+  assert.deepEqual(ranked[2]?.listPrice, { input: 10, output: 50 });
+  // Hard prompts weigh cost far less, so price barely moves them.
+  const hard = rankCandidates(
+    [
+      { backend: heavy, account, headroom: 0.5, listPrice: { input: 10, output: 50 } },
+      { backend: light, account, headroom: 0.5, listPrice: { input: 4, output: 20 } },
+    ],
+    "code",
+    "balanced",
+    3,
+    0.05,
+  );
+  const gap = (hard[0]?.score ?? 0) - (hard[1]?.score ?? 0);
+  assert.ok(gap > 0 && gap < 0.02, `gap ${gap}`);
+});
+
+/** A shortlist candidate for the option guide and blend tests. */
+function candidate(id: string, score: number, listPrice: Candidate["listPrice"]): Candidate {
+  return {
+    id,
+    label: `Label ${id}`,
+    account: "main",
+    score,
+    skill: 9,
+    headroom: 0.5,
+    quotaKnown: true,
+    costClass: "subscription",
+    listPrice,
+  };
+}
+
+test("option guides set heavy, light and outclassed models apart", () => {
+  const backends = new Map(
+    [
+      makeBackend({ id: "top", skills: { code: 10, chat: 9 } }),
+      makeBackend({ id: "older-top", skills: { code: 9, chat: 9 } }),
+      makeBackend({ id: "mid", skills: { code: 10, chat: 9 } }),
+      makeBackend({ id: "mini", skills: { code: 6, chat: 7 } }),
+      makeBackend({ id: "unpriced", skills: { code: 8 } }),
+    ].map((backend) => [backend.id, backend]),
+  );
+  const guides = optionGuides(
+    [
+      candidate("mid", 0.6, { input: 4, output: 20 }),
+      candidate("top", 0.55, { input: 8, output: 40 }),
+      candidate("older-top", 0.54, { input: 10, output: 50 }),
+      candidate("mini", 0.5, { input: 0.1, output: 0.5 }),
+      candidate("unpriced", 0.4, null),
+    ],
+    backends,
+  );
+  const older = guides.get("older-top");
+  assert.match(
+    older?.cost ?? "",
+    /list price \$10 in \/ \$50 out per million tokens, about \d\.\d× the typical option here/,
+  );
+  assert.match(older?.use_for ?? "", /hardest prompts/);
+  // A cheaper model as strong on every task is named, the best-scored one first.
+  const outclassed = "routine prompts: Label mid is as strong on every task for less";
+  assert.equal(older?.not_for, outclassed);
+  assert.equal(guides.get("top")?.not_for, outclassed);
+  assert.equal(guides.get("mid")?.use_for, "everyday prompts of moderate difficulty");
+  assert.equal(guides.get("mid")?.not_for, undefined);
+  assert.match(
+    guides.get("mini")?.cost ?? "",
+    /\$0\.1 in \/ \$0\.5 out per million tokens, under a tenth of the typical option here/,
+  );
+  assert.equal(guides.get("mini")?.use_for, "simple and routine prompts");
+  assert.match(guides.get("unpriced")?.cost ?? "", /list price not known/);
+  assert.equal(guides.get("unpriced")?.use_for, "prompts that match its strengths");
+  assert.equal(
+    priceText({ input: 0.075, output: 0.3 }),
+    "list price $0.075 in / $0.3 out per million tokens",
+  );
+});
+
+test("the chat decision prompt lists each candidate's list price", () => {
+  const a = makeBackend({ id: "a" });
+  const b = makeBackend({ id: "b" });
+  const account = makeAccount("main");
+  const ranked = rankCandidates(
+    [
+      { backend: a, account, headroom: 1, listPrice: { input: 4, output: 20 } },
+      { backend: b, account, headroom: 1 },
+    ],
+    "chat",
+    "balanced",
+    2,
+    0.05,
+  );
+  const backends = new Map([a, b].map((backend) => [backend.id, backend]));
+  const prompt = buildDecisionPrompt({ request: "hi" }, ranked, backends, "balanced");
+  assert.match(prompt, /- a \| subscription \| \$4\/\$20 \|/);
+  assert.match(prompt, /- b \| subscription \| price unknown \|/);
+  assert.match(prompt, /pick the lighter one/);
+});
+
+test("parseDecisionAnswers keeps the full probabilities with the confidence", () => {
+  const verdict = parseDecisionAnswers(
+    JSON.stringify({
+      backend: {
+        type: "choice",
+        choice: "b",
+        confidence: 0.1,
+        probabilities: { a: 0.45, b: 0.55, c: "x" },
+      },
+      task: { type: "choice", choice: "code" },
+      complexity: { type: "score", score: 1 },
+    }),
+  );
+  assert.equal(verdict?.confidence, 0.1);
+  assert.deepEqual(verdict?.probabilities, { a: 0.45, b: 0.55 });
+});
+
+test("blendPick follows a sure decision model, and the scores when it is unsure", () => {
+  const pool = [
+    candidate("top", 0.6, null),
+    candidate("second", 0.55, null),
+    candidate("third", 0.5, null),
+  ];
+  assert.equal(blendPick(pool, { top: 0.3, second: 0.4, third: 0.3 }, 0.1).id, "top");
+  assert.equal(blendPick(pool, { top: 0.02, second: 0.96, third: 0.02 }, 0.94).id, "second");
+  // Options it gave no probability, such as ones a re-rank added, count as zero.
+  assert.equal(blendPick(pool, { gone: 1 }, 0.9).id, "top");
+  assert.equal(blendPick(pool, { third: 1 }, 0.9).id, "third");
 });

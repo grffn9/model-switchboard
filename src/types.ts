@@ -271,6 +271,11 @@ export interface Candidate {
   /** False when neither the provider nor a cap of yours gives usage numbers for the account. */
   quotaKnown: boolean;
   costClass: "free" | "subscription" | "metered";
+  /**
+   * The model's list price in USD per million tokens, from OpenRouter's model list or the
+   * config. It measures how heavy the model is, also for subscriptions. Null when unknown.
+   */
+  listPrice: { input: number; output: number } | null;
 }
 
 export interface Decision {
