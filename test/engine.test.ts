@@ -395,17 +395,102 @@ test("a failure after partial output is not spliced with another model", async (
   assert.equal(calls.length, 1);
 });
 
-test("a manual model choice skips the decision model and has no fallbacks", async () => {
+test("a reply cut off by a limit starts over on the next model, which answers in full", async () => {
+  const partial: Script = async function* () {
+    yield { type: "text", text: "half an ans" };
+    throw new BackendError("rate_limit", "usage limit reached");
+  };
+  const backends = [
+    makeBackend({ id: "best", account: "a", skills: { code: 10 } }),
+    makeBackend({ id: "next", account: "b", skills: { code: 6 } }),
+  ];
+  const { engine, calls } = setup(makeConfig(backends, [makeAccount("a"), makeAccount("b")]), {
+    best: partial,
+    next: replies("whole answer"),
+  });
+  const events = await collect(engine, ask("Fix this bug"));
+  const fallback = eventOf(events, "fallback");
+  assert.equal(fallback?.from, "best");
+  assert.equal(fallback?.restart, true);
+  // Everything after the restart is the new model's answer alone.
+  const after = events.slice(events.indexOf(fallback as RunEvent));
+  assert.equal(outputOf(after), "whole answer");
+  assert.equal(eventOf(events, "done")?.backend, "next");
+  assert.deepEqual(
+    calls.map((call) => call.backend),
+    ["best", "next"],
+  );
+});
+
+test("a fallback before any reply needs no restart", async () => {
+  const backends = [
+    makeBackend({ id: "best", account: "a", skills: { code: 10 } }),
+    makeBackend({ id: "next", account: "b", skills: { code: 6 } }),
+  ];
+  const { engine } = setup(makeConfig(backends, [makeAccount("a"), makeAccount("b")]), {
+    best: fails(new BackendError("rate_limit", "slow down")),
+    next: replies("rescued"),
+  });
+  const events = await collect(engine, ask("Fix this bug"));
+  assert.equal(eventOf(events, "fallback")?.restart, undefined);
+});
+
+test("a manual model choice skips the decision model and stops on failures other than a limit", async () => {
   const backends = [...twoBackends(), makeBackend({ id: "router", skills: { chat: 1 } })];
   const { engine, calls } = setup(makeConfig(backends, undefined, ["router"]), {
     next: fails(new BackendError("unavailable", "down")),
   });
   const events = await collect(engine, ask("Fix this bug", { backend: "next" }));
   assert.equal(eventOf(events, "decision")?.decision.decidedBy, "manual");
-  assert.equal(eventOf(events, "fallback")?.from, "next");
+  assert.equal(eventOf(events, "fallback"), undefined);
+  assert.equal(eventOf(events, "error")?.kind, "unavailable");
   assert.deepEqual(
     calls.map((call) => call.backend),
     ["next"],
+  );
+});
+
+test("a model you pick that hits its limit hands the prompt to the next ranked model", async () => {
+  const accounts = [makeAccount("a"), makeAccount("b")];
+  const backends = [
+    makeBackend({ id: "best", account: "a", skills: { code: 10 } }),
+    makeBackend({ id: "picked", account: "b", skills: { code: 6 } }),
+  ];
+  const { engine, calls } = setup(makeConfig(backends, accounts), {
+    picked: fails(new BackendError("rate_limit", "usage limit reached")),
+    best: replies("from best"),
+  });
+  const events = await collect(engine, ask("Fix this bug", { backend: "picked" }));
+  const decision = eventOf(events, "decision")?.decision;
+  assert.equal(decision?.decidedBy, "manual");
+  assert.deepEqual(decision?.fallbacks, ["best"]);
+  assert.equal(eventOf(events, "fallback")?.from, "picked");
+  assert.equal(outputOf(events), "from best");
+  assert.deepEqual(
+    calls.map((call) => call.backend),
+    ["picked", "best"],
+  );
+});
+
+test("a rerun runs alone, even when its model hits a limit", async () => {
+  const accounts = [makeAccount("a"), makeAccount("b")];
+  const backends = [
+    makeBackend({ id: "best", account: "a", skills: { code: 10 } }),
+    makeBackend({ id: "picked", account: "b", skills: { code: 6 } }),
+  ];
+  const { engine, calls } = setup(makeConfig(backends, accounts), {
+    picked: fails(new BackendError("rate_limit", "usage limit reached")),
+    best: replies("from best"),
+  });
+  const events = await collect(engine, {
+    ...ask("Fix this bug", { backend: "picked" }),
+    alone: true,
+  });
+  assert.deepEqual(eventOf(events, "decision")?.decision.fallbacks, []);
+  assert.equal(eventOf(events, "error")?.kind, "rate_limit");
+  assert.deepEqual(
+    calls.map((call) => call.backend),
+    ["picked"],
   );
 });
 
