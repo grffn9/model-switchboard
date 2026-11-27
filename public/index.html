@@ -136,7 +136,24 @@
       <nav class="sidebar" aria-labelledby="sessions-title">
         <div class="sidebar-head">
           <h2 id="sessions-title">Sessions</h2>
-          <button id="new-session" type="button" class="quiet mini">New session</button>
+          <div class="sidebar-actions">
+            <button id="select-sessions" type="button" class="quiet mini">Select</button>
+            <button id="new-session" type="button" class="quiet mini">New session</button>
+          </div>
+        </div>
+        <div
+          id="select-bar"
+          class="select-bar"
+          role="toolbar"
+          aria-label="Selected sessions"
+          hidden
+        >
+          <span id="select-count" class="select-count" aria-live="polite">0 selected</span>
+          <button id="select-all" type="button" class="quiet mini">All</button>
+          <button id="delete-selected" type="button" class="quiet mini danger" disabled>
+            Delete
+          </button>
+          <button id="select-done" type="button" class="quiet mini">Cancel</button>
         </div>
         <input
           id="session-filter"
