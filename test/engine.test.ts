@@ -12,6 +12,7 @@ import {
   RateLimitError,
 } from "../src/live-usage.ts";
 import type { McpHub } from "../src/mcp.ts";
+import { PriceList } from "../src/pricing.ts";
 import { BackendError } from "../src/types.ts";
 import type { Backend, Config, Effort, LimitUsage, RunEvent, RunRequest } from "../src/types.ts";
 import { UsageLedger } from "../src/usage.ts";
@@ -36,10 +37,20 @@ function setup(
   scripts: Record<string, Script>,
   mcp?: McpHub,
   liveUsage?: LiveUsage,
+  prices?: PriceList,
 ) {
   const ledger = new UsageLedger(":memory:");
   const { adapters, calls } = scriptedAdapters(scripts);
-  const engine = new Engine({ config, ledger, adapters, mcp, liveUsage, env: {}, now: () => NOW });
+  const engine = new Engine({
+    config,
+    ledger,
+    adapters,
+    mcp,
+    liveUsage,
+    prices,
+    env: {},
+    now: () => NOW,
+  });
   return { engine, ledger, calls };
 }
 
@@ -141,8 +152,8 @@ test("the decision model hears which accounts report no usage", async () => {
   assert.equal(byId.get("capped")?.quotaKnown, true);
   assert.equal(byId.get("unknown")?.quotaKnown, false);
   const options = (calls[0]?.input.decision?.questions as Record<string, { criteria: object }>)
-    .backend?.criteria as Record<string, string>;
-  assert.match(options.unknown ?? "", /usage not reported/);
+    .backend?.criteria as Record<string, { quota: string }>;
+  assert.match(options.unknown?.quota ?? "", /usage not reported/);
 });
 
 test("a decision model's typed answers pick the backend", async () => {
@@ -167,6 +178,66 @@ test("a decision model's typed answers pick the backend", async () => {
   const sent = calls[0]?.input.decision?.questions as Record<string, { criteria: object }>;
   assert.deepEqual(Object.keys(sent.backend?.criteria ?? {}).sort(), ["best", "next"]);
   assert.equal(outputOf(events), "from next");
+});
+
+test("a decision model's probabilities count by how confident it is", async () => {
+  const backends = [
+    ...twoBackends(),
+    makeBackend({ id: "jev", adapter: "decisions", trust: "low", skills: {} }),
+  ];
+  const route = async (confidence: number, probabilities: Record<string, number>) => {
+    const answers = {
+      backend: { type: "choice", choice: "next", confidence, probabilities },
+      task: { type: "choice", choice: "code" },
+      complexity: { type: "score", score: 1 },
+    };
+    const { engine } = setup(makeConfig(backends, undefined, ["jev"]), {
+      jev: replies(JSON.stringify(answers)),
+    });
+    return engine.route(ask("Fix this bug"));
+  };
+
+  // Nearly an even split: the top score stands, and the reason says how unsure the pick was.
+  const unsure = await route(0.08, { best: 0.46, next: 0.54 });
+  assert.equal(unsure.backend, "best");
+  assert.equal(unsure.decidedBy, "heuristic");
+  assert.match(unsure.reason, /jev was only 8% confident in next/);
+
+  // A sure pick stands over the top score.
+  const sure = await route(0.9, { best: 0.05, next: 0.95 });
+  assert.equal(sure.backend, "next");
+  assert.equal(sure.decidedBy, "jev");
+  assert.match(sure.reason, /Chosen by jev, 90% confident/);
+});
+
+test("subscription models are ranked and described by their list price", async () => {
+  const backends = [
+    makeBackend({ id: "heavy", model: "vendor/heavy-1", skills: { code: 9 }, speed: 4 }),
+    makeBackend({ id: "light", model: "vendor/light-1", skills: { code: 9 }, speed: 4 }),
+    makeBackend({ id: "jev", adapter: "decisions", trust: "low", skills: {} }),
+  ];
+  const prices = new PriceList({
+    fetch: async () =>
+      Response.json({
+        data: [
+          { id: "vendor/heavy-1", pricing: { prompt: "0.00001", completion: "0.00005" } },
+          { id: "vendor/light-1", pricing: { prompt: "0.000002", completion: "0.00001" } },
+        ],
+      }),
+  });
+  const { engine, calls } = setup(
+    makeConfig(backends, undefined, ["jev"]),
+    { jev: fails(new BackendError("unavailable", "down")) },
+    undefined,
+    undefined,
+    prices,
+  );
+  const decision = await engine.route(ask("Fix this bug"));
+  assert.equal(decision.candidates[0]?.id, "light");
+  assert.deepEqual(decision.candidates[1]?.listPrice, { input: 10, output: 50 });
+  const options = (calls[0]?.input.decision?.questions as Record<string, { criteria: object }>)
+    .backend?.criteria as Record<string, { cost: string }>;
+  assert.match(options.heavy?.cost ?? "", /\$10 in \/ \$50 out per million tokens/);
 });
 
 test("an unknown pick from the decision model falls back to the top score", async () => {
