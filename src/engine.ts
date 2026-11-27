@@ -347,14 +347,13 @@ export class Engine {
       earlier: messages.slice(0, -1),
     };
     let injected = false;
-    if (this.deps.mcp && last.content.startsWith("/")) {
-      const expanded = await this.deps.mcp.expandSlash(last.content);
-      if (expanded !== null) {
-        last.content = expanded.text;
-        injected = true;
-        decisionInput.request = expanded.request;
-        decisionInput.library = { name: expanded.name, text: expanded.template };
-      }
+    // A prompt named at the start, as a slash command or in words ("Load the … prompt").
+    const expanded = (await this.deps.mcp?.expand(last.content)) ?? null;
+    if (expanded !== null) {
+      last.content = expanded.text;
+      injected = true;
+      decisionInput.request = expanded.request;
+      decisionInput.library = { name: expanded.name, text: expanded.template };
     } else if (library?.text.trim()) {
       const text = library.text.trim();
       const at = last.content.indexOf(text);

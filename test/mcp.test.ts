@@ -42,6 +42,70 @@ test("expands slash commands and keeps trailing text", async () => {
   }
 });
 
+const libraryFixture = path.join(import.meta.dirname, "fixtures", "library-server.mjs");
+
+async function withLibrary(run: (hub: McpHub) => Promise<void>): Promise<void> {
+  const hub = new McpHub([{ name: "library", command: "node", args: [libraryFixture] }], root);
+  try {
+    await hub.connectAll();
+    await run(hub);
+  } finally {
+    await hub.close();
+  }
+}
+
+test("asking in words to load a prompt expands it, with the rest as your request", async () => {
+  await withLibrary(async (hub) => {
+    assert.deepEqual(
+      await hub.expand("Load the implement feature prompt. Implement dark mode in settings."),
+      {
+        text: "Implement the feature with TDD.\n\nImplement dark mode in settings.",
+        name: "implement-feature",
+        template: "Implement the feature with TDD.",
+        request: "Implement dark mode in settings.",
+      },
+    );
+    const cases: [input: string, request: string][] = [
+      ["load the implement-feature prompt: Implement dark mode", "Implement dark mode"],
+      ["Please use my Implement Feature prompt and implement dark mode", "implement dark mode"],
+      [
+        "Use the implement_feature prompt from the prompt library, then implement dark mode",
+        "implement dark mode",
+      ],
+      ["Run the library:implement-feature prompt.\nImplement dark mode", "Implement dark mode"],
+      ["Load the implement feature prompt", ""],
+    ];
+    for (const [input, request] of cases) {
+      const expanded = await hub.expand(input);
+      assert.equal(expanded?.name, "implement-feature", input);
+      assert.equal(expanded?.request, request, input);
+    }
+  });
+});
+
+test("a prompt whose name ends in 'prompt' loads by its full name", async () => {
+  await withLibrary(async (hub) => {
+    const expanded = await hub.expand("Use the create prompt prompt to make a git one");
+    assert.equal(expanded?.name, "create-prompt");
+    assert.equal(expanded?.request, "to make a git one");
+  });
+});
+
+test("words that only mention a prompt, or name none in the library, are left alone", async () => {
+  await withLibrary(async (hub) => {
+    assert.equal(await hub.expand("Load the system prompt into the model"), null);
+    assert.equal(await hub.expand("Why does my app ignore the implement feature prompt?"), null);
+    assert.equal(await hub.expand("Implement dark mode"), null);
+  });
+});
+
+test("slash commands forgive case and underscores in the name", async () => {
+  await withLibrary(async (hub) => {
+    assert.equal((await hub.expand("/Implement_Feature dark mode"))?.name, "implement-feature");
+    assert.equal((await hub.expand("/implement-feature dark mode"))?.request, "dark mode");
+  });
+});
+
 test("a missing server reports offline instead of crashing", async () => {
   const missing = path.join(root, "test", "fixtures", "does-not-exist.mjs");
   const hub = new McpHub([{ name: "gone", command: "node", args: [missing] }], root);
