@@ -509,7 +509,7 @@ test("attachments only route to backends that can read them", async () => {
 
 test("a slash prompt from MCP is injected before routing", async () => {
   const mcp = {
-    expandSlash: async (text: string) =>
+    expand: async (text: string) =>
       text.startsWith("/review")
         ? { text: "Review this code", name: "review", template: "Review this code", request: "" }
         : null,
@@ -519,6 +519,25 @@ test("a slash prompt from MCP is injected before routing", async () => {
   const events = await collect(engine, ask("/review focus=security"));
   assert.equal(eventOf(events, "injected")?.text, "Review this code");
   assert.equal(calls[0]?.input.messages.at(-1)?.content, "Review this code");
+});
+
+test("a library prompt asked for in words is injected before routing", async () => {
+  const mcp = {
+    expand: async (text: string) =>
+      text.startsWith("Load the review prompt")
+        ? {
+            text: "Review this code\n\nCheck auth.ts",
+            name: "review",
+            template: "Review this code",
+            request: "Check auth.ts",
+          }
+        : null,
+    status: () => [],
+  } as unknown as McpHub;
+  const { engine, calls } = setup(makeConfig(twoBackends()), { best: replies("done") }, mcp);
+  const events = await collect(engine, ask("Load the review prompt. Check auth.ts"));
+  assert.equal(eventOf(events, "injected")?.text, "Review this code\n\nCheck auth.ts");
+  assert.equal(calls[0]?.input.messages.at(-1)?.content, "Review this code\n\nCheck auth.ts");
 });
 
 /** Backends plus a decision model that fails, so its calls show what it was sent. */
@@ -535,7 +554,7 @@ const sentState = (calls: { backend: string; input: { decision?: { state: unknow
 test("the decision model reads a slash prompt's library text apart from your words", async () => {
   const template = `Review deeply. ${"checklist ".repeat(800)}`;
   const mcp = {
-    expandSlash: async () => ({
+    expand: async () => ({
       text: `${template}\n\nPort billing to the new API`,
       name: "deep-review",
       template,

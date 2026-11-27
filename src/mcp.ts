@@ -198,6 +198,15 @@ export class McpHub {
   }
 
   /**
+   * Expands a library prompt named at the start of a message, either as `/prompt-name key=value
+   * more text` or in words, as in "Load the implement feature prompt. Implement …". Returns null
+   * if the message names no prompt in the library.
+   */
+  async expand(input: string): Promise<SlashExpansion | null> {
+    return input.startsWith("/") ? this.expandSlash(input) : this.expandWords(input);
+  }
+
+  /**
    * Expands `/prompt-name key=value more text`. Returns null if no such prompt exists. `text` is
    * the whole expansion; `template` and `request` are its two parts, the library prompt and the
    * words you typed after it, so the router can weigh them separately.
@@ -205,20 +214,48 @@ export class McpHub {
   async expandSlash(input: string): Promise<SlashExpansion | null> {
     const match = input.match(/^\/(?:([\w-]+):)?([\w-]+)(?:\s+([\s\S]*))?$/);
     if (!match) return null;
-    const [, serverName, name, rest = ""] = match;
-    const prompts = await this.listPrompts();
-    const prompt = prompts.find(
-      (entry) => entry.name === name && (!serverName || entry.server === serverName),
-    );
+    const [, serverName, name = "", rest = ""] = match;
+    const prompt = findPrompt(await this.listPrompts(), name, serverName);
     if (!prompt) return null;
-
     const { args, remainder } = parseSlashArgs(rest);
+    return this.build(prompt, args, remainder);
+  }
+
+  /**
+   * Expands "Load the <name> prompt …" (or use, run, apply), where the name may be spelled with
+   * spaces, hyphens or underscores. What follows the phrase is your request.
+   */
+  private async expandWords(input: string): Promise<SlashExpansion | null> {
+    const lead = input.match(LOAD_PHRASE);
+    if (!lead) return null;
+    const after = input.slice(lead[0].length);
+    // A name can itself end in "prompt" (create-prompt), so try each "prompt" as the phrase's end.
+    const ends = [...after.matchAll(/\s+prompt\b/gi)];
+    if (!ends.length) return null;
+    const prompts = await this.listPrompts();
+    for (const end of ends) {
+      const named = after.slice(0, end.index).match(/^(?:([\w-]+):)?([\w\s-]+)$/);
+      if (!named) continue;
+      const [, serverName, name = ""] = named;
+      const prompt = findPrompt(prompts, name, serverName);
+      if (!prompt) continue;
+      const rest = after.slice(end.index + end[0].length).replace(PHRASE_TAIL, "");
+      return this.build(prompt, {}, rest.trim());
+    }
+    return null;
+  }
+
+  private async build(
+    prompt: McpPrompt,
+    args: Record<string, string>,
+    request: string,
+  ): Promise<SlashExpansion> {
     const rendered = await this.renderPrompt(prompt.server, prompt.name, args);
     return {
-      text: remainder ? `${rendered}\n\n${remainder}` : rendered,
+      text: request ? `${rendered}\n\n${request}` : rendered,
       name: prompt.name,
       template: rendered,
-      request: remainder,
+      request,
     };
   }
 
@@ -233,6 +270,27 @@ export class McpHub {
       }),
     );
   }
+}
+
+/** "Load the", "please use my", "run" …, at the very start of a message. */
+const LOAD_PHRASE = /^\s*(?:please\s+)?(?:load|use|run|apply)\s+(?:(?:the|my)\s+)?/i;
+/** What may sit between the phrase and your request: "from the library", punctuation, "and then". */
+const PHRASE_TAIL =
+  /^(?:\s+from\s+(?:the\s+|my\s+)?(?:prompt[\s_-]*)?library)?[\s.:;,!-]*(?:(?:and\s+)?then\b|and\b)?[\s,]*/i;
+
+const nameKey = (name: string) =>
+  name
+    .trim()
+    .toLowerCase()
+    .replace(/[\s_-]+/g, "-");
+
+/** The prompt with this name, exactly or else ignoring case and spaces, hyphens or underscores. */
+function findPrompt(prompts: McpPrompt[], name: string, server?: string): McpPrompt | undefined {
+  const candidates = prompts.filter((entry) => !server || entry.server === server);
+  return (
+    candidates.find((entry) => entry.name === name) ??
+    candidates.find((entry) => nameKey(entry.name) === nameKey(name))
+  );
 }
 
 export function parseSlashArgs(input: string): {
