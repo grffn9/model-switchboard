@@ -137,3 +137,53 @@ export function focusAfterRedraw(before, after, focused) {
 export function sessionsChanged(previous, next) {
   return JSON.stringify(previous) !== JSON.stringify(next);
 }
+
+/**
+ * The sessions one sidebar view shows on screen: those `filterSessions` lists, minus any in a
+ * folder group you folded. While the list is filtered every group is open, so none are left out.
+ * @template {{ title: string, folder: string | null, archived?: boolean }} T
+ * @param {T[]} sessions
+ * @param {string} query
+ * @param {boolean} archived
+ * @param {Set<string>} collapsed Keys of the folded groups: a folder, or "" for Chats.
+ * @returns {T[]}
+ */
+export function visibleSessions(sessions, query, archived, collapsed) {
+  const shown = filterSessions(sessions, query, archived);
+  if (query.trim()) return shown;
+  return shown.filter((session) => !collapsed.has(session.folder ?? ""));
+}
+
+/**
+ * The ids Select all picks: every session given except running ones, which can't be deleted.
+ * @param {{ id: string, status: string }[]} sessions
+ * @returns {string[]}
+ */
+export function selectableIds(sessions) {
+  return sessions.filter((session) => session.status !== "running").map((session) => session.id);
+}
+
+/**
+ * What is left of a selection once the list changes: only ids still among `shown` and not
+ * running, so a delete never reaches a session you can't see or one that started a run.
+ * @param {string[]} selected
+ * @param {{ id: string, status: string }[]} shown
+ * @returns {string[]}
+ */
+export function keepSelected(selected, shown) {
+  const allowed = new Set(selectableIds(shown));
+  return selected.filter((id) => allowed.has(id));
+}
+
+/**
+ * The confirmation asked before deleting the selected sessions.
+ * @param {{ title: string }[]} sessions
+ * @returns {string}
+ */
+export function deleteManyPrompt(sessions) {
+  const [only] = sessions;
+  if (sessions.length === 1 && only) {
+    return `Delete "${only.title}"? Its saved transcript is removed.`;
+  }
+  return `Delete ${sessions.length} sessions? Their saved transcripts are removed.`;
+}

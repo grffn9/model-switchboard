@@ -1,11 +1,15 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
+  deleteManyPrompt,
   filterSessions,
   focusAfterRedraw,
   groupSessions,
+  keepSelected,
   newSessionLabel,
+  selectableIds,
   sessionsChanged,
+  visibleSessions,
 } from "../public/sidebar.js";
 
 function session(id: string, folder: string | null) {
@@ -178,4 +182,48 @@ test("a new title, status, unread mark or order counts as a change", () => {
   assert.equal(sessionsChanged(before, edit(1, { unread: true })), true);
   assert.equal(sessionsChanged(before, [...before].reverse()), true);
   assert.equal(sessionsChanged(before, before.slice(1)), true);
+});
+
+// Selecting sessions to delete them together.
+function entry(id: string, folder: string | null, status = "idle", archived = false) {
+  return { id, title: id, folder, status, archived };
+}
+
+const APP = "C:\\dev\\app";
+const LISTED = [
+  entry("a", APP),
+  entry("b", APP, "running"),
+  entry("c", null),
+  entry("d", null, "idle", true),
+];
+
+test("the sessions you can see leave out folded folders, unless the list is filtered", () => {
+  assert.deepEqual(ids(visibleSessions(LISTED, "", false, new Set())), ["a", "b", "c"]);
+  assert.deepEqual(ids(visibleSessions(LISTED, "", false, new Set([APP]))), ["c"]);
+  assert.deepEqual(ids(visibleSessions(LISTED, "", false, new Set([""]))), ["a", "b"]);
+  // While filtering every group is open, so a match in a folded one still shows.
+  assert.deepEqual(ids(visibleSessions(LISTED, "app", false, new Set([APP]))), ["a", "b"]);
+  assert.deepEqual(ids(visibleSessions(LISTED, "", true, new Set())), ["d"]);
+});
+
+test("Select all picks every session you can see except running ones", () => {
+  assert.deepEqual(selectableIds(visibleSessions(LISTED, "", false, new Set())), ["a", "c"]);
+});
+
+test("a selection keeps only sessions still shown and not running", () => {
+  const shown = visibleSessions(LISTED, "", false, new Set());
+  // "d" is archived, so not in this view; "b" started running; "gone" was deleted elsewhere.
+  assert.deepEqual(keepSelected(["c", "b", "d", "gone", "a"], shown), ["c", "a"]);
+  assert.deepEqual(keepSelected([], shown), []);
+});
+
+test("deleting one selected session names it, and several are counted", () => {
+  assert.equal(
+    deleteManyPrompt([{ title: "Budget chart" }]),
+    'Delete "Budget chart"? Its saved transcript is removed.',
+  );
+  assert.equal(
+    deleteManyPrompt([{ title: "a" }, { title: "b" }, { title: "c" }]),
+    "Delete 3 sessions? Their saved transcripts are removed.",
+  );
 });
