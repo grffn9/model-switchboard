@@ -91,6 +91,36 @@ test("a prompt whose name ends in 'prompt' loads by its full name", async () => 
   });
 });
 
+test("a prompt loads by a loose name, in any word order and form", async () => {
+  await withLibrary(async (hub) => {
+    assert.deepEqual(
+      await hub.expand("Load the feature implementation prompt. Implement dark mode in settings."),
+      {
+        text: "Implement the feature with TDD.\n\nImplement dark mode in settings.",
+        name: "implement-feature",
+        template: "Implement the feature with TDD.",
+        request: "Implement dark mode in settings.",
+      },
+    );
+    const cases: [input: string, name: string][] = [
+      ["Load feature implementation prompt. Implement dark mode", "implement-feature"],
+      ["Use the reviewing code prompt on auth.ts", "code-review"],
+      ["Load the prompt creation prompt", "create-prompt"],
+    ];
+    for (const [input, name] of cases) {
+      assert.equal((await hub.expand(input))?.name, name, input);
+    }
+  });
+});
+
+test("a loose name that fits two prompts loads neither, but an exact name still loads", async () => {
+  await withLibrary(async (hub) => {
+    assert.equal(await hub.expand("Load the tests writing prompt. Go."), null);
+    assert.equal((await hub.expand("Load the write tests prompt. Go."))?.name, "write-tests");
+    assert.equal((await hub.expand("Load the test writing prompt. Go."))?.name, "test-writing");
+  });
+});
+
 test("words that only mention a prompt, or name none in the library, are left alone", async () => {
   await withLibrary(async (hub) => {
     assert.equal(await hub.expand("Load the system prompt into the model"), null);

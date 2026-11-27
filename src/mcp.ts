@@ -284,13 +284,30 @@ const nameKey = (name: string) =>
     .toLowerCase()
     .replace(/[\s_-]+/g, "-");
 
-/** The prompt with this name, exactly or else ignoring case and spaces, hyphens or underscores. */
+/** A word's rough stem, so "implementation" and "implement" or "creation" and "create" agree. */
+function stem(word: string): string {
+  const trimmed = word.replace(/(?:ions?|ings?|ed|es|s|e)$/, "");
+  const base = trimmed.length >= 3 ? trimmed : word;
+  return base.length >= 5 && base.endsWith("at") ? base.slice(0, -2) : base;
+}
+
+/** The name's words, stemmed and sorted, so word order and form don't matter. */
+const looseKey = (name: string) =>
+  nameKey(name).split("-").filter(Boolean).map(stem).sort().join("-");
+
+/**
+ * The prompt with this name: exactly, else ignoring case and spaces, hyphens or underscores, else
+ * by its words in any order and form ("feature implementation" for implement-feature) when only
+ * one prompt fits.
+ */
 function findPrompt(prompts: McpPrompt[], name: string, server?: string): McpPrompt | undefined {
   const candidates = prompts.filter((entry) => !server || entry.server === server);
-  return (
+  const exact =
     candidates.find((entry) => entry.name === name) ??
-    candidates.find((entry) => nameKey(entry.name) === nameKey(name))
-  );
+    candidates.find((entry) => nameKey(entry.name) === nameKey(name));
+  if (exact) return exact;
+  const loose = candidates.filter((entry) => looseKey(entry.name) === looseKey(name));
+  return loose.length === 1 ? loose[0] : undefined;
 }
 
 export function parseSlashArgs(input: string): {

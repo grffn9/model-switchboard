@@ -8,6 +8,9 @@ import {
 
 const prompts = {
   "implement-feature": "Implement the feature with TDD.",
+  // Close enough to each other that a loose name can't tell them apart.
+  "write-tests": "Write tests.",
+  "test-writing": "Teach test writing.",
   "create-prompt": "Interview me, then write a prompt.",
   "code-review": "Review the code.",
 };
