@@ -8,7 +8,14 @@ import { SessionError, SessionStore } from "../src/sessions.ts";
 import { BackendError } from "../src/types.ts";
 import type { RunEvent } from "../src/types.ts";
 import { UsageLedger } from "../src/usage.ts";
-import { fails, makeBackend, makeConfig, replies, scriptedAdapters } from "./helpers.ts";
+import {
+  fails,
+  makeAccount,
+  makeBackend,
+  makeConfig,
+  replies,
+  scriptedAdapters,
+} from "./helpers.ts";
 import type { Script } from "./helpers.ts";
 
 const temp: string[] = [];
@@ -353,6 +360,66 @@ test("a running session can't be archived, and a prompt to an archived one resto
   assert.equal(store.get(session.id).archived, false);
   release();
   await store.idle();
+});
+
+/** Two models on separate accounts, so a limit on one leaves the other routable. */
+function twoAccountSetup(scripts: Record<string, Script>) {
+  const backends = [
+    makeBackend({ id: "api", account: "a", skills: { chat: 10 } }),
+    makeBackend({ id: "other", account: "b", skills: { chat: 6 } }),
+  ];
+  const { adapters, calls } = scriptedAdapters(scripts);
+  const engine = new Engine({
+    config: makeConfig(backends, [makeAccount("a"), makeAccount("b")]),
+    ledger: new UsageLedger(":memory:"),
+    adapters,
+    env: {},
+  });
+  return { calls, store: new SessionStore(engine, null) };
+}
+
+test("a reply cut off by a limit is saved as the next model's answer alone", async () => {
+  const cutOff: Script = async function* () {
+    yield { type: "text", text: "half an ans" };
+    yield { type: "image", mime: "image/png", data: "AA==" };
+    throw new BackendError("rate_limit", "usage limit reached");
+  };
+  const { store, calls } = twoAccountSetup({ api: cutOff, other: replies("whole answer") });
+  const session = store.create(null);
+  store.send(session.id, { text: "hello" });
+  await store.idle();
+
+  assert.deepEqual(
+    calls.map((call) => call.backend),
+    ["api", "other"],
+  );
+  const done = store.get(session.id);
+  assert.equal(done.status, "idle");
+  const reply = done.messages[1];
+  assert.equal(reply?.content, "whole answer");
+  assert.equal(reply?.images, undefined);
+  assert.equal(reply?.label, "other");
+  assert.equal(reply?.failed, undefined);
+});
+
+test("a rerun never falls back, even when its model hits a limit", async () => {
+  const { store, calls } = twoAccountSetup({
+    api: replies("from api"),
+    other: fails(new BackendError("rate_limit", "usage limit reached")),
+  });
+  const session = store.create(null);
+  store.send(session.id, { text: "hello" });
+  await store.idle();
+
+  store.rerun(session.id, { backend: "other" });
+  await store.idle();
+  assert.deepEqual(
+    calls.map((call) => call.backend),
+    ["api", "other"],
+  );
+  const after = store.get(session.id);
+  assert.equal(after.messages[1]?.superseded, undefined);
+  assert.equal(after.messages[2]?.failed, true);
 });
 
 /** Two models, each at three effort levels, that say which one answered. */

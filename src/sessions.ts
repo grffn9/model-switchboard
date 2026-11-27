@@ -253,6 +253,8 @@ export class SessionStore {
       ],
       hints: { ...hints, private: Boolean(hints.private) || Boolean(user.private) },
       folder: session.folder ?? undefined,
+      // You asked for this model's answer to compare, so no other model stands in for it.
+      alone: true,
     });
   }
 
@@ -306,6 +308,11 @@ export class SessionStore {
             break;
           case "step":
           case "fallback": {
+            // A limit cut the reply off, and the next model answers in full.
+            if (event.type === "fallback" && event.restart) {
+              reply.content = "";
+              delete reply.images;
+            }
             // A fallback is marked only among steps, to show where the next agent took over.
             if (event.type === "fallback" && !reply.steps) break;
             const steps = (reply.steps ??= []);

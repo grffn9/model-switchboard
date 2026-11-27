@@ -898,6 +898,11 @@ function liveReply(userNode) {
         if (reply.steps) {
           addStep(reply, { tool: "fallback", summary: `${event.from} failed: ${event.reason}` });
         }
+        if (event.restart) {
+          // A limit cut the reply off; the next model answers in full.
+          content = addToReply(content, event);
+          drawReply(reply.body, content);
+        }
         $("composer-status").textContent = `${event.from} failed, trying the next model…`;
         break;
       case "step":

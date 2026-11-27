@@ -10,7 +10,7 @@ import { makeBackend, makeConfig, scriptedAdapters } from "./helpers.ts";
 const text = (value: string) => ({ type: "text", text: value });
 const image = (data: string) => ({ type: "image", mime: "image/png", data });
 
-function fold(events: { type: string }[]) {
+function fold(events: { type: string; restart?: boolean }[]) {
   return events.reduce(addToReply, emptyReply());
 }
 
@@ -68,4 +68,20 @@ test("the live reply holds the same text and images the reopened session draws",
   const live = fold(events);
   assert.deepEqual(live, { text: stored.content, images: stored.images ?? [] });
   assert.equal(live.images.length, 2);
+});
+
+test("a reply cut off by a limit is cleared, so only the next model's answer shows", () => {
+  const reply = fold([
+    text("half an ans"),
+    image("AAAA"),
+    { type: "fallback", restart: true },
+    text("whole answer"),
+  ]);
+  assert.equal(reply.text, "whole answer");
+  assert.deepEqual(reply.images, []);
+});
+
+test("a fallback before any reply leaves the reply as it was", () => {
+  const reply = fold([{ type: "fallback" }, text("answer")]);
+  assert.equal(reply.text, "answer");
 });
