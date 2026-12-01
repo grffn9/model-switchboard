@@ -1,6 +1,15 @@
 import path from "node:path";
-import { defaultReaders, findCommand, LiveUsage, UsageLedger } from "model-backends";
+import {
+  defaultListers,
+  defaultReaders,
+  findCommand,
+  LiveUsage,
+  ModelLists,
+  UsageLedger,
+} from "model-backends";
 import { appAdapters } from "./adapters/index.ts";
+import { Autopilot } from "./autopilot.ts";
+import { execText, shellCheck } from "./commands.ts";
 import { checkoutRoot, ConfigError, loadConfig, REPO_ROOT } from "./config.ts";
 import { Engine } from "./engine.ts";
 import { EnvFile } from "./env-file.ts";
@@ -37,6 +46,8 @@ async function main(): Promise<void> {
   const prices = new PriceList();
   // Reads ARTIFICIAL_ANALYSIS_API_KEY on each refresh, so a key added later needs no restart.
   const benchmarks = new Benchmarks();
+  // Each provider's own model list, read hourly, so new models appear without editing the config.
+  const modelLists = new ModelLists(defaultListers());
   const engine = new Engine({
     config,
     ledger,
@@ -45,6 +56,7 @@ async function main(): Promise<void> {
     liveUsage,
     prices,
     benchmarks,
+    modelLists,
   });
   engine.setInstructions(saved.instructions);
   // Keys saved in setup go to the .env file npm start loads, and apply without a restart.
@@ -62,17 +74,28 @@ async function main(): Promise<void> {
     hasCommand: (command) => findCommand(command) !== null,
     platform: process.platform,
   });
-  // Read provider usage now, so the first page load does not wait on it.
+  // Read provider usage and model lists now, so the first page load does not wait on them.
   void engine.refreshUsage();
   // Sessions, prompts included, are kept here on this machine, apart from the usage database.
   const sessions = new SessionStore(
     engine,
     path.resolve(REPO_ROOT, process.env.SWITCHBOARD_SESSIONS || "data/sessions"),
   );
+  // Kept per checkout under data/, like sessions, so worktrees of this repo don't share builds.
+  const autopilot = new Autopilot({
+    config: config.autopilot,
+    sessions,
+    engine,
+    exec: execText,
+    runCheck: shellCheck(process.env),
+    file: path.join(REPO_ROOT, "data", "autopilot.json"),
+    worktrees: path.join(REPO_ROOT, "data", "worktrees"),
+  });
   const server = createServer(engine, mcp, path.join(REPO_ROOT, "public"), {
     sessions,
     workspaceRoots: config.workspaces.roots,
     setup,
+    autopilot,
   });
 
   server.on("error", (error: NodeJS.ErrnoException) => {
@@ -95,13 +118,21 @@ async function main(): Promise<void> {
         `MCP ${entry.name}: ${entry.connected ? `${entry.promptCount} prompts` : `offline (${entry.error})`}`,
       );
     }
+    if (config.autopilot.enabled) {
+      const repos = config.autopilot.repos.length;
+      console.log(`Autopilot: watching ${repos} repo${repos === 1 ? "" : "s"}`);
+    }
     if (shouldOpenBrowser(process.argv, process.env, process.platform)) openBrowser(url);
+  });
+  void autopilot.start().catch((error: unknown) => {
+    console.error("Autopilot could not start:", error instanceof Error ? error.message : error);
   });
 
   let stopping = false;
   const shutdown = () => {
     if (stopping) return;
     stopping = true;
+    autopilot.stop();
     sessions.stopAll();
     server.closeAllConnections();
     server.close();

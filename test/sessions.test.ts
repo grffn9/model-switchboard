@@ -216,6 +216,34 @@ test("stop ends a running session", async () => {
   const stopped = store.get(session.id);
   assert.equal(stopped.status, "failed");
   assert.equal(stopped.messages.at(-1)?.error, "Stopped.");
+  assert.equal(stopped.messages.at(-1)?.stopped, true);
+});
+
+test("a run that fails on its own isn't marked as stopped", async () => {
+  const { store } = setup({ api: fails(new BackendError("bad_request", "No")) });
+  const session = store.create(null);
+  store.send(session.id, { text: "go" });
+  await store.idle();
+  const reply = store.get(session.id).messages.at(-1);
+  assert.ok(reply?.error);
+  assert.equal(reply.stopped, undefined);
+});
+
+test("a session can start with a title and a group, as an autopilot build does", async () => {
+  const repo = tempDir("switchboard-repo-");
+  const worktree = tempDir("switchboard-worktree-");
+  const { store } = setup({ cli: replies("Done.") });
+  const session = store.create(worktree, { title: "  #12   Add dark mode ", group: repo });
+  assert.equal(session.title, "#12 Add dark mode");
+  assert.equal(session.group, repo);
+  store.send(session.id, { text: "Build it" });
+  await store.idle();
+  const [summary] = store.list();
+  assert.equal(summary?.title, "#12 Add dark mode", "the first prompt doesn't retitle it");
+  assert.equal(summary?.group, repo);
+  // The folder picker offers the repo, since the worktree goes away.
+  assert.deepEqual(store.recentFolders(), [repo]);
+  assert.equal("group" in (store.list().find((entry) => entry.id !== session.id) ?? {}), false);
 });
 
 test("sessions are saved, and a run cut off by a restart is marked stopped", async () => {

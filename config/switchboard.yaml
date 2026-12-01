@@ -38,6 +38,25 @@ workspaces:
   # ~ is your home folder. ".." is the folder this repo sits in, where your other repos usually are.
   roots: [".."]
 
+autopilot:
+  # Builds GitHub issues labelled "autopilot: ready" into pull requests: an agent works in a new
+  # worktree, the checks below run, a model from another maker reviews the diff, and the dashboard
+  # opens the PR with your gh sign-in. It never merges. Needs the gh CLI, signed in.
+  enabled: false
+  # A relative folder resolves from this repo's main checkout, like workspaces.roots.
+  repos:
+    - folder: "."
+      checks: ["npm ci", "npm test", "npm run lint", "npm run typecheck"]
+  pollMinutes: 5
+  # Builds in progress at once, across every repo.
+  maxRunning: 1
+  # Your cap on builds started in any 24 hours.
+  maxPerDay: 5
+  # Times a build goes back to the agent with failed checks or review findings.
+  fixRounds: 2
+  # GitHub logins allowed to label an issue ready. Empty: only the account gh is signed in as.
+  labelers: []
+
 accounts:
   ghcp-pro:
     label: GitHub Copilot Pro
@@ -574,7 +593,9 @@ backends:
     id: codex-gpt-5.6-luna
     label: Codex · GPT-5.6 Luna
 
-  # Antigravity: every model in `agy models`. Its ids name the effort level.
+  # Antigravity: scored models. Its ids name the effort level. The app reads `agy models` hourly:
+  # one listed here that agy stops offering shows as unavailable, and one agy offers that isn't
+  # here can be picked by hand until you add it with scores.
   - <<: [*agy, *gemini-4-hydrogen]
     id: agy-gemini-4-hydrogen
     label: Antigravity · Gemini 4 Hydrogen

@@ -6,6 +6,7 @@ import {
   groupProviders,
   keyNote,
   linkSummary,
+  isPickable,
   modelOptionsKey,
   providerState,
   serverState,
@@ -100,6 +101,14 @@ test("the Model menu is rebuilt only when the set of pickable models changes", (
     modelOptionsKey([...backends, { id: "c", available: true, tasks: ["code"] }]),
     "a,c",
   );
+});
+
+test("a model only its provider lists can be picked, though it has no tasks", () => {
+  const listed = { id: "agy/gemini-4-neon", available: true, tasks: [], fromProvider: true };
+  assert.equal(isPickable(listed), true);
+  assert.equal(isPickable({ ...listed, available: false }), false);
+  assert.equal(isPickable({ id: "router", available: true, tasks: [] }), false);
+  assert.equal(modelOptionsKey([listed]), "agy/gemini-4-neon");
 });
 
 test("a file is named by its last path segment on any OS", () => {

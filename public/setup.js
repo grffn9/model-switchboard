@@ -94,13 +94,23 @@ export function serverState(server) {
 }
 
 /**
- * The models the Model menu offers. A backend with no tasks only makes routing decisions.
- * @param {{ id: string, available: boolean, tasks: string[] }[]} backends
+ * Whether the Model menu offers a backend. One with no tasks only makes routing decisions,
+ * unless its provider listed it and the config hasn't scored it yet.
+ * @param {{ id?: string, available: boolean, tasks: string[], fromProvider?: boolean }} backend
+ * @returns {boolean}
+ */
+export function isPickable(backend) {
+  return backend.available && (backend.tasks.length > 0 || backend.fromProvider === true);
+}
+
+/**
+ * The models the Model menu offers, as one string that changes when they do.
+ * @param {{ id: string, available: boolean, tasks: string[], fromProvider?: boolean }[]} backends
  * @returns {string}
  */
 export function modelOptionsKey(backends) {
   return backends
-    .filter((backend) => backend.available && backend.tasks.length)
+    .filter(isPickable)
     .map((backend) => backend.id)
     .join(",");
 }

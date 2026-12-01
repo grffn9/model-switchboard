@@ -6,7 +6,14 @@ import { APP_ADAPTERS } from "./adapters/index.ts";
 import { mainCheckoutRoot } from "./checkout.ts";
 import { TASKS } from "./types.ts";
 import type { Backend } from "model-backends";
-import type { Config, McpServerConfig, RoutedBackend, Task, WorkspacesConfig } from "./types.ts";
+import type {
+  AutopilotConfig,
+  Config,
+  McpServerConfig,
+  RoutedBackend,
+  Task,
+  WorkspacesConfig,
+} from "./types.ts";
 
 export { ConfigError };
 
@@ -131,6 +138,7 @@ export function parseConfig(
     backends: backends.map((backend) => routed(backend, extras.get(backend.id) ?? {})),
     mcpServers: asList(root.mcpServers, "mcpServers").map(parseMcpServer),
     workspaces: parseWorkspaces(root.workspaces, base),
+    autopilot: parseAutopilot(root.autopilot, base),
   };
 }
 /** A root folder: ~ is your home folder, and a relative path resolves from `base`. */
@@ -144,6 +152,48 @@ function parseWorkspaces(value: unknown, base: string): WorkspacesConfig {
   // By default, the folder the main checkout sits in, where sibling repos usually are.
   const roots = raw.roots === undefined ? [".."] : asList(raw.roots, "workspaces.roots");
   return { roots: roots.map((root) => resolveRoot(text(root, "workspaces.roots[]"), base)) };
+}
+
+/** A whole number from `min` to `max`, or `fallback` when the config leaves it out. */
+function count(value: unknown, where: string, fallback: number, min: number, max: number): number {
+  if (value === undefined) return fallback;
+  const number = Number(value);
+  if (!Number.isInteger(number) || number < min || number > max) {
+    throw new ConfigError(`${where} must be a whole number from ${min} to ${max}`);
+  }
+  return number;
+}
+
+function parseAutopilot(value: unknown, base: string): AutopilotConfig {
+  const raw = value === undefined ? {} : asRecord(value, "autopilot");
+  if (raw.enabled !== undefined && typeof raw.enabled !== "boolean") {
+    throw new ConfigError("autopilot.enabled must be true or false");
+  }
+  const repos = asList(raw.repos, "autopilot.repos").map((entry, index) => {
+    const where = `autopilot.repos[${index}]`;
+    const repo = asRecord(entry, where);
+    return {
+      folder: resolveRoot(text(repo.folder, `${where}.folder`), base),
+      checks: asList(repo.checks, `${where}.checks`).map((check) =>
+        text(check, `${where}.checks[]`),
+      ),
+    };
+  });
+  const folders = repos.map((repo) => repo.folder);
+  if (new Set(folders).size !== folders.length) {
+    throw new ConfigError("autopilot.repos lists the same folder twice");
+  }
+  return {
+    enabled: raw.enabled === true,
+    repos,
+    pollMs: count(raw.pollMinutes, "autopilot.pollMinutes", 5, 1, 1440) * 60_000,
+    maxRunning: count(raw.maxRunning, "autopilot.maxRunning", 1, 1, 10),
+    maxPerDay: count(raw.maxPerDay, "autopilot.maxPerDay", 5, 1, 100),
+    fixRounds: count(raw.fixRounds, "autopilot.fixRounds", 2, 0, 5),
+    labelers: asList(raw.labelers, "autopilot.labelers").map((login) =>
+      text(login, "autopilot.labelers[]").trim(),
+    ),
+  };
 }
 
 export function loadConfig(env: Env = process.env): Config {

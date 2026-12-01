@@ -1,3 +1,11 @@
+import {
+  autopilotStatus,
+  autopilotSummary,
+  capsText,
+  lastChecked,
+  STATE_LABELS,
+  stateTone,
+} from "./autopilot.js";
 import { ARTIFICIAL_ANALYSIS_SITE, benchmarkNote, benchmarkSummary } from "./benchmarks.js";
 import { isSetUp, limitModelName, readyGroups, usageGroups } from "./limits.js";
 import { parseMarkdown } from "./markdown.js";
@@ -11,7 +19,7 @@ import {
   thumbnailSource,
 } from "./paste.js";
 import { addToReply, emptyReply } from "./reply.js";
-import { createSetup, modelOptionsKey } from "./setup.js";
+import { createSetup, isPickable, modelOptionsKey } from "./setup.js";
 import {
   deleteManyPrompt,
   filterSessions,
@@ -526,15 +534,16 @@ function renderBackends(status) {
     const picked = select.value;
     select.querySelectorAll("optgroup").forEach((group) => group.remove());
     // A backend with no tasks only makes routing decisions, so it cannot be picked here.
-    const available = status.backends.filter(
-      (backend) => backend.available && backend.tasks.length,
-    );
+    const available = status.backends.filter(isPickable);
     for (const group of byAccount(status, available)) {
       const optgroup = el("optgroup");
       optgroup.label = group.account.label;
       for (const backend of group.backends) {
         const option = el("option", "", backend.label);
         option.value = backend.id;
+        if (backend.fromProvider) {
+          option.title = "Listed by the provider. Auto routing skips it until the config scores it";
+        }
         optgroup.append(option);
       }
       select.append(optgroup);
@@ -732,7 +741,107 @@ function showStatusError(error) {
   $("composer-status").textContent = error.message;
 }
 
+function autopilotButton(text, label, onClick) {
+  const button = el("button", "quiet mini", text);
+  button.type = "button";
+  button.setAttribute("aria-label", label);
+  button.addEventListener("click", async () => {
+    button.disabled = true;
+    try {
+      renderAutopilot(await onClick());
+    } catch (error) {
+      showStatusError(error);
+      button.disabled = false;
+    }
+  });
+  return button;
+}
+
+function buildItem(build) {
+  const item = el("li", "autopilot-build");
+  const head = el("div", "build-head");
+  const title = el("span", "build-title");
+  const issue = el("a", "build-issue", `#${build.issue}`);
+  issue.href = build.url;
+  issue.target = "_blank";
+  issue.rel = "noopener noreferrer";
+  issue.setAttribute("aria-label", `Issue ${build.issue} on GitHub`);
+  title.append(issue, ` ${build.title}`);
+  head.append(title, el("span", `status ${stateTone(build.state)}`, STATE_LABELS[build.state]));
+  item.append(head);
+  // Notes are also posted on GitHub, where backticks mark code; here they are plain text.
+  if (build.note) item.append(el("p", "footnote build-note", build.note.replaceAll("`", "")));
+  const actions = el("div", "account-actions");
+  if (build.sessionId && state.sessions.some((session) => session.id === build.sessionId)) {
+    const open = el("button", "quiet mini", "Open session");
+    open.type = "button";
+    open.setAttribute("aria-label", `Open the session building issue ${build.issue}`);
+    open.addEventListener("click", () => openSession(build.sessionId));
+    actions.append(open);
+  }
+  if (build.prUrl) {
+    const pr = el("a", "", "Pull request");
+    pr.href = build.prUrl;
+    pr.target = "_blank";
+    pr.rel = "noopener noreferrer";
+    actions.append(pr);
+  }
+  if (actions.childElementCount) item.append(actions);
+  return item;
+}
+
+function renderAutopilot(view) {
+  const container = $("autopilot");
+  const head = el("div", "row");
+  const tone = view.enabled && !view.paused ? "good" : "off";
+  head.append(el("span", `status ${tone}`, autopilotStatus(view)));
+  if (view.enabled) {
+    const actions = el("span", "autopilot-actions");
+    if (!view.paused) {
+      const check = autopilotButton("Check now", "Check GitHub for ready issues now", () =>
+        api("/api/autopilot/poll", {}),
+      );
+      check.disabled = view.checking;
+      actions.append(check);
+    }
+    actions.append(
+      autopilotButton(
+        view.paused ? "Resume" : "Pause",
+        view.paused ? "Resume autopilot" : "Pause autopilot",
+        () => api("/api/autopilot/pause", { paused: !view.paused }),
+      ),
+    );
+    head.append(actions);
+  }
+  const nodes = [head, el("p", "footnote", autopilotSummary(view))];
+  if (view.enabled) {
+    nodes.push(el("p", "footnote", `${lastChecked(view, Date.now())} ${capsText(view)}`));
+    if (view.error) {
+      const error = el("p", "footnote autopilot-error", `Last check failed: ${view.error}`);
+      error.setAttribute("role", "status");
+      nodes.push(error);
+    }
+  }
+  if (view.builds.length) {
+    const list = el("ul", "autopilot-builds");
+    list.append(...view.builds.map(buildItem));
+    nodes.push(list);
+  } else if (view.enabled) {
+    nodes.push(el("p", "muted autopilot-empty", "No builds yet."));
+  }
+  container.replaceChildren(...nodes);
+}
+
+async function refreshAutopilot() {
+  try {
+    renderAutopilot(await api("/api/autopilot"));
+  } catch (error) {
+    $("autopilot").replaceChildren(el("p", "muted", `Couldn't load autopilot: ${error.message}`));
+  }
+}
+
 async function refresh() {
+  refreshAutopilot();
   try {
     const status = await api("/api/status");
     renderUsage(status);
