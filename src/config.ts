@@ -85,6 +85,9 @@ function routed(backend: Backend, extras: Raw): RoutedBackend {
     speed: Number(extras.speed ?? 5),
     bias: Number(extras.bias ?? 0),
     requestWeight: Number(extras.requestWeight ?? 1),
+    ...(extras.benchmarkModel !== undefined && {
+      benchmarkModel: text(extras.benchmarkModel, `${where}.benchmarkModel`),
+    }),
   };
 }
 

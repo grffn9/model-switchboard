@@ -124,6 +124,11 @@ accounts:
     kind: api
 
 # skills: 0-10 starting estimates per task. A task left out means the backend cannot do it.
+#   With ARTIFICIAL_ANALYSIS_API_KEY set, the decision model also reads each model's measured
+#   Intelligence Index, and a measured speed replaces speed below.
+# speed: 0-10 estimate, used only for models Artificial Analysis doesn't list.
+# benchmarkModel: the model to look up in Artificial Analysis's list, when model names it
+#   differently. Matching ignores punctuation, so gpt-6.2-astra finds gpt-6-2-astra.
 # trust: low backends (free tiers, third-party hosts) never receive prompts flagged as private.
 # bias: small score nudge. Copilot and Gemini lead so Claude quota is spent where it matters.
 # price: USD per million tokens, used for budgets. Check these against your provider's pricing.

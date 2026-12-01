@@ -18,6 +18,7 @@ const STATIC_FILES: Record<string, [string, string]> = {
   "/": ["index.html", "text/html; charset=utf-8"],
   "/app.js": ["app.js", "text/javascript; charset=utf-8"],
   "/autopilot.js": ["autopilot.js", "text/javascript; charset=utf-8"],
+  "/benchmarks.js": ["benchmarks.js", "text/javascript; charset=utf-8"],
   "/limits.js": ["limits.js", "text/javascript; charset=utf-8"],
   "/markdown.js": ["markdown.js", "text/javascript; charset=utf-8"],
   "/menu.js": ["menu.js", "text/javascript; charset=utf-8"],
