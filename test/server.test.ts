@@ -624,3 +624,59 @@ test("closing the page's request closes the folder picker", async () => {
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("the autopilot routes show its view, pause it and check now", async () => {
+  const view = { enabled: true, paused: false, builds: [] as unknown[] };
+  let polls = 0;
+  const autopilot = {
+    view: () => structuredClone(view),
+    setPaused: (paused: boolean) => {
+      view.paused = paused;
+      return structuredClone(view);
+    },
+    poll: async () => {
+      polls += 1;
+    },
+  } as unknown as NonNullable<ServerExtras["autopilot"]>;
+  const { adapters } = scriptedAdapters({ only: replies("hi") });
+  const engine = new Engine({
+    config: makeConfig([makeBackend({ id: "only", skills: { chat: 8 } })]),
+    ledger,
+    adapters,
+    env: {},
+  });
+  const app = createServer(engine, undefined, path.resolve(import.meta.dirname, "..", "public"), {
+    autopilot,
+  });
+  await new Promise<void>((resolve) => app.listen(0, "127.0.0.1", resolve));
+  const base = `http://localhost:${(app.address() as AddressInfo).port}`;
+  const call = async (method: string, url: string, body?: unknown) => {
+    const res = await fetch(`${base}${url}`, {
+      method,
+      headers: body === undefined ? {} : { "content-type": "application/json" },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    return { status: res.status, body: (await res.json()) as Record<string, unknown> };
+  };
+  try {
+    assert.deepEqual((await call("GET", "/api/autopilot")).body, view);
+    const paused = await call("POST", "/api/autopilot/pause", { paused: true });
+    assert.equal(paused.body.paused, true);
+    assert.equal((await call("POST", "/api/autopilot/pause", { paused: "yes" })).status, 400);
+    const polled = await call("POST", "/api/autopilot/poll", {});
+    assert.equal(polled.status, 200);
+    assert.equal(polls, 1);
+    assert.equal((await call("POST", "/api/autopilot/nothing", {})).status, 404);
+    const script = await fetch(`${base}/autopilot.js`);
+    assert.equal(script.headers.get("content-type"), "text/javascript; charset=utf-8");
+  } finally {
+    await new Promise((resolve) => app.close(resolve));
+  }
+});
+
+test("without autopilot, its routes are not found", async () => {
+  assert.equal(
+    (await request("GET", "/api/autopilot", { headers: { host: "localhost" } })).status,
+    404,
+  );
+});

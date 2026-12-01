@@ -1,6 +1,8 @@
 import path from "node:path";
 import { defaultReaders, findCommand, LiveUsage, UsageLedger } from "model-backends";
 import { appAdapters } from "./adapters/index.ts";
+import { Autopilot } from "./autopilot.ts";
+import { execText, shellCheck } from "./commands.ts";
 import { checkoutRoot, ConfigError, loadConfig, REPO_ROOT } from "./config.ts";
 import { Engine } from "./engine.ts";
 import { EnvFile } from "./env-file.ts";
@@ -65,10 +67,21 @@ async function main(): Promise<void> {
     engine,
     path.resolve(REPO_ROOT, process.env.SWITCHBOARD_SESSIONS || "data/sessions"),
   );
+  // Kept per checkout under data/, like sessions, so worktrees of this repo don't share builds.
+  const autopilot = new Autopilot({
+    config: config.autopilot,
+    sessions,
+    engine,
+    exec: execText,
+    runCheck: shellCheck(process.env),
+    file: path.join(REPO_ROOT, "data", "autopilot.json"),
+    worktrees: path.join(REPO_ROOT, "data", "worktrees"),
+  });
   const server = createServer(engine, mcp, path.join(REPO_ROOT, "public"), {
     sessions,
     workspaceRoots: config.workspaces.roots,
     setup,
+    autopilot,
   });
 
   server.on("error", (error: NodeJS.ErrnoException) => {
@@ -91,13 +104,21 @@ async function main(): Promise<void> {
         `MCP ${entry.name}: ${entry.connected ? `${entry.promptCount} prompts` : `offline (${entry.error})`}`,
       );
     }
+    if (config.autopilot.enabled) {
+      const repos = config.autopilot.repos.length;
+      console.log(`Autopilot: watching ${repos} repo${repos === 1 ? "" : "s"}`);
+    }
     if (shouldOpenBrowser(process.argv, process.env, process.platform)) openBrowser(url);
+  });
+  void autopilot.start().catch((error: unknown) => {
+    console.error("Autopilot could not start:", error instanceof Error ? error.message : error);
   });
 
   let stopping = false;
   const shutdown = () => {
     if (stopping) return;
     stopping = true;
+    autopilot.stop();
     sessions.stopAll();
     server.closeAllConnections();
     server.close();
