@@ -563,3 +563,22 @@ test("by default, relative paths resolve from the main checkout, even in a workt
   assert.equal(checkoutRoot(), mainCheckoutRoot(repo));
   assert.deepEqual(parseConfig(shipped, {}).workspaces.roots, [path.dirname(checkoutRoot())]);
 });
+
+test("a backend can name the model to look up in the benchmark list", () => {
+  const source = (extra: string) => `
+accounts: { a: { kind: api } }
+backends:
+  - id: b
+    account: a
+    adapter: openai
+    model: host/house-name
+    apiKeyEnv: KEY
+    baseUrl: https://example.test
+    skills: { chat: 5 }
+${extra}
+`;
+  const named = parseConfig(source("    benchmarkModel: gpt-6-luna"), {});
+  assert.equal(named.backends[0]?.benchmarkModel, "gpt-6-luna");
+  assert.equal(parseConfig(source(""), {}).backends[0]?.benchmarkModel, undefined);
+  assert.throws(() => parseConfig(source('    benchmarkModel: ""'), {}), /benchmarkModel/);
+});

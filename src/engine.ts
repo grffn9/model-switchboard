@@ -13,6 +13,7 @@ import type { LiveUsage, UsageLedger } from "model-backends";
 import { chooseEffort } from "./effort.ts";
 import type { McpHub } from "./mcp.ts";
 import { listPriceFor } from "./pricing.ts";
+import type { Benchmarks } from "./benchmarks.ts";
 import type { PriceList } from "./pricing.ts";
 import { detectSensitive } from "./privacy.ts";
 import {
@@ -83,6 +84,8 @@ export interface EngineDeps {
   liveUsage?: LiveUsage;
   /** Model list prices, read from OpenRouter; the config's prices fill in without it. */
   prices?: PriceList;
+  /** Model benchmarks from Artificial Analysis; routing keeps to the config's without them. */
+  benchmarks?: Benchmarks;
   env?: Record<string, string | undefined>;
   hasCommand?: (command: string) => boolean;
   now?: () => number;
@@ -239,10 +242,13 @@ export class Engine {
     );
   }
 
-  /** Reads provider usage for accounts that have a backend set up, when it is due. */
-  /** Reads provider usage and, once a day, model list prices. */
+  /** Reads provider usage and, once a day, model list prices and benchmarks. */
   async refreshUsage(has: Lookup = this.lookup()): Promise<void> {
-    await Promise.all([this.deps.prices?.refresh(), this.refreshLiveUsage(has)]);
+    await Promise.all([
+      this.deps.prices?.refresh(),
+      this.deps.benchmarks?.refresh(),
+      this.refreshLiveUsage(has),
+    ]);
   }
 
   private async refreshLiveUsage(has: Lookup): Promise<void> {
@@ -301,6 +307,8 @@ export class Engine {
         /** Set up and its account can take a prompt right now. */
         ready: blocked === null,
         reason: blocked,
+        /** What Artificial Analysis measured for its model, when it lists it. */
+        benchmark: this.deps.benchmarks?.get(backend) ?? null,
         /** When a pause of this model alone ends, for accounts with per-model limits. */
         pausedUntil: this.deps.ledger.modelCooldown(backend.id, now)?.until ?? null,
       };
@@ -309,6 +317,7 @@ export class Engine {
       now,
       accounts,
       backends,
+      benchmarks: this.deps.benchmarks?.status() ?? null,
       mcp: this.deps.mcp?.status() ?? [],
       recent: this.deps.ledger.recent(12),
     };
@@ -427,6 +436,7 @@ export class Engine {
           headroom: this.headroom(backend, usage),
           quotaKnown,
           listPrice: listPriceFor(backend, this.deps.config.backends, this.deps.prices),
+          benchmark: this.deps.benchmarks?.get(backend) ?? null,
         });
       }
     }
@@ -460,10 +470,13 @@ export class Engine {
 
       // Decision models answer typed questions; chat models get the same question as a prompt.
       const typed = backend.adapter === "decisions";
+      const top = this.deps.benchmarks?.status().topIntelligence ?? null;
       const decision = typed
-        ? buildDecisionQuestions(input, ranked, this.byId, priority, inFolder)
+        ? buildDecisionQuestions(input, ranked, this.byId, priority, inFolder, top)
         : undefined;
-      const prompt = typed ? "" : buildDecisionPrompt(input, ranked, this.byId, priority, inFolder);
+      const prompt = typed
+        ? ""
+        : buildDecisionPrompt(input, ranked, this.byId, priority, inFolder, top);
       const timeout = AbortSignal.timeout(decisionTimeoutMs);
       const callSignal = AbortSignal.any([signal, timeout]);
       let output = "";

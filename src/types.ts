@@ -60,6 +60,19 @@ export interface RoutedBackend extends Backend {
   speed: number;
   bias: number;
   requestWeight: number;
+  /** The model id to look up in Artificial Analysis's list, when it differs from model. */
+  benchmarkModel?: string;
+}
+
+/** What Artificial Analysis measured for a candidate's model. */
+export interface CandidateBenchmark {
+  /** The model's name there, effort included, such as "GPT-6.2 Astra (Max)". */
+  name: string;
+  effort: Effort | null;
+  /** The Artificial Analysis Intelligence Index, or null when not measured. */
+  intelligence: number | null;
+  /** Mean output tokens per second on the provider's API, or null when not measured. */
+  tokensPerSecond: number | null;
 }
 
 export interface McpServerConfig {
@@ -172,6 +185,8 @@ export interface Candidate {
    * config. It measures how heavy the model is, also for subscriptions. Null when unknown.
    */
   listPrice: { input: number; output: number } | null;
+  /** The model's benchmark from Artificial Analysis, or null when there is none. */
+  benchmark: CandidateBenchmark | null;
 }
 
 export interface Decision {

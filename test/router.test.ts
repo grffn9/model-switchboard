@@ -154,6 +154,7 @@ test("fallbacks try each other account's best first, and accounts under the rese
     quotaKnown: true,
     costClass: "subscription" as const,
     listPrice: null,
+    benchmark: null,
   });
   const ranked = [
     candidate("a1", "a"),
@@ -478,6 +479,7 @@ function candidate(id: string, score: number, listPrice: Candidate["listPrice"])
     quotaKnown: true,
     costClass: "subscription",
     listPrice,
+    benchmark: null,
   };
 }
 
@@ -575,4 +577,103 @@ test("blendPick follows a sure decision model, and the scores when it is unsure"
   // Options it gave no probability, such as ones a re-rank added, count as zero.
   assert.equal(blendPick(pool, { gone: 1 }, 0.9).id, "top");
   assert.equal(blendPick(pool, { third: 1 }, 0.9).id, "third");
+});
+
+const measured = (intelligence: number, speed: number) => ({
+  name: `Measured ${intelligence}`,
+  effort: "high" as const,
+  intelligence,
+  tokensPerSecond: speed * 20,
+  speed,
+});
+
+test("a measured speed replaces the config's estimate in the score", () => {
+  const account = makeAccount("main");
+  const slow = makeBackend({ id: "slow", speed: 9 });
+  const fast = makeBackend({ id: "fast", speed: 1 });
+  const ranked = rankCandidates(
+    [
+      { backend: slow, account, headroom: 1, benchmark: measured(50, 1) },
+      { backend: fast, account, headroom: 1, benchmark: measured(50, 9) },
+    ],
+    "chat",
+    "fast",
+    2,
+    0.05,
+  );
+  assert.deepEqual(
+    ranked.map((candidate) => candidate.id),
+    ["fast", "slow"],
+  );
+  assert.deepEqual(ranked[0]?.benchmark, {
+    name: "Measured 50",
+    effort: "high",
+    intelligence: 50,
+    tokensPerSecond: 180,
+  });
+});
+
+test("decision models read each candidate's benchmark and how to weigh it", () => {
+  const account = makeAccount("main");
+  const a = makeBackend({ id: "a" });
+  const b = makeBackend({ id: "b" });
+  const ranked = rankCandidates(
+    [
+      { backend: a, account, headroom: 1, benchmark: measured(62, 5) },
+      { backend: b, account, headroom: 1 },
+    ],
+    "chat",
+    "balanced",
+    2,
+    0.05,
+  );
+  const backends = new Map([a, b].map((backend) => [backend.id, backend]));
+  const prompt = buildDecisionPrompt({ request: "hi" }, ranked, backends, "balanced", false, 65);
+  assert.match(prompt, /- a \|.*\| Intelligence Index 62 at high effort, 100 output tokens\/s$/m);
+  assert.match(prompt, /- b \|.*\| no benchmark$/m);
+  assert.match(prompt, /the strongest model measured scores 65/);
+
+  const { questions } = buildDecisionQuestions(
+    { request: "hi" },
+    ranked,
+    backends,
+    "balanced",
+    false,
+    65,
+  );
+  const backend = questions.backend as {
+    instructions: string;
+    criteria: Record<string, OptionGuide>;
+  };
+  assert.match(backend.instructions, /Artificial Analysis/);
+  assert.equal(
+    backend.criteria.a?.benchmark,
+    "Intelligence Index 62 at high effort, 100 output tokens/s",
+  );
+  assert.equal(backend.criteria.b?.benchmark, undefined);
+  assert.match(backend.criteria.a?.strengths ?? "", /estimated/);
+
+  // With no benchmark anywhere, nothing is said about them.
+  const plain = rankCandidates([{ backend: b, account, headroom: 1 }], "chat", "balanced", 2, 0.05);
+  assert.doesNotMatch(
+    buildDecisionPrompt({ request: "hi" }, plain, backends, "balanced"),
+    /Artificial Analysis/,
+  );
+});
+
+test("a cheaper model that measures weaker does not outclass a stronger one", () => {
+  const backends = new Map(
+    [
+      makeBackend({ id: "strong", skills: { code: 9 } }),
+      makeBackend({ id: "cheap", skills: { code: 9 } }),
+    ].map((backend) => [backend.id, backend]),
+  );
+  const withIndex = (id: string, price: number, intelligence: number): Candidate => ({
+    ...candidate(id, 0.5, { input: price, output: price * 5 }),
+    benchmark: { name: id, effort: null, intelligence, tokensPerSecond: null },
+  });
+  const weaker = optionGuides([withIndex("strong", 10, 62), withIndex("cheap", 1, 40)], backends);
+  assert.doesNotMatch(weaker.get("strong")?.not_for ?? "", /as strong on every task/);
+  const asStrong = optionGuides([withIndex("strong", 10, 62), withIndex("cheap", 1, 62)], backends);
+  assert.match(asStrong.get("strong")?.not_for ?? "", /Label cheap is as strong/);
 });

@@ -5,6 +5,7 @@ import { checkoutRoot, ConfigError, loadConfig, REPO_ROOT } from "./config.ts";
 import { Engine } from "./engine.ts";
 import { EnvFile } from "./env-file.ts";
 import { PriceList } from "./pricing.ts";
+import { Benchmarks } from "./benchmarks.ts";
 import { McpHub } from "./mcp.ts";
 import { openBrowser, shouldOpenBrowser } from "./open-browser.ts";
 import { createServer } from "./server.ts";
@@ -34,6 +35,8 @@ async function main(): Promise<void> {
   await mcp.connectAll();
   const liveUsage = new LiveUsage(defaultReaders());
   const prices = new PriceList();
+  // Reads ARTIFICIAL_ANALYSIS_API_KEY on each refresh, so a key added later needs no restart.
+  const benchmarks = new Benchmarks();
   const engine = new Engine({
     config,
     ledger,
@@ -41,6 +44,7 @@ async function main(): Promise<void> {
     mcp,
     liveUsage,
     prices,
+    benchmarks,
   });
   engine.setInstructions(saved.instructions);
   // Keys saved in setup go to the .env file npm start loads, and apply without a restart.
