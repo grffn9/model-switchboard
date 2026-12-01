@@ -1,5 +1,12 @@
 import path from "node:path";
-import { defaultReaders, findCommand, LiveUsage, UsageLedger } from "model-backends";
+import {
+  defaultListers,
+  defaultReaders,
+  findCommand,
+  LiveUsage,
+  ModelLists,
+  UsageLedger,
+} from "model-backends";
 import { appAdapters } from "./adapters/index.ts";
 import { checkoutRoot, ConfigError, loadConfig, REPO_ROOT } from "./config.ts";
 import { Engine } from "./engine.ts";
@@ -34,6 +41,8 @@ async function main(): Promise<void> {
   await mcp.connectAll();
   const liveUsage = new LiveUsage(defaultReaders());
   const prices = new PriceList();
+  // Each provider's own model list, read hourly, so new models appear without editing the config.
+  const modelLists = new ModelLists(defaultListers());
   const engine = new Engine({
     config,
     ledger,
@@ -41,6 +50,7 @@ async function main(): Promise<void> {
     mcp,
     liveUsage,
     prices,
+    modelLists,
   });
   engine.setInstructions(saved.instructions);
   // Keys saved in setup go to the .env file npm start loads, and apply without a restart.
@@ -58,7 +68,7 @@ async function main(): Promise<void> {
     hasCommand: (command) => findCommand(command) !== null,
     platform: process.platform,
   });
-  // Read provider usage now, so the first page load does not wait on it.
+  // Read provider usage and model lists now, so the first page load does not wait on them.
   void engine.refreshUsage();
   // Sessions, prompts included, are kept here on this machine, apart from the usage database.
   const sessions = new SessionStore(
