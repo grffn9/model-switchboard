@@ -4,6 +4,7 @@ import { ModelLists, UsageLedger } from "model-backends";
 import type { ListedModel } from "model-backends";
 import { Engine, RequestError } from "../src/engine.ts";
 import { applyModelLists } from "../src/model-lists.ts";
+import type { PriceList } from "../src/pricing.ts";
 import type { RoutedBackend, RunEvent } from "../src/types.ts";
 import { makeAccount, makeBackend, makeConfig, replies, scriptedAdapters } from "./helpers.ts";
 
@@ -188,4 +189,78 @@ test("picking a model the provider dropped is turned down with the reason", asyn
   assert.ok(error);
   assert.ok(!(error instanceof RequestError));
   assert.match(JSON.stringify(error), /no longer lists/);
+});
+
+test("a backend fixed at one effort matches the listed model with an {effort} slot", () => {
+  const fixed = makeBackend({
+    id: "agy-gpt-oss-120b",
+    label: "Antigravity · GPT-OSS 120B",
+    account: "agy",
+    adapter: "agy",
+    model: "gpt-oss-120b-medium",
+  });
+  const listed: ListedModel = {
+    id: "gpt-oss-120b-{effort}",
+    label: "GPT-OSS 120B",
+    efforts: ["low", "medium", "high"],
+    chat: true,
+  };
+  const { backends, unlisted } = applyModelLists([fixed], accounts("agy"), () => [listed], canList);
+  assert.equal(unlisted.size, 0);
+  assert.deepEqual(
+    backends.map((backend) => backend.id),
+    ["agy-gpt-oss-120b"],
+  );
+});
+
+test("a listed model takes its list price once prices load, even after the list", async () => {
+  const api = makeBackend({
+    id: "openai-gpt-6",
+    account: "api",
+    adapter: "openai",
+    baseUrl: "https://api.example.com/v1",
+    model: "gpt-6",
+  });
+  let loaded = false;
+  const prices = {
+    refresh: async () => {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      loaded = true;
+    },
+    get: (model: string) => (loaded && model === "gpt-7" ? { input: 1, output: 2 } : null),
+  } as unknown as PriceList;
+  const ledger = new UsageLedger(":memory:");
+  const { adapters } = scriptedAdapters({
+    "api/gpt-7": async function* () {
+      yield { type: "text", text: "hi" };
+      yield { type: "usage", inputTokens: 1_000_000, outputTokens: 1_000_000 };
+    },
+  });
+  const engine = new Engine({
+    config: makeConfig([api], [makeAccount("api", { kind: "api" })]),
+    ledger,
+    adapters,
+    prices,
+    modelLists: new ModelLists({
+      openai: async () => [{ id: "gpt-7", label: "GPT-7", efforts: [], chat: true }],
+    }),
+    env: {},
+    hasCommand: () => true,
+  });
+  await engine.refreshUsage();
+  await run(engine, "api/gpt-7");
+  assert.equal(ledger.recent(1)[0]?.usd, 3);
+});
+
+test("a model you pick from a provider's list isn't sent attachments", async () => {
+  const { engine, calls } = await engineWithList([hydrogen, neon]);
+  const events: RunEvent[] = [];
+  const request = {
+    messages: [{ role: "user" as const, content: "What is this?" }],
+    attachments: [{ name: "a.png", mime: "image/png", data: "AA==" }],
+    hints: { backend: "agy/gemini-4-neon" },
+  };
+  for await (const event of engine.run(request, new AbortController().signal)) events.push(event);
+  assert.equal(calls.length, 0);
+  assert.match(JSON.stringify(events), /Not known to read attachments/);
 });
