@@ -25,9 +25,19 @@ export function folderLabel(folder) {
 }
 
 /**
+ * The folder the sidebar lists a session under: its group when it has one, such as the repo an
+ * autopilot build belongs to, or else the folder it works in. Null is a tool-free chat.
+ * @param {{ folder: string | null, group?: string }} session
+ * @returns {string | null}
+ */
+export function groupFolder(session) {
+  return session.group ?? session.folder;
+}
+
+/**
  * The sessions one sidebar view lists: the main list or the archived ones, narrowed by a filter.
  * Every word of the filter must appear, ignoring case, in the session's title or its folder's name.
- * @template {{ title: string, folder: string | null, archived?: boolean }} T
+ * @template {{ title: string, folder: string | null, group?: string, archived?: boolean }} T
  * @param {T[]} sessions
  * @param {string} query
  * @param {boolean} archived
@@ -37,7 +47,8 @@ export function filterSessions(sessions, query, archived) {
   const words = query.toLowerCase().split(/\s+/).filter(Boolean);
   return sessions.filter((session) => {
     if (Boolean(session.archived) !== archived) return false;
-    const folder = session.folder ? folderLabel(session.folder) : "";
+    const listed = groupFolder(session);
+    const folder = listed ? folderLabel(listed) : "";
     const haystack = `${session.title}\n${folder}`.toLowerCase();
     return words.every((word) => haystack.includes(word));
   });
@@ -46,7 +57,7 @@ export function filterSessions(sessions, query, archived) {
 /**
  * Sessions under their folder, the most recently active folder first. Chats go last. Each group's
  * `folder` is where a new session started from it works, or null for a tool-free chat.
- * @template {{ folder: string | null }} T
+ * @template {{ folder: string | null, group?: string }} T
  * @param {T[]} sessions
  * @returns {SessionGroup<T>[]}
  */
@@ -54,7 +65,7 @@ export function groupSessions(sessions) {
   /** @type {Map<string, T[]>} */
   const groups = new Map();
   for (const session of sessions) {
-    const key = session.folder ?? "";
+    const key = groupFolder(session) ?? "";
     const list = groups.get(key) ?? [];
     list.push(session);
     groups.set(key, list);
@@ -141,7 +152,7 @@ export function sessionsChanged(previous, next) {
 /**
  * The sessions one sidebar view shows on screen: those `filterSessions` lists, minus any in a
  * folder group you folded. While the list is filtered every group is open, so none are left out.
- * @template {{ title: string, folder: string | null, archived?: boolean }} T
+ * @template {{ title: string, folder: string | null, group?: string, archived?: boolean }} T
  * @param {T[]} sessions
  * @param {string} query
  * @param {boolean} archived
@@ -151,7 +162,7 @@ export function sessionsChanged(previous, next) {
 export function visibleSessions(sessions, query, archived, collapsed) {
   const shown = filterSessions(sessions, query, archived);
   if (query.trim()) return shown;
-  return shown.filter((session) => !collapsed.has(session.folder ?? ""));
+  return shown.filter((session) => !collapsed.has(groupFolder(session) ?? ""));
 }
 
 /**
