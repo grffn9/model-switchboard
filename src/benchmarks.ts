@@ -190,6 +190,7 @@ export class Benchmarks {
   private async read(): Promise<void> {
     try {
       const entries: Entry[] = [];
+      let complete = false;
       for (let page = 1; page <= MAX_PAGES; page++) {
         const url = new URL(ARTIFICIAL_ANALYSIS_URL);
         if (page > 1) url.searchParams.set("page", String(page));
@@ -203,7 +204,15 @@ export class Benchmarks {
         if (!response.ok) throw new Error(`Artificial Analysis answered HTTP ${response.status}`);
         const result = parseArtificialAnalysis(await response.json());
         entries.push(...result.entries);
-        if (!result.hasMore) break;
+        if (!result.hasMore) {
+          complete = true;
+          break;
+        }
+      }
+      // Part of the list would drop models and skew the speed ranks and top index, so a list cut
+      // short counts as a failed read and the last whole one stays.
+      if (!complete) {
+        throw new Error(`Artificial Analysis listed more than ${MAX_PAGES} pages`);
       }
       if (!entries.length) throw new Error("Artificial Analysis listed no models");
       const variants = new Map<string, Benchmark[]>();
@@ -230,11 +239,20 @@ export class Benchmarks {
 
   /**
    * A backend's benchmark: its benchmarkModel's, else its model's, in the variant that fits it.
-   * Null when Artificial Analysis does not list the model.
+   * A name that ends in an effort, such as gpt-6-2-astra-xhigh, finds the model listed without
+   * it, at that effort when it was measured there; the exact name is tried first, so a model
+   * whose own name ends that way still matches. Null when Artificial Analysis does not list it.
    */
   get(backend: Pick<RoutedBackend, "model" | "efforts" | "benchmarkModel">): Benchmark | null {
-    const variants = this.variants.get(baseKey(backend.benchmarkModel ?? backend.model));
-    return variants ? pickVariant(variants, backend.efforts) : null;
+    const key = baseKey(backend.benchmarkModel ?? backend.model);
+    const exact = this.variants.get(key);
+    if (exact) return pickVariant(exact, backend.efforts);
+    const named = EFFORTS.find((effort) => key.endsWith(`-${effort}`));
+    const variants = named && this.variants.get(key.slice(0, -named.length - 1));
+    if (!variants) return null;
+    return (
+      variants.find((variant) => variant.effort === named) ?? pickVariant(variants, backend.efforts)
+    );
   }
 
   status(): BenchmarkStatus {
