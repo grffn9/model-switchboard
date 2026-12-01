@@ -44,6 +44,15 @@ export function makeConfig(
     backends,
     mcpServers: [],
     workspaces: { roots: [] },
+    autopilot: {
+      enabled: false,
+      repos: [],
+      pollMs: 300_000,
+      maxRunning: 1,
+      maxPerDay: 5,
+      fixRounds: 2,
+      labelers: [],
+    },
   };
 }
 

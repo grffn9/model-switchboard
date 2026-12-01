@@ -38,6 +38,25 @@ workspaces:
   # ~ is your home folder. ".." is the folder this repo sits in, where your other repos usually are.
   roots: [".."]
 
+autopilot:
+  # Builds GitHub issues labelled "autopilot: ready" into pull requests: an agent works in a new
+  # worktree, the checks below run, a model from another maker reviews the diff, and the dashboard
+  # opens the PR with your gh sign-in. It never merges. Needs the gh CLI, signed in.
+  enabled: false
+  # A relative folder resolves from this repo's main checkout, like workspaces.roots.
+  repos:
+    - folder: "."
+      checks: ["npm ci", "npm test", "npm run lint", "npm run typecheck"]
+  pollMinutes: 5
+  # Builds in progress at once, across every repo.
+  maxRunning: 1
+  # Your cap on builds started in any 24 hours.
+  maxPerDay: 5
+  # Times a build goes back to the agent with failed checks or review findings.
+  fixRounds: 2
+  # GitHub logins allowed to label an issue ready. Empty: only the account gh is signed in as.
+  labelers: []
+
 accounts:
   ghcp-pro:
     label: GitHub Copilot Pro

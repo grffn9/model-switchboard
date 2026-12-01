@@ -563,3 +563,70 @@ test("by default, relative paths resolve from the main checkout, even in a workt
   assert.equal(checkoutRoot(), mainCheckoutRoot(repo));
   assert.deepEqual(parseConfig(shipped, {}).workspaces.roots, [path.dirname(checkoutRoot())]);
 });
+
+test("autopilot is off unless enabled, with defaults for every cap", () => {
+  const source = (autopilot: string) =>
+    `${autopilot}accounts: { a: { label: A } }
+backends:
+  - { id: x, account: a, adapter: agy, model: m, skills: { chat: 5 } }`;
+  const checkout = path.resolve(os.tmpdir(), "dev", "model-switchboard");
+  assert.deepEqual(parseConfig(source(""), {}, checkout).autopilot, {
+    enabled: false,
+    repos: [],
+    pollMs: 5 * 60_000,
+    maxRunning: 1,
+    maxPerDay: 5,
+    fixRounds: 2,
+    labelers: [],
+  });
+  const config = parseConfig(
+    source(`autopilot:
+  enabled: true
+  repos: [{ folder: ".", checks: ["npm test"] }, { folder: "../other" }]
+  pollMinutes: 10
+  maxRunning: 2
+  maxPerDay: 8
+  fixRounds: 0
+  labelers: [me]
+`),
+    {},
+    checkout,
+  ).autopilot;
+  assert.deepEqual(config, {
+    enabled: true,
+    repos: [
+      { folder: checkout, checks: ["npm test"] },
+      { folder: path.join(path.dirname(checkout), "other"), checks: [] },
+    ],
+    pollMs: 10 * 60_000,
+    maxRunning: 2,
+    maxPerDay: 8,
+    fixRounds: 0,
+    labelers: ["me"],
+  });
+});
+
+test("autopilot settings out of range or of the wrong kind are rejected", () => {
+  const source = (autopilot: string) =>
+    `autopilot: ${autopilot}
+accounts: { a: { label: A } }
+backends:
+  - { id: x, account: a, adapter: agy, model: m, skills: { chat: 5 } }`;
+  for (const [bad, message] of [
+    ["{ enabled: yes please }", /autopilot.enabled must be true or false/],
+    ["{ maxRunning: 0 }", /autopilot.maxRunning must be a whole number from 1 to 10/],
+    ["{ fixRounds: 1.5 }", /autopilot.fixRounds must be a whole number/],
+    ["{ repos: [{ checks: [] }] }", /autopilot.repos\[0\].folder must be a non-empty string/],
+    ["{ repos: [{ folder: a }, { folder: ./a }] }", /lists the same folder twice/],
+  ] as const) {
+    assert.throws(() => parseConfig(source(bad), {}), message, bad);
+  }
+});
+
+test("the shipped config has autopilot off, set up for this repo's own checks", () => {
+  const { autopilot } = parseConfig(shipped, {});
+  assert.equal(autopilot.enabled, false);
+  assert.deepEqual(autopilot.repos, [
+    { folder: checkoutRoot(), checks: ["npm ci", "npm test", "npm run lint", "npm run typecheck"] },
+  ]);
+});
