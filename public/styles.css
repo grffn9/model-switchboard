@@ -1482,6 +1482,56 @@ h1::before {
   box-shadow: inset 0 0 0 1.5px var(--line-strong);
 }
 
+/* Work in progress, such as an autopilot build: the running pulse, as on a session. */
+.status.running::before {
+  background: var(--accent);
+  animation: pulse 1.4s ease-in-out infinite;
+}
+
+/* Autopilot: the status row's controls, then one entry per build, split by hairlines. */
+.autopilot-actions {
+  display: inline-flex;
+  gap: var(--space-1);
+}
+
+.autopilot-builds {
+  margin: var(--space-3) 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.autopilot-build {
+  padding: var(--space-2) 0;
+  border-top: 1px solid var(--line);
+  font-size: var(--text-small);
+}
+
+.build-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--space-3);
+}
+
+.build-title {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.build-issue {
+  font-family: var(--font-mono);
+}
+
+.build-note {
+  margin-top: var(--space-1);
+  overflow-wrap: anywhere;
+}
+
+.autopilot-empty {
+  margin-top: var(--space-2);
+  font-size: var(--text-small);
+}
+
 .limit {
   margin-top: var(--space-2);
   color: var(--ink-muted);
@@ -2152,7 +2202,8 @@ dialog input[type="text"] {
     transition-duration: 0s !important;
   }
 
-  .dot.running {
+  .dot.running,
+  .status.running::before {
     animation: none;
     box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 35%, transparent);
   }

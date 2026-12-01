@@ -5,6 +5,7 @@ import path from "node:path";
 import { Engine, RequestError } from "./engine.ts";
 import { canPickFolder, FolderPickerError, pickFolder } from "./folder-picker.ts";
 import { firstExistingFolder, folderName, listFolders } from "./folders.ts";
+import type { Autopilot } from "./autopilot.ts";
 import type { McpHub } from "./mcp.ts";
 import { SessionError } from "./sessions.ts";
 import type { SessionStore } from "./sessions.ts";
@@ -16,6 +17,7 @@ const LOOPBACK = new Set(["localhost", "127.0.0.1", "[::1]"]);
 const STATIC_FILES: Record<string, [string, string]> = {
   "/": ["index.html", "text/html; charset=utf-8"],
   "/app.js": ["app.js", "text/javascript; charset=utf-8"],
+  "/autopilot.js": ["autopilot.js", "text/javascript; charset=utf-8"],
   "/limits.js": ["limits.js", "text/javascript; charset=utf-8"],
   "/markdown.js": ["markdown.js", "text/javascript; charset=utf-8"],
   "/menu.js": ["menu.js", "text/javascript; charset=utf-8"],
@@ -161,6 +163,8 @@ export interface ServerExtras {
   folderPicker?: FolderPicker;
   /** First-run setup: linking accounts, instructions and MCP servers. */
   setup?: SetupService;
+  /** Builds issues labelled ready into pull requests. */
+  autopilot?: Pick<Autopilot, "view" | "setPaused" | "poll">;
 }
 
 const nativeFolderPicker: FolderPicker = {
@@ -174,7 +178,28 @@ export function createServer(
   publicDir: string,
   extras: ServerExtras = {},
 ) {
-  const { sessions, workspaceRoots = [], folderPicker = nativeFolderPicker, setup } = extras;
+  const {
+    sessions,
+    workspaceRoots = [],
+    folderPicker = nativeFolderPicker,
+    setup,
+    autopilot,
+  } = extras;
+  const autopilotRoutes = async (req: IncomingMessage, res: ServerResponse, url: string) => {
+    if (!autopilot) throw new HttpError(404, "Not found");
+    const key = `${req.method} ${url}`;
+    if (key === "GET /api/autopilot") return sendJson(res, 200, autopilot.view());
+    if (key === "POST /api/autopilot/pause") {
+      const { paused } = await readJson(req);
+      if (typeof paused !== "boolean") throw new HttpError(400, "paused must be true or false");
+      return sendJson(res, 200, autopilot.setPaused(paused));
+    }
+    if (key === "POST /api/autopilot/poll") {
+      await autopilot.poll();
+      return sendJson(res, 200, autopilot.view());
+    }
+    throw new HttpError(404, "Not found");
+  };
   const setupRoutes = async (req: IncomingMessage, res: ServerResponse, url: string) => {
     if (!setup) throw new HttpError(404, "Not found");
     const key = `${req.method} ${url}`;
@@ -302,6 +327,9 @@ export function createServer(
       return sessionRoutes(req, res, parsed);
     }
     if (url === "/api/setup" || url.startsWith("/api/setup/")) return setupRoutes(req, res, url);
+    if (url === "/api/autopilot" || url.startsWith("/api/autopilot/")) {
+      return autopilotRoutes(req, res, url);
+    }
     if (key === "GET /api/folders") {
       return sendJson(res, 200, {
         roots: workspaceRoots,

@@ -35,6 +35,8 @@ export interface StoredMessage {
   images?: { mime: string; data: string }[];
   /** Agent turns: what the agent did on the way, oldest first. Never sent to a model. */
   steps?: { tool: string; summary: string }[];
+  /** Assistant turns: you stopped the run, rather than it failing. */
+  stopped?: boolean;
   stats?: { latencyMs: number; outputTokens: number; usd: number; estimated: boolean };
   error?: string;
   /** Both turns of a failed exchange are kept for you to read but never sent to a model. */
@@ -57,6 +59,11 @@ export interface SessionSummary {
   unread: boolean;
   /** Kept out of the sidebar's main list until it is restored. */
   archived: boolean;
+  /**
+   * The folder the sidebar lists it under, when that isn't the one it works in: an autopilot
+   * build works in a worktree but belongs with its repo.
+   */
+  group?: string;
 }
 
 export interface Session extends SessionSummary {
@@ -82,8 +89,26 @@ interface ActiveRun {
 }
 
 function summary(session: Session): SessionSummary {
-  const { id, title, folder, createdAt, updatedAt, status, unread, archived } = session;
-  return { id, title, folder, createdAt, updatedAt, status, unread, archived };
+  const { id, title, folder, createdAt, updatedAt, status, unread, archived, group } = session;
+  const entry: SessionSummary = {
+    id,
+    title,
+    folder,
+    createdAt,
+    updatedAt,
+    status,
+    unread,
+    archived,
+  };
+  if (group) entry.group = group;
+  return entry;
+}
+
+export interface CreateOptions {
+  /** A title to start with, kept when the first prompt is sent. */
+  title?: string;
+  /** The folder the sidebar lists the session under, if not its own. */
+  group?: string;
 }
 
 function titleFrom(text: string, attachments: string[]): string {
@@ -177,19 +202,23 @@ export class SessionStore {
     return structuredClone(this.find(id));
   }
 
-  /** Folders that sessions work in, most recently used first. */
+  /**
+   * Folders that sessions work in, most recently used first. For an autopilot build that is its
+   * repo, since its worktree goes away when the build ends.
+   */
   recentFolders(): string[] {
     const folders = this.list()
-      .map((session) => session.folder)
+      .map((session) => session.group ?? session.folder)
       .filter((folder): folder is string => folder !== null);
     return [...new Set(folders)];
   }
 
-  create(folder: string | null): Session {
+  create(folder: string | null, options: CreateOptions = {}): Session {
     const now = this.now();
+    const title = options.title?.replace(/\s+/g, " ").trim().slice(0, MAX_TITLE);
     const session: Session = {
       id: randomUUID(),
-      title: "New session",
+      title: title || "New session",
       folder: folder === null ? null : checkFolder(folder),
       createdAt: now,
       updatedAt: now,
@@ -199,6 +228,8 @@ export class SessionStore {
       messages: [],
       decision: null,
     };
+    if (title) session.renamed = true;
+    if (options.group) session.group = options.group;
     this.sessions.set(session.id, session);
     this.save(session);
     return structuredClone(session);
@@ -353,8 +384,10 @@ export class SessionStore {
       reply.error = error instanceof Error ? error.message : "The run failed";
       push({ type: "error", message: reply.error });
     }
-    if (run.controller.signal.aborted) reply.error = "Stopped.";
-    else if (!completed && !reply.error) reply.error = "The run ended before the model finished.";
+    if (run.controller.signal.aborted) {
+      reply.error = "Stopped.";
+      reply.stopped = true;
+    } else if (!completed && !reply.error) reply.error = "The run ended before the model finished.";
     // On a rerun, the answers this prompt already has.
     const earlier = session.messages.slice(session.messages.indexOf(user) + 1);
     if (reply.error) {

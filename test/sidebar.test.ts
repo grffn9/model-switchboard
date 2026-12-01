@@ -4,6 +4,7 @@ import {
   deleteManyPrompt,
   filterSessions,
   focusAfterRedraw,
+  groupFolder,
   groupSessions,
   keepSelected,
   newSessionLabel,
@@ -226,4 +227,17 @@ test("deleting one selected session names it, and several are counted", () => {
     deleteManyPrompt([{ title: "a" }, { title: "b" }, { title: "c" }]),
     "Delete 3 sessions? Their saved transcripts are removed.",
   );
+});
+
+test("an autopilot build is listed under its repo, not its worktree", () => {
+  const build = { ...session("build", "/data/worktrees/me-app-12"), group: "/home/me/app" };
+  const groups = groupSessions([build, session("mine", "/home/me/app")]);
+  assert.deepEqual(
+    groups.map((group) => [group.folder, group.list.map((entry) => entry.id)]),
+    [["/home/me/app", ["build", "mine"]]],
+  );
+  assert.deepEqual(ids(filterSessions([build], "app", false)), ["build"]);
+  assert.deepEqual(ids(visibleSessions([build], "", false, new Set(["/home/me/app"]))), []);
+  assert.equal(groupFolder(build), "/home/me/app");
+  assert.equal(groupFolder(session("chat", null)), null);
 });

@@ -81,12 +81,36 @@ export interface WorkspacesConfig {
   roots: string[];
 }
 
+/** A repo autopilot watches: its local folder and the commands that check a build. */
+export interface AutopilotRepo {
+  /** The repo's main checkout, as an absolute path. Builds run in worktrees made from it. */
+  folder: string;
+  /** Run in order in the build's worktree; the first that fails stops the rest. */
+  checks: string[];
+}
+
+/** Autopilot builds issues labelled `autopilot: ready` into pull requests. Off unless enabled. */
+export interface AutopilotConfig {
+  enabled: boolean;
+  repos: AutopilotRepo[];
+  pollMs: number;
+  /** Builds in progress at once, across every repo. */
+  maxRunning: number;
+  /** Your cap on builds started in any 24 hours. */
+  maxPerDay: number;
+  /** How many times a build goes back to the agent with failed checks or review findings. */
+  fixRounds: number;
+  /** GitHub logins allowed to label an issue ready. Empty means the one `gh` is signed in as. */
+  labelers: string[];
+}
+
 export interface Config {
   router: RouterConfig;
   accounts: Map<string, Account>;
   backends: RoutedBackend[];
   mcpServers: McpServerConfig[];
   workspaces: WorkspacesConfig;
+  autopilot: AutopilotConfig;
 }
 
 export interface RunHints {
