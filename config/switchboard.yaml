@@ -588,7 +588,9 @@ backends:
     id: codex-gpt-5.6-luna
     label: Codex · GPT-5.6 Luna
 
-  # Antigravity: every model in `agy models`. Its ids name the effort level.
+  # Antigravity: scored models. Its ids name the effort level. The app reads `agy models` hourly:
+  # one listed here that agy stops offering shows as unavailable, and one agy offers that isn't
+  # here can be picked by hand until you add it with scores.
   - <<: [*agy, *gemini-4-hydrogen]
     id: agy-gemini-4-hydrogen
     label: Antigravity · Gemini 4 Hydrogen

@@ -60,6 +60,11 @@ export interface RoutedBackend extends Backend {
   speed: number;
   bias: number;
   requestWeight: number;
+  /**
+   * Added because its provider lists the model and the config doesn't have it. It has no skill
+   * scores, so you can pick it but routing never chooses it.
+   */
+  fromProvider?: boolean;
 }
 
 export interface McpServerConfig {

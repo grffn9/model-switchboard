@@ -9,9 +9,10 @@ import {
   modelHeadroom,
   providerHeadroom,
 } from "model-backends";
-import type { LiveUsage, UsageLedger } from "model-backends";
+import type { LiveUsage, ModelLists, UsageLedger } from "model-backends";
 import { chooseEffort } from "./effort.ts";
 import type { McpHub } from "./mcp.ts";
+import { applyModelLists } from "./model-lists.ts";
 import { listPriceFor } from "./pricing.ts";
 import type { PriceList } from "./pricing.ts";
 import { detectSensitive } from "./privacy.ts";
@@ -83,6 +84,8 @@ export interface EngineDeps {
   liveUsage?: LiveUsage;
   /** Model list prices, read from OpenRouter; the config's prices fill in without it. */
   prices?: PriceList;
+  /** Each account's models as its provider lists them. Without it, the config's list stands. */
+  modelLists?: ModelLists;
   env?: Record<string, string | undefined>;
   hasCommand?: (command: string) => boolean;
   now?: () => number;
@@ -139,7 +142,11 @@ type Emit = (event: Exclude<OutputEvent, { type: "usage" }>) => void;
 
 export class Engine {
   private readonly deps: EngineDeps;
-  private byId: Map<string, RoutedBackend>;
+  /** The config's backends plus the models providers list that the config doesn't have. */
+  private all: RoutedBackend[] = [];
+  private byId = new Map<string, RoutedBackend>();
+  /** Config backends whose provider no longer lists their model, with why. */
+  private unlisted = new Map<string, string>();
   /** Backends whose model the provider says this account cannot use. */
   private readonly modelBlocks = new Map<string, number>();
   /** Your custom instructions from setup, sent with every prompt. */
@@ -147,13 +154,30 @@ export class Engine {
 
   constructor(deps: EngineDeps) {
     this.deps = deps;
-    this.byId = new Map(deps.config.backends.map((backend) => [backend.id, backend]));
+    this.mergeModelLists();
   }
 
   /** Swaps in a reloaded config, such as after setup saves a key, without a restart. */
   setConfig(config: Config): void {
     this.deps.config = config;
-    this.byId = new Map(config.backends.map((backend) => [backend.id, backend]));
+    this.mergeModelLists();
+  }
+
+  /** Merges the providers' latest model lists into the config's backends. */
+  private mergeModelLists(): void {
+    const lists = this.deps.modelLists;
+    const { backends, unlisted } = lists
+      ? applyModelLists(
+          this.deps.config.backends,
+          this.deps.config.accounts,
+          (account) => lists.get(account).models,
+          (backend) => lists.canList(backend),
+          (model) => this.deps.prices?.get(model) ?? null,
+        )
+      : { backends: this.deps.config.backends, unlisted: new Map<string, string>() };
+    this.all = backends;
+    this.unlisted = unlisted;
+    this.byId = new Map(backends.map((backend) => [backend.id, backend]));
   }
 
   /** Sets the instructions sent to every model a prompt is routed to. Blank for none. */
@@ -185,6 +209,8 @@ export class Engine {
     if ((this.modelBlocks.get(backend.id) ?? 0) > this.now()) {
       return { available: false, reason: "Model not available on this account" };
     }
+    const unlisted = this.unlisted.get(backend.id);
+    if (unlisted) return { available: false, reason: unlisted };
     return checkBackend(backend, this.deps.env ?? process.env, has);
   }
 
@@ -231,7 +257,7 @@ export class Engine {
 
   /** Drops a model's own limits when no backend on the account runs that model. */
   private usedLimits(account: Account, limits: LimitUsage[]): LimitUsage[] {
-    const models = this.deps.config.backends
+    const models = this.all
       .filter((backend) => backend.account === account.id)
       .map((backend) => backend.model);
     return limits.filter(
@@ -242,7 +268,26 @@ export class Engine {
   /** Reads provider usage for accounts that have a backend set up, when it is due. */
   /** Reads provider usage and, once a day, model list prices. */
   async refreshUsage(has: Lookup = this.lookup()): Promise<void> {
-    await Promise.all([this.deps.prices?.refresh(), this.refreshLiveUsage(has)]);
+    await Promise.all([
+      this.deps.prices?.refresh(),
+      this.refreshLiveUsage(has),
+      this.refreshModelLists(has),
+    ]);
+  }
+
+  /**
+   * Reads, when due, the model list of each account with a backend set up, and applies it. The
+   * config's own backends are checked here, so a model the provider stopped listing still lets
+   * its account be asked again.
+   */
+  private async refreshModelLists(has: Lookup): Promise<void> {
+    const lists = this.deps.modelLists;
+    if (!lists) return;
+    const env = this.deps.env ?? process.env;
+    await lists.refresh(
+      this.deps.config.backends.filter((backend) => checkBackend(backend, env, has).available),
+    );
+    this.mergeModelLists();
   }
 
   private async refreshLiveUsage(has: Lookup): Promise<void> {
@@ -250,7 +295,7 @@ export class Engine {
     const accounts = [...this.deps.config.accounts.values()].filter(
       (account) =>
         account.liveUsage &&
-        this.deps.config.backends.some(
+        this.all.some(
           (backend) => backend.account === account.id && this.availability(backend, has).available,
         ),
     );
@@ -283,7 +328,7 @@ export class Engine {
       liveSource: account.liveUsage?.source ?? null,
       ...(usage.get(account.id) as AccountUsage),
     }));
-    const backends = this.deps.config.backends.map((backend) => {
+    const backends = this.all.map((backend) => {
       const availability = this.availability(backend, has);
       const blocked = this.blockedReason(backend, usage.get(backend.account) as AccountUsage, has);
       return {
@@ -294,6 +339,8 @@ export class Engine {
         efforts: backend.efforts,
         trust: backend.trust,
         tasks: Object.keys(backend.skills),
+        /** Listed by its provider but not in the config: you can pick it, routing never does. */
+        fromProvider: backend.fromProvider === true,
         /** Can work in a folder with tools on. */
         agent: canWorkInFolder(backend),
         /** Set up: its key, sign-in or CLI is present. */
@@ -403,11 +450,15 @@ export class Engine {
     isPrivate: boolean,
     inFolder: boolean,
     has: Lookup,
+    picked: string | null = null,
   ): { ranked: Candidate[]; excluded: Decision["excluded"] } {
     const now = this.now();
     const inputs: RankInput[] = [];
     const excluded: Decision["excluded"] = [];
-    for (const backend of this.deps.config.backends) {
+    for (const backend of this.all) {
+      // A model only its provider lists has no scores to rank it by, so it runs only when picked.
+      const unscored = backend.fromProvider === true;
+      if (unscored && backend.id !== picked) continue;
       const account = this.account(backend);
       const usage = this.usage(account, now);
       let reason = this.blockedReason(backend, usage, has);
@@ -416,7 +467,7 @@ export class Engine {
       }
       if (!reason && isPrivate && backend.trust !== "high")
         reason = "Not trusted with private data";
-      if (!reason && !canHandle(backend, task, modes)) reason = `Cannot do ${task}`;
+      if (!reason && !unscored && !canHandle(backend, task, modes)) reason = `Cannot do ${task}`;
       if (reason) excluded.push({ id: backend.id, label: backend.label, reason });
       else {
         // No numbers from the provider and no cap of yours: available, but nothing is known.
@@ -426,7 +477,7 @@ export class Engine {
           account,
           headroom: this.headroom(backend, usage),
           quotaKnown,
-          listPrice: listPriceFor(backend, this.deps.config.backends, this.deps.prices),
+          listPrice: listPriceFor(backend, this.all, this.deps.prices),
         });
       }
     }
@@ -509,6 +560,7 @@ export class Engine {
     const fixedTask = hints.task ?? (inFolder ? "code" : undefined);
     let task = fixedTask ?? classify(lastText, modes);
     let complexity = estimateComplexity(lastText);
+    const forced = hints.backend && hints.backend !== "auto" ? hints.backend : null;
     let { ranked, excluded } = this.rank(
       task,
       modes,
@@ -517,9 +569,9 @@ export class Engine {
       isPrivate,
       inFolder,
       has,
+      forced,
     );
 
-    const forced = hints.backend && hints.backend !== "auto" ? hints.backend : null;
     if (forced) {
       const backend = this.byId.get(forced);
       if (!backend) throw new RequestError(`Unknown backend: ${forced}`);
@@ -910,9 +962,7 @@ export class Engine {
     if (minutes === null) {
       this.deps.ledger.clearCooldown(accountId);
       this.deps.ledger.clearModelCooldowns(
-        this.deps.config.backends
-          .filter((backend) => backend.account === accountId)
-          .map((backend) => backend.id),
+        this.all.filter((backend) => backend.account === accountId).map((backend) => backend.id),
       );
       return;
     }
