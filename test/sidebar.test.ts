@@ -10,6 +10,7 @@ import {
   newSessionLabel,
   selectableIds,
   sessionsChanged,
+  shouldReload,
   visibleSessions,
 } from "../public/sidebar.js";
 
@@ -240,4 +241,18 @@ test("an autopilot build is listed under its repo, not its worktree", () => {
   assert.deepEqual(ids(visibleSessions([build], "", false, new Set(["/home/me/app"]))), []);
   assert.equal(groupFolder(build), "/home/me/app");
   assert.equal(groupFolder(session("chat", null)), null);
+});
+
+test("the open session reloads when autopilot moves it on and the page isn't following", () => {
+  const loaded = { id: "a", status: "idle", updatedAt: 1 };
+  const same = { id: "a", status: "idle", updatedAt: 1 };
+  assert.equal(shouldReload(same, loaded, false), false);
+  assert.equal(shouldReload({ ...same, status: "running" }, loaded, false), true);
+  assert.equal(shouldReload({ ...same, updatedAt: 2 }, loaded, false), true);
+  assert.equal(shouldReload({ ...same, held: "Over." }, loaded, false), true);
+  // Already following, sending or loading it, or another session: nothing to do.
+  assert.equal(shouldReload({ ...same, status: "running" }, loaded, true), false);
+  assert.equal(shouldReload({ ...same, id: "b", status: "running" }, loaded, false), false);
+  assert.equal(shouldReload(undefined, loaded, false), false);
+  assert.equal(shouldReload(same, null, false), false);
 });

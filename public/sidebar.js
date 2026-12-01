@@ -140,6 +140,21 @@ export function focusAfterRedraw(before, after, focused) {
 }
 
 /**
+ * Whether the open session moved on without this page, such as autopilot starting its next
+ * turn or ending its build, so the page should load it again. Not while the page is already
+ * following, sending or loading it.
+ * @param {{ id: string, status: string, updatedAt: number, held?: string } | undefined} summary
+ * @param {{ id: string, updatedAt: number, held?: string } | null} loaded
+ * @param {boolean} busy
+ * @returns {boolean}
+ */
+export function shouldReload(summary, loaded, busy) {
+  if (!summary || !loaded || busy || summary.id !== loaded.id) return false;
+  if (summary.status === "running") return true;
+  return summary.updatedAt !== loaded.updatedAt || (summary.held ?? "") !== (loaded.held ?? "");
+}
+
+/**
  * Whether a poll of the session list returned anything the sidebar would draw differently.
  * @param {unknown[]} previous
  * @param {unknown[]} next

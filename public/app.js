@@ -3,6 +3,7 @@ import {
   autopilotSummary,
   capsText,
   lastChecked,
+  renderKey,
   STATE_LABELS,
   stateTone,
 } from "./autopilot.js";
@@ -29,6 +30,7 @@ import {
   newSessionLabel,
   selectableIds,
   sessionsChanged,
+  shouldReload,
   visibleSessions,
 } from "./sidebar.js";
 
@@ -63,6 +65,8 @@ const state = {
   /** Following the open session's run. Aborting it leaves the run going on the server. */
   follow: null,
   sending: false,
+  /** The hold message the composer shows, so it can be cleared when the hold ends. */
+  shownHold: "",
   folders: { roots: [], folders: [], recent: [] },
 };
 
@@ -715,14 +719,16 @@ function showStatusError(error) {
   $("composer-status").textContent = error.message;
 }
 
-function autopilotButton(text, label, onClick) {
+function autopilotButton(text, label, focus, onClick) {
   const button = el("button", "quiet mini", text);
   button.type = "button";
+  button.dataset.focus = focus;
   button.setAttribute("aria-label", label);
   button.addEventListener("click", async () => {
+    // Disabling a button moves focus off it, so the redraw is told where focus was.
     button.disabled = true;
     try {
-      renderAutopilot(await onClick());
+      renderAutopilot(await onClick(), focus);
     } catch (error) {
       showStatusError(error);
       button.disabled = false;
@@ -740,6 +746,7 @@ function buildItem(build) {
   issue.target = "_blank";
   issue.rel = "noopener noreferrer";
   issue.setAttribute("aria-label", `Issue ${build.issue} on GitHub`);
+  issue.dataset.focus = `issue:${build.id}`;
   title.append(issue, ` ${build.title}`);
   head.append(title, el("span", `status ${stateTone(build.state)}`, STATE_LABELS[build.state]));
   item.append(head);
@@ -750,6 +757,7 @@ function buildItem(build) {
     const open = el("button", "quiet mini", "Open session");
     open.type = "button";
     open.setAttribute("aria-label", `Open the session building issue ${build.issue}`);
+    open.dataset.focus = `session:${build.id}`;
     open.addEventListener("click", () => openSession(build.sessionId));
     actions.append(open);
   }
@@ -758,21 +766,38 @@ function buildItem(build) {
     pr.href = build.prUrl;
     pr.target = "_blank";
     pr.rel = "noopener noreferrer";
+    pr.dataset.focus = `pr:${build.id}`;
     actions.append(pr);
   }
   if (actions.childElementCount) item.append(actions);
   return item;
 }
 
-function renderAutopilot(view) {
+/** What the Autopilot panel last drew, so a refresh that changes nothing leaves it alone. */
+let autopilotDrawn = "";
+
+/**
+ * Draws the Autopilot panel when what it shows has changed. Focus stays on the same control
+ * across a redraw: the one that had it, or `focus`, the key of a button that was just pressed.
+ */
+function renderAutopilot(view, focus = null) {
   const container = $("autopilot");
+  const key = renderKey(
+    view,
+    Date.now(),
+    state.sessions.map((session) => session.id),
+  );
+  if (key === autopilotDrawn && !focus) return;
+  autopilotDrawn = key;
+  const active = document.activeElement;
+  const focused = focus ?? (container.contains(active) ? active?.dataset?.focus : null);
   const head = el("div", "row");
   const tone = view.enabled && !view.paused ? "good" : "off";
   head.append(el("span", `status ${tone}`, autopilotStatus(view)));
   if (view.enabled) {
     const actions = el("span", "autopilot-actions");
     if (!view.paused) {
-      const check = autopilotButton("Check now", "Check GitHub for ready issues now", () =>
+      const check = autopilotButton("Check now", "Check GitHub for ready issues now", "check", () =>
         api("/api/autopilot/poll", {}),
       );
       check.disabled = view.checking;
@@ -782,6 +807,7 @@ function renderAutopilot(view) {
       autopilotButton(
         view.paused ? "Resume" : "Pause",
         view.paused ? "Resume autopilot" : "Pause autopilot",
+        "pause",
         () => api("/api/autopilot/pause", { paused: !view.paused }),
       ),
     );
@@ -804,12 +830,17 @@ function renderAutopilot(view) {
     nodes.push(el("p", "muted autopilot-empty", "No builds yet."));
   }
   container.replaceChildren(...nodes);
+  if (!focused) return;
+  for (const node of container.querySelectorAll("[data-focus]")) {
+    if (node.dataset.focus === focused) node.focus();
+  }
 }
 
 async function refreshAutopilot() {
   try {
     renderAutopilot(await api("/api/autopilot"));
   } catch (error) {
+    autopilotDrawn = "";
     $("autopilot").replaceChildren(el("p", "muted", `Couldn't load autopilot: ${error.message}`));
   }
 }
@@ -830,6 +861,24 @@ async function refresh() {
 function setBusy(busy) {
   $("send").textContent = busy ? "Stop" : "Send";
   $("send").type = busy ? "button" : "submit";
+  renderHold();
+}
+
+/**
+ * A session autopilot holds takes no prompt from you, so the composer is off and says why.
+ * While its agent runs, Stop still works.
+ */
+function renderHold() {
+  const summary = state.sessions.find((session) => session.id === state.activeId);
+  const held = state.activeId ? (summary?.held ?? state.session?.held ?? "") : "";
+  const blocked = Boolean(held) && state.activeStatus !== "running";
+  $("prompt").disabled = blocked;
+  $("send").disabled = blocked;
+  if (blocked) $("composer-status").textContent = held;
+  else if ($("composer-status").textContent === state.shownHold) {
+    $("composer-status").textContent = "";
+  }
+  state.shownHold = blocked ? held : "";
 }
 
 function readFile(file) {
@@ -1141,6 +1190,7 @@ function showSession(session) {
   renderFolder();
   setBusy(session.status === "running");
   $("composer-status").textContent = "";
+  renderHold();
   if (session.status === "running") followRun(session.id, prompt);
   else if (session.unread) {
     api(`/api/sessions/${session.id}/seen`, {})
@@ -1177,6 +1227,7 @@ function newSession(folder = null) {
   renderFolder();
   setBusy(false);
   $("composer-status").textContent = "";
+  renderHold();
   renderSessions();
 }
 
@@ -1590,9 +1641,13 @@ function drawSessionList(container, query, archivedView) {
   }
 }
 
+/** The open session being loaded again because the server moved it on, or null. */
+let reloading = null;
+
 /**
  * Fetches the session list and redraws the sidebar. With `onlyIfChanged`, as on the timed poll, an
- * unchanged list isn't redrawn, so a click or hover in progress on a row isn't interrupted.
+ * unchanged list isn't redrawn, so a click or hover in progress on a row isn't interrupted. When
+ * the open session moved on without this page, it is loaded again.
  */
 async function refreshSessions({ onlyIfChanged = false } = {}) {
   try {
@@ -1600,6 +1655,15 @@ async function refreshSessions({ onlyIfChanged = false } = {}) {
     if (onlyIfChanged && !sessionsChanged(state.sessions, sessions)) return;
     state.sessions = sessions;
     renderSessions();
+    renderHold();
+    // Autopilot moves its sessions on by itself: show its next turn, or the end of its build.
+    const active = sessions.find((session) => session.id === state.activeId);
+    const busy = Boolean(state.follow) || state.sending || reloading !== null;
+    if (shouldReload(active, state.session, busy)) {
+      reloading = openSession(state.activeId).finally(() => {
+        reloading = null;
+      });
+    }
   } catch (error) {
     showStatusError(error);
   }
