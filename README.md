@@ -2,7 +2,7 @@
 
 A local dashboard that sends each prompt to the best AI model you have access to. A small decision model reads the prompt, weighs each model's strengths, cost and remaining quota, and picks one. If that model fails or hits a limit, the prompt moves to the next best.
 
-- **Routes across subscriptions and APIs:** GitHub Copilot, Codex, Gemini, two Claude accounts, the Claude, OpenAI, Gemini, xAI, Mistral, Groq and DeepSeek APIs, and cheap open models through OpenRouter. Every model each subscription offers is configured, at every effort level it accepts.
+- **Routes across subscriptions and APIs:** GitHub Copilot, ChatGPT Pro (through Codex), Gemini, two Claude accounts, the Claude, OpenAI, Gemini, xAI, Mistral, Groq and DeepSeek APIs, and cheap open models through OpenRouter. Every model each subscription offers is configured, at every effort level it accepts.
 - **Sets itself up:** the first time it opens, it walks you through linking each account, your custom instructions and your MCP servers. Keys are saved to `.env` for you and work without a restart.
 - **Tracks usage limits:** reads real usage from GitHub Copilot (AI credits this month), Codex (percent of its plan's windows, and your credit balance) and Claude subscriptions (percent of the 5-hour and weekly limits), and checks API spend against the budgets you set. Nothing is estimated: an account without real numbers says so. Low quota lowers a model's score, an exhausted account is skipped, and real provider limit errors pause that account automatically.
 - **Works in your folders:** pick a folder, such as one of your repos, when you start a session, and Claude Code, Copilot CLI, Codex or Antigravity works in it with its tools on, so it can implement a feature end to end. Sessions are grouped by folder in the sidebar and keep running if you close the tab.
@@ -33,7 +33,9 @@ Gemini models with no free tier, image generation included, use their own `GEMIN
 
 CLI backends use the login you already have for `copilot`, `agy`, `claude` and `codex`.
 
-### Codex and Codex credits
+### ChatGPT Pro through Codex, and Codex credits
+
+ChatGPT has no API for a subscription, so your ChatGPT plan is used through the Codex CLI signed in with your ChatGPT account. Its account is labelled **ChatGPT Pro (Codex)**; on another plan, change `accounts.codex.label` in the config to match.
 
 Install the [Codex CLI](https://github.com/openai/codex) (`npm install -g @openai/codex`), run `codex login` and choose **Sign in with ChatGPT**. Codex credits belong to your ChatGPT account, so an API key never spends them; the dashboard keeps `CODEX_API_KEY` and `OPENAI_API_KEY` out of the CLI's environment for that reason.
 
@@ -41,7 +43,7 @@ The Codex card shows percent used of each plan window and your credit balance. R
 
 Some Codex models also have a limit of their own, which the card lists under the model's name. When one is used up, only that model is skipped and Codex's other models stay routable; a "usage limit for {model}" error from the CLI likewise pauses only that model, not the whole account.
 
-Every model in Codex's picker for a ChatGPT sign-in is configured, from low to max effort. Codex's `ultra` effort, which hands work to subagents, is left out, and runs use the standard speed tier, since Fast spends credits twice as fast.
+Every model Codex lists for a ChatGPT Pro sign-in and runs is configured, from low to max effort. Codex also lists GPT-5.5 but rejects it for a ChatGPT sign-in, so it is left out. On a plan without some of these models, one the plan lacks is skipped for 6 hours the first time it fails, and the prompt moves on to the next best. Codex's `ultra` effort, which hands work to subagents, is left out, and runs use the standard speed tier, since Fast spends credits twice as fast.
 
 ### Claude API: key or `ant` sign-in
 

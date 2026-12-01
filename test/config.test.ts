@@ -128,8 +128,21 @@ const PROVIDER_MODELS: Record<string, string[]> = {
     "gemini-3-pro-image",
   ],
   "deepseek-api": ["deepseek-flash", "deepseek-v4-pro"],
-  // The models this ChatGPT sign-in lists (`codex debug models`, not `--bundled`), CLI 0.172.0.
-  codex: ["gpt-6-luna", "gpt-5.6-terra", "gpt-5.6-luna"],
+  // The models the ChatGPT Pro sign-in lists (`codex debug models`, not `--bundled`), CLI 0.172.0,
+  // that answered a prompt on 2026-12-01. It also lists gpt-5.5, which Codex then rejects as
+  // "not supported when using Codex with a ChatGPT account", so that one is left out.
+  codex: [
+    "gpt-6.2-sol",
+    "gpt-6.2-astra",
+    "gpt-6-astra",
+    "gpt-6.1-sol",
+    "gpt-6.1-terra",
+    "gpt-6-sol",
+    "gpt-6-luna",
+    "gpt-5.6-sol",
+    "gpt-5.6-terra",
+    "gpt-5.6-luna",
+  ],
   // The current GPT-6 and GPT-5.6 models on OpenAI's API pricing page, 2026-11.
   "openai-api": [
     "gpt-6.2-sol",
@@ -498,6 +511,12 @@ test("the shipped config guesses no provider limits, only sets dollar budgets", 
     }
     if (account.kind === "subscription") assert.deepEqual(account.limits, [], account.id);
   }
+});
+
+test("the Codex account is named for the ChatGPT Pro plan it signs in with", () => {
+  const codex = parseConfig(shipped, {}).accounts.get("codex");
+  assert.equal(codex?.label, "ChatGPT Pro (Codex)");
+  assert.equal(codex?.kind, "subscription");
 });
 
 test("the shipped config reads live usage for Copilot, Codex and the Claude subscriptions", () => {
