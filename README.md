@@ -14,6 +14,8 @@ A local dashboard that sends each prompt to the best AI model you have access to
 
 Requires Node.js 24 or later, and git access to the private [`grffn9/model-backends`](https://github.com/grffn9/model-backends) repository, which `npm ci` installs over SSH.
 
+npm 12 blocks Git dependencies by default (`EALLOWGIT`). The project's `.npmrc` sets `allow-git=root` to permit Git dependencies declared in `package.json`, while still blocking transitive Git dependencies. No global npm configuration change is needed.
+
 ```bash
 git clone https://github.com/grffn9/model-switchboard.git
 cd model-switchboard
