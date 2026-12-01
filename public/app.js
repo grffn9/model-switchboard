@@ -10,7 +10,7 @@ import {
   thumbnailSource,
 } from "./paste.js";
 import { addToReply, emptyReply } from "./reply.js";
-import { createSetup, modelOptionsKey } from "./setup.js";
+import { createSetup, isPickable, modelOptionsKey } from "./setup.js";
 import {
   deleteManyPrompt,
   filterSessions,
@@ -517,15 +517,16 @@ function renderBackends(status) {
     const picked = select.value;
     select.querySelectorAll("optgroup").forEach((group) => group.remove());
     // A backend with no tasks only makes routing decisions, so it cannot be picked here.
-    const available = status.backends.filter(
-      (backend) => backend.available && backend.tasks.length,
-    );
+    const available = status.backends.filter(isPickable);
     for (const group of byAccount(status, available)) {
       const optgroup = el("optgroup");
       optgroup.label = group.account.label;
       for (const backend of group.backends) {
         const option = el("option", "", backend.label);
         option.value = backend.id;
+        if (backend.fromProvider) {
+          option.title = "Listed by the provider. Auto routing skips it until the config scores it";
+        }
         optgroup.append(option);
       }
       select.append(optgroup);
