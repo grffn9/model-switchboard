@@ -82,10 +82,12 @@ accounts:
     kind: api
     limits:
       - { window: month, usd: 5 }
-  # Codex plan usage and credits belong to the ChatGPT sign-in in CODEX_HOME (~/.codex when unset);
-  # an API key never spends them. Routing skips Codex once a plan window is used up.
+  # ChatGPT Pro, reached through Codex: ChatGPT has no API of its own for a subscription, and
+  # Codex's ChatGPT sign-in is how its models run here. Plan usage and credits belong to the
+  # sign-in in CODEX_HOME (~/.codex when unset); an API key never spends them. Routing skips Codex
+  # once a plan window is used up. On another ChatGPT plan, rename the label to match.
   codex:
-    label: Codex
+    label: ChatGPT Pro (Codex)
     kind: subscription
     liveUsage: { source: codex, configDir: "${CODEX_HOME}" }
   # More metered APIs. None has a budget yet: add a limits entry to set one of your own.
@@ -530,13 +532,36 @@ backends:
     speed: 6
     skills: { chat: 8, code: 9, reasoning: 8, writing: 7, summarize: 8 }
 
-  # Codex: every model this account's ChatGPT sign-in lists (`codex debug models`, as of CLI
-  # 0.172.0). Not `--bundled`: that catalog also lists models the sign-in rejects as "not
-  # supported when using Codex with a ChatGPT account". Hidden models are left out. Runs spend
-  # plan usage; routing stops at the plan's limit rather than spending credits.
+  # Codex: every model this account's ChatGPT Pro sign-in lists (`codex debug models`, as of CLI
+  # 0.172.0) and runs, each checked with a prompt on 2026-12-01. Hidden models are left out, and
+  # so is gpt-5.5, which the list shows but Codex rejects as "not supported when using Codex with
+  # a ChatGPT account". On a plan without some of these, a model the plan lacks is skipped for 6
+  # hours and the prompt fails over. Runs spend plan usage; routing stops at the plan's limit
+  # rather than spending credits.
+  - <<: [*codex, *gpt-6-2-sol]
+    id: codex-gpt-6.2-sol
+    label: Codex · GPT-6.2 Sol
+  - <<: [*codex, *gpt-6-2-astra]
+    id: codex-gpt-6.2-astra
+    label: Codex · GPT-6.2 Astra
+  - <<: [*codex, *gpt-6-astra]
+    id: codex-gpt-6-astra
+    label: Codex · GPT-6 Astra
+  - <<: [*codex, *gpt-6-1-sol]
+    id: codex-gpt-6.1-sol
+    label: Codex · GPT-6.1 Sol
+  - <<: [*codex, *gpt-6-1-terra]
+    id: codex-gpt-6.1-terra
+    label: Codex · GPT-6.1 Terra
+  - <<: [*codex, *gpt-6-sol]
+    id: codex-gpt-6-sol
+    label: Codex · GPT-6 Sol
   - <<: [*codex, *gpt-6-luna]
     id: codex-gpt-6-luna
     label: Codex · GPT-6 Luna
+  - <<: [*codex, *gpt-5-6-sol]
+    id: codex-gpt-5.6-sol
+    label: Codex · GPT-5.6 Sol
   - <<: [*codex, *gpt-5-6-terra]
     id: codex-gpt-5.6-terra
     label: Codex · GPT-5.6 Terra
