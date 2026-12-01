@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { after, test } from "node:test";
@@ -58,4 +58,49 @@ test("checks run without API keys or GitHub tokens, since they run the agent's c
   const env = "[process.env.OPENAI_API_KEY, process.env.GH_TOKEN, process.env.KEEP_ME]";
   const result = await check(node(`console.log(${env}.join('/'))`), dir, signal);
   assert.equal(result.output.trim(), "//kept");
+});
+
+/**
+ * A check whose shell starts node, which starts another node that writes `late` after 2.5 s.
+ * Ending only the shell would leave that grandchild running.
+ */
+function treeCheck(name: string): { command: string; late: string } {
+  const late = path.join(dir, `${name}-late.txt`);
+  const script = path.join(dir, `${name}.cjs`);
+  const grandchild = `setTimeout(() => require("node:fs").writeFileSync(${JSON.stringify(late)}, "x"), 2500)`;
+  writeFileSync(
+    script,
+    [
+      `const { spawn } = require("node:child_process");`,
+      `spawn(process.execPath, ["-e", ${JSON.stringify(grandchild)}], { stdio: "inherit" });`,
+      `setInterval(() => {}, 1000);`,
+    ].join("\n"),
+  );
+  return { command: `"${process.execPath}" "${script}"`, late };
+}
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+test("a check that times out is ended along with everything it started", async () => {
+  const { command, late } = treeCheck("timeout");
+  const started = Date.now();
+  const result = await shellCheck(baseEnv, 1_000, 200)(command, dir, signal);
+  assert.equal(result.ok, false);
+  assert.equal(result.code, null);
+  assert.match(result.output, /Timed out after 1 second\.$/);
+  assert.ok(Date.now() - started < 2_400, "it resolved before the grandchild's write");
+  await sleep(3_000 - (Date.now() - started));
+  assert.equal(existsSync(late), false, "the grandchild was ended too");
+});
+
+test("stopping a check ends everything it started", async () => {
+  const { command, late } = treeCheck("abort");
+  const controller = new AbortController();
+  const started = Date.now();
+  setTimeout(() => controller.abort(), 300);
+  const result = await shellCheck(baseEnv, 60_000, 200)(command, dir, controller.signal);
+  assert.equal(result.ok, false);
+  assert.match(result.output, /Stopped\.$/);
+  await sleep(3_000 - (Date.now() - started));
+  assert.equal(existsSync(late), false);
 });
