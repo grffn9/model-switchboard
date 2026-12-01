@@ -1,3 +1,4 @@
+import { ARTIFICIAL_ANALYSIS_SITE, benchmarkNote, benchmarkSummary } from "./benchmarks.js";
 import { isSetUp, limitModelName, readyGroups, usageGroups } from "./limits.js";
 import { parseMarkdown } from "./markdown.js";
 import { menuPosition, sessionMenuItems } from "./menu.js";
@@ -503,9 +504,17 @@ function renderBackends(status) {
         el("span", "", backend.label),
         backend.ready ? el("span", "status good", "Ready") : el("span", "why", why),
       );
+      const measured = benchmarkSummary(backend.benchmark);
+      if (measured) row.title = `Artificial Analysis: ${measured}`;
       details.append(row);
     }
     container.append(details);
+  }
+  const note = benchmarkNote(status.benchmarks);
+  if (note) {
+    const line = el("p", "footnote", note.before);
+    line.append(artificialAnalysisLink(), note.after);
+    container.append(line);
   }
   state.backends = status.backends;
   state.accounts = status.accounts.map(({ id, label }) => ({ id, label }));
@@ -591,6 +600,15 @@ function renderRecent(status) {
   }
 }
 
+/** The credit Artificial Analysis's terms ask for wherever its numbers show. */
+function artificialAnalysisLink() {
+  const link = el("a", "", "Artificial Analysis");
+  link.href = ARTIFICIAL_ANALYSIS_SITE;
+  link.target = "_blank";
+  link.rel = "noopener noreferrer";
+  return link;
+}
+
 function renderDecision(decision) {
   const container = $("route");
   container.replaceChildren();
@@ -628,8 +646,16 @@ function renderDecision(decision) {
     const quota = candidate.quotaKnown
       ? `${Math.round(candidate.headroom * 100)}% quota left`
       : "usage not reported";
-    row.title = `Skill ${candidate.skill}/10, ${quota}, ${candidate.costClass}`;
+    const measured = benchmarkSummary(candidate.benchmark);
+    row.title =
+      `Estimated skill ${candidate.skill}/10, ${quota}, ${candidate.costClass}` +
+      (measured ? `. Artificial Analysis: ${measured}` : "");
     container.append(row);
+  }
+  if (top.some((candidate) => candidate.benchmark)) {
+    const credit = el("p", "footnote", "Benchmarks from ");
+    credit.append(artificialAnalysisLink(), ". Hover a model for its numbers.");
+    container.append(credit);
   }
 }
 
