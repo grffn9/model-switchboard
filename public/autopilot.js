@@ -79,6 +79,18 @@ export function lastChecked(view, now) {
 }
 
 /**
+ * What the panel would draw: the view, how long ago GitHub was checked, and which sessions can
+ * be opened. The panel redraws only when this changes, so a focused control isn't replaced.
+ * @param {AutopilotView} view
+ * @param {number} now
+ * @param {string[]} sessionIds
+ * @returns {string}
+ */
+export function renderKey(view, now, sessionIds) {
+  return JSON.stringify([view, lastChecked(view, now), sessionIds]);
+}
+
+/**
  * Builds against the caps you set in the config, labelled as yours.
  * @param {AutopilotView} view
  * @returns {string}

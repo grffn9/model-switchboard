@@ -66,6 +66,13 @@ export interface Build {
   round: number;
   /** The models that worked on it, by label. */
   models: string[];
+  /**
+   * An issue update still to make, kept until GitHub takes it: the label to set ("" clears every
+   * autopilot label), then the comment. Each is null once done.
+   */
+  pending: { label: string | null; comment: string | null } | null;
+  /** Why the last try at that update failed. */
+  handoffError: string | null;
   startedAt: number;
   updatedAt: number;
 }
@@ -135,11 +142,13 @@ interface Outcome {
   checks: CheckResult[];
   review: Review | null;
   rounds: number;
+  /** The commit the last checks and review ran on, which is what gets pushed. */
+  sha: string | null;
 }
 
 export interface AutopilotDeps {
   config: AutopilotConfig;
-  sessions: Pick<SessionStore, "create" | "send" | "follow" | "get">;
+  sessions: Pick<SessionStore, "create" | "send" | "follow" | "get" | "hold" | "seal">;
   engine: Pick<Engine, "route" | "run" | "status">;
   /** Runs git and gh. */
   exec: Exec;
@@ -258,6 +267,19 @@ export function fixChecksPrompt(check: CheckResult): string {
     "",
     fenced(tail(check.output, MAX_OUTPUT_IN_PROMPT) || "(no output)"),
   ].join("\n");
+}
+
+/** The paths in `git status --porcelain` output. */
+export function changedFiles(porcelain: string): string[] {
+  return porcelain
+    .split(/\r?\n/)
+    .filter((line) => line.trim())
+    .map((line) => line.slice(3));
+}
+
+/** Sends files the checks changed or added back to the agent to commit or prevent. */
+export function fixChangedFilesPrompt(porcelain: string): string {
+  return `Running the checks changed or added these files: ${changedFiles(porcelain).join(", ")}. Commit them if they belong in this change, such as code a formatter rewrote, or stop the checks from leaving them, such as by adding them to .gitignore. Then commit, and reply again with only the full pull request description.`;
 }
 
 /** Sends review findings back to the agent. */
@@ -381,8 +403,9 @@ export function prBody(input: {
 
 /**
  * Builds issues labelled `autopilot: ready` into pull requests. Each build is an ordinary agent
- * session in its own worktree; the dashboard then runs the repo's checks, has a model from another
- * maker review the diff, sends failures back to the agent, and opens the PR. It never merges.
+ * session in its own worktree, held so only autopilot can send to it; the dashboard then runs the
+ * repo's checks, has a model from another maker review the diff, sends failures back to the
+ * agent, and opens the PR from exactly the commit that was checked and reviewed. It never merges.
  */
 export class Autopilot {
   private readonly deps: AutopilotDeps;
@@ -416,7 +439,10 @@ export class Autopilot {
       return {
         paused: data.paused === true,
         started: Array.isArray(data.started) ? data.started.filter(Number.isFinite) : [],
-        builds: Array.isArray(data.builds) ? data.builds : [],
+        // Builds saved before handoffs were retried have no pending update.
+        builds: Array.isArray(data.builds)
+          ? data.builds.map((build) => ({ ...build, pending: build.pending ?? null }))
+          : [],
       };
     } catch {
       return empty;
@@ -426,9 +452,9 @@ export class Autopilot {
   private save(): void {
     const day = this.now() - DAY_MS;
     this.saved.started = this.saved.started.filter((time) => time > day);
-    // Old entries drop off, but never one still in progress.
+    // Old entries drop off, but never one in progress or with an issue update still to make.
     this.saved.builds = this.saved.builds.filter(
-      (build, index) => index < MAX_KEPT || ACTIVE.includes(build.state),
+      (build, index) => index < MAX_KEPT || ACTIVE.includes(build.state) || build.pending,
     );
     if (!this.deps.file) return;
     try {
@@ -455,11 +481,24 @@ export class Autopilot {
     this.timer.unref();
   }
 
-  /** Stops polling and any review in progress, for shutdown. Agent runs stop with their sessions. */
+  /**
+   * Stops polling, checks and reviews, for shutdown. From here no build sends another prompt or
+   * runs another command, and builds in progress are left for the next start to hand back.
+   * Agent runs stop with their sessions.
+   */
   stop(): void {
     if (this.timer) clearInterval(this.timer);
     this.timer = null;
     this.controller.abort();
+  }
+
+  private get stopping(): boolean {
+    return this.controller.signal.aborted;
+  }
+
+  /** Ends a build partway when the dashboard shuts down, before it does anything else. */
+  private live(): void {
+    if (this.stopping) throw new Error("The dashboard is shutting down");
   }
 
   /** Resolves once no build is in progress. */
@@ -495,9 +534,22 @@ export class Autopilot {
     return this.saved.started.filter((time) => time > day).length;
   }
 
-  /** Checks every repo for ready issues and starts what the caps allow. One check at a time. */
+  /** Whether a new build may start now: not paused or stopping, and within your caps. */
+  private canLaunch(): boolean {
+    return (
+      !this.saved.paused &&
+      !this.stopping &&
+      this.running.size < this.config.maxRunning &&
+      this.startedToday() < this.config.maxPerDay
+    );
+  }
+
+  /**
+   * Retries issue updates that failed earlier, then, unless paused, checks every repo for ready
+   * issues and starts what the caps allow. One check at a time.
+   */
   poll(): Promise<void> {
-    if (!this.config.enabled || this.saved.paused) return Promise.resolve();
+    if (!this.config.enabled || this.stopping) return Promise.resolve();
     this.polling ??= this.pollAll().finally(() => {
       this.polling = null;
     });
@@ -506,18 +558,27 @@ export class Autopilot {
 
   private async pollAll(): Promise<void> {
     const errors: string[] = [];
-    for (const repo of this.config.repos) {
-      try {
-        await this.pollRepo(repo);
-      } catch (error) {
-        errors.push(`${folderName(repo.folder)}: ${message(error)}`);
+    for (const build of this.saved.builds.filter((entry) => entry.pending)) {
+      if (!(await this.deliver(build))) {
+        errors.push(`#${build.issue}: couldn't update the issue yet (${build.handoffError})`);
       }
     }
+    if (!this.saved.paused) {
+      for (const repo of this.config.repos) {
+        try {
+          await this.pollRepo(repo);
+        } catch (error) {
+          errors.push(`${folderName(repo.folder)}: ${message(error)}`);
+        }
+      }
+    }
+    if (this.stopping) return;
     this.lastPollAt = this.now();
     this.error = errors.join("\n") || null;
   }
 
   private async pollRepo(repo: AutopilotRepo): Promise<void> {
+    if (!this.canLaunch()) return;
     const info = await this.repoInfo(repo);
     const listed = await this.gh(
       [
@@ -538,17 +599,14 @@ export class Autopilot {
     );
     const issues = (JSON.parse(listed) as Issue[]).sort((a, b) => a.number - b.number);
     for (const issue of issues) {
-      if (this.saved.paused || this.controller.signal.aborted) return;
-      if (this.running.size >= this.config.maxRunning) return;
-      if (this.startedToday() >= this.config.maxPerDay) return;
-      const id = `${info.name}#${issue.number}`;
-      if (this.running.has(id)) continue;
+      if (!this.canLaunch()) return;
+      if (this.running.has(`${info.name}#${issue.number}`)) continue;
       const labeler = await this.labeler(info, issue.number, repo.folder);
-      if (!(await this.mayLabel(labeler, repo.folder))) {
-        await this.skip(info, repo, issue, labeler);
-        continue;
-      }
-      this.launch(info, repo, issue);
+      const allowed = await this.mayLabel(labeler, repo.folder);
+      // Those lookups take a moment: a pause or shutdown since then wins.
+      if (!this.canLaunch()) return;
+      if (allowed) this.launch(info, repo, issue);
+      else await this.skip(info, repo, issue, labeler);
     }
   }
 
@@ -615,39 +673,23 @@ export class Autopilot {
     return allowed.some((entry) => entry.toLowerCase() === login.toLowerCase());
   }
 
-  /** Turns an issue down whose ready label came from someone not allowed to start builds. */
+  /** Turns down an issue whose ready label came from someone not allowed to start builds. */
   private async skip(info: RepoInfo, repo: AutopilotRepo, issue: Issue, labeler: string | null) {
     const who = labeler ? `\`${labeler}\`` : "someone autopilot couldn't identify";
     const reason = `The \`${LABELS.ready.name}\` label was added by ${who}, who isn't allowed to start autopilot builds.`;
-    await this.comment(
-      info.name,
-      repo.folder,
-      issue.number,
-      `Autopilot didn't start this issue. ${reason} Someone on the list in the autopilot config can add the label again.`,
-    );
-    await this.gh(
-      [
-        "issue",
-        "edit",
-        String(issue.number),
-        "--repo",
-        info.name,
-        "--remove-label",
-        LABELS.ready.name,
-      ],
-      repo.folder,
-    );
-    const now = this.now();
-    const id = `${info.name}#${issue.number}`;
-    this.saved.builds = [
-      {
-        ...this.blank(info, repo, issue, now),
-        state: "skipped",
-        note: reason,
+    const build: Build = {
+      ...this.blank(info, repo, issue, this.now()),
+      state: "skipped",
+      note: reason,
+      // The label goes first, so the issue isn't turned down again on every check.
+      pending: {
+        label: "",
+        comment: `Autopilot didn't start this issue. ${reason} Someone on the list in the autopilot config can add the label again.`,
       },
-      ...this.saved.builds.filter((build) => build.id !== id),
-    ];
+    };
+    this.saved.builds = [build, ...this.saved.builds.filter((entry) => entry.id !== build.id)];
     this.save();
+    await this.deliver(build);
   }
 
   private blank(info: RepoInfo, repo: AutopilotRepo, issue: Issue, now: number): Build {
@@ -666,6 +708,8 @@ export class Autopilot {
       note: "Starting",
       round: 0,
       models: [],
+      pending: null,
+      handoffError: null,
       startedAt: now,
       updatedAt: now,
     };
@@ -695,44 +739,65 @@ export class Autopilot {
       );
       worktree = this.freeWorktree(info, issue.number);
       mkdirSync(this.deps.worktrees, { recursive: true });
-      // Forgets worktrees whose folders were deleted by hand, so their paths can be reused.
+      // Forgets worktrees whose folders were deleted by hand.
       await this.git(["worktree", "prune"], folder);
       await this.git(["worktree", "add", "-b", branch, worktree, `origin/${info.base}`], folder);
+      this.live();
       const session = this.deps.sessions.create(worktree, {
         group: folder,
         title: `#${issue.number} ${issue.title}`,
       });
+      // Nothing but this build sends to the session, so nothing else edits its worktree.
+      const key = this.deps.sessions.hold(
+        session.id,
+        `Autopilot is building issue #${issue.number} here. You can stop the agent while it works; sending is off until the build is over.`,
+      );
       this.update(build, { branch, worktree, sessionId: session.id });
-      const outcome = await this.work(build, info, repo, issue, session.id, worktree);
+      const outcome = await this.work(build, info, repo, issue, session.id, key, worktree);
       await this.finish(build, info, issue, worktree, outcome);
     } catch (error) {
       // Shutting down: the build stays in progress, and the next start hands it back.
       if (this.stopping) return;
-      if (worktree && existsSync(worktree)) {
-        await this.commitLeftovers(worktree, "Save the work in progress").catch(() => {});
-      }
-      await this.giveUp(build, `Autopilot hit an error: ${message(error)}`);
+      const unsaved =
+        worktree && existsSync(worktree)
+          ? await this.saveWork(worktree, "Save the work in progress")
+          : null;
+      const why = unsaved ? ` Its unfinished changes couldn't be committed: ${unsaved}` : "";
+      await this.giveUp(build, `Autopilot hit an error: ${message(error)}.${why}`);
     } finally {
-      if (worktree && !this.stopping) await this.removeWorktree(folder, worktree);
+      if (!this.stopping) await this.close(build, worktree);
     }
   }
 
-  private get stopping(): boolean {
-    return this.controller.signal.aborted;
+  /**
+   * Removes the build's worktree unless it holds changes that aren't on the branch, and makes its
+   * session read-only for good, since a later attempt may build in a folder like it.
+   */
+  private async close(build: Build, worktree: string | null): Promise<void> {
+    let kept = "";
+    if (worktree && !(await this.removeWorktree(build.folder, worktree))) {
+      kept = ` Its worktree is kept at ${worktree}, since it has changes that aren't on the branch.`;
+      this.update(build, { note: `${build.note}${kept}` });
+    }
+    if (!build.sessionId) return;
+    const where = build.branch ? ` Its work is on the branch ${build.branch}.` : "";
+    this.deps.sessions.seal(
+      build.sessionId,
+      `Autopilot's build of issue #${build.issue} is over, so this session is read-only.${where}${kept}`,
+    );
   }
 
-  /** Ends a build partway when the dashboard shuts down, before it touches GitHub again. */
-  private live(): void {
-    if (this.stopping) throw new Error("The dashboard is shutting down");
-  }
-
-  /** The agent's rounds of work, each followed by the checks and, once they pass, a review. */
+  /**
+   * The agent's rounds of work. After each, the dashboard commits what the agent left, runs the
+   * checks on that commit and, once they pass without changing any file, has it reviewed.
+   */
   private async work(
     build: Build,
     info: RepoInfo,
     repo: AutopilotRepo,
     issue: Issue,
     sessionId: string,
+    key: string,
     worktree: string,
   ): Promise<Outcome> {
     const { fixRounds } = this.config;
@@ -745,15 +810,13 @@ export class Autopilot {
       checks: repo.checks,
     });
     let description = "";
-    let checks: CheckResult[] = [];
-    let review: Review | null = null;
     for (let round = 0; ; round += 1) {
       this.update(build, {
         state: round ? "fixing" : "building",
         round,
         note: round ? `Fix round ${round} of ${fixRounds}` : "The agent is working",
       });
-      const run = await this.runAgent(sessionId, prompt);
+      const run = await this.runAgent(sessionId, key, prompt);
       this.live();
       const models = this.models();
       for (const id of run.backends) {
@@ -762,49 +825,66 @@ export class Autopilot {
         const label = backend?.label ?? id;
         if (!build.models.includes(label)) build.models.push(label);
       }
-      const done = (failure: string | null): Outcome => ({
-        stopped: run.stopped,
-        failure,
+      const outcome = (fields: Partial<Outcome>): Outcome => ({
+        stopped: false,
+        failure: null,
         description,
-        checks,
-        review,
+        checks: [],
+        review: null,
         rounds: round,
+        sha: null,
+        ...fields,
       });
-      if (run.stopped) return done("The build was stopped");
-      if (run.error) return done(`The agent's run failed: ${run.error}`);
+      if (run.stopped) return outcome({ stopped: true, failure: "The build was stopped" });
+      // Earlier checks don't describe the agent's latest work, so none are reported.
+      if (run.error) return outcome({ failure: `The agent's run failed: ${run.error}` });
       description = run.reply.trim() || description;
       await this.commitLeftovers(worktree, "Commit changes the agent left uncommitted");
+      const sha = (await this.git(["rev-parse", "HEAD"], worktree)).trim();
 
       this.update(build, { state: "checking", note: "Running the checks" });
-      checks = await this.runChecks(repo.checks, worktree);
+      const checks = await this.runChecks(repo.checks, worktree);
       this.live();
       const failed = checks.find((check) => check.status === "failed");
-      if (failed) {
+      // A check that rewrites or adds files would leave the PR different from what was checked.
+      const changed = failed ? "" : await this.git(["status", "--porcelain"], worktree);
+      if (failed || changed.trim()) {
         if (round < fixRounds) {
-          prompt = fixChecksPrompt(failed);
+          prompt = failed ? fixChecksPrompt(failed) : fixChangedFilesPrompt(changed);
           continue;
         }
-        return done(`\`${failed.command}\` still fails after ${round} of ${fixRounds} fix rounds`);
+        const after = `after ${round} of ${fixRounds} fix rounds`;
+        return outcome({
+          description,
+          checks,
+          sha,
+          failure: failed
+            ? `\`${failed.command}\` still fails ${after}`
+            : `The checks still change files ${after}: ${changedFiles(changed).join(", ")}`,
+        });
       }
 
       this.update(build, { state: "reviewing", note: "A model from another maker is reviewing" });
-      review = await this.review(info, issue, repo.checks, worktree, makers);
+      const review = await this.review(info, issue, repo.checks, worktree, sha, makers);
       this.live();
       if (review.verdict === "changes" && round < fixRounds) {
         prompt = fixReviewPrompt(review);
         continue;
       }
-      if (review.verdict === "approve") return done(null);
-      if (review.verdict === "changes") {
-        return done(
-          `${review.reviewer} still asks for changes after ${round} of ${fixRounds} fix rounds`,
-        );
-      }
-      return done(`It wasn't reviewed: ${review.findings}`);
+      const failure =
+        review.verdict === "approve"
+          ? null
+          : review.verdict === "changes"
+            ? `${review.reviewer} still asks for changes after ${round} of ${fixRounds} fix rounds`
+            : `It wasn't reviewed: ${review.findings}`;
+      return outcome({ description, checks, review, sha, failure });
     }
   }
 
-  /** Opens the pull request, or hands the issue back when there is nothing to open. */
+  /**
+   * Pushes the commit that was checked and reviewed, never anything added after, and opens the
+   * pull request; or hands the issue back when there is nothing to open.
+   */
   private async finish(
     build: Build,
     info: RepoInfo,
@@ -813,25 +893,33 @@ export class Autopilot {
     outcome: Outcome,
   ) {
     if (outcome.stopped) {
-      await this.commitLeftovers(worktree, "Save the work in progress when the build stopped");
-      return this.giveUp(
-        build,
-        `The build was stopped. Its work so far is on the local branch \`${build.branch}\`.`,
+      const unsaved = await this.saveWork(
+        worktree,
+        "Save the work in progress when the build stopped",
       );
+      const saved = unsaved
+        ? ` Its last changes couldn't be committed: ${unsaved}`
+        : ` Its work so far is on the local branch \`${build.branch}\`.`;
+      return this.giveUp(build, `The build was stopped.${saved}`);
     }
-    await this.commitLeftovers(worktree, "Commit changes the agent left uncommitted");
+    let sha = outcome.sha;
+    if (!sha) {
+      // The agent failed before its latest work was checked: the draft shows that work as it is.
+      await this.commitLeftovers(worktree, "Commit changes the agent left uncommitted");
+      sha = (await this.git(["rev-parse", "HEAD"], worktree)).trim();
+    }
     const commits = Number(
-      (await this.git(["rev-list", "--count", `origin/${info.base}..HEAD`], worktree)).trim(),
+      (await this.git(["rev-list", "--count", `origin/${info.base}..${sha}`], worktree)).trim(),
     );
     if (!commits) {
       const why = outcome.failure ? `${outcome.failure}, and the` : "The";
       return this.giveUp(build, `${why} agent made no commits, so there is no pull request.`);
     }
     const testChanges = testFileChanges(
-      await this.git(["diff", "--name-status", `origin/${info.base}...HEAD`], worktree),
+      await this.git(["diff", "--name-status", `origin/${info.base}...${sha}`], worktree),
     );
     this.update(build, { state: "opening", note: "Opening the pull request" });
-    await this.git(["push", "-u", "origin", build.branch], worktree);
+    await this.git(["push", "origin", `${sha}:refs/heads/${build.branch}`], worktree);
     const draft = outcome.failure !== null;
     const body = prBody({
       issue: issue.number,
@@ -864,50 +952,83 @@ export class Autopilot {
       body,
     );
     const prUrl = created.match(/https:\/\/\S+/)?.[0] ?? created.trim();
-    if (!draft) {
-      await this.relabel(info.name, build.folder, issue.number, LABELS.prOpen.name);
-      this.update(build, { state: "pr-open", prUrl, note: "Checks pass and the review approved" });
-      return;
-    }
-    this.update(build, { prUrl });
-    await this.giveUp(
-      build,
-      `${outcome.failure}. The draft pull request ${prUrl} has the details.`,
+    // Anything the checks left behind stays on the local branch, not in the pull request.
+    await this.saveWork(
+      worktree,
+      "Keep files left after the last checks (not in the pull request)",
     );
+    if (draft) {
+      this.update(build, { prUrl });
+      return this.giveUp(
+        build,
+        `${outcome.failure}. The draft pull request ${prUrl} has the details.`,
+      );
+    }
+    this.update(build, {
+      state: "pr-open",
+      prUrl,
+      note: "Checks pass and the review approved",
+      pending: { label: LABELS.prOpen.name, comment: null },
+    });
+    await this.deliver(build);
   }
 
-  /** Moves the issue to needs-you and says why on it. */
+  /** Moves the issue to needs-you and says why on it, retrying later if GitHub is down. */
   private async giveUp(build: Build, reason: string): Promise<void> {
-    this.update(build, { state: "needs-you", note: reason });
+    this.update(build, {
+      state: "needs-you",
+      note: reason,
+      pending: {
+        label: LABELS.needsYou.name,
+        comment: `Autopilot needs you: ${reason}\n\nAdd the \`${LABELS.ready.name}\` label again to start over.`,
+      },
+    });
+    await this.deliver(build);
+  }
+
+  /**
+   * Makes the issue update a build still owes: its label, then its comment, each kept until it
+   * succeeds so the next check retries only what's left. Returns whether nothing is left.
+   */
+  private async deliver(build: Build): Promise<boolean> {
+    const pending = build.pending;
+    if (!pending) return true;
     try {
-      await this.relabel(build.repo, build.folder, build.issue, LABELS.needsYou.name);
-      await this.comment(
-        build.repo,
-        build.folder,
-        build.issue,
-        `Autopilot needs you: ${reason}\n\nAdd the \`${LABELS.ready.name}\` label again to start over.`,
-      );
+      if (pending.label !== null) {
+        await this.relabel(build.repo, build.folder, build.issue, pending.label || null);
+        pending.label = null;
+        this.save();
+      }
+      if (pending.comment !== null) {
+        await this.comment(build.repo, build.folder, build.issue, pending.comment);
+      }
+      this.update(build, { pending: null, handoffError: null });
+      return true;
     } catch (error) {
-      this.update(build, { note: `${reason} Couldn't update the issue: ${message(error)}` });
+      if (!this.stopping) this.update(build, { handoffError: message(error) });
+      return false;
     }
   }
 
-  /** Builds a restart cut short go back to you, keeping their branches. */
+  /** Builds a restart cut short go back to you, keeping their work on their branches. */
   private async recover(): Promise<void> {
     for (const build of this.saved.builds.filter((entry) => ACTIVE.includes(entry.state))) {
+      let unsaved: string | null = null;
       if (build.worktree && existsSync(build.worktree)) {
-        await this.commitLeftovers(build.worktree, "Save the work in progress").catch(() => {});
-        await this.removeWorktree(build.folder, build.worktree);
+        unsaved = await this.saveWork(build.worktree, "Save the work in progress");
       }
       const kept = build.branch
         ? ` Its work so far is on the local branch \`${build.branch}\`.`
         : "";
-      await this.giveUp(build, `The dashboard stopped while this build was running.${kept}`);
+      const why = unsaved ? ` Its last changes couldn't be committed: ${unsaved}` : kept;
+      await this.giveUp(build, `The dashboard stopped while this build was running.${why}`);
+      await this.close(build, build.worktree && existsSync(build.worktree) ? build.worktree : null);
     }
   }
 
-  private async runAgent(sessionId: string, text: string): Promise<AgentRun> {
-    this.deps.sessions.send(sessionId, { text });
+  private async runAgent(sessionId: string, key: string, text: string): Promise<AgentRun> {
+    this.live();
+    this.deps.sessions.send(sessionId, { text }, key);
     const backends: string[] = [];
     for await (const event of this.deps.sessions.follow(sessionId, 0)) {
       if (event.type === "attempt" && !backends.includes(event.backend)) {
@@ -942,6 +1063,7 @@ export class Autopilot {
         results.push({ command, status: "skipped", code: null, output: "" });
         continue;
       }
+      this.live();
       const outcome = await this.deps.runCheck(command, worktree, this.controller.signal);
       results.push({
         command,
@@ -954,16 +1076,17 @@ export class Autopilot {
     return results;
   }
 
-  /** A tool-free review by a model whose maker made none of the models that built it. */
+  /** A tool-free review of commit `sha` by a model whose maker made none that built it. */
   private async review(
     info: RepoInfo,
     issue: Issue,
     checks: string[],
     worktree: string,
+    sha: string,
     makers: Set<string>,
   ): Promise<Review> {
     const none = (findings: string): Review => ({ verdict: "none", reviewer: null, findings });
-    const diff = await this.git(["diff", `origin/${info.base}...HEAD`], worktree);
+    const diff = await this.git(["diff", `origin/${info.base}...${sha}`], worktree);
     if (diff.length > MAX_REVIEW_DIFF) {
       return none(
         `the diff is ${diff.length.toLocaleString("en")} characters, too large to review`,
@@ -991,6 +1114,7 @@ export class Autopilot {
       return none(`no model from a maker other than ${[...makers].join(", ")} is available`);
     }
     for (const candidate of others.slice(0, MAX_REVIEWERS)) {
+      this.live();
       let text = "";
       let finished = false;
       for await (const event of this.deps.engine.run(
@@ -1010,6 +1134,16 @@ export class Autopilot {
     if (!(await this.git(["status", "--porcelain"], worktree)).trim()) return;
     await this.git(["add", "--all"], worktree);
     await this.git(["commit", "-m", text], worktree);
+  }
+
+  /** Commits what's left in the worktree onto its branch. Returns why it couldn't, or null. */
+  private async saveWork(worktree: string, text: string): Promise<string | null> {
+    try {
+      await this.commitLeftovers(worktree, text);
+      return null;
+    } catch (error) {
+      return message(error);
+    }
   }
 
   private async refExists(folder: string, ref: string): Promise<boolean> {
@@ -1032,28 +1166,47 @@ export class Autopilot {
     throw new Error(`no free branch name like ${base}`);
   }
 
+  /** A folder no earlier attempt used, so an old session can never point into a new build. */
   private freeWorktree(info: RepoInfo, issue: number): string {
-    const stem = path.join(this.deps.worktrees, `${info.name.replace("/", "-")}-${issue}`);
+    const stem = path.join(
+      this.deps.worktrees,
+      `${info.name.replace("/", "-")}-${issue}-${this.now().toString(36)}`,
+    );
     let candidate = stem;
     for (let attempt = 2; existsSync(candidate); attempt += 1) candidate = `${stem}-${attempt}`;
     return candidate;
   }
 
-  private async removeWorktree(folder: string, worktree: string): Promise<void> {
+  /**
+   * Removes a worktree, which also deletes its ignored files such as node_modules. Git refuses
+   * while it holds changes that aren't committed, and those are kept rather than lost.
+   */
+  private async removeWorktree(folder: string, worktree: string): Promise<boolean> {
     try {
-      await this.git(["worktree", "remove", "--force", worktree], folder);
+      await this.git(["worktree", "remove", worktree], folder);
+      return true;
     } catch (error) {
-      console.error(`Could not remove the worktree ${worktree}:`, message(error));
+      console.error(`Kept the worktree ${worktree}:`, message(error));
+      return false;
     }
   }
 
-  private relabel(repo: string, folder: string, issue: number, label: string) {
+  /** Sets the issue's autopilot label to `label`, or clears them all when it is null. */
+  private relabel(repo: string, folder: string, issue: number, label: string | null) {
     const others = Object.values(LABELS)
       .map((entry) => entry.name)
       .filter((name) => name !== label)
       .flatMap((name) => ["--remove-label", name]);
     return this.gh(
-      ["issue", "edit", String(issue), "--repo", repo, "--add-label", label, ...others],
+      [
+        "issue",
+        "edit",
+        String(issue),
+        "--repo",
+        repo,
+        ...(label ? ["--add-label", label] : []),
+        ...others,
+      ],
       folder,
     );
   }
@@ -1068,6 +1221,7 @@ export class Autopilot {
 
   /** git keeps GitHub tokens, which a credential helper such as gh's may push with. */
   private git(args: string[], cwd: string): Promise<string> {
+    this.live();
     const env = {
       ...withoutSecrets(this.deps.env ?? process.env, { keepGithubTokens: true }),
       GIT_TERMINAL_PROMPT: "0",
@@ -1076,6 +1230,7 @@ export class Autopilot {
   }
 
   private gh(args: string[], cwd: string, input?: string): Promise<string> {
+    this.live();
     const env = {
       ...withoutSecrets(this.deps.env ?? process.env, { keepGithubTokens: true }),
       GH_PROMPT_DISABLED: "1",

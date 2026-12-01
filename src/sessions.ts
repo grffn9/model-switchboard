@@ -64,6 +64,11 @@ export interface SessionSummary {
    * build works in a worktree but belongs with its repo.
    */
   group?: string;
+  /**
+   * Why you can't send to it, while autopilot holds it for a build or once that build is over.
+   * Only autopilot, with the key it got, can send while it holds the session.
+   */
+  held?: string;
 }
 
 export interface Session extends SessionSummary {
@@ -89,7 +94,8 @@ interface ActiveRun {
 }
 
 function summary(session: Session): SessionSummary {
-  const { id, title, folder, createdAt, updatedAt, status, unread, archived, group } = session;
+  const { id, title, folder, createdAt, updatedAt, status, unread, archived, group, held } =
+    session;
   const entry: SessionSummary = {
     id,
     title,
@@ -101,6 +107,7 @@ function summary(session: Session): SessionSummary {
     archived,
   };
   if (group) entry.group = group;
+  if (held) entry.held = held;
   return entry;
 }
 
@@ -138,6 +145,8 @@ export class SessionStore {
   private readonly now: () => number;
   private readonly sessions = new Map<string, Session>();
   private readonly runs = new Map<string, ActiveRun>();
+  /** The keys of sessions held for a build in progress. A held session with no key is sealed. */
+  private readonly keys = new Map<string, string>();
 
   /** With no folder, sessions live only in memory. */
   constructor(engine: Pick<Engine, "run">, dir: string | null, now: () => number = Date.now) {
@@ -235,10 +244,45 @@ export class SessionStore {
     return structuredClone(session);
   }
 
-  /** Starts a run on the session's next prompt. It runs on whether or not anyone follows it. */
-  send(id: string, input: SendInput): void {
+  /**
+   * Holds the session for autopilot, so only a send with the key returned runs, and it can't be
+   * deleted. Nothing else can start a run in its folder while the build checks and reviews it.
+   */
+  hold(id: string, reason: string): string {
+    const session = this.find(id);
+    const key = randomUUID();
+    this.keys.set(id, key);
+    session.held = reason;
+    this.save(session);
+    return key;
+  }
+
+  /**
+   * Ends a hold for good: no one can send to the session again, since its build is over and its
+   * worktree is gone or may be reused. It can still be read, archived and deleted.
+   */
+  seal(id: string, reason: string): void {
+    const session = this.sessions.get(id);
+    if (!session) return;
+    this.keys.delete(id);
+    session.held = reason;
+    this.save(session);
+  }
+
+  private checkHold(session: Session, key?: string): void {
+    if (session.held && (!key || this.keys.get(session.id) !== key)) {
+      throw new SessionError(409, session.held);
+    }
+  }
+
+  /**
+   * Starts a run on the session's next prompt. It runs on whether or not anyone follows it. A
+   * held session takes a prompt only with its key.
+   */
+  send(id: string, input: SendInput, key?: string): void {
     const session = this.find(id);
     if (this.runs.has(id)) throw new SessionError(409, "This session is already running");
+    this.checkHold(session, key);
     const attachments = input.attachments ?? [];
     const names = attachments.map((file) => String(file?.name ?? "file"));
     const user: StoredMessage = { role: "user", content: String(input.text ?? "") };
@@ -264,6 +308,7 @@ export class SessionStore {
   rerun(id: string, hints: RunHints): void {
     const session = this.find(id);
     if (this.runs.has(id)) throw new SessionError(409, "This session is already running");
+    this.checkHold(session);
     const index = session.messages.findLastIndex((message) => message.role === "user");
     const user = session.messages[index];
     if (!user) throw new SessionError(409, "Nothing to rerun yet");
@@ -485,6 +530,9 @@ export class SessionStore {
   /** Deletes every session asked for, or none if any is unknown or still running. */
   removeMany(ids: string[]): void {
     for (const id of ids) this.find(id);
+    if (ids.some((id) => this.keys.has(id))) {
+      throw new SessionError(409, "Autopilot is still building in this session");
+    }
     if (ids.some((id) => this.runs.has(id))) {
       throw new SessionError(
         409,

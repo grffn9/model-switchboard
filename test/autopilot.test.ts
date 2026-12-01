@@ -6,6 +6,8 @@ import { after, test } from "node:test";
 import { UsageLedger } from "model-backends";
 import {
   Autopilot,
+  changedFiles,
+  fixChangedFilesPrompt,
   LABELS,
   modelMaker,
   parseReview,
@@ -46,9 +48,17 @@ interface GitHubOptions {
   refs?: string[];
   diff?: string;
   nameStatus?: string;
-  /** git status --porcelain output after the agent's run. */
-  dirty?: string;
+  /** What each `git status --porcelain` returns in turn; clean once they run out. */
+  statuses?: string[];
+  /** Calls that fail, matched against "file args…", each a number of times. */
+  failures?: { pattern: RegExp; times: number }[];
 }
+
+/** The commit the pretend git reports as HEAD. */
+const SHA = "c0ffee";
+/** The pretend clock, and the suffix it gives a build's worktree folder. */
+const NOW = 1_800_000_000_000;
+const WORKTREE = `me-app-12-${NOW.toString(36)}`;
 
 /** A pretend git and gh: records every call and keeps the issues' labels and comments. */
 function fakeGitHub(options: GitHubOptions = {}) {
@@ -59,9 +69,16 @@ function fakeGitHub(options: GitHubOptions = {}) {
   const calls: { file: string; args: string[]; cwd: string; input?: string }[] = [];
   const comments: { issue: number; body: string }[] = [];
   const prs: { args: string[]; body: string }[] = [];
-  let dirty = options.dirty ?? "";
+  const statuses = [...(options.statuses ?? [])];
+  const failures = (options.failures ?? []).map((failure) => ({ ...failure }));
   const exec: Exec = async (file, args, { cwd, input }) => {
     calls.push({ file, args, cwd, input });
+    const line = `${file} ${args.join(" ")}`;
+    const failure = failures.find((entry) => entry.times > 0 && entry.pattern.test(line));
+    if (failure) {
+      failure.times -= 1;
+      throw new ExecError(`${file} ${args[0]} failed: refused`, "refused");
+    }
     const [first, second] = args;
     if (file === "gh") {
       if (first === "repo") {
@@ -95,16 +112,13 @@ function fakeGitHub(options: GitHubOptions = {}) {
     if (file === "git") {
       if (first === "worktree" && second === "add") mkdirSync(args[4] as string);
       if (first === "worktree" && second === "remove")
-        rmSync(args[3] as string, { recursive: true });
+        rmSync(args.at(-1) as string, { recursive: true });
       if (first === "show-ref") {
         if (options.refs?.includes(args[3] as string)) return "";
         throw new ExecError("git show-ref failed", "");
       }
-      if (first === "status") {
-        const out = dirty;
-        dirty = "";
-        return out;
-      }
+      if (first === "status") return statuses.shift() ?? "";
+      if (first === "rev-parse") return `${SHA}\n`;
       if (first === "rev-list") return `${options.commits ?? 2}\n`;
       if (first === "diff" && second === "--name-status") return options.nameStatus ?? "";
       if (first === "diff") return options.diff ?? "diff --git a/x b/x\n+dark mode\n";
@@ -136,6 +150,9 @@ interface Setup {
   config?: Partial<AutopilotConfig>;
   file?: string | null;
 }
+
+/** A clock tests can move on. */
+const clock = { now: NOW };
 
 function setup(options: Setup = {}) {
   const repo = tempDir("autopilot-repo-");
@@ -196,7 +213,9 @@ function setup(options: Setup = {}) {
     file: options.file ?? null,
     worktrees,
     env: {},
+    now: () => clock.now,
   };
+  clock.now = NOW;
   // The autopilot keeps this object, so a test can swap a runner in it.
   const autopilot = new Autopilot(deps);
   const agentCalls = () => calls.filter((call) => call.backend === "builder");
@@ -242,17 +261,17 @@ test("a ready issue becomes a reviewed pull request, built in its own worktree",
   assert.deepEqual(add?.args.slice(2), [
     "-b",
     "switchboard/12-add-dark-mode",
-    path.join(worktrees, "me-app-12"),
+    path.join(worktrees, WORKTREE),
     "origin/main",
   ]);
-  assert.equal(agentCalls()[0]?.input.folder, path.join(worktrees, "me-app-12"));
+  assert.equal(agentCalls()[0]?.input.folder, path.join(worktrees, WORKTREE));
   assert.match(
     lastPrompt(agentCalls()[0]!.input),
     /Issue #12: Add dark mode\n\nAdd a dark theme\./,
   );
   assert.match(lastPrompt(agentCalls()[0]!.input), /Don't push and don't open a pull request/);
   assert.deepEqual(checked, ["npm test"]);
-  assert.equal(existsSync(path.join(worktrees, "me-app-12")), false, "the worktree is removed");
+  assert.equal(existsSync(path.join(worktrees, WORKTREE)), false, "the worktree is removed");
   // Nothing ran in the repo's own checkout but fetches, branch lookups and worktree bookkeeping.
   for (const call of github.calls.filter((entry) => entry.file === "git" && entry.cwd === repo)) {
     assert.ok(
@@ -269,7 +288,12 @@ test("a ready issue becomes a reviewed pull request, built in its own worktree",
   assert.match(lastPrompt(reviewCalls()[0]!.input), /```diff\ndiff --git a\/x b\/x/);
 
   // The dashboard pushed and opened a ready PR; the agent never did.
-  assert.equal(github.ran(/^git push -u origin switchboard\/12-add-dark-mode$/).length, 1);
+  // Exactly the commit that was checked and reviewed.
+  assert.equal(
+    github.ran(/^git push origin c0ffee:refs\/heads\/switchboard\/12-add-dark-mode$/).length,
+    1,
+  );
+  assert.equal(github.ran(/^git diff origin\/main\.\.\.c0ffee$/).length, 1);
   const [pr] = github.prs;
   assert.ok(pr && !pr.args.includes("--draft"));
   assert.equal(pr.args[pr.args.indexOf("--title") + 1], "Add dark mode");
@@ -282,7 +306,7 @@ test("a ready issue becomes a reviewed pull request, built in its own worktree",
   const [summary] = sessions.list();
   assert.equal(summary?.title, "#12 Add dark mode");
   assert.equal(summary?.group, repo);
-  assert.equal(summary?.folder, path.join(worktrees, "me-app-12"));
+  assert.equal(summary?.folder, path.join(worktrees, WORKTREE));
 });
 
 test("an issue labelled ready by someone not allowed is skipped with a comment", async () => {
@@ -377,7 +401,7 @@ test("a build with no commits opens no PR and says why on the issue", async () =
 });
 
 test("changes the agent left uncommitted are committed before the checks", async () => {
-  const { github, run } = setup({ github: { dirty: " M src/theme.ts\n" } });
+  const { github, run } = setup({ github: { statuses: [" M src/theme.ts\n"] } });
   await run();
   const commits = github.ran(/^git (add|commit)/).map((call) => call.args.join(" "));
   assert.deepEqual(commits, ["add --all", "commit -m Commit changes the agent left uncommitted"]);
@@ -403,7 +427,7 @@ test("stopping the build's session hands the issue back and keeps the branch", a
   };
   const { autopilot, sessions, github, worktrees } = setup({
     builder,
-    github: { dirty: "?? half-done.ts\n" },
+    github: { statuses: ["?? half-done.ts\n"] },
   });
   await autopilot.poll();
   let running;
@@ -428,7 +452,7 @@ test("stopping the build's session hands the issue back and keeps the branch", a
     github.comments[0]?.body ?? "",
     /stopped\. Its work so far is on the local branch `switchboard\/12-add-dark-mode`/,
   );
-  assert.equal(existsSync(path.join(worktrees, "me-app-12")), false);
+  assert.equal(existsSync(path.join(worktrees, WORKTREE)), false);
 });
 
 test("a failed agent run with no commits hands the issue back with the error", async () => {
@@ -657,5 +681,214 @@ test("shutting down mid-build leaves the issue for the next start to hand back",
     [],
   );
   assert.equal(github.labels.get(12)?.has(LABELS.building.name), true);
-  assert.equal(existsSync(path.join(worktrees, "me-app-12")), true);
+  assert.equal(existsSync(path.join(worktrees, WORKTREE)), true);
+});
+
+/** A builder that works until its run is stopped. */
+const untilStopped: Script = async function* (input) {
+  yield { type: "text", text: "working" };
+  await new Promise((resolve) => input.signal.addEventListener("abort", resolve));
+  throw new BackendError("cancelled", "Request cancelled");
+};
+
+/** The id of the build's session once its agent is running. */
+async function runningSession(sessions: SessionStore): Promise<string> {
+  for (let tries = 0; tries < 200; tries += 1) {
+    const running = sessions.list().find((session) => session.status === "running");
+    if (running) return running.id;
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  throw new Error("the build's session never started");
+}
+
+test("the build's session takes no prompt but autopilot's, and is read-only once it's over", async () => {
+  const { autopilot, deps, sessions, agentCalls } = setup();
+  const attempts: string[] = [];
+  // Between the agent's turns, while the checks run, nothing else may start a run there.
+  deps.runCheck = async () => {
+    const id = sessions.list()[0]?.id as string;
+    for (const attempt of [
+      () => sessions.send(id, { text: "sneak in" }),
+      () => sessions.rerun(id, { backend: "builder" }),
+      () => sessions.removeMany([id]),
+    ]) {
+      try {
+        attempt();
+        attempts.push("allowed");
+      } catch (error) {
+        attempts.push((error as Error).message);
+      }
+    }
+    return { ok: true, code: 0, output: "" };
+  };
+  await autopilot.poll();
+  await autopilot.idle();
+  assert.match(attempts[0] ?? "", /^Autopilot is building issue #12 here\./);
+  assert.match(attempts[1] ?? "", /^Autopilot is building issue #12 here\./);
+  assert.match(attempts[2] ?? "", /Autopilot is still building in this session/);
+  assert.equal(agentCalls().length, 1);
+
+  const [summary] = sessions.list();
+  assert.match(
+    summary?.held ?? "",
+    /build of issue #12 is over, so this session is read-only\. Its work is on the branch switchboard\/12-add-dark-mode\.$/,
+  );
+  assert.throws(() => sessions.send(summary!.id, { text: "later" }), /read-only/);
+  sessions.remove(summary!.id);
+});
+
+test("each attempt gets its own worktree, so an old session never points into a new one", async () => {
+  const { autopilot, github, sessions } = setup({ github: { commits: 0 } });
+  await autopilot.poll();
+  await autopilot.idle();
+  github.labels.get(12)?.add(READY);
+  clock.now += 60_000;
+  await autopilot.poll();
+  await autopilot.idle();
+  const folders = github.ran(/^git worktree add/).map((call) => call.args[4]);
+  assert.equal(folders.length, 2);
+  assert.notEqual(folders[0], folders[1]);
+  assert.equal(sessions.list().length, 2);
+  for (const session of sessions.list()) {
+    assert.throws(() => sessions.send(session.id, { text: "again" }), /read-only/);
+  }
+});
+
+test("a worktree whose changes can't be committed is kept, never force-removed", async () => {
+  const { autopilot, sessions, github, worktrees } = setup({
+    builder: untilStopped,
+    github: {
+      statuses: ["?? half-done.ts\n"],
+      failures: [
+        { pattern: /^git commit/, times: 9 },
+        { pattern: /^git worktree remove/, times: 9 },
+      ],
+    },
+  });
+  await autopilot.poll();
+  sessions.stop(await runningSession(sessions));
+  await autopilot.idle();
+
+  const build = autopilot.view().builds[0] as Build;
+  const kept = path.join(worktrees, WORKTREE);
+  assert.match(build.note, /Its last changes couldn't be committed: git commit failed: refused/);
+  assert.ok(
+    build.note.endsWith(
+      `Its worktree is kept at ${kept}, since it has changes that aren't on the branch.`,
+    ),
+  );
+  assert.deepEqual(
+    github.ran(/^git worktree remove/).map((call) => call.args),
+    [["worktree", "remove", kept]],
+  );
+  assert.equal(existsSync(kept), true);
+  assert.match(sessions.list()[0]?.held ?? "", /Its worktree is kept at/);
+  assert.match(github.comments[0]?.body ?? "", /couldn't be committed/);
+});
+
+test("files the checks change go back to the agent, so only a clean checked commit is reviewed", async () => {
+  const { github, agentCalls, reviewCalls, run } = setup({
+    builder: inTurn(["First try.", "Closes #12\n\nNow ignores coverage output."]),
+    github: { statuses: ["", "?? coverage.json\n M src/theme.ts\n", "", ""] },
+  });
+  const build = await run();
+  assert.equal(build.state, "pr-open");
+  assert.match(
+    lastPrompt(agentCalls()[1]!.input),
+    /changed or added these files: coverage\.json, src\/theme\.ts\. Commit them if they belong/,
+  );
+  assert.equal(reviewCalls().length, 1);
+  assert.equal(github.ran(/^git commit/).length, 0, "the dashboard committed nothing after checks");
+});
+
+test("checks that keep changing files leave a draft, with those files kept off the PR", async () => {
+  const dirty = "?? coverage.json\n";
+  const { github, run } = setup({ github: { statuses: ["", dirty, "", dirty, "", dirty, dirty] } });
+  const build = await run();
+  assert.equal(build.state, "needs-you");
+  const [pr] = github.prs;
+  assert.ok(pr?.args.includes("--draft"));
+  assert.ok(pr);
+  assert.match(
+    pr.body,
+    /\*\*Needs you:\*\* The checks still change files after 2 of 2 fix rounds: coverage\.json/,
+  );
+  // They are saved on the local branch only after the reviewed commit was pushed.
+  const lines = github.calls.map((call) => `${call.file} ${call.args.join(" ")}`);
+  const pushed = lines.findIndex((line) => line.startsWith("git push origin c0ffee:"));
+  const kept = lines.findIndex((line) => line.includes("Keep files left after the last checks"));
+  assert.ok(pushed >= 0 && kept > pushed, `push at ${pushed}, keep at ${kept}`);
+});
+
+test("an issue update that fails is retried on the next check until GitHub takes it", async () => {
+  const { autopilot, github, run } = setup({
+    github: {
+      commits: 0,
+      failures: [{ pattern: /^gh issue edit .*--add-label autopilot: needs-you/, times: 1 }],
+    },
+  });
+  const build = await run();
+  assert.equal(build.state, "needs-you");
+  assert.equal(build.pending?.label, LABELS.needsYou.name);
+  assert.match(build.pending?.comment ?? "", /^Autopilot needs you/);
+  assert.match(build.handoffError ?? "", /refused/);
+  assert.equal(github.labels.get(12)?.has(LABELS.building.name), true);
+  assert.equal(github.comments.length, 0);
+
+  await autopilot.poll();
+  const [after] = autopilot.view().builds;
+  assert.equal(after?.pending, null);
+  assert.equal(after?.handoffError, null);
+  assert.deepEqual([...(github.labels.get(12) ?? [])], [LABELS.needsYou.name]);
+  assert.equal(github.comments.length, 1);
+});
+
+test("a comment that fails is retried alone, without relabelling again", async () => {
+  const { autopilot, github, run } = setup({
+    github: { commits: 0, failures: [{ pattern: /^gh issue comment/, times: 1 }] },
+  });
+  await run();
+  const edits = () => github.ran(/^gh issue edit .*--add-label autopilot: needs-you/).length;
+  assert.equal(edits(), 1);
+  assert.equal(github.comments.length, 0);
+  await autopilot.poll();
+  assert.equal(edits(), 1);
+  assert.equal(github.comments.length, 1);
+});
+
+test("pausing while a poll looks an issue up keeps that issue from starting", async () => {
+  const { autopilot, deps, github, sessions } = setup();
+  deps.exec = async (file, args, options) => {
+    if (file === "gh" && args[0] === "api" && args[1] !== "user") autopilot.setPaused(true);
+    return github.exec(file, args, options);
+  };
+  await autopilot.poll();
+  await autopilot.idle();
+  assert.equal(sessions.list().length, 0);
+  assert.deepEqual(autopilot.view().builds, []);
+  assert.equal(github.labels.get(12)?.has(READY), true);
+});
+
+test("shutting down while a build sets up starts no agent and runs nothing more", async () => {
+  const { autopilot, deps, github, sessions, agentCalls } = setup();
+  deps.exec = async (file, args, options) => {
+    const out = await github.exec(file, args, options);
+    if (file === "git" && args[0] === "fetch") autopilot.stop();
+    return out;
+  };
+  await autopilot.poll();
+  await autopilot.idle();
+  assert.equal(sessions.list().length, 0);
+  assert.equal(agentCalls().length, 0);
+  assert.deepEqual(github.calls.at(-1)?.args.slice(0, 1), ["fetch"]);
+  assert.equal(autopilot.view().builds[0]?.state, "building", "left for the next start");
+});
+
+test("the helpers name the files a check changed", () => {
+  assert.deepEqual(changedFiles("?? a.json\n M src/b.ts\r\nR  old.ts -> new.ts\n"), [
+    "a.json",
+    "src/b.ts",
+    "old.ts -> new.ts",
+  ]);
+  assert.match(fixChangedFilesPrompt("?? a.json\n"), /these files: a\.json\./);
 });

@@ -5,6 +5,7 @@ import {
   autopilotSummary,
   capsText,
   lastChecked,
+  renderKey,
   STATE_LABELS,
   stateTone,
 } from "../public/autopilot.js";
@@ -55,4 +56,14 @@ test("every build state has a label and a light: pulsing while it works", () => 
   assert.equal(stateTone("pr-open"), "good");
   assert.equal(stateTone("needs-you"), "warning");
   assert.equal(stateTone("skipped"), "off");
+});
+
+test("the panel redraws only when what it shows changes, so focus stays put", () => {
+  const now = 10 * 60_000;
+  const shown = { ...view, lastPollAt: now - 60_000 };
+  const key = renderKey(shown, now, ["s1"]);
+  assert.equal(renderKey({ ...shown }, now + 1_000, ["s1"]), key);
+  assert.notEqual(renderKey({ ...shown, paused: true }, now, ["s1"]), key);
+  assert.notEqual(renderKey(shown, now + 60_000, ["s1"]), key, "the minutes since the check moved");
+  assert.notEqual(renderKey(shown, now, ["s1", "s2"]), key, "a session to open appeared");
 });
