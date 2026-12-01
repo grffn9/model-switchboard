@@ -247,7 +247,7 @@ test("a listed model takes its list price once prices load, even after the list"
     env: {},
     hasCommand: () => true,
   });
-  await engine.refreshUsage();
+  // No refresh first: the run's own refresh reads the list before the prices arrive.
   await run(engine, "api/gpt-7");
   assert.equal(ledger.recent(1)[0]?.usd, 3);
 });
