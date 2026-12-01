@@ -212,3 +212,52 @@ test("the dashboard says where benchmarks come from, or why there are none", () 
     { before: "Intelligence Index and speed of 161 models from ", after: ", read 3 h ago." },
   );
 });
+
+test("a list longer than the page cap keeps the last whole list", async () => {
+  let now = 0;
+  let endless = false;
+  const whole = page([model("gemini-4-neon", "Gemini 4 Neon (xhigh)", 62, 200)]);
+  const calls: string[] = [];
+  const fetcher = (async (input: string | URL | Request) => {
+    calls.push(String(input));
+    const body = endless ? page([model("other", "Other (high)", 30, 50)], true) : whole;
+    return new Response(JSON.stringify(body));
+  }) as typeof fetch;
+  const benchmarks = new Benchmarks({ fetch: fetcher, apiKey: () => "key", now: () => now });
+  await benchmarks.refresh();
+  assert.equal(benchmarks.status().models, 1);
+
+  endless = true;
+  now += 25 * 60 * 60_000;
+  await benchmarks.refresh();
+  assert.equal(calls.length, 11);
+  const status = benchmarks.status();
+  assert.equal(status.state, "ok");
+  assert.equal(status.models, 1);
+  assert.equal(status.checkedAt, 0);
+  assert.equal(status.error, "Artificial Analysis listed more than 10 pages");
+  assert.equal(benchmarks.get({ model: "gemini-4-neon", efforts: [] })?.intelligence, 62);
+  assert.equal(benchmarks.get({ model: "other", efforts: [] }), null);
+});
+
+test("a name that ends in an effort finds the model at that effort", async () => {
+  const { fetcher } = fakeFetch([
+    page([
+      model("gpt-6-2-astra-xhigh", "GPT-6.2 Astra (xhigh)", 60, 90),
+      model("gpt-6-2-astra", "GPT-6.2 Astra (high)", 55, 120),
+      model("qwen-max", "Qwen Max", 40, 70),
+    ]),
+  ]);
+  const benchmarks = new Benchmarks({ fetch: fetcher, apiKey: () => "key" });
+  await benchmarks.refresh();
+  const astra = (name: string) =>
+    benchmarks.get({ model: "host/x", efforts: [], benchmarkModel: name })?.intelligence;
+  // The listed slug, as you would copy it into benchmarkModel.
+  assert.equal(astra("gpt-6-2-astra-xhigh"), 60);
+  assert.equal(benchmarks.get({ model: "gpt-6.2-astra-high", efforts: [] })?.intelligence, 55);
+  // An effort it wasn't measured at falls back to the variant that fits the backend.
+  assert.equal(astra("gpt-6-2-astra-low"), 60);
+  // A model whose own name ends in an effort word matches exactly.
+  assert.equal(benchmarks.get({ model: "qwen-max", efforts: [] })?.intelligence, 40);
+  assert.equal(benchmarks.get({ model: "unknown-max", efforts: [] }), null);
+});
