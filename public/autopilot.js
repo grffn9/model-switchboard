@@ -1,0 +1,90 @@
+/** The Autopilot panel's wording, kept free of the DOM so it can be tested in Node. */
+
+/** @type {Record<string, string>} */
+export const STATE_LABELS = {
+  building: "Building",
+  checking: "Running checks",
+  reviewing: "In review",
+  fixing: "Fixing",
+  opening: "Opening PR",
+  "pr-open": "PR open",
+  "needs-you": "Needs you",
+  skipped: "Skipped",
+};
+
+const ACTIVE = new Set(["building", "checking", "reviewing", "fixing", "opening"]);
+
+/**
+ * The status light for a build: pulsing for work in progress, filled for an open PR, a warning
+ * when it needs you, and a hollow ring for an issue it turned down.
+ * @param {string} state
+ * @returns {"running" | "good" | "warning" | "off"}
+ */
+export function stateTone(state) {
+  if (ACTIVE.has(state)) return "running";
+  if (state === "pr-open") return "good";
+  if (state === "needs-you") return "warning";
+  return "off";
+}
+
+/**
+ * @typedef {object} AutopilotView
+ * @property {boolean} enabled
+ * @property {boolean} paused
+ * @property {boolean} checking
+ * @property {number | null} lastPollAt
+ * @property {string | null} error
+ * @property {string[]} repos
+ * @property {number} running
+ * @property {number} maxRunning
+ * @property {number} startedToday
+ * @property {number} maxPerDay
+ */
+
+/**
+ * The panel's status word.
+ * @param {AutopilotView} view
+ * @returns {string}
+ */
+export function autopilotStatus(view) {
+  if (!view.enabled) return "Off";
+  return view.paused ? "Paused" : "On";
+}
+
+/**
+ * The sentence under the status: what autopilot does now.
+ * @param {AutopilotView} view
+ * @returns {string}
+ */
+export function autopilotSummary(view) {
+  if (!view.enabled) {
+    return "Builds issues labelled “autopilot: ready” into pull requests. Turn it on under autopilot in config/switchboard.yaml.";
+  }
+  if (view.paused) return "Paused: no new builds start. Builds in progress finish.";
+  const repos = view.repos.length ? view.repos.join(", ") : "no repos yet";
+  return `Watching ${repos} for issues labelled “autopilot: ready”.`;
+}
+
+/**
+ * When GitHub was last checked.
+ * @param {AutopilotView} view
+ * @param {number} now
+ * @returns {string}
+ */
+export function lastChecked(view, now) {
+  if (view.checking) return "Checking GitHub…";
+  if (view.lastPollAt === null) return "Not checked yet.";
+  const minutes = Math.floor((now - view.lastPollAt) / 60_000);
+  return minutes < 1 ? "Checked just now." : `Checked ${minutes} min ago.`;
+}
+
+/**
+ * Builds against the caps you set in the config, labelled as yours.
+ * @param {AutopilotView} view
+ * @returns {string}
+ */
+export function capsText(view) {
+  const day = `${view.startedToday} of your ${view.maxPerDay} a day started in the last 24 hours`;
+  const full = view.startedToday >= view.maxPerDay ? ", so none start until one ages out" : "";
+  return `${view.running} of ${view.maxRunning} running. ${day}${full}.`;
+}
