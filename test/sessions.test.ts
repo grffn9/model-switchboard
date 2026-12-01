@@ -665,3 +665,41 @@ test("rerun is refused with nothing to rerun, while running, without a model or 
     (error: SessionError) => error.status === 404,
   );
 });
+
+test("a held session takes prompts only with its key, can't be deleted, and stays shut once sealed", async () => {
+  const folder = tempDir("switchboard-repo-");
+  const { store, calls } = setup({ cli: replies("Done.") });
+  const session = store.create(folder);
+  const key = store.hold(session.id, "Autopilot is building here.");
+  assert.throws(
+    () => store.send(session.id, { text: "mine" }),
+    (error: unknown) =>
+      error instanceof SessionError &&
+      error.status === 409 &&
+      error.message === "Autopilot is building here.",
+  );
+  assert.throws(() => store.send(session.id, { text: "mine" }, "wrong"), /building here/);
+  assert.throws(() => store.removeMany([session.id]), /still building in this session/);
+  store.send(session.id, { text: "autopilot's" }, key);
+  await store.idle();
+  assert.equal(calls.length, 1);
+  assert.throws(() => store.rerun(session.id, { backend: "cli" }), /building here/);
+  assert.equal(store.list()[0]?.held, "Autopilot is building here.");
+
+  store.seal(session.id, "The build is over.");
+  assert.throws(() => store.send(session.id, { text: "x" }, key), /The build is over\./);
+  store.remove(session.id);
+  assert.equal(store.list().length, 0);
+});
+
+test("a hold is saved, so a session held when the server stopped stays shut", () => {
+  const dir = tempDir("switchboard-sessions-");
+  const folder = tempDir("switchboard-repo-");
+  const first = setup({ cli: replies("Done.") }, dir);
+  const session = first.store.create(folder);
+  first.store.hold(session.id, "Autopilot is building here.");
+  const second = setup({ cli: replies("Done.") }, dir);
+  assert.throws(() => second.store.send(session.id, { text: "x" }), /building here/);
+  // Nothing holds its key any more, so it can be cleaned up.
+  second.store.remove(session.id);
+});
