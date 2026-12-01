@@ -11,6 +11,19 @@ export interface ListedBackends {
   unlisted: Map<string, string>;
 }
 
+/**
+ * The ids a model goes by: its own, and one per effort level when it has an {effort} slot, so
+ * a backend fixed at "gpt-oss-120b-medium" matches a listed "gpt-oss-120b-{effort}". A listed
+ * model's id is its model; a backend's is its own name, so its model is used instead.
+ */
+function requestIds(entry: RoutedBackend | ListedModel): string[] {
+  const name = "model" in entry ? entry.model : entry.id;
+  if (!name.includes(EFFORT_SLOT)) return [name];
+  return [name, ...entry.efforts.map((level) => name.replaceAll(EFFORT_SLOT, level))];
+}
+
+const idsOf = (entries: (RoutedBackend | ListedModel)[]) => new Set(entries.flatMap(requestIds));
+
 /** Where two backends reach the same provider: the same adapter at the same address. */
 const providerOf = (backend: RoutedBackend) => `${backend.adapter} ${backend.baseUrl ?? ""}`;
 
@@ -55,24 +68,25 @@ export function applyModelLists(
     const listing = own.filter(canList);
     const template = listing[0];
     if (!template) continue;
-    const listed = new Set(models.map((model) => model.id));
+    const listed = idsOf(models);
 
     for (const backend of listing) {
-      if (!listed.has(backend.model)) {
+      if (!requestIds(backend).some((id) => listed.has(id))) {
         unlisted.set(backend.id, `${labelPrefix(own, account)} no longer lists this model for you`);
       }
     }
 
     const provider = providerOf(template);
-    const elsewhere = new Set(
-      backends
-        .filter((backend) => backend.account !== account.id && providerOf(backend) === provider)
-        .map((backend) => backend.model),
+    const elsewhere = idsOf(
+      backends.filter(
+        (backend) => backend.account !== account.id && providerOf(backend) === provider,
+      ),
     );
-    const configured = new Set(own.map((backend) => backend.model));
+    const configured = idsOf(own);
     const prefix = labelPrefix(own, account);
     for (const model of models) {
-      if (!model.chat || configured.has(model.id) || elsewhere.has(model.id)) continue;
+      const runs = requestIds(model);
+      if (!model.chat || runs.some((id) => configured.has(id) || elsewhere.has(id))) continue;
       const id = `${account.id}/${model.id.replace(`-${EFFORT_SLOT}`, "").replace(EFFORT_SLOT, "")}`;
       if (ids.has(id)) continue;
       ids.add(id);

@@ -273,6 +273,8 @@ export class Engine {
       this.refreshLiveUsage(has),
       this.refreshModelLists(has),
     ]);
+    // Again once prices are in, so a model a list added carries its price, not a stale one.
+    this.mergeModelLists();
   }
 
   /**
@@ -467,6 +469,10 @@ export class Engine {
       }
       if (!reason && isPrivate && backend.trust !== "high")
         reason = "Not trusted with private data";
+      // A model you pick needs no task score, but nothing says it can read attachments.
+      if (!reason && unscored && modes.length) {
+        reason = "Not known to read attachments: add it to the config with scores for them";
+      }
       if (!reason && !unscored && !canHandle(backend, task, modes)) reason = `Cannot do ${task}`;
       if (reason) excluded.push({ id: backend.id, label: backend.label, reason });
       else {
