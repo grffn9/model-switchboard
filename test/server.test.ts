@@ -9,6 +9,7 @@ import { after, before, test } from "node:test";
 import { Engine } from "../src/engine.ts";
 import { LiveUsage } from "model-backends";
 import { FolderPickerError } from "../src/folder-picker.ts";
+import { AppError } from "../src/orchestrator.ts";
 import { createServer, isAllowedRequest } from "../src/server.ts";
 import type { ServerExtras } from "../src/server.ts";
 import { SessionStore } from "../src/sessions.ts";
@@ -672,6 +673,75 @@ test("the autopilot routes show its view, pause it and check now", async () => {
   } finally {
     await new Promise((resolve) => app.close(resolve));
   }
+});
+
+test("the apps routes list, start, answer, pause and recheck apps", async () => {
+  const calls: unknown[][] = [];
+  const view = { folder: "/dev", apps: [] as unknown[] };
+  const record = (...args: unknown[]) => {
+    calls.push(args);
+    return structuredClone(view);
+  };
+  const apps = {
+    view: () => structuredClone(view),
+    create: (input: unknown) => {
+      calls.push(["create", input]);
+      throw new AppError(409, "There is already a folder or app called trip");
+    },
+    answer: (...args: unknown[]) => record("answer", ...args),
+    setPaused: (...args: unknown[]) => record("pause", ...args),
+    recheck: (...args: unknown[]) => record("recheck", ...args),
+  } as unknown as NonNullable<ServerExtras["apps"]>;
+  const { adapters } = scriptedAdapters({ only: replies("hi") });
+  const engine = new Engine({
+    config: makeConfig([makeBackend({ id: "only", skills: { chat: 8 } })]),
+    ledger,
+    adapters,
+    env: {},
+  });
+  const app = createServer(engine, undefined, path.resolve(import.meta.dirname, "..", "public"), {
+    apps,
+  });
+  await new Promise<void>((resolve) => app.listen(0, "127.0.0.1", resolve));
+  const base = `http://localhost:${(app.address() as AddressInfo).port}`;
+  const call = async (method: string, url: string, body?: unknown) => {
+    const res = await fetch(`${base}${url}`, {
+      method,
+      headers: body === undefined ? {} : { "content-type": "application/json" },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    return { status: res.status, body: (await res.json()) as Record<string, unknown> };
+  };
+  try {
+    assert.deepEqual((await call("GET", "/api/apps")).body, view);
+    const taken = await call("POST", "/api/apps", { name: "Trip", charter: "C", extra: 1 });
+    assert.equal(taken.status, 409, "an AppError keeps its status");
+    assert.match(String(taken.body.error), /already a folder or app called trip/);
+    const answered = await call("POST", "/api/apps/trip/answer", {
+      question: "q1",
+      answer: "Yes.",
+    });
+    assert.equal(answered.status, 200);
+    assert.equal((await call("POST", "/api/apps/trip/pause", { paused: "yes" })).status, 400);
+    assert.equal((await call("POST", "/api/apps/trip/pause", { paused: true })).status, 200);
+    assert.equal((await call("POST", "/api/apps/trip/recheck", {})).status, 200);
+    assert.equal((await call("POST", "/api/apps/Trip/pause", { paused: true })).status, 404);
+    assert.equal((await call("POST", "/api/apps/trip/delete", {})).status, 404);
+    assert.deepEqual(calls, [
+      ["create", { name: "Trip", charter: "C" }],
+      ["answer", "trip", "q1", "Yes."],
+      ["pause", "trip", true],
+      ["recheck", "trip"],
+    ]);
+    const script = await fetch(`${base}/apps.js`);
+    assert.equal(script.headers.get("content-type"), "text/javascript; charset=utf-8");
+  } finally {
+    await new Promise((resolve) => app.close(resolve));
+  }
+});
+
+test("without the orchestrator, the apps routes are not found", async () => {
+  assert.equal((await request("GET", "/api/apps", { headers: { host: "localhost" } })).status, 404);
 });
 
 test("without autopilot, its routes are not found", async () => {

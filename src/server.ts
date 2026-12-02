@@ -8,6 +8,8 @@ import { firstExistingFolder, folderName, listFolders } from "./folders.ts";
 import type { Autopilot } from "./autopilot.ts";
 import type { McpHub } from "./mcp.ts";
 import { SessionError } from "./sessions.ts";
+import { AppError } from "./orchestrator.ts";
+import type { Orchestrator } from "./orchestrator.ts";
 import type { SessionStore } from "./sessions.ts";
 import type { SetupService } from "./setup.ts";
 import type { Attachment, RunHints, RunRequest } from "./types.ts";
@@ -18,6 +20,7 @@ const STATIC_FILES: Record<string, [string, string]> = {
   "/": ["index.html", "text/html; charset=utf-8"],
   "/app.js": ["app.js", "text/javascript; charset=utf-8"],
   "/autopilot.js": ["autopilot.js", "text/javascript; charset=utf-8"],
+  "/apps.js": ["apps.js", "text/javascript; charset=utf-8"],
   "/benchmarks.js": ["benchmarks.js", "text/javascript; charset=utf-8"],
   "/limits.js": ["limits.js", "text/javascript; charset=utf-8"],
   "/markdown.js": ["markdown.js", "text/javascript; charset=utf-8"],
@@ -166,6 +169,8 @@ export interface ServerExtras {
   setup?: SetupService;
   /** Builds issues labelled ready into pull requests. */
   autopilot?: Pick<Autopilot, "view" | "setPaused" | "poll">;
+  /** Builds whole apps from a charter you write. */
+  apps?: Pick<Orchestrator, "view" | "create" | "answer" | "setPaused" | "recheck">;
 }
 
 const nativeFolderPicker: FolderPicker = {
@@ -185,7 +190,28 @@ export function createServer(
     folderPicker = nativeFolderPicker,
     setup,
     autopilot,
+    apps,
   } = extras;
+  const appRoutes = async (req: IncomingMessage, res: ServerResponse, url: string) => {
+    if (!apps) throw new HttpError(404, "Not found");
+    const key = `${req.method} ${url}`;
+    if (key === "GET /api/apps") return sendJson(res, 200, apps.view());
+    if (key === "POST /api/apps") {
+      const body = await readJson(req);
+      return sendJson(res, 200, apps.create({ name: body.name, charter: body.charter }));
+    }
+    const match = url.match(/^\/api\/apps\/([a-z0-9-]+)\/(answer|pause|recheck)$/);
+    if (!match || req.method !== "POST") throw new HttpError(404, "Not found");
+    const [, id = "", action] = match;
+    const body = await readJson(req);
+    if (action === "answer") return sendJson(res, 200, apps.answer(id, body.question, body.answer));
+    if (action === "pause") {
+      if (typeof body.paused !== "boolean")
+        throw new HttpError(400, "paused must be true or false");
+      return sendJson(res, 200, apps.setPaused(id, body.paused));
+    }
+    return sendJson(res, 200, apps.recheck(id));
+  };
   const autopilotRoutes = async (req: IncomingMessage, res: ServerResponse, url: string) => {
     if (!autopilot) throw new HttpError(404, "Not found");
     const key = `${req.method} ${url}`;
@@ -331,6 +357,7 @@ export function createServer(
     if (url === "/api/autopilot" || url.startsWith("/api/autopilot/")) {
       return autopilotRoutes(req, res, url);
     }
+    if (url === "/api/apps" || url.startsWith("/api/apps/")) return appRoutes(req, res, url);
     if (key === "GET /api/folders") {
       return sendJson(res, 200, {
         roots: workspaceRoots,
@@ -384,7 +411,7 @@ export function createServer(
         return;
       }
       const status =
-        error instanceof HttpError || error instanceof SessionError
+        error instanceof HttpError || error instanceof SessionError || error instanceof AppError
           ? error.status
           : error instanceof RequestError
             ? 400
