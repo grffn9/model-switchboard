@@ -3,10 +3,12 @@ import os from "node:os";
 import path from "node:path";
 import { ConfigError, parseConnections } from "model-backends";
 import { APP_ADAPTERS } from "./adapters/index.ts";
+import { lockedEntry, sameFolder } from "./autopilot.ts";
 import { mainCheckoutRoot } from "./checkout.ts";
 import { TASKS } from "./types.ts";
 import type { Backend } from "model-backends";
 import type {
+  AppsConfig,
   AutopilotConfig,
   Config,
   McpServerConfig,
@@ -139,6 +141,7 @@ export function parseConfig(
     mcpServers: asList(root.mcpServers, "mcpServers").map(parseMcpServer),
     workspaces: parseWorkspaces(root.workspaces, base),
     autopilot: parseAutopilot(root.autopilot, base),
+    apps: parseApps(root.apps, base),
   };
 }
 /** A root folder: ~ is your home folder, and a relative path resolves from `base`. */
@@ -172,11 +175,29 @@ function parseAutopilot(value: unknown, base: string): AutopilotConfig {
   const repos = asList(raw.repos, "autopilot.repos").map((entry, index) => {
     const where = `autopilot.repos[${index}]`;
     const repo = asRecord(entry, where);
+    if (repo.autoMerge !== undefined && typeof repo.autoMerge !== "boolean") {
+      throw new ConfigError(`${where}.autoMerge must be true or false`);
+    }
+    const folder = resolveRoot(text(repo.folder, `${where}.folder`), base);
+    // A merge here could change the rules autopilot runs by, so it always waits for you.
+    if (repo.autoMerge === true && sameFolder(folder, base)) {
+      throw new ConfigError(`${where}.autoMerge can't be on for Model Switchboard's own repo`);
+    }
     return {
-      folder: resolveRoot(text(repo.folder, `${where}.folder`), base),
+      folder,
       checks: asList(repo.checks, `${where}.checks`).map((check) =>
         text(check, `${where}.checks[]`),
       ),
+      locked: asList(repo.locked, `${where}.locked`).map((entry) => {
+        const locked = lockedEntry(text(entry, `${where}.locked[]`));
+        if (!locked) {
+          throw new ConfigError(
+            `${where}.locked has ${JSON.stringify(entry)}: give a file or folder inside the repo, with no wildcards`,
+          );
+        }
+        return locked;
+      }),
+      autoMerge: repo.autoMerge === true,
     };
   });
   const folders = repos.map((repo) => repo.folder);
@@ -193,6 +214,24 @@ function parseAutopilot(value: unknown, base: string): AutopilotConfig {
     labelers: asList(raw.labelers, "autopilot.labelers").map((login) =>
       text(login, "autopilot.labelers[]").trim(),
     ),
+  };
+}
+
+function parseApps(value: unknown, base: string): AppsConfig {
+  const raw = value === undefined ? {} : asRecord(value, "apps");
+  if (raw.private !== undefined && typeof raw.private !== "boolean") {
+    throw new ConfigError("apps.private must be true or false");
+  }
+  // By default, beside this repo, where your other repos usually are.
+  const folder = resolveRoot(
+    raw.folder === undefined ? ".." : text(raw.folder, "apps.folder"),
+    base,
+  );
+  return {
+    folder,
+    private: raw.private !== false,
+    maxGoals: count(raw.maxGoals, "apps.maxGoals", 40, 1, 500),
+    goalTries: count(raw.goalTries, "apps.goalTries", 3, 1, 10),
   };
 }
 

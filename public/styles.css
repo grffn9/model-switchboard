@@ -1527,6 +1527,62 @@ h1::before {
   overflow-wrap: anywhere;
 }
 
+/* Apps: a New app form, then one entry per app, with its open questions to answer. */
+.app-form {
+  display: grid;
+  gap: var(--space-2);
+  margin-top: var(--space-2);
+}
+
+/* The grid above overrides the browser's own [hidden] rule, as for buttons. */
+.app-form[hidden] {
+  display: none;
+}
+
+.app-form .field-label {
+  margin-bottom: 0;
+}
+
+.app-form input[type="text"],
+.app-charter,
+.app-answer {
+  width: 100%;
+  min-height: var(--control);
+  padding: var(--space-1) var(--space-2);
+}
+
+.app-charter,
+.app-answer {
+  resize: vertical;
+  font-size: var(--text-small);
+  line-height: 1.45;
+}
+
+.app-answer {
+  flex: 1 1 200px;
+}
+
+.app-name {
+  font-family: var(--font-mono);
+}
+
+.app-questions {
+  margin: var(--space-2) 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.app-question {
+  padding: var(--space-2) 0 0;
+  border-top: 1px solid var(--line);
+  font-size: var(--text-small);
+}
+
+.app-question p {
+  margin: 0 0 var(--space-1);
+  overflow-wrap: anywhere;
+}
+
 .autopilot-empty {
   margin-top: var(--space-2);
   font-size: var(--text-small);

@@ -601,7 +601,9 @@ backends:
   const config = parseConfig(
     source(`autopilot:
   enabled: true
-  repos: [{ folder: ".", checks: ["npm test"] }, { folder: "../other" }]
+  repos:
+    - { folder: ".", checks: ["npm test"] }
+    - { folder: "../other", locked: ["acceptance/"], autoMerge: true }
   pollMinutes: 10
   maxRunning: 2
   maxPerDay: 8
@@ -614,8 +616,13 @@ backends:
   assert.deepEqual(config, {
     enabled: true,
     repos: [
-      { folder: checkout, checks: ["npm test"] },
-      { folder: path.join(path.dirname(checkout), "other"), checks: [] },
+      { folder: checkout, checks: ["npm test"], locked: [], autoMerge: false },
+      {
+        folder: path.join(path.dirname(checkout), "other"),
+        checks: [],
+        locked: ["acceptance/"],
+        autoMerge: true,
+      },
     ],
     pollMs: 10 * 60_000,
     maxRunning: 2,
@@ -637,15 +644,58 @@ backends:
     ["{ fixRounds: 1.5 }", /autopilot.fixRounds must be a whole number/],
     ["{ repos: [{ checks: [] }] }", /autopilot.repos\[0\].folder must be a non-empty string/],
     ["{ repos: [{ folder: a }, { folder: ./a }] }", /lists the same folder twice/],
+    ["{ repos: [{ folder: a, autoMerge: yes }] }", /autopilot.repos\[0\].autoMerge must be true/],
+    ["{ repos: [{ folder: a, locked: [''] }] }", /autopilot.repos\[0\].locked\[\] must be a non/],
+    ["{ repos: [{ folder: a, locked: ['tests/*.js'] }] }", /no wildcards/],
+    ["{ repos: [{ folder: a, locked: ['../x'] }] }", /a file or folder inside the repo/],
+    [
+      "{ repos: [{ folder: '.', autoMerge: true }] }",
+      /autoMerge can't be on for Model Switchboard's own repo/,
+    ],
   ] as const) {
     assert.throws(() => parseConfig(source(bad), {}), message, bad);
   }
+});
+
+test("apps default to private repos beside this one, and refuse values out of range", () => {
+  const source = (apps: string) =>
+    `${apps}accounts: { a: { label: A } }
+backends:
+  - { id: x, account: a, adapter: agy, model: m, skills: { chat: 5 } }`;
+  const checkout = path.resolve(os.tmpdir(), "dev", "model-switchboard");
+  assert.deepEqual(parseConfig(source(""), {}, checkout).apps, {
+    folder: path.dirname(checkout),
+    private: true,
+    maxGoals: 40,
+    goalTries: 3,
+  });
+  assert.deepEqual(
+    parseConfig(
+      source("apps: { folder: ~/apps, private: false, maxGoals: 5, goalTries: 1 }\n"),
+      {},
+      checkout,
+    ).apps,
+    { folder: path.join(os.homedir(), "apps"), private: false, maxGoals: 5, goalTries: 1 },
+  );
+  for (const [bad, message] of [
+    ["{ private: maybe }", /apps.private must be true or false/],
+    ["{ maxGoals: 0 }", /apps.maxGoals must be a whole number from 1 to 500/],
+    ["{ goalTries: 11 }", /apps.goalTries must be a whole number from 1 to 10/],
+  ] as const) {
+    assert.throws(() => parseConfig(source(`apps: ${bad}\n`), {}, checkout), message, bad);
+  }
+  assert.deepEqual(parseConfig(shipped, {}).apps.maxGoals, 40);
 });
 
 test("the shipped config has autopilot off, set up for this repo's own checks", () => {
   const { autopilot } = parseConfig(shipped, {});
   assert.equal(autopilot.enabled, false);
   assert.deepEqual(autopilot.repos, [
-    { folder: checkoutRoot(), checks: ["npm ci", "npm test", "npm run lint", "npm run typecheck"] },
+    {
+      folder: checkoutRoot(),
+      checks: ["npm ci", "npm test", "npm run lint", "npm run typecheck"],
+      locked: [],
+      autoMerge: false,
+    },
   ]);
 });

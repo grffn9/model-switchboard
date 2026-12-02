@@ -7,13 +7,20 @@ import { UsageLedger } from "model-backends";
 import {
   Autopilot,
   changedFiles,
+  cleanDraft,
   fixChangedFilesPrompt,
+  goalOf,
+  goalQuestion,
   LABELS,
+  lockedChanges,
+  lockedEntry,
   modelMaker,
-  parseReview,
+  parseVerdict,
   prBody,
+  replaceGoal,
   slugify,
   testFileChanges,
+  withoutGoal,
 } from "../src/autopilot.ts";
 import type { Alert } from "../src/alerts.ts";
 import type { AutopilotDeps, Build, Issue } from "../src/autopilot.ts";
@@ -22,7 +29,7 @@ import type { CheckOutcome, Exec } from "../src/commands.ts";
 import { Engine } from "../src/engine.ts";
 import { SessionStore } from "../src/sessions.ts";
 import { BackendError } from "../src/types.ts";
-import type { AutopilotConfig, RoutedInput } from "../src/types.ts";
+import type { AutopilotConfig, AutopilotRepo, RoutedInput } from "../src/types.ts";
 import { makeBackend, makeConfig, scriptedAdapters } from "./helpers.ts";
 import type { Script } from "./helpers.ts";
 
@@ -40,6 +47,10 @@ after(() => {
 
 const READY: string = LABELS.ready.name;
 
+/** The goal the default issue was refined to before it was labelled ready. */
+const GOAL =
+  "A dark theme you can switch on.\n\nDone when:\n- The settings page has a dark theme toggle.";
+
 interface GitHubOptions {
   issues?: Issue[];
   /** Who added the ready label. */
@@ -49,10 +60,16 @@ interface GitHubOptions {
   refs?: string[];
   diff?: string;
   nameStatus?: string;
+  /** What each `git diff --name-status` returns in turn, before falling back to nameStatus. */
+  nameStatuses?: string[];
   /** What each `git status --porcelain` returns in turn; clean once they run out. */
   statuses?: string[];
   /** Calls that fail, matched against "file args…", each a number of times. */
   failures?: { pattern: RegExp; times: number }[];
+  /** Branches some worktree has checked out, as `git worktree list` reports them. */
+  checkedOut?: string[];
+  /** Whether the issues are closed on GitHub. */
+  closed?: boolean;
 }
 
 /** The commit the pretend git reports as HEAD. */
@@ -64,13 +81,19 @@ const WORKTREE = `me-app-12-${NOW.toString(36)}`;
 /** A pretend git and gh: records every call and keeps the issues' labels and comments. */
 function fakeGitHub(options: GitHubOptions = {}) {
   const issues = options.issues ?? [
-    { number: 12, title: "Add dark mode", body: "Add a dark theme.", url: "https://x/12" },
+    {
+      number: 12,
+      title: "Add dark mode",
+      body: `Add a dark theme.\n\n## Goal\n\n${GOAL}\n`,
+      url: "https://x/12",
+    },
   ];
   const labels = new Map(issues.map((issue) => [issue.number, new Set<string>([READY])]));
   const calls: { file: string; args: string[]; cwd: string; input?: string }[] = [];
   const comments: { issue: number; body: string }[] = [];
   const prs: { args: string[]; body: string }[] = [];
   const statuses = [...(options.statuses ?? [])];
+  const nameStatuses = [...(options.nameStatuses ?? [])];
   const failures = (options.failures ?? []).map((failure) => ({ ...failure }));
   const exec: Exec = async (file, args, { cwd, input }) => {
     calls.push({ file, args, cwd, input });
@@ -92,6 +115,17 @@ function fakeGitHub(options: GitHubOptions = {}) {
       }
       if (first === "api" && second === "user") return "me\n";
       if (first === "api") return `someone-earlier\n${options.labeler ?? "me"}\n`;
+      if (first === "issue" && second === "view") {
+        const issue = issues.find((entry) => entry.number === Number(args[2]));
+        const names = [...(labels.get(Number(args[2])) ?? [])];
+        const state = options.closed ? "CLOSED" : "OPEN";
+        return JSON.stringify({ ...issue, labels: names.map((name) => ({ name })), state });
+      }
+      if (first === "issue" && second === "edit" && args.includes("--body-file")) {
+        const issue = issues.find((entry) => entry.number === Number(args[2]));
+        if (issue) issue.body = input ?? "";
+        return "";
+      }
       if (first === "issue" && second === "edit") {
         const set = labels.get(Number(args[2])) ?? new Set<string>();
         for (let index = 3; index < args.length; index += 2) {
@@ -111,24 +145,31 @@ function fakeGitHub(options: GitHubOptions = {}) {
       }
     }
     if (file === "git") {
-      if (first === "worktree" && second === "add") mkdirSync(args[4] as string);
+      if (first === "worktree" && second === "add") {
+        mkdirSync((args[2] === "-b" ? args[4] : args[2]) as string);
+      }
       if (first === "worktree" && second === "remove")
         rmSync(args.at(-1) as string, { recursive: true });
       if (first === "show-ref") {
         if (options.refs?.includes(args[3] as string)) return "";
         throw new ExecError("git show-ref failed", "");
       }
+      if (first === "worktree" && second === "list") {
+        return (options.checkedOut ?? []).map((branch) => `branch refs/heads/${branch}\n`).join("");
+      }
       if (first === "status") return statuses.shift() ?? "";
       if (first === "rev-parse") return `${SHA}\n`;
       if (first === "rev-list") return `${options.commits ?? 2}\n`;
-      if (first === "diff" && second === "--name-status") return options.nameStatus ?? "";
+      if (first === "diff" && args.includes("--name-status")) {
+        return nameStatuses.shift() ?? options.nameStatus ?? "";
+      }
       if (first === "diff") return options.diff ?? "diff --git a/x b/x\n+dark mode\n";
     }
     return "";
   };
   const ran = (pattern: RegExp) =>
     calls.filter((call) => pattern.test(`${call.file} ${call.args.join(" ")}`));
-  return { exec, calls, labels, comments, prs, ran };
+  return { exec, calls, issues, labels, comments, prs, ran };
 }
 
 /** Replies in turn, then repeats the last one. */
@@ -141,14 +182,21 @@ function inTurn(texts: string[]): Script {
   };
 }
 
+const lastPrompt = (input: RoutedInput) => input.messages.at(-1)?.content ?? "";
+const isDraft = (input: RoutedInput) => lastPrompt(input).startsWith("Draft the goal");
+
 interface Setup {
   github?: GitHubOptions;
   builder?: Script;
   reviews?: string[];
+  /** What a model drafts as an issue's goal, in turn. */
+  drafts?: string[];
   /** Leave out the reviewer from another maker. */
   noOtherMaker?: boolean;
   checks?: CheckOutcome[];
   config?: Partial<AutopilotConfig>;
+  /** Settings for the one repo autopilot watches, beside its folder and checks. */
+  repo?: Partial<AutopilotRepo>;
   file?: string | null;
 }
 
@@ -173,11 +221,19 @@ function setup(options: Setup = {}) {
           }),
         ]),
   ];
-  const reviews = inTurn(options.reviews ?? ["VERDICT: APPROVE\n- Does what the issue asks."]);
+  const reviews = inTurn(options.reviews ?? ["VERDICT: MET\n- The toggle is there."]);
+  const drafts = inTurn(
+    options.drafts ?? ["A dark theme.\n\nDone when:\n- It can be switched on."],
+  );
+  // Any model may be asked to draft a goal; the rest of its script is left for its other work.
+  const drafting =
+    (script: Script): Script =>
+    (input) =>
+      isDraft(input) ? drafts(input) : script(input);
   const { adapters, calls } = scriptedAdapters({
-    builder: options.builder ?? inTurn(["Closes #12\n\nAdds a dark theme."]),
-    "same-maker": reviews,
-    "other-maker": reviews,
+    builder: drafting(options.builder ?? inTurn(["Closes #12\n\nAdds a dark theme."])),
+    "same-maker": drafting(reviews),
+    "other-maker": drafting(reviews),
   });
   const ledger = new UsageLedger(":memory:");
   ledgers.push(ledger);
@@ -194,7 +250,7 @@ function setup(options: Setup = {}) {
   const checked: string[] = [];
   const config: AutopilotConfig = {
     enabled: true,
-    repos: [{ folder: repo, checks: ["npm test"] }],
+    repos: [{ folder: repo, checks: ["npm test"], ...options.repo }],
     pollMs: 60 * 60_000,
     maxRunning: 1,
     maxPerDay: 5,
@@ -219,8 +275,11 @@ function setup(options: Setup = {}) {
   clock.now = NOW;
   // The autopilot keeps this object, so a test can swap a runner in it.
   const autopilot = new Autopilot(deps);
-  const agentCalls = () => calls.filter((call) => call.backend === "builder");
-  const reviewCalls = () => calls.filter((call) => call.backend !== "builder");
+  const agentCalls = () =>
+    calls.filter((call) => call.backend === "builder" && !isDraft(call.input));
+  const reviewCalls = () =>
+    calls.filter((call) => call.backend !== "builder" && !isDraft(call.input));
+  const draftCalls = () => calls.filter((call) => isDraft(call.input));
   const run = async () => {
     await autopilot.poll();
     await autopilot.idle();
@@ -235,14 +294,13 @@ function setup(options: Setup = {}) {
     worktrees,
     agentCalls,
     reviewCalls,
+    draftCalls,
     checked,
     run,
   };
 }
 
-const lastPrompt = (input: RoutedInput) => input.messages.at(-1)?.content ?? "";
-
-test("a ready issue becomes a reviewed pull request, built in its own worktree", async () => {
+test("a ready issue with a goal becomes a pull request that meets it, built in its own worktree", async () => {
   const { github, sessions, repo, worktrees, agentCalls, reviewCalls, checked, run } = setup();
   const build = await run();
 
@@ -266,10 +324,10 @@ test("a ready issue becomes a reviewed pull request, built in its own worktree",
     "origin/main",
   ]);
   assert.equal(agentCalls()[0]?.input.folder, path.join(worktrees, WORKTREE));
-  assert.match(
-    lastPrompt(agentCalls()[0]!.input),
-    /Issue #12: Add dark mode\n\nAdd a dark theme\./,
-  );
+  const prompt = lastPrompt(agentCalls()[0]!.input);
+  assert.ok(prompt.includes(`Goal:\n\n${GOAL}\n\nIssue #12: Add dark mode\n\nAdd a dark theme.\n`));
+  assert.equal(prompt.match(/dark theme toggle/g)?.length, 1, "the goal isn't repeated");
+  assert.match(prompt, /made from main\./);
   assert.match(lastPrompt(agentCalls()[0]!.input), /Don't push and don't open a pull request/);
   assert.deepEqual(checked, ["npm test"]);
   assert.equal(existsSync(path.join(worktrees, WORKTREE)), false, "the worktree is removed");
@@ -287,6 +345,7 @@ test("a ready issue becomes a reviewed pull request, built in its own worktree",
     ["other-maker"],
   );
   assert.match(lastPrompt(reviewCalls()[0]!.input), /```diff\ndiff --git a\/x b\/x/);
+  assert.ok(lastPrompt(reviewCalls()[0]!.input).includes(`Goal:\n\n${GOAL}`));
 
   // The dashboard pushed and opened a ready PR; the agent never did.
   // Exactly the commit that was checked and reviewed.
@@ -299,7 +358,8 @@ test("a ready issue becomes a reviewed pull request, built in its own worktree",
   assert.ok(pr && !pr.args.includes("--draft"));
   assert.equal(pr.args[pr.args.indexOf("--title") + 1], "Add dark mode");
   assert.equal(pr.body.match(/Closes #12/g)?.length, 1);
-  assert.match(pr.body, /\*\*Approved\*\* by other-maker\./);
+  assert.match(pr.body, /\*\*Goal met\*\*, judged by other-maker\./);
+  assert.match(pr.body, /### Goal\n\n> A dark theme you can switch on\.\n>\n> Done when:/);
   assert.match(pr.body, /- Passed: `npm test`/);
   assert.equal(github.ran(/^gh pr merge/).length, 0);
 
@@ -342,39 +402,40 @@ test("a failed check goes back to the agent, and the fixed build opens a ready P
   assert.match(github.prs[0]?.body ?? "", /Fixed the failing test\.[\s\S]*using 1 of 2 fix rounds/);
 });
 
-test("checks that still fail after every fix round open a draft PR and hand the issue back", async () => {
+test("checks that still fail after every fix round hand the goal back, with no PR", async () => {
   const failing = { ok: false, code: 2, output: "```\nError: broken\n```" };
-  const { github, agentCalls, run } = setup({ checks: [failing, failing, failing] });
+  const { github, agentCalls, reviewCalls, run } = setup({ checks: [failing, failing, failing] });
   const build = await run();
-  assert.equal(build.state, "needs-you");
+  assert.equal(build.state, "refine-goal");
   assert.equal(agentCalls().length, 3);
-  const [pr] = github.prs;
-  assert.ok(pr?.args.includes("--draft"));
-  assert.ok(pr);
-  assert.match(pr.body, /\*\*Needs you:\*\* `npm test` still fails after 2 of 2 fix rounds/);
-  assert.match(pr.body, /- Failed \(exit 2\): `npm test`/);
-  // The output's own fence can't close the one around it.
-  assert.match(pr.body, /````\n {2}```\n {2}Error: broken/);
-  assert.match(pr.body, /Not reviewed\./);
-  assert.deepEqual([...(github.labels.get(12) ?? [])], [LABELS.needsYou.name]);
-  assert.match(
-    github.comments[0]?.body ?? "",
-    /draft pull request https:\/\/github\.com\/me\/app\/pull\/99/,
+  assert.equal(reviewCalls().length, 0);
+  assert.equal(github.prs.length, 0);
+  assert.equal(github.ran(/^git push/).length, 0);
+  assert.equal(
+    build.handback,
+    "`npm test` still fails after 2 of 2 fix rounds.\n\nThe end of `npm test`'s output:\n```\nError: broken\n```",
   );
+  assert.match(build.note, /local branch `switchboard\/12-add-dark-mode`, and the next build/);
+  assert.deepEqual([...(github.labels.get(12) ?? [])], [LABELS.refineGoal.name]);
+  const comment = github.comments[0]?.body ?? "";
+  assert.match(comment, /^The goal is back with you\. `npm test` still fails after 2 of 2/);
+  // The output's own fence can't close the one around it.
+  assert.match(comment, /The end of `npm test`'s output:\n\n````\n```\nError: broken/);
+  assert.match(comment, /Refine the \*\*Goal\*\* section of this issue/);
 });
 
-test("a review asking for changes sends its findings back, then a new review approves", async () => {
+test("goal points found unmet go back to the agent, then the goal is met", async () => {
   const { github, agentCalls, reviewCalls, run } = setup({
-    reviews: ["**VERDICT: CHANGES**\n- The toggle isn't saved.", "VERDICT: APPROVE"],
+    reviews: ["**VERDICT: NOT MET**\n- The toggle isn't saved.", "VERDICT: MET"],
   });
   const build = await run();
   assert.equal(build.state, "pr-open");
   assert.equal(reviewCalls().length, 2);
   assert.match(
     lastPrompt(agentCalls()[1]!.input),
-    /other-maker reviewed the diff[\s\S]*The toggle isn't saved\./,
+    /other-maker checked the diff against the goal[\s\S]*The toggle isn't saved\./,
   );
-  assert.match(github.prs[0]?.body ?? "", /\*\*Approved\*\* by other-maker/);
+  assert.match(github.prs[0]?.body ?? "", /\*\*Goal met\*\*, judged by other-maker/);
 });
 
 test("with no model from another maker, the PR opens as a draft that says it wasn't reviewed", async () => {
@@ -385,7 +446,7 @@ test("with no model from another maker, the PR opens as a draft that says it was
   const [pr] = github.prs;
   assert.ok(pr?.args.includes("--draft"));
   assert.ok(pr);
-  assert.match(pr.body, /Not reviewed: no model from a maker other than Anthropic is available/);
+  assert.match(pr.body, /Not checked: no model from a maker other than Anthropic is available/);
 });
 
 test("a build with no commits opens no PR and says why on the issue", async () => {
@@ -499,7 +560,7 @@ test("an issue handed back alerts you once, with a link but no issue text or age
       alert: {
         title: "Autopilot needs you on me/app#12",
         message:
-          "The agent made no commits, so there is no pull request. The issue says why. Add the `autopilot: ready` label again to start over.",
+          "The agent made no commits, so there is no pull request. The issue says why. Add the `autopilot: ready` label again to carry on from its branch.",
         link: "https://x/12",
       },
     },
@@ -517,7 +578,7 @@ test("a draft PR's alert links the PR, and a ready PR doesn't alert", async () =
   assert.equal(drafts.length, 1);
   assert.match(
     drafts[0]?.alert.message ?? "",
-    /^Its pull request isn't ready, so it was opened as a draft\. The issue says why\. Its draft pull request is https:\/\/github\.com\/me\/app\/pull\/99\./,
+    /^Its pull request isn't ready, so it was opened as a draft\. The issue says why\. Its pull request is https:\/\/github\.com\/me\/app\/pull\/99\. Add the `autopilot: ready` label again to start over\.$/,
   );
 
   const ready = setup();
@@ -550,7 +611,7 @@ test("builds start within your caps: one at a time, and so many a day", async ()
   const issues = [13, 12].map((number) => ({
     number,
     title: `Issue ${number}`,
-    body: "",
+    body: "## Goal\n\nShip it.",
     url: `https://x/${number}`,
   }));
   const { autopilot, github } = setup({ github: { issues }, config: { maxPerDay: 1 } });
@@ -681,13 +742,24 @@ test("a branch slug keeps letters and numbers from the title", () => {
   assert.equal(slugify("a".repeat(60)).length, 40);
 });
 
-test("a review's verdict is read from its first verdict line", () => {
-  assert.deepEqual(parseReview("VERDICT: APPROVE"), { verdict: "approve", findings: "" });
-  assert.deepEqual(parseReview("Looked closely.\n**Verdict: changes**\n- Bug in x\n- Bug in y"), {
-    verdict: "changes",
+test("a verdict on the goal is read only from the first line", () => {
+  assert.deepEqual(parseVerdict("VERDICT: MET"), { verdict: "met", findings: "" });
+  assert.deepEqual(parseVerdict("\n**Verdict: not met**\n- Bug in x\n- Bug in y"), {
+    verdict: "unmet",
     findings: "- Bug in x\n- Bug in y",
   });
-  assert.equal(parseReview("Looks fine to me."), null);
+  assert.equal(parseVerdict("**VERDICT:** MET.")?.verdict, "met");
+  // A verdict anywhere else, or with more on its line, is no verdict, so the next model is asked.
+  assert.equal(parseVerdict("Looked closely.\nVERDICT: MET"), null);
+  assert.equal(parseVerdict("- VERDICT: MET (point 1)\n- VERDICT: NOT MET (point 2)"), null);
+  assert.equal(parseVerdict("VERDICT: NOT_MET")?.verdict, "unmet");
+  assert.equal(parseVerdict("VERDICT: UNMET")?.verdict, "unmet");
+  assert.deepEqual(parseVerdict("> VERDICT: IMPOSSIBLE\nPoint 2 contradicts point 3."), {
+    verdict: "impossible",
+    findings: "Point 2 contradicts point 3.",
+  });
+  assert.equal(parseVerdict("VERDICT: METHODICAL"), null);
+  assert.equal(parseVerdict("Looks fine to me."), null);
 });
 
 test("only existing test files count as changed tests", () => {
@@ -708,6 +780,7 @@ test("only existing test files count as changed tests", () => {
 test("the PR body adds Closes only when the agent left it out", () => {
   const base = {
     issue: 5,
+    goal: "Do it.",
     checks: [],
     review: null,
     testChanges: [],
@@ -869,23 +942,18 @@ test("files the checks change go back to the agent, so only a clean checked comm
   assert.equal(github.ran(/^git commit/).length, 0, "the dashboard committed nothing after checks");
 });
 
-test("checks that keep changing files leave a draft, with those files kept off the PR", async () => {
+test("checks that keep changing files hand the goal back, with the files saved on the branch", async () => {
   const dirty = "?? coverage.json\n";
   const { github, run } = setup({ github: { statuses: ["", dirty, "", dirty, "", dirty, dirty] } });
   const build = await run();
-  assert.equal(build.state, "needs-you");
-  const [pr] = github.prs;
-  assert.ok(pr?.args.includes("--draft"));
-  assert.ok(pr);
-  assert.match(
-    pr.body,
-    /\*\*Needs you:\*\* The checks still change files after 2 of 2 fix rounds: coverage\.json/,
+  assert.equal(build.state, "refine-goal");
+  assert.equal(github.prs.length, 0);
+  assert.equal(github.ran(/^git push/).length, 0);
+  assert.match(build.note, /The checks still change files after 2 of 2 fix rounds: coverage\.json/);
+  assert.deepEqual(
+    github.ran(/^git commit/).map((call) => call.args.at(-1)),
+    ["Save the work in progress when the goal went back to you"],
   );
-  // They are saved on the local branch only after the reviewed commit was pushed.
-  const lines = github.calls.map((call) => `${call.file} ${call.args.join(" ")}`);
-  const pushed = lines.findIndex((line) => line.startsWith("git push origin c0ffee:"));
-  const kept = lines.findIndex((line) => line.includes("Keep files left after the last checks"));
-  assert.ok(pushed >= 0 && kept > pushed, `push at ${pushed}, keep at ${kept}`);
 });
 
 test("an issue update that fails is retried on the next check until GitHub takes it", async () => {
@@ -950,6 +1018,619 @@ test("shutting down while a build sets up starts no agent and runs nothing more"
   assert.equal(agentCalls().length, 0);
   assert.deepEqual(github.calls.at(-1)?.args.slice(0, 1), ["fetch"]);
   assert.equal(autopilot.view().builds[0]?.state, "building", "left for the next start");
+});
+
+test("an issue without a goal gets one drafted into it and comes back to you to refine", async () => {
+  const issues = [
+    { number: 12, title: "Add dark mode", body: "Add a dark theme.", url: "https://x/12" },
+  ];
+  const { autopilot, github, sessions, draftCalls, agentCalls, run } = setup({
+    github: { issues },
+    drafts: ["## Goal\n\nA dark theme.\n\n## Done when\n- It can be switched on."],
+  });
+  const build = await run();
+
+  assert.equal(build.state, "refine-goal");
+  assert.equal(draftCalls().length, 1);
+  const prompt = lastPrompt(draftCalls()[0]!.input);
+  assert.match(prompt, /^Draft the goal for GitHub issue #12 in me\/app\./);
+  assert.match(prompt, /don't list the repo's checks \(`npm test`\)/);
+  assert.match(prompt, /Issue #12: Add dark mode\n\nAdd a dark theme\.$/);
+  // The draft went into the issue under one Goal heading, its own headings made smaller.
+  assert.equal(
+    issues[0]?.body,
+    "Add a dark theme.\n\n## Goal\n\nA dark theme.\n\n### Done when\n- It can be switched on.\n",
+  );
+  assert.deepEqual([...(github.labels.get(12) ?? [])], [LABELS.refineGoal.name]);
+  assert.match(github.comments[0]?.body ?? "", /drafted a goal for this issue with builder/);
+  assert.match(github.comments[0]?.body ?? "", /add the `autopilot: ready` label again/);
+  // Nothing was built, and a draft doesn't count toward the daily cap.
+  assert.equal(agentCalls().length, 0);
+  assert.equal(sessions.list().length, 0);
+  assert.equal(github.ran(/^git /).length, 0);
+  assert.equal(autopilot.view().startedToday, 0);
+
+  // Labelled ready again, it builds toward the goal as it now reads in the issue.
+  github.labels.get(12)?.add(READY);
+  const built = await run();
+  assert.equal(built.state, "pr-open");
+  assert.equal(draftCalls().length, 1);
+  assert.match(lastPrompt(agentCalls()[0]!.input), /Goal:\n\nA dark theme\.\n\n### Done when/);
+  assert.equal(autopilot.view().startedToday, 1);
+});
+
+test("a drafted goal isn't built while GitHub still shows the issue as ready", async () => {
+  const issues = [{ number: 12, title: "Add dark mode", body: "Dark.", url: "https://x/12" }];
+  const { autopilot, agentCalls, github, run } = setup({
+    github: {
+      issues,
+      failures: [{ pattern: /^gh issue edit 12 .*--add-label autopilot: refine-goal/, times: 1 }],
+    },
+  });
+  const build = await run();
+  assert.equal(build.state, "refine-goal");
+  assert.equal(build.pending?.label, LABELS.refineGoal.name);
+  assert.equal(github.labels.get(12)?.has(READY), true, "the label move was refused");
+  assert.ok(goalOf(issues[0]?.body ?? ""), "the issue has the drafted goal");
+
+  // The next check delivers the move first, and builds nothing.
+  await autopilot.poll();
+  await autopilot.idle();
+  assert.equal(agentCalls().length, 0);
+  assert.deepEqual([...(github.labels.get(12) ?? [])], [LABELS.refineGoal.name]);
+  assert.equal(autopilot.view().builds[0]?.state, "refine-goal");
+});
+
+test("a pending issue update keeps a ready issue from starting until GitHub takes it", async () => {
+  const issues = [{ number: 12, title: "Add dark mode", body: "Dark.", url: "https://x/12" }];
+  const { autopilot, agentCalls, github, run } = setup({
+    github: {
+      issues,
+      failures: [{ pattern: /^gh issue edit 12 .*--add-label autopilot: refine-goal/, times: 2 }],
+    },
+  });
+  await run();
+  // GitHub refuses again, so the issue still looks ready with a goal in it.
+  await autopilot.poll();
+  await autopilot.idle();
+  assert.equal(github.labels.get(12)?.has(READY), true);
+  assert.equal(agentCalls().length, 0);
+  assert.equal(autopilot.view().builds[0]?.state, "refine-goal");
+});
+
+test("when no model drafts a goal, the issue asks you to write one", async () => {
+  const issues = [{ number: 12, title: "Add dark mode", body: "", url: "https://x/12" }];
+  const { github, run } = setup({ github: { issues }, drafts: ["   "] });
+  const build = await run();
+  assert.equal(build.state, "refine-goal");
+  assert.equal(issues[0]?.body, "", "the issue is left as it was");
+  assert.match(build.note, /couldn't draft a goal for this issue: no model gave a draft\./);
+  assert.match(github.comments[0]?.body ?? "", /Add a `## Goal` section to the issue/);
+});
+
+test("a goal judged impossible comes back to you, and the next build carries on its branch", async () => {
+  const { deps, github, agentCalls, reviewCalls, run } = setup({
+    reviews: ["VERDICT: IMPOSSIBLE\n- The toggle can't be both hidden and on the settings page."],
+  });
+  const build = await run();
+  assert.equal(build.state, "refine-goal");
+  assert.equal(reviewCalls().length, 1, "an impossible goal isn't sent back to the agent");
+  assert.equal(agentCalls().length, 1);
+  assert.equal(github.prs.length, 0);
+  assert.equal(
+    build.handback,
+    "other-maker judged that the goal can't be met as written.\n\nother-maker's findings:\n- The toggle can't be both hidden and on the settings page.",
+  );
+  const comment = github.comments[0]?.body ?? "";
+  assert.match(comment, /other-maker's findings:\n\n- The toggle can't be both hidden/);
+
+  // You refine the goal and label it ready: the build carries on from the same branch.
+  const refs = ["refs/heads/switchboard/12-add-dark-mode"];
+  deps.exec = async (file, args, options) =>
+    file === "git" && args[0] === "show-ref" && refs.includes(args[3] as string)
+      ? ""
+      : github.exec(file, args, options);
+  github.issues[0]!.body = "Add a dark theme.\n\n## Goal\n\nA dark theme, on the settings page.";
+  github.labels.get(12)?.add(READY);
+  clock.now += 60_000;
+  const next = await run();
+  // A new worktree on the existing branch, rather than a new branch from main.
+  const [, add] = github.ran(/^git worktree add/);
+  assert.equal(add?.args.length, 4);
+  assert.equal(add?.args[3], "switchboard/12-add-dark-mode");
+  const prompt = lastPrompt(agentCalls()[1]!.input);
+  assert.match(prompt, /already has the commits of an earlier build toward this goal/);
+  assert.match(
+    prompt,
+    /Why the earlier build stopped:\n\nother-maker judged that the goal can't be met as written\.\n\nother-maker's findings:\n- The toggle/,
+  );
+  assert.match(prompt, /Goal:\n\nA dark theme, on the settings page\./);
+  assert.equal(next.branch, "switchboard/12-add-dark-mode");
+  assert.match(next.handback ?? "", /^other-maker judged that the goal can't be met as written\./);
+});
+
+test("a branch checked out elsewhere carries on in a new branch made from it", async () => {
+  const branch = "switchboard/12-add-dark-mode";
+  const { deps, github, run } = setup({
+    reviews: ["VERDICT: IMPOSSIBLE\n- Contradiction."],
+    github: { checkedOut: [branch] },
+  });
+  await run();
+  deps.exec = async (file, args, options) =>
+    file === "git" && args[0] === "show-ref" && args[3] === `refs/heads/${branch}`
+      ? ""
+      : github.exec(file, args, options);
+  github.labels.get(12)?.add(READY);
+  clock.now += 60_000;
+  const next = await run();
+  const [, add] = github.ran(/^git worktree add/);
+  assert.deepEqual(add?.args.slice(2, 4), ["-b", `${branch}-2`]);
+  assert.equal(add?.args[5], branch, "the new branch starts from the old one's commits");
+  assert.equal(next.branch, `${branch}-2`);
+});
+
+test("a build stopped with no pull request carries on from its branch when labelled ready", async () => {
+  const branch = "switchboard/12-add-dark-mode";
+  const { deps, github, run } = setup({ github: { commits: 0 } });
+  const first = await run();
+  assert.equal(first.state, "needs-you");
+  assert.match(github.comments[0]?.body ?? "", /label again to carry on from its branch\.$/);
+  deps.exec = async (file, args, options) =>
+    file === "git" && args[0] === "show-ref" && args[3] === `refs/heads/${branch}`
+      ? ""
+      : github.exec(file, args, options);
+  github.labels.get(12)?.add(READY);
+  clock.now += 60_000;
+  await run();
+  const [, add] = github.ran(/^git worktree add/);
+  assert.equal(add?.args.includes("-b"), false);
+  assert.equal(add?.args[3], branch);
+});
+
+test("an issue that lost its ready label since the list was read isn't started", async () => {
+  const { deps, github, sessions, run } = setup();
+  deps.exec = async (file, args, options) => {
+    // Someone moved it on between the list and the launch, as a finished draft would.
+    if (file === "gh" && args[0] === "issue" && args[1] === "view") github.labels.get(12)?.clear();
+    return github.exec(file, args, options);
+  };
+  const build = await run();
+  assert.equal(build, undefined);
+  assert.equal(sessions.list().length, 0);
+  assert.equal(github.ran(/^git worktree add/).length, 0);
+});
+
+test("a goal you add while autopilot drafts one wins, and the draft is dropped", async () => {
+  const issues = [{ number: 12, title: "Add dark mode", body: "Dark.", url: "https://x/12" }];
+  const { deps, github, run } = setup({ github: { issues } });
+  let views = 0;
+  deps.exec = async (file, args, options) => {
+    if (file === "gh" && args[0] === "issue" && args[1] === "view" && ++views === 2) {
+      issues[0]!.body = "Dark.\n\n## Goal\n\nMine.";
+    }
+    return github.exec(file, args, options);
+  };
+  const build = await run();
+  assert.equal(build.state, "skipped");
+  assert.equal(issues[0]?.body, "Dark.\n\n## Goal\n\nMine.");
+  assert.equal(github.ran(/^gh issue edit .*--body-file/).length, 0);
+  assert.equal(github.labels.get(12)?.has(READY), true, "so the next check builds toward yours");
+});
+
+test("a draft cut short by a restart goes back to refine-goal, never straight to a build", async () => {
+  const file = path.join(tempDir("autopilot-state-"), "autopilot.json");
+  const { deps, github, repo } = setup({ github: { issues: [] }, file });
+  const drafting: Partial<Build> = {
+    id: "me/app#7",
+    repo: "me/app",
+    folder: repo,
+    issue: 7,
+    title: "Old",
+    url: "https://x/7",
+    state: "drafting",
+    branch: "",
+    worktree: "",
+    sessionId: null,
+    prUrl: null,
+    note: "Drafting a goal from the issue",
+    round: 0,
+    models: [],
+    startedAt: 1,
+    updatedAt: 1,
+  };
+  writeFileSync(file, JSON.stringify({ paused: false, started: [], builds: [drafting] }));
+  const restarted = new Autopilot({ ...deps, file });
+  await restarted.start();
+  restarted.stop();
+  await restarted.idle();
+  const [build] = restarted.view().builds;
+  assert.equal(build?.state, "refine-goal");
+  assert.deepEqual([...(github.labels.get(7) ?? [])], [LABELS.refineGoal.name]);
+  assert.match(github.comments[0]?.body ?? "", /Goal section may hold a draft you haven't seen/);
+});
+
+test("an agent that says the goal can't be met hands it back without checks or review", async () => {
+  const { github, checked, reviewCalls, run } = setup({
+    builder: inTurn(["GOAL QUESTION: Should the theme follow the system?"]),
+    github: { statuses: ["?? notes.md\n"] },
+  });
+  const build = await run();
+  assert.equal(build.state, "refine-goal");
+  assert.deepEqual(checked, []);
+  assert.equal(reviewCalls().length, 0);
+  assert.equal(
+    build.handback,
+    "The agent says the goal can't be met as written: Should the theme follow the system?",
+  );
+  assert.deepEqual(
+    github.ran(/^git commit/).map((call) => call.args.at(-1)),
+    ["Save the work in progress when the goal went back to you"],
+  );
+  assert.deepEqual([...(github.labels.get(12) ?? [])], [LABELS.refineGoal.name]);
+});
+
+test("a goal still unmet when the rounds run out comes back to you, not as a draft PR", async () => {
+  const { github, agentCalls, run } = setup({
+    reviews: ["VERDICT: NOT MET\n- The toggle isn't saved."],
+  });
+  const build = await run();
+  assert.equal(build.state, "refine-goal");
+  assert.equal(agentCalls().length, 3);
+  assert.equal(github.prs.length, 0);
+  assert.match(build.note, /^other-maker still finds the goal unmet after 2 of 2 fix rounds\./);
+  assert.match(
+    github.comments[0]?.body ?? "",
+    /or leave it as it is to give the build another try/,
+  );
+});
+
+test("an issue's goal is its Goal section, up to the next heading as big", () => {
+  const body = [
+    "Intro.",
+    "",
+    "## Goal",
+    "",
+    "Ship it.",
+    "",
+    "### Done when",
+    "- It ships.",
+    "```md",
+    "## Not a heading",
+    "```",
+    "",
+    "## Notes",
+    "Later.",
+  ].join("\n");
+  assert.equal(
+    goalOf(body),
+    "Ship it.\n\n### Done when\n- It ships.\n```md\n## Not a heading\n```",
+  );
+  assert.equal(withoutGoal(body), "Intro.\n\n## Notes\nLater.");
+  assert.equal(goalOf("# goal:\r\nAll of it"), "All of it");
+  assert.equal(goalOf("## Goals\nNot this"), null);
+  assert.equal(goalOf("## Goal\n\n## Next"), null, "an empty goal is no goal");
+  assert.equal(goalOf("## Goal\n<!-- What does done look like? -->"), null, "nor a placeholder");
+  assert.equal(goalOf("## Goal\n\n## Notes\nN.\n\n## Goal\nThe real one."), "The real one.");
+  assert.equal(goalOf("```\n## Goal\n```\nText"), null, "a heading in code doesn't count");
+  assert.equal(withoutGoal("No goal here. "), "No goal here.");
+});
+
+test("a drafted goal fits under the issue's Goal heading", () => {
+  assert.equal(cleanDraft("## Goal\n\nShip it.\n# Done when\n- x"), "Ship it.\n### Done when\n- x");
+  assert.equal(cleanDraft("Ship it.\n### Done when"), "Ship it.\n### Done when");
+  assert.equal(replaceGoal("Body.\n\n", "Ship it."), "Body.\n\n## Goal\n\nShip it.\n");
+  assert.equal(replaceGoal("", "Ship it."), "## Goal\n\nShip it.\n");
+  assert.equal(goalOf(replaceGoal("Body.", cleanDraft("# Big\nShip it."))), "### Big\nShip it.");
+  // An empty Goal section, or one with only a template's placeholder, gets the draft in place.
+  assert.equal(
+    replaceGoal("Intro.\n\n## Goal\n<!-- What is done? -->\n\n## Notes\nN.", "Ship it."),
+    "Intro.\n\n## Goal\n\nShip it.\n\n## Notes\nN.",
+  );
+  // A goal is rewritten where it is.
+  assert.equal(
+    replaceGoal("## Goal\n\nOld.\n\n## Notes\nN.", "New."),
+    "## Goal\n\nNew.\n\n## Notes\nN.",
+  );
+});
+
+test("a goal question is read only from the start of the agent's reply", () => {
+  assert.equal(goalQuestion("Done.\n\nCloses #4"), null);
+  assert.equal(goalQuestion("**GOAL QUESTION:** Which page?"), "Which page?");
+  assert.equal(goalQuestion("\n GOAL QUESTION: Which page?\nMore."), "Which page?\nMore.");
+  assert.equal(goalQuestion("GOAL QUESTION:"), "(The agent didn't say what.)");
+  // A finished description that mentions the phrase isn't one.
+  assert.equal(goalQuestion("Closes #4\n\n**Goal question:** none, it was clear."), null);
+  assert.equal(goalQuestion("Goal question: which page?"), null);
+});
+
+test("a build that changes a locked path is sent back to restore it, then opens its PR", async () => {
+  const { github, agentCalls, checked, run } = setup({
+    repo: { locked: ["acceptance/"] },
+    builder: inTurn(["First try.", "Closes #12\n\nRestored the acceptance test."]),
+    github: { nameStatuses: ["M\tacceptance/theme.test.ts\nM\tsrc/theme.ts\n", ""] },
+  });
+  const build = await run();
+  assert.equal(build.state, "pr-open");
+  assert.match(lastPrompt(agentCalls()[0]!.input), /These paths are locked[^\n]*`acceptance\/`/);
+  assert.match(
+    lastPrompt(agentCalls()[1]!.input),
+    /^You changed paths that are locked: acceptance\/theme\.test\.ts\. [^\n]*git checkout origin\/main -- <path>/,
+  );
+  assert.deepEqual(checked, ["npm test"], "the checks wait until the locked paths are back");
+  assert.equal(github.prs.length, 1);
+});
+
+test("a build still changing a locked path when the rounds run out hands the goal back", async () => {
+  const touched = "A\tacceptance/new.test.ts\n";
+  const { github, checked, run } = setup({
+    repo: { locked: ["acceptance/"] },
+    github: { nameStatuses: [touched, touched, touched] },
+  });
+  const build = await run();
+  assert.equal(build.state, "refine-goal");
+  assert.deepEqual(checked, []);
+  assert.equal(github.prs.length, 0);
+  assert.match(
+    build.note,
+    /^The build still changes locked paths after 2 of 2 fix rounds: acceptance\/new\.test\.ts\./,
+  );
+});
+
+test("a repo set to auto-merge merges a met goal's PR itself", async () => {
+  const { github, run } = setup({ repo: { autoMerge: true } });
+  const build = await run();
+  assert.equal(build.state, "merged");
+  assert.equal(build.prUrl, "https://github.com/me/app/pull/99");
+  const [merge] = github.ran(/^gh pr merge/);
+  assert.deepEqual(merge?.args, [
+    "pr",
+    "merge",
+    "99",
+    "--repo",
+    "me/app",
+    "--squash",
+    "--match-head-commit",
+    "c0ffee",
+  ]);
+  // Only after checking the judged commit has the base as it is now.
+  assert.equal(github.ran(/^git merge-base --is-ancestor origin\/main c0ffee$/).length, 1);
+  assert.deepEqual([...(github.labels.get(12) ?? [])], [LABELS.prOpen.name]);
+});
+
+test("a merge that fails leaves the PR open and the issue with you", async () => {
+  const { deps, github, run } = setup({
+    repo: { autoMerge: true },
+    github: { failures: [{ pattern: /^gh pr merge/, times: 1 }] },
+  });
+  const raised = recordAlerts(deps);
+  const build = await run();
+  // The alert names the PR but never the gh error.
+  assert.equal(
+    raised[0]?.alert.message,
+    "The goal is met, but autopilot couldn't merge its pull request. The issue says why. Its pull request is https://github.com/me/app/pull/99. Add the `autopilot: ready` label again to start over.",
+  );
+  assert.equal(build.state, "needs-you");
+  assert.equal(build.prUrl, "https://github.com/me/app/pull/99");
+  assert.match(
+    build.note,
+    /^The goal is met and https:\/\/github\.com\/me\/app\/pull\/99 is open, but autopilot couldn't merge it/,
+  );
+  assert.match(github.comments[0]?.body ?? "", /label again to start over\.$/);
+});
+
+test("autopilot never merges in Model Switchboard's own repo, whatever the repo says", async () => {
+  const { deps, github, repo, run } = setup({ repo: { autoMerge: true } });
+  deps.ownFolder = repo;
+  const build = await run();
+  assert.equal(build.state, "pr-open");
+  assert.equal(github.ran(/^gh pr merge/).length, 0);
+});
+
+test("buildIssue builds an issue now, with no poll or labeller check, and returns the result", async () => {
+  const { autopilot, deps, github } = setup({
+    config: { enabled: false },
+    repo: { autoMerge: true, locked: ["acceptance/"] },
+  });
+  github.labels.get(12)?.clear();
+  const repo = deps.config.repos[0] as AutopilotRepo;
+  const build = await autopilot.buildIssue(repo, 12);
+  assert.equal(build?.state, "merged");
+  assert.equal(build?.issue, 12);
+  assert.equal(github.ran(/^gh issue list/).length, 0);
+  assert.equal(github.ran(/^gh api repos\//).length, 0, "no labeller lookup");
+  assert.equal(autopilot.view().startedToday, 1, "it counts toward the daily cap");
+});
+
+test("buildIssue starts nothing while paused or at a cap", async () => {
+  const { autopilot, deps, github } = setup({ config: { maxPerDay: 1 } });
+  const repo = deps.config.repos[0] as AutopilotRepo;
+  autopilot.setPaused(true);
+  assert.equal(await autopilot.buildIssue(repo, 12), null);
+  assert.equal(github.calls.length, 0);
+  autopilot.setPaused(false);
+  assert.equal((await autopilot.buildIssue(repo, 12))?.state, "pr-open");
+  assert.equal(await autopilot.buildIssue(repo, 12), null, "the day's one build has run");
+});
+
+test("with polling off, a restart still hands back builds it cut short", async () => {
+  const file = path.join(tempDir("autopilot-state-"), "autopilot.json");
+  const { deps, github, repo } = setup({
+    github: { issues: [] },
+    file,
+    config: { enabled: false },
+  });
+  const interrupted: Partial<Build> = {
+    id: "me/app#7",
+    repo: "me/app",
+    folder: repo,
+    issue: 7,
+    title: "Old work",
+    url: "https://x/7",
+    state: "building",
+    branch: "",
+    worktree: "",
+    sessionId: null,
+    prUrl: null,
+    note: "The agent is working",
+    round: 0,
+    models: [],
+    startedAt: 1,
+    updatedAt: 1,
+  };
+  writeFileSync(file, JSON.stringify({ paused: false, started: [], builds: [interrupted] }));
+  const restarted = new Autopilot({ ...deps, file });
+  await restarted.start();
+  restarted.stop();
+  await restarted.idle();
+  assert.equal(restarted.view().builds[0]?.state, "needs-you");
+  assert.deepEqual([...(github.labels.get(7) ?? [])], [LABELS.needsYou.name]);
+  assert.equal(github.ran(/^gh issue list/).length, 0, "it doesn't look for ready issues");
+});
+
+test("locked paths match files and folders, renames on either side", () => {
+  const diff = [
+    "M\tacceptance/a.test.ts",
+    "R090\tsrc/x.ts\tacceptance/x.ts",
+    "D\tLOCK.md",
+    "M\tacceptance-notes.md",
+    "M\tsrc/y.ts",
+  ].join("\n");
+  assert.deepEqual(lockedChanges(diff, ["acceptance/", "./LOCK.md"]), [
+    "acceptance/a.test.ts",
+    "acceptance/x.ts",
+    "LOCK.md",
+  ]);
+  assert.deepEqual(lockedChanges(diff, ["acceptance"]), [
+    "acceptance/a.test.ts",
+    "acceptance/x.ts",
+  ]);
+  assert.deepEqual(lockedChanges(diff, []), []);
+});
+
+test("a goal met against an old base isn't merged", async () => {
+  const { github, run } = setup({
+    repo: { autoMerge: true },
+    github: { failures: [{ pattern: /^git merge-base --is-ancestor/, times: 1 }] },
+  });
+  const build = await run();
+  assert.equal(build.state, "needs-you");
+  assert.equal(github.ran(/^gh pr merge/).length, 0);
+  assert.match(
+    build.note,
+    /^main moved on while this built, so https:\/\/github\.com\/me\/app\/pull\/99 wasn't merged/,
+  );
+});
+
+test("autopilot never merges in another clone of its own repo either", async () => {
+  const { deps, github, run } = setup({ repo: { autoMerge: true } });
+  deps.ownFolder = tempDir("own-clone-");
+  deps.exec = async (file, args, options) =>
+    file === "gh" && args[0] === "repo" && args.includes("--jq")
+      ? "ME/App\n"
+      : github.exec(file, args, options);
+  const build = await run();
+  assert.equal(build.state, "pr-open");
+  assert.equal(github.ran(/^gh pr merge/).length, 0);
+});
+
+test("a carried-on branch takes the base in first, or the agent is told to", async () => {
+  const branch = "switchboard/12-add-dark-mode";
+  const handedBack = { reviews: ["VERDICT: IMPOSSIBLE\n- Contradiction."] };
+  const carryOn = async (conflict: boolean) => {
+    const { deps, github, agentCalls, run } = setup(handedBack);
+    await run();
+    deps.exec = async (file, args, options) => {
+      if (file === "git" && args[0] === "show-ref" && args[3] === `refs/heads/${branch}`) return "";
+      if (conflict && file === "git" && args[0] === "merge" && args[1] === "--no-edit") {
+        throw new ExecError("git merge failed: CONFLICT", "CONFLICT");
+      }
+      return github.exec(file, args, options);
+    };
+    github.labels.get(12)?.add(READY);
+    clock.now += 60_000;
+    await run();
+    return { github, prompt: lastPrompt(agentCalls()[1]!.input) };
+  };
+  const clean = await carryOn(false);
+  assert.equal(clean.github.ran(/^git merge --no-edit origin\/main$/).length, 1);
+  assert.doesNotMatch(clean.prompt, /behind main/);
+  const conflicted = await carryOn(true);
+  assert.equal(conflicted.github.ran(/^git merge --abort$/).length, 1);
+  assert.match(conflicted.prompt, /This branch is behind main, and merging it in conflicts\./);
+});
+
+test("buildIssue on a closed issue returns its merged build, or says it's closed", async () => {
+  const merged = setup({ repo: { autoMerge: true } });
+  const repo = merged.deps.config.repos[0] as AutopilotRepo;
+  assert.equal((await merged.autopilot.buildIssue(repo, 12))?.state, "merged");
+  const closed = setup({ github: { closed: true } });
+  await assert.rejects(
+    closed.autopilot.buildIssue(closed.deps.config.repos[0] as AutopilotRepo, 12),
+    /issue #12 is closed/,
+  );
+  // GitHub now has it closed, as merging left it: the merged build is the answer, not a new one.
+  merged.deps.exec = async (file, args, options) => {
+    const out = await merged.github.exec(file, args, options);
+    return file === "gh" && args[1] === "view" ? out.replace('"OPEN"', '"CLOSED"') : out;
+  };
+  assert.equal((await merged.autopilot.buildIssue(repo, 12))?.state, "merged");
+  assert.equal(merged.github.ran(/^git worktree add/).length, 1);
+});
+
+test("buildIssue waits for a restart's hand-backs before starting anything", async () => {
+  const file = path.join(tempDir("autopilot-state-"), "autopilot.json");
+  const { deps, github, repo } = setup({ file });
+  const stale: Partial<Build> = {
+    id: "me/app#12",
+    repo: "me/app",
+    folder: repo,
+    issue: 12,
+    title: "Add dark mode",
+    url: "https://x/12",
+    state: "building",
+    branch: "",
+    worktree: "",
+    sessionId: null,
+    prUrl: null,
+    note: "The agent is working",
+    round: 0,
+    models: [],
+    startedAt: 1,
+    updatedAt: 1,
+  };
+  writeFileSync(file, JSON.stringify({ paused: false, started: [], builds: [stale] }));
+  const restarted = new Autopilot({ ...deps, file });
+  const started = restarted.start();
+  const build = await restarted.buildIssue(deps.config.repos[0] as AutopilotRepo, 12);
+  await started;
+  restarted.stop();
+  assert.equal(build?.state, "pr-open", "the new build isn't the one handed back");
+  // The stale build was handed back before the new one started, so its comment came first.
+  assert.match(github.comments[0]?.body ?? "", /stopped while this build was running/);
+  assert.deepEqual([...(github.labels.get(12) ?? [])], [LABELS.prOpen.name]);
+});
+
+test("locked entries are paths in the repo; NUL-separated diffs keep any name", () => {
+  assert.equal(lockedEntry("./acceptance/"), "acceptance/");
+  assert.equal(lockedEntry("acceptance\\\\e2e"), "acceptance/e2e");
+  assert.equal(lockedEntry("a/../b/"), "b/");
+  for (const bad of ["", "/acceptance/", "C:/x", "acceptance/*.js", "../x", "./", "a/[b]"]) {
+    assert.equal(lockedEntry(bad), null, bad);
+  }
+  const zDiff = [
+    "A",
+    "acceptance/ñ.setup.js",
+    "R090",
+    "src/x.ts",
+    'acceptance/"q".ts',
+    "M",
+    "src/y.ts",
+    "",
+  ].join("\0");
+  assert.deepEqual(lockedChanges(zDiff, ["acceptance/"]), [
+    "acceptance/ñ.setup.js",
+    'acceptance/"q".ts',
+  ]);
 });
 
 test("the helpers name the files a check changed", () => {

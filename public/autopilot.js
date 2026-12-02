@@ -2,28 +2,31 @@
 
 /** @type {Record<string, string>} */
 export const STATE_LABELS = {
+  drafting: "Drafting goal",
   building: "Building",
   checking: "Running checks",
   reviewing: "In review",
   fixing: "Fixing",
   opening: "Opening PR",
   "pr-open": "PR open",
+  merged: "Merged",
+  "refine-goal": "Refine goal",
   "needs-you": "Needs you",
   skipped: "Skipped",
 };
 
-const ACTIVE = new Set(["building", "checking", "reviewing", "fixing", "opening"]);
+const ACTIVE = new Set(["drafting", "building", "checking", "reviewing", "fixing", "opening"]);
 
 /**
  * The status light for a build: pulsing for work in progress, filled for an open PR, a warning
- * when it needs you, and a hollow ring for an issue it turned down.
+ * when it needs you, its goal included, and a hollow ring for an issue it turned down.
  * @param {string} state
  * @returns {"running" | "good" | "warning" | "off"}
  */
 export function stateTone(state) {
   if (ACTIVE.has(state)) return "running";
-  if (state === "pr-open") return "good";
-  if (state === "needs-you") return "warning";
+  if (state === "pr-open" || state === "merged") return "good";
+  if (state === "needs-you" || state === "refine-goal") return "warning";
   return "off";
 }
 
@@ -57,8 +60,11 @@ export function autopilotStatus(view) {
  * @returns {string}
  */
 export function autopilotSummary(view) {
+  if (!view.enabled && view.paused) {
+    return "Paused: builds asked for from elsewhere wait until you resume. Looking for ready issues is off; turn it on under autopilot in config/switchboard.yaml.";
+  }
   if (!view.enabled) {
-    return "Builds issues labelled “autopilot: ready” into pull requests. Turn it on under autopilot in config/switchboard.yaml.";
+    return "Builds issues labelled “autopilot: ready” into pull requests that meet a goal you agree. Turn it on under autopilot in config/switchboard.yaml.";
   }
   if (view.paused) return "Paused: no new builds start. Builds in progress finish.";
   const repos = view.repos.length ? view.repos.join(", ") : "no repos yet";

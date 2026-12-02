@@ -1,0 +1,160 @@
+/**
+ * What autopilot and the app orchestrator share for handing work to models: a tool-free question
+ * to the best model that isn't from a maker you name, and one turn of an agent-mode session.
+ */
+import type { Engine } from "./engine.ts";
+import type { SessionStore } from "./sessions.ts";
+import type { ChatMessage } from "./types.ts";
+
+/** Which company made a model, read from its id, so a judgement can come from somewhere else. */
+const MAKERS: [RegExp, string][] = [
+  [/claude|fable|opus|sonnet|haiku/i, "Anthropic"],
+  [/gpt|codex|(^|\/)o\d/i, "OpenAI"],
+  [/gemini|gemma/i, "Google"],
+  [/grok/i, "xAI"],
+  [/mistral|codestral|devstral|magistral/i, "Mistral"],
+  [/deepseek/i, "DeepSeek"],
+  [/llama/i, "Meta"],
+  [/qwen/i, "Qwen"],
+  [/kimi|moonshot/i, "Moonshot"],
+  [/(^|\/)mai-|microsoft\//i, "Microsoft"],
+];
+
+/** A model's maker, or the model id itself when it isn't one we know, so it matches only itself. */
+export function modelMaker(model: string): string {
+  return MAKERS.find(([pattern]) => pattern.test(model))?.[1] ?? model.toLowerCase();
+}
+
+/** Models asked before giving up on an answer. */
+const MAX_ASKED = 3;
+
+export type Answer<T> = { result: T; label: string } | { why: string };
+
+export function message(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+/** Each backend's label and model id, by backend id. */
+export function backendModels(
+  engine: Pick<Engine, "status">,
+): Map<string, { label: string; model: string }> {
+  return new Map(
+    engine
+      .status()
+      .backends.map((backend) => [backend.id, { label: backend.label, model: backend.model }]),
+  );
+}
+
+/**
+ * Asks models for a tool-free answer, best ranked for a quality code task first and none by a
+ * maker in `avoid`, until one finishes a reply that `accept` takes. Returns what it took and who
+ * gave it, or why none did. `live` runs before each model is asked and may throw to stop.
+ */
+export async function askModels<T>(
+  engine: Pick<Engine, "route" | "run" | "status">,
+  prompt: string,
+  options: {
+    accept: (text: string) => T | null;
+    noAnswer: string;
+    signal: AbortSignal;
+    avoid?: Set<string>;
+    live?: () => void;
+  },
+): Promise<Answer<T>> {
+  const { accept, noAnswer, signal, avoid = new Set<string>(), live = () => {} } = options;
+  const messages: ChatMessage[] = [{ role: "user", content: prompt }];
+  const hints = { task: "code" as const, priority: "quality" as const };
+  let candidates;
+  try {
+    const decision = await engine.route(
+      { messages, hints: { ...hints, useDecisionModel: false } },
+      signal,
+    );
+    candidates = decision.candidates;
+  } catch (error) {
+    return { why: `no model could take it (${message(error)})` };
+  }
+  const models = backendModels(engine);
+  const others = candidates.filter(
+    (candidate) => !avoid.has(modelMaker(models.get(candidate.id)?.model ?? candidate.id)),
+  );
+  if (!others.length) {
+    return {
+      why: avoid.size
+        ? `no model from a maker other than ${[...avoid].join(", ")} is available`
+        : "no model is available",
+    };
+  }
+  for (const candidate of others.slice(0, MAX_ASKED)) {
+    live();
+    let text = "";
+    let finished = false;
+    for await (const event of engine.run(
+      { messages, hints: { ...hints, backend: candidate.id }, alone: true },
+      signal,
+    )) {
+      if (event.type === "text") text += event.text;
+      if (event.type === "done") finished = true;
+    }
+    const result = finished ? accept(text) : null;
+    if (result !== null) return { result, label: candidate.label };
+  }
+  return { why: noAnswer };
+}
+
+export interface AgentRun {
+  reply: string;
+  error: string | null;
+  stopped: boolean;
+  /** The backends that took part, by id, in the order they were tried. */
+  backends: string[];
+}
+
+/** Sends one prompt to a held agent-mode session and waits for its reply. */
+export async function runAgentTurn(
+  sessions: Pick<SessionStore, "send" | "follow" | "get">,
+  sessionId: string,
+  key: string,
+  text: string,
+): Promise<AgentRun> {
+  sessions.send(sessionId, { text }, key);
+  const backends: string[] = [];
+  for await (const event of sessions.follow(sessionId, 0)) {
+    if (event.type === "attempt" && !backends.includes(event.backend)) {
+      backends.push(event.backend);
+    }
+  }
+  const last = sessions.get(sessionId).messages.at(-1);
+  if (last?.role !== "assistant") {
+    return { reply: "", error: "The run ended early", stopped: true, backends };
+  }
+  return {
+    reply: last.content,
+    error: last.error ?? null,
+    stopped: last.stopped === true,
+    backends,
+  };
+}
+
+/**
+ * The first JSON object in a model's reply, such as one in a ```json fence, or null when there is
+ * none that parses.
+ */
+export function jsonIn(text: string): Record<string, unknown> | null {
+  const fenced = /```(?:json)?\s*\n([\s\S]*?)\n\s*```/i.exec(text)?.[1];
+  for (const candidate of [fenced, text]) {
+    if (!candidate) continue;
+    const start = candidate.indexOf("{");
+    const end = candidate.lastIndexOf("}");
+    if (start === -1 || end <= start) continue;
+    try {
+      const value: unknown = JSON.parse(candidate.slice(start, end + 1));
+      if (value && typeof value === "object" && !Array.isArray(value)) {
+        return value as Record<string, unknown>;
+      }
+    } catch {
+      // Not JSON: try the next place.
+    }
+  }
+  return null;
+}

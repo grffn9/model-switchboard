@@ -105,9 +105,19 @@ export interface AutopilotRepo {
   folder: string;
   /** Run in order in the build's worktree; the first that fails stops the rest. */
   checks: string[];
+  /**
+   * Paths no build may add, change, rename or delete, such as acceptance tests: a file, or a
+   * folder ending in `/`, relative to the repo with `/` between folders.
+   */
+  locked?: string[];
+  /** Whether a build merges its own pull request once the checks pass and the goal is met. */
+  autoMerge?: boolean;
 }
 
-/** Autopilot builds issues labelled `autopilot: ready` into pull requests. Off unless enabled. */
+/**
+ * Autopilot builds issues labelled `autopilot: ready` into pull requests that meet the goal in
+ * each issue, drafting one for you to refine when an issue has none. Off unless enabled.
+ */
 export interface AutopilotConfig {
   enabled: boolean;
   repos: AutopilotRepo[];
@@ -116,10 +126,25 @@ export interface AutopilotConfig {
   maxRunning: number;
   /** Your cap on builds started in any 24 hours. */
   maxPerDay: number;
-  /** How many times a build goes back to the agent with failed checks or review findings. */
+  /**
+   * How many times a build goes back to the agent with failed checks or unmet goal points before
+   * the goal comes back to you.
+   */
   fixRounds: number;
   /** GitHub logins allowed to label an issue ready. Empty means the one `gh` is signed in as. */
   labelers: string[];
+}
+
+/** The app orchestrator: whole apps built from a charter you write, in repos it makes. */
+export interface AppsConfig {
+  /** Where new app repos are made, each in a folder named after the app. */
+  folder: string;
+  /** Whether the GitHub repos it makes are private. */
+  private: boolean;
+  /** Goals one app may file before it asks you whether to go on. */
+  maxGoals: number;
+  /** Builds and rewrites a goal gets before it comes to you. */
+  goalTries: number;
 }
 
 export interface Config {
@@ -129,6 +154,7 @@ export interface Config {
   mcpServers: McpServerConfig[];
   workspaces: WorkspacesConfig;
   autopilot: AutopilotConfig;
+  apps: AppsConfig;
 }
 
 export interface RunHints {
