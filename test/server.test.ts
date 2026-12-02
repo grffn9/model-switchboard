@@ -691,6 +691,7 @@ test("the apps routes list, start, answer, pause and recheck apps", async () => 
     answer: (...args: unknown[]) => record("answer", ...args),
     setPaused: (...args: unknown[]) => record("pause", ...args),
     recheck: (...args: unknown[]) => record("recheck", ...args),
+    remove: (...args: unknown[]) => record("remove", ...args),
   } as unknown as NonNullable<ServerExtras["apps"]>;
   const { adapters } = scriptedAdapters({ only: replies("hi") });
   const engine = new Engine({
@@ -725,6 +726,7 @@ test("the apps routes list, start, answer, pause and recheck apps", async () => 
     assert.equal((await call("POST", "/api/apps/trip/pause", { paused: "yes" })).status, 400);
     assert.equal((await call("POST", "/api/apps/trip/pause", { paused: true })).status, 200);
     assert.equal((await call("POST", "/api/apps/trip/recheck", {})).status, 200);
+    assert.equal((await call("POST", "/api/apps/trip/remove", {})).status, 200);
     assert.equal((await call("POST", "/api/apps/Trip/pause", { paused: true })).status, 404);
     assert.equal((await call("POST", "/api/apps/trip/delete", {})).status, 404);
     assert.deepEqual(calls, [
@@ -732,6 +734,7 @@ test("the apps routes list, start, answer, pause and recheck apps", async () => 
       ["answer", "trip", "q1", "Yes."],
       ["pause", "trip", true],
       ["recheck", "trip"],
+      ["remove", "trip"],
     ]);
     const script = await fetch(`${base}/apps.js`);
     assert.equal(script.headers.get("content-type"), "text/javascript; charset=utf-8");

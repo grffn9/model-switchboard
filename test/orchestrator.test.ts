@@ -39,7 +39,8 @@ after(() => {
 });
 
 const CHARTER = "A trip planner for two.\n\n## Done when\n- You can add a stop.";
-const APP_FILE = { checks: ["npm ci", "npm test"], acceptance: "npm run acceptance" };
+const APP_FILE = { checks: ["npm ci", "npm test"], acceptance: "node --test acceptance/" };
+const ACCEPTANCE = APP_FILE.acceptance;
 
 const prompt = (input: RoutedInput) => input.messages.at(-1)?.content ?? "";
 
@@ -95,7 +96,11 @@ const plan = (title: string, goal = "Stops exist.\n\nDone when:\n- A stop can be
 
 interface GitOptions {
   /** Calls that fail, matched against "file args…", each a number of times. */
-  failures?: { pattern: RegExp; times: number }[];
+  failures?: { pattern: RegExp; times: number; output?: string }[];
+  /** Issues GitHub has closed. */
+  closed?: number[];
+  /** What `git symbolic-ref --short HEAD` says the app's checkout has checked out. */
+  branch?: string;
 }
 
 /** A pretend git and gh that records calls and keeps the issues it was asked to make. */
@@ -105,6 +110,8 @@ function fakeGit(options: GitOptions = {}) {
   let remote = false;
   // The new app's folder holds an uncommitted charter until the first commit.
   let dirty = true;
+  /** The charter on GitHub: the one first pushed, then any a charter checkout pushes. */
+  let charter: string | null = null;
   let next = 1;
   const failures = (options.failures ?? []).map((failure) => ({ ...failure }));
   const exec: Exec = async (file, args, { cwd, input }) => {
@@ -113,10 +120,19 @@ function fakeGit(options: GitOptions = {}) {
     const failure = failures.find((entry) => entry.times > 0 && entry.pattern.test(line));
     if (failure) {
       failure.times -= 1;
-      throw new ExecError(`${file} ${args[0]} failed: refused`, "refused");
+      const output = failure.output ?? "refused";
+      throw new ExecError(`${file} ${args[0]} failed: ${output}`, output);
     }
     const [first, second] = args;
     if (file === "git") {
+      if (first === "show") {
+        charter ??= readFileSync(path.join(cwd, "CHARTER.md"), "utf8");
+        return charter;
+      }
+      if (first === "symbolic-ref") return `${options.branch ?? "main"}\n`;
+      if (first === "push" && cwd.includes("-charter-")) {
+        charter = readFileSync(path.join(cwd, "CHARTER.md"), "utf8");
+      }
       if (first === "remote") {
         if (!remote) throw new ExecError("git remote failed: no such remote", "");
         return "git@github.com:me/trip-planner.git\n";
@@ -147,7 +163,9 @@ function fakeGit(options: GitOptions = {}) {
       return `https://github.com/me/trip-planner/issues/${number}\n`;
     }
     if (first === "issue" && second === "view") {
-      return JSON.stringify({ body: issues.get(Number(args[2]))?.body ?? "" });
+      const number = Number(args[2]);
+      const state = options.closed?.includes(number) ? "CLOSED" : "OPEN";
+      return JSON.stringify({ body: issues.get(number)?.body ?? "", state });
     }
     if (first === "issue" && second === "edit") {
       const issue = issues.get(Number(args[2]));
@@ -158,7 +176,7 @@ function fakeGit(options: GitOptions = {}) {
   };
   const ran = (pattern: RegExp) =>
     calls.filter((call) => pattern.test(`${call.file} ${call.args.join(" ")}`));
-  return { exec, calls, issues, ran };
+  return { exec, calls, issues, ran, charter: () => charter };
 }
 
 type Outcome = Partial<Build> | null;
@@ -247,7 +265,7 @@ const failing = (output: string): CheckOutcome[] => [{ ok: false, code: 1, outpu
 test("an app goes from a charter to a repo, a setup, a merged goal and done", async () => {
   const { git, asked, built, checked, sessions, folder, start } = setup({
     models: { plans: [plan("Add stops")] },
-    checks: { "npm run acceptance": failing("1 failing: add a stop") },
+    checks: { [ACCEPTANCE]: failing("1 failing: add a stop") },
   });
   const app = await start();
 
@@ -297,7 +315,12 @@ test("an app goes from a charter to a repo, a setup, a merged goal and done", as
   // Autopilot built it with the acceptance tests locked and merging on.
   assert.deepEqual(built, [
     {
-      repo: { folder: appFolder, checks: APP_FILE.checks, locked: [LOCKED], autoMerge: true },
+      repo: {
+        folder: appFolder,
+        checks: APP_FILE.checks,
+        locked: [LOCKED, ".switchboard/"],
+        autoMerge: true,
+      },
       issue: 1,
     },
   ]);
@@ -311,16 +334,13 @@ test("an app goes from a charter to a repo, a setup, a merged goal and done", as
     },
   ]);
   // Each check runs the build checks, then the acceptance tests, in a throwaway checkout.
-  assert.deepEqual(checked, [
-    "npm ci",
-    "npm test",
-    "npm run acceptance",
-    "npm ci",
-    "npm test",
-    "npm run acceptance",
-  ]);
-  assert.equal(git.ran(/^git worktree add --detach/).length, 2);
-  assert.equal(git.ran(/^git worktree remove --force/).length, 2);
+  assert.deepEqual(checked, ["npm ci", "npm test", ACCEPTANCE, "npm ci", "npm test", ACCEPTANCE]);
+  const trees = git.ran(/^git worktree add --detach/).map((call) => call.args[3] as string);
+  assert.equal(trees.length, 2);
+  assert.ok(
+    trees.every((tree) => !existsSync(tree)),
+    "each check's checkout is removed",
+  );
   assert.ok(asked.some((entry) => entry.kind === "judge"));
 });
 
@@ -340,7 +360,7 @@ test("a goal that comes back is rewritten from the charter and built again", asy
       rewrites: [JSON.stringify({ goal: "Stops exist, without maps.\n\nDone when:\n- A stop." })],
     },
     builds: [{ state: "refine-goal", handback: "other judged the goal can't be met as written." }],
-    checks: { "npm run acceptance": failing("not yet") },
+    checks: { [ACCEPTANCE]: failing("not yet") },
   });
   const app = await start();
   assert.equal(app.step, "done");
@@ -362,7 +382,7 @@ test("what the charter can't settle comes to you, and your answer goes into the 
       ],
     },
     builds: [{ state: "refine-goal", handback: "The agent says the goal needs a decision." }],
-    checks: { "npm run acceptance": failing("not yet") },
+    checks: { [ACCEPTANCE]: failing("not yet") },
   });
   const waiting = await start();
   assert.equal(waiting.step, "answer");
@@ -375,11 +395,20 @@ test("what the charter can't settle comes to you, and your answer goes into the 
   orchestrator.answer(waiting.id, question?.id, "Yes, a start time.");
   const app = await settle();
   assert.equal(app.step, "done");
-  const charter = readFileSync(path.join(app.folder, "CHARTER.md"), "utf8");
+  // Written from a throwaway checkout of main and pushed, not in the app's own checkout.
   assert.match(
-    charter,
+    git.charter() ?? "",
     /\n## Decisions\n\n- \*\*Should stops have times\?\*\* Yes, a start time\.\n$/,
   );
+  assert.equal(
+    readFileSync(path.join(app.folder, "CHARTER.md"), "utf8").includes("Decisions"),
+    false,
+  );
+  const pushed = git
+    .ran(/^git push origin HEAD:refs\/heads\/main$/)
+    .filter((call) => call.cwd.includes("-charter-"));
+  assert.equal(pushed.length, 1);
+  assert.equal(existsSync(pushed[0]!.cwd), false, "the charter checkout is removed");
   assert.ok(git.ran(/^git commit -m Add your answers to the charter$/).length);
   assert.deepEqual(app.decisions, [], "the answer isn't kept once it's in the charter");
   // The rewrite after your answer read the charter with it.
@@ -398,7 +427,7 @@ test("a question that doesn't block the plan is asked while the goal is built", 
         }),
       ],
     },
-    checks: { "npm run acceptance": failing("not yet") },
+    checks: { [ACCEPTANCE]: failing("not yet") },
   });
   const app = await start();
   assert.equal(app.step, "done");
@@ -476,7 +505,7 @@ test("a failing step is retried after a wait, then comes to you", async () => {
 test("a build that can't start waits for a free slot", async () => {
   const { orchestrator, built, settle, start } = setup({
     models: { plans: [plan("Add stops")] },
-    checks: { "npm run acceptance": failing("not yet") },
+    checks: { [ACCEPTANCE]: failing("not yet") },
     builds: [null],
   });
   let app = await start();
@@ -493,7 +522,7 @@ test("a goal that keeps failing to build comes to you, and an answer starts its 
   const stopped = { state: "needs-you" as const, note: "The agent's run failed." };
   const { orchestrator, built, settle, start } = setup({
     models: { plans: [plan("Add stops")] },
-    checks: { "npm run acceptance": failing("not yet") },
+    checks: { [ACCEPTANCE]: failing("not yet") },
     builds: [stopped, stopped, stopped],
     config: { goalTries: 3 },
   });
@@ -519,7 +548,7 @@ test("the judge's findings go to the next plan when the acceptance tests pass bu
       plans: [plan("Add stops"), plan("Add sharing")],
       verdicts: ["VERDICT: NOT DONE\n- Sharing a trip is missing.", "VERDICT: DONE"],
     },
-    checks: { "npm run acceptance": failing("not yet") },
+    checks: { [ACCEPTANCE]: failing("not yet") },
   });
   const app = await start();
   assert.equal(app.step, "done");
@@ -535,7 +564,7 @@ test("the judge's findings go to the next plan when the acceptance tests pass bu
 test("an app that runs out of goals asks you before filing more", async () => {
   const { orchestrator, settle, start } = setup({
     models: { plans: [plan("Add stops"), plan("Add sharing")] },
-    checks: { "npm run acceptance": [...failing("not yet"), ...failing("still not")] },
+    checks: { [ACCEPTANCE]: [...failing("not yet"), ...failing("still not")] },
     config: { maxGoals: 1 },
   });
   // The first goal merged; the next check still fails, and the cap is reached.
@@ -595,7 +624,7 @@ test("a restart picks an app up at the step it was on", async () => {
   const first = setup({
     file,
     models: { plans: [plan("Add stops")] },
-    checks: { "npm run acceptance": failing("not yet") },
+    checks: { [ACCEPTANCE]: failing("not yet") },
     builds: [null],
   });
   const waiting = await first.start();
@@ -604,9 +633,133 @@ test("a restart picks an app up at the step it was on", async () => {
 
   const restarted = new Orchestrator({ ...first.deps, file });
   restarted.start();
-  restarted.stop();
   await restarted.idle();
-  assert.equal(restarted.view().apps[0]?.step, "build");
+  assert.equal(restarted.view().apps[0]?.step, "build", "still waiting for a build slot");
+  clock.now += 2 * 60_000;
+  restarted.wake();
+  await restarted.idle();
+  // It goes on from the build step: the slot frees, the goal merges and the app is checked.
+  assert.equal(restarted.view().apps[0]?.step, "done");
+  assert.equal(first.built.length, 2);
+  restarted.stop();
+});
+
+test("an app whose checkout has another branch checked out won't set up from it", async () => {
+  const { git, start } = setup({ git: { branch: "switchboard/3-add-stops" } });
+  const app = await start();
+  assert.equal(app.step, "scaffold");
+  assert.match(
+    app.note,
+    /has switchboard\/3-add-stops checked out, not main\. Check out main there/,
+  );
+  assert.equal(git.ran(/^git push origin HEAD:refs\/heads\/main$/).length, 0);
+});
+
+test("a planned goal's own headings are made smaller, so the whole goal stays in its section", async () => {
+  const { git, start } = setup({
+    models: { plans: [plan("Add stops", "Stops exist.\n\n## Done when\n- A stop can be added.")] },
+    checks: { [ACCEPTANCE]: failing("not yet") },
+  });
+  await start();
+  assert.match(
+    git.issues.get(1)?.body ?? "",
+    /## Goal\n\nStops exist\.\n\n### Done when\n- A stop can be added\./,
+  );
+});
+
+test("a repo name you already use on GitHub is skipped for the next free one", async () => {
+  const { git, start } = setup({
+    git: {
+      failures: [
+        {
+          pattern: /^gh repo create trip-planner /,
+          times: 1,
+          output: "Name already exists on this account",
+        },
+      ],
+    },
+  });
+  const app = await start();
+  assert.equal(app.failures, 0);
+  assert.deepEqual(
+    git.ran(/^gh repo create/).map((call) => call.args[2]),
+    ["trip-planner", "trip-planner-2"],
+  );
+});
+
+test("a goal whose issue was closed goes back to checking the app, not to a build", async () => {
+  const { built, start } = setup({
+    models: { plans: [plan("Add stops")] },
+    checks: { [ACCEPTANCE]: failing("not yet") },
+    git: { closed: [1] },
+  });
+  const app = await start();
+  assert.equal(built.length, 0);
+  assert.equal(app.goals[0]?.state, "closed");
+  assert.equal(app.step, "done");
+});
+
+test("a question already asked isn't asked again, and the planner is told it's waiting", async () => {
+  const withQuestion = (title: string) =>
+    JSON.stringify({ title, goal: "G.\n\nDone when:\n- x", questions: ["Which currency?"] });
+  const { asked, start } = setup({
+    models: { plans: [withQuestion("Add stops"), withQuestion("Add costs")] },
+    checks: { [ACCEPTANCE]: [...failing("a"), ...failing("b")] },
+  });
+  const app = await start();
+  assert.equal(app.questions.length, 1);
+  const plans = asked.filter((entry) => entry.kind === "plan");
+  assert.match(
+    plans[1]?.text ?? "",
+    /Questions already put to the author[^\n]*\n\n- Which currency\?/,
+  );
+});
+
+test("answering a question the app isn't waiting on leaves its back-off alone", async () => {
+  const { orchestrator, settle, start } = setup({
+    models: {
+      plans: [JSON.stringify({ title: "Add stops", goal: "G.", questions: ["Which currency?"] })],
+    },
+    checks: { [ACCEPTANCE]: failing("not yet") },
+    git: { failures: [{ pattern: /^gh issue view/, times: 9 }] },
+  });
+  let app = await start();
+  assert.equal(app.step, "build");
+  assert.equal(app.failures, 1);
+  const retryAt = app.retryAt;
+  const question = app.questions.find((entry) => !entry.blocking);
+  orchestrator.answer(app.id, question?.id, "Euros.");
+  app = await settle();
+  assert.equal(app.retryAt, retryAt);
+  assert.equal(app.failures, 1);
+});
+
+test("an answer given after an app is done still goes into its charter", async () => {
+  const { orchestrator, git, settle, start } = setup({
+    models: {
+      plans: [JSON.stringify({ title: "Add stops", goal: "G.", questions: ["Which currency?"] })],
+    },
+    checks: { [ACCEPTANCE]: failing("not yet") },
+  });
+  const done = await start();
+  assert.equal(done.step, "done");
+  orchestrator.answer(done.id, done.questions[0]?.id, "Euros.");
+  const app = await settle();
+  assert.equal(app.step, "done");
+  assert.deepEqual(app.decisions, []);
+  assert.match(git.charter() ?? "", /- \*\*Which currency\?\*\* Euros\.\n$/);
+});
+
+test("an app can be removed once it has stopped, keeping its folder", async () => {
+  const { orchestrator, start } = setup({ models: { plans: [plan("Add stops")] } });
+  const app = await start();
+  assert.throws(
+    () => orchestrator.remove("nope"),
+    (error: AppError) => error.status === 404,
+  );
+  orchestrator.remove(app.id);
+  assert.deepEqual(orchestrator.view().apps, []);
+  assert.equal(existsSync(app.folder), true);
 });
 
 test("the planner's, rewriter's and judge's replies are read strictly", () => {
@@ -659,6 +812,12 @@ test("the app file must name the checks and the acceptance command", () => {
   assert.match(readAppFile(folder) as string, /needs "checks"/);
   write('{"checks": [], "acceptance": ""}');
   assert.match(readAppFile(folder) as string, /needs "acceptance"/);
+  // A package script could be changed by a build, so the command must name the locked folder.
   write('{"checks": ["npm test"], "acceptance": "npm run acceptance"}');
-  assert.deepEqual(readAppFile(folder), { checks: ["npm test"], acceptance: "npm run acceptance" });
+  assert.match(readAppFile(folder) as string, /to name the acceptance\/ folder itself/);
+  write('{"checks": ["npm test"], "acceptance": "npx playwright test acceptance/"}');
+  assert.deepEqual(readAppFile(folder), {
+    checks: ["npm test"],
+    acceptance: "npx playwright test acceptance/",
+  });
 });

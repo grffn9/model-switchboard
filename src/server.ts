@@ -170,7 +170,7 @@ export interface ServerExtras {
   /** Builds issues labelled ready into pull requests. */
   autopilot?: Pick<Autopilot, "view" | "setPaused" | "poll">;
   /** Builds whole apps from a charter you write. */
-  apps?: Pick<Orchestrator, "view" | "create" | "answer" | "setPaused" | "recheck">;
+  apps?: Pick<Orchestrator, "view" | "create" | "answer" | "setPaused" | "recheck" | "remove">;
 }
 
 const nativeFolderPicker: FolderPicker = {
@@ -200,7 +200,7 @@ export function createServer(
       const body = await readJson(req);
       return sendJson(res, 200, apps.create({ name: body.name, charter: body.charter }));
     }
-    const match = url.match(/^\/api\/apps\/([a-z0-9-]+)\/(answer|pause|recheck)$/);
+    const match = url.match(/^\/api\/apps\/([a-z0-9-]+)\/(answer|pause|recheck|remove)$/);
     if (!match || req.method !== "POST") throw new HttpError(404, "Not found");
     const [, id = "", action] = match;
     const body = await readJson(req);
@@ -210,6 +210,7 @@ export function createServer(
         throw new HttpError(400, "paused must be true or false");
       return sendJson(res, 200, apps.setPaused(id, body.paused));
     }
+    if (action === "remove") return sendJson(res, 200, apps.remove(id));
     return sendJson(res, 200, apps.recheck(id));
   };
   const autopilotRoutes = async (req: IncomingMessage, res: ServerResponse, url: string) => {

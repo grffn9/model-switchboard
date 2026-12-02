@@ -1050,6 +1050,14 @@ function appItem(app) {
       ),
     );
   }
+  // Forgetting an app keeps its folder and repo; it's offered once the app has stopped.
+  if (app.paused || app.step === "done") {
+    actions.append(
+      appButton("Remove", `Remove ${app.name} from this list`, `remove:${app.id}`, () =>
+        api(`/api/apps/${app.id}/remove`, {}),
+      ),
+    );
+  }
   if (app.step === "done") {
     actions.append(
       appButton(

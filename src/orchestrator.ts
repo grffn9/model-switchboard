@@ -1,10 +1,18 @@
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import path from "node:path";
 import { withoutSecrets } from "model-backends";
 import { askModels, jsonIn, message, runAgentTurn } from "./agents.ts";
 import type { Autopilot } from "./autopilot.ts";
-import { goalOf, replaceGoal, slugify, taggedReply } from "./autopilot.ts";
+import { cleanDraft, goalOf, replaceGoal, slugify, taggedReply } from "./autopilot.ts";
 import type { Exec, RunCheck } from "./commands.ts";
 import type { Engine } from "./engine.ts";
 import type { SessionStore } from "./sessions.ts";
@@ -35,7 +43,8 @@ export interface AppGoal {
   url: string;
   /** Builds and rewrites so far, toward the goal tries the config allows. */
   tries: number;
-  state: "building" | "merged";
+  /** "closed" when its issue was closed without the orchestrator seeing it merge. */
+  state: "building" | "merged" | "closed";
 }
 
 /**
@@ -128,6 +137,8 @@ export interface OrchestratorDeps {
 
 /** The folder builds may never change: the acceptance tests the setup wrote from the charter. */
 export const LOCKED = "acceptance/";
+/** Also locked: the app file, which names the command that runs the acceptance tests. */
+const LOCKED_SETUP = ".switchboard/";
 const CHARTER = "CHARTER.md";
 const APP_FILE = path.join(".switchboard", "app.json");
 const MAX_FAILURES = 3;
@@ -152,12 +163,8 @@ function fileList(names: string): string {
 
 function goalLines(goals: AppGoal[]): string {
   if (!goals.length) return "None yet.";
-  return goals
-    .map(
-      (goal) =>
-        `- #${goal.issue} ${goal.title} (${goal.state === "merged" ? "merged" : "in progress"})`,
-    )
-    .join("\n");
+  const states = { merged: "merged", building: "in progress", closed: "closed unmerged" };
+  return goals.map((goal) => `- #${goal.issue} ${goal.title} (${states[goal.state]})`).join("\n");
 }
 
 /** What the setup agent asks, when it can't set the repo up without the charter's author. */
@@ -173,7 +180,7 @@ export function scaffoldPrompt(name: string): string {
     "1. Choose the stack the charter asks for, or a plain, widely used one that fits it. Add the project skeleton and a unit test runner.",
     "2. Add AGENTS.md: how to install, run, test, lint and typecheck, with the charter's non-goals and constraints as rules for agents.",
     `3. Write the acceptance tests under ${LOCKED}: executable end-to-end tests of what the charter says done means, all run by one command. They fail until the app is built, which is expected. Later builds can't change them, so test what a user of the app would see, not internal names.`,
-    `4. Write ${APP_FILE.replaceAll("\\", "/")} as {"checks": [...], "acceptance": "..."}. "checks" are the commands every build must pass, in order, such as install, unit tests, lint and typecheck, but not the acceptance tests. "acceptance" is the one command that runs the acceptance tests.`,
+    `4. Write ${APP_FILE.replaceAll("\\", "/")} as {"checks": [...], "acceptance": "..."}. "checks" are the commands every build must pass, in order, such as install, unit tests, lint and typecheck, but not the acceptance tests. "acceptance" is the one command that runs the acceptance tests, naming the ${LOCKED} folder itself (such as \`node --test ${LOCKED}\`), not a package script a later build could change.`,
     "5. Make sure the checks pass on the skeleton, and commit in small steps. Don't push.",
     "",
     "Never spend money, create accounts or API keys, deploy or publish anything. If the app can't be set up without a decision only the charter's author can make, reply with only a line that starts CHARTER QUESTION: and asks it. Otherwise reply with a short summary of the setup.",
@@ -200,6 +207,11 @@ export function readAppFile(folder: string): { checks: string[]; acceptance: str
   if (typeof acceptance !== "string" || !acceptance.trim()) {
     return 'needs "acceptance": the command that runs the acceptance tests';
   }
+  // Builds can't change acceptance/ or this file, but they can change package scripts, so the
+  // command must name the locked folder itself.
+  if (!acceptance.replaceAll("\\", "/").includes(LOCKED)) {
+    return `needs "acceptance" to name the ${LOCKED} folder itself, not a script a build could change`;
+  }
   return { checks: checks as string[], acceptance };
 }
 
@@ -213,6 +225,8 @@ export function planPrompt(input: {
   goals: AppGoal[];
   findings: string | null;
   files: string;
+  /** Questions already put to the author and not answered yet, so they aren't asked again. */
+  waiting?: string[];
 }): string {
   return [
     `You are planning the build of ${input.name} from its charter. AI agents build it one goal at a time: each goal becomes a GitHub issue, an agent works on it in its own branch until the repo's checks pass and a model from another company confirms every point of the goal, and then it merges. Pick the next goal.`,
@@ -229,6 +243,14 @@ export function planPrompt(input: {
     "",
     input.findings?.trim() || "Nothing yet.",
     "",
+    ...(input.waiting?.length
+      ? [
+          "Questions already put to the author, not answered yet. Don't ask them again:",
+          "",
+          ...input.waiting.map((question) => `- ${question}`),
+          "",
+        ]
+      : []),
     "The files on the main branch:",
     "",
     fileList(input.files),
@@ -349,17 +371,18 @@ export function parseAppVerdict(text: string): { done: boolean; findings: string
 }
 
 /** The charter with your answers added under a Decisions heading. */
+/** One answer as the charter records it. */
+export function decisionLine({ question, answer }: { question: string; answer: string }): string {
+  return `- **${question.replace(/\s+/g, " ").trim()}** ${answer.replace(/\s+/g, " ").trim()}`;
+}
+
 export function withDecisions(
   charter: string,
   decisions: { question: string; answer: string }[],
 ): string {
   let text = charter.trimEnd();
   if (!/^#{1,6}\s+decisions\s*$/im.test(text)) text += "\n\n## Decisions\n";
-  const lines = decisions.map(
-    ({ question, answer }) =>
-      `- **${question.replace(/\s+/g, " ").trim()}** ${answer.replace(/\s+/g, " ").trim()}`,
-  );
-  return `${text}\n${lines.join("\n")}\n`;
+  return `${text}\n${decisions.map(decisionLine).join("\n")}\n`;
 }
 
 /**
@@ -525,8 +548,24 @@ export class Orchestrator {
     if (question.kind === "goals") app.maxGoals += this.deps.config.maxGoals;
     const goal = app.goals.find((entry) => entry.issue === question.issue);
     if (goal) goal.tries = 0;
-    this.update(app, { failures: 0, retryAt: 0 });
+    // An answer the app was waiting on lets it go on now; any other leaves its waits as they are.
+    if (question.blocking) this.update(app, { failures: 0, retryAt: 0 });
+    else this.save();
     this.tick();
+    return this.view();
+  }
+
+  /**
+   * Forgets an app, such as one you'd rather finish yourself. Its folder and its GitHub repo are
+   * kept. Not while a step is running: pause it first.
+   */
+  remove(id: string): AppsView {
+    const app = this.find(id);
+    if (this.running.has(app.id)) {
+      throw new AppError(409, "A step is running: pause the app and remove it once it stops");
+    }
+    this.apps = this.apps.filter((entry) => entry !== app);
+    this.save();
     return this.view();
   }
 
@@ -560,7 +599,9 @@ export class Orchestrator {
   private tick(): void {
     if (this.stopping) return;
     for (const app of this.apps) {
-      if (this.running.has(app.id) || app.paused || app.step === "done") continue;
+      if (this.running.has(app.id) || app.paused) continue;
+      // A finished app still writes in answers you gave after it was done.
+      if (app.step === "done" && !app.decisions.length) continue;
       if (this.blocked(app) || app.retryAt > this.now()) continue;
       const work = this.advance(app).finally(() => {
         this.running.delete(app.id);
@@ -575,6 +616,7 @@ export class Orchestrator {
     try {
       if (app.step !== "create") await this.syncCharter(app);
       this.live();
+      if (app.step === "done") return;
       if (app.step === "create") await this.createRepo(app);
       else if (app.step === "scaffold") await this.scaffold(app);
       else if (app.step === "check") await this.check(app);
@@ -621,24 +663,76 @@ export class Orchestrator {
     });
   }
 
-  private charterText(app: App): string {
-    return readFileSync(path.join(app.folder, CHARTER), "utf8");
+  /**
+   * The charter as it is on GitHub's main branch, where builds merge and where you may edit it,
+   * whatever the app's own checkout has checked out.
+   */
+  private charterText(app: App): Promise<string> {
+    return this.git(["show", `origin/${app.base}:${CHARTER}`], app.folder);
   }
 
   /**
-   * Brings the main checkout up to date with GitHub, where builds merge and where you may edit
-   * the charter, then writes your answers into the charter and pushes them.
+   * Fetches from GitHub, then writes your answers into the charter and pushes them, from a
+   * throwaway checkout of the main branch, so nothing else in the app's checkout goes with them.
+   * An answer already in the charter, such as after a restart mid-push, isn't added twice.
    */
   private async syncCharter(app: App): Promise<void> {
     await this.git(["fetch", "origin", "--prune"], app.folder);
-    await this.git(["merge", "--ff-only", `origin/${app.base}`], app.folder);
     if (!app.decisions.length) return;
     const decisions = [...app.decisions];
-    writeFileSync(path.join(app.folder, CHARTER), withDecisions(this.charterText(app), decisions));
-    await this.git(["add", CHARTER], app.folder);
-    await this.git(["commit", "-m", "Add your answers to the charter"], app.folder);
-    await this.git(["push", "origin", `HEAD:refs/heads/${app.base}`], app.folder);
+    const charter = await this.charterText(app);
+    const fresh = decisions.filter((decision) => !charter.includes(decisionLine(decision)));
+    if (fresh.length) {
+      const tree = await this.scratchTree(app, "charter");
+      try {
+        writeFileSync(path.join(tree, CHARTER), withDecisions(charter, fresh));
+        await this.git(["add", CHARTER], tree);
+        await this.git(["commit", "-m", "Add your answers to the charter"], tree);
+        await this.git(["push", "origin", `HEAD:refs/heads/${app.base}`], tree);
+      } finally {
+        await this.dropTree(app, tree);
+      }
+      await this.git(["fetch", "origin", "--prune"], app.folder);
+    }
     this.update(app, { decisions: app.decisions.slice(decisions.length) });
+  }
+
+  /** A detached checkout of the main branch, under the worktrees folder, for one job. */
+  private async scratchTree(app: App, job: string): Promise<string> {
+    mkdirSync(this.deps.worktrees, { recursive: true });
+    // Ones a shutdown left behind go first, node_modules and all.
+    for (const entry of readdirSync(this.deps.worktrees)) {
+      if (entry.startsWith(`${app.id}-${job}-`)) {
+        await this.dropTree(app, path.join(this.deps.worktrees, entry));
+      }
+    }
+    const tree = path.join(this.deps.worktrees, `${app.id}-${job}-${this.now().toString(36)}`);
+    await this.git(["worktree", "prune"], app.folder);
+    await this.git(["worktree", "add", "--detach", tree, `origin/${app.base}`], app.folder);
+    return tree;
+  }
+
+  /**
+   * Removes a scratch checkout, also while shutting down, so none is left on disk. Nothing in it
+   * is kept: it was made from the main branch, and anything worth keeping was pushed.
+   */
+  private async dropTree(app: App, tree: string): Promise<void> {
+    try {
+      rmSync(tree, { recursive: true, force: true });
+      await this.deps.exec("git", ["worktree", "prune"], { cwd: app.folder, env: this.gitEnv() });
+    } catch (error) {
+      console.error(`Couldn't remove the checkout ${tree}:`, message(error));
+    }
+  }
+
+  /** Throws unless the app's checkout has the main branch checked out. */
+  private async onBase(app: App): Promise<void> {
+    const branch = (await this.git(["symbolic-ref", "--short", "HEAD"], app.folder)).trim();
+    if (branch !== app.base) {
+      throw new Error(
+        `the app's checkout at ${app.folder} has ${branch || "no branch"} checked out, not ${app.base}. Check out ${app.base} there`,
+      );
+    }
   }
 
   /** Makes the app's git repo with the charter in it, and its private repo on GitHub. */
@@ -658,10 +752,19 @@ export class Orchestrator {
     }
     if (!remote) {
       const visibility = this.deps.config.private ? "--private" : "--public";
-      await this.gh(
-        ["repo", "create", app.id, visibility, "--source", ".", "--remote", "origin", "--push"],
-        folder,
-      );
+      // A repo of yours may already have the name: the next free one is taken instead.
+      for (let attempt = 1; ; attempt += 1) {
+        const name = attempt === 1 ? app.id : `${app.id}-${attempt}`;
+        try {
+          await this.gh(
+            ["repo", "create", name, visibility, "--source", ".", "--remote", "origin", "--push"],
+            folder,
+          );
+          break;
+        } catch (error) {
+          if (attempt >= 5 || !/already exists/i.test(message(error))) throw error;
+        }
+      }
     } else {
       await this.git(["push", "-u", "origin", "HEAD"], folder);
     }
@@ -699,6 +802,10 @@ export class Orchestrator {
     );
     this.update(app, { sessionId: session.id });
     try {
+      // The setup works in the app's checkout and pushes it, so it must be the main branch, up to
+      // date with any charter edits on GitHub.
+      await this.onBase(app);
+      await this.git(["merge", "--ff-only", `origin/${app.base}`], app.folder);
       let prompt = scaffoldPrompt(app.name);
       for (let round = 0; ; round += 1) {
         const run = await runAgentTurn(this.deps.sessions, session.id, key, prompt);
@@ -707,7 +814,10 @@ export class Orchestrator {
         if (run.error) throw new Error(`the setup agent's run failed: ${run.error}`);
         const question = charterQuestion(run.reply);
         if (question) {
+          // Pushed now, so nothing waits only in this checkout while you answer.
+          await this.onBase(app);
           await this.commitLeftovers(app.folder, "Save the setup so far");
+          await this.git(["push", "origin", `HEAD:refs/heads/${app.base}`], app.folder);
           this.ask(app, question, { kind: "charter", blocking: true });
           return;
         }
@@ -717,6 +827,7 @@ export class Orchestrator {
           prompt = `${APP_FILE.replaceAll("\\", "/")} ${setup}. Fix it and commit, then reply again.`;
           continue;
         }
+        await this.onBase(app);
         await this.commitLeftovers(app.folder, "Finish the setup");
         await this.git(["push", "origin", `HEAD:refs/heads/${app.base}`], app.folder);
         this.update(app, {
@@ -741,10 +852,7 @@ export class Orchestrator {
    * acceptance tests, then, once they pass, a model's judgement against the charter.
    */
   private async check(app: App): Promise<void> {
-    const tree = path.join(this.deps.worktrees, `${app.id}-check-${this.now().toString(36)}`);
-    mkdirSync(this.deps.worktrees, { recursive: true });
-    await this.git(["worktree", "prune"], app.folder);
-    await this.git(["worktree", "add", "--detach", tree, `origin/${app.base}`], app.folder);
+    const tree = await this.scratchTree(app, "check");
     try {
       let output = "";
       for (const command of [...app.checks, app.acceptance ?? ""]) {
@@ -770,7 +878,7 @@ export class Orchestrator {
       const files = await this.git(["ls-files"], tree);
       const answer = await askModels(
         this.deps.engine,
-        appCheckPrompt({ charter: this.charterText(app), goals: app.goals, output, files }),
+        appCheckPrompt({ charter: await this.charterText(app), goals: app.goals, output, files }),
         {
           accept: parseAppVerdict,
           noAnswer: "no model gave a verdict",
@@ -796,12 +904,7 @@ export class Orchestrator {
         note: "The acceptance tests pass, but the charter isn't met yet. Planning the next goal",
       });
     } finally {
-      try {
-        // Nothing in it is kept: it was made from the main branch, and the checks only ran in it.
-        await this.git(["worktree", "remove", "--force", tree], app.folder);
-      } catch (error) {
-        console.error(`Couldn't remove the check checkout ${tree}:`, message(error));
-      }
+      await this.dropTree(app, tree);
     }
   }
 
@@ -823,10 +926,11 @@ export class Orchestrator {
       this.deps.engine,
       planPrompt({
         name: app.name,
-        charter: this.charterText(app),
+        charter: await this.charterText(app),
         goals: app.goals,
         findings: app.findings,
         files,
+        waiting: app.questions.filter((question) => !question.answered).map((q) => q.text),
       }),
       {
         accept: parsePlan,
@@ -837,11 +941,19 @@ export class Orchestrator {
     );
     this.live();
     if ("why" in answer) throw new Error(answer.why);
-    const { goal, questions } = answer.result;
-    for (const question of questions) {
-      this.ask(app, question, { kind: "charter", blocking: !goal });
+    const { goal: planned, questions } = answer.result;
+    const goal =
+      planned && cleanDraft(planned.text) ? { ...planned, text: cleanDraft(planned.text) } : null;
+    // A question you've been asked before isn't asked again.
+    const asked = new Set(app.questions.map((question) => question.text.toLowerCase()));
+    const fresh = questions.filter((question) => !asked.has(question.toLowerCase()));
+    for (const question of fresh) this.ask(app, question, { kind: "charter", blocking: !goal });
+    if (!goal) {
+      // Nothing to build and nothing new to ask: whatever it would ask is already waiting on you.
+      if (!this.blocked(app))
+        throw new Error("the plan has no goal, and only questions already asked");
+      return;
     }
-    if (!goal) return;
     const body = [
       `Planned by Model Switchboard toward the charter of ${app.name}, as one goal a single build can meet.`,
       "",
@@ -884,10 +996,27 @@ export class Orchestrator {
    */
   private async build(app: App): Promise<void> {
     const goal = this.current(app);
+    const issue = JSON.parse(
+      await this.gh(
+        ["issue", "view", String(goal.issue), "--repo", app.repo ?? "", "--json", "state"],
+        app.folder,
+      ),
+    ) as { state?: string };
+    if (issue.state?.toUpperCase() === "CLOSED") {
+      // Closed without the orchestrator seeing it merge, such as by hand or across a restart: the
+      // next check shows what is on the main branch, and the plan goes on from there.
+      goal.state = "closed";
+      this.update(app, {
+        step: "check",
+        failures: 0,
+        note: `#${goal.issue} was closed. Checking the app`,
+      });
+      return;
+    }
     const repo: AutopilotRepo = {
       folder: app.folder,
       checks: app.checks,
-      locked: [LOCKED],
+      locked: [LOCKED, LOCKED_SETUP],
       autoMerge: true,
     };
     const build = await this.deps.autopilot.buildIssue(repo, goal.issue);
@@ -937,11 +1066,16 @@ export class Orchestrator {
     const goal = this.current(app);
     const reason = app.handback ?? "The build didn't say why.";
     if (goal.tries >= this.deps.config.goalTries) {
+      // The question goes into the charter with your answer, so it holds no build output; the
+      // reason is in the note and on the issue.
       this.ask(
         app,
-        `How should #${goal.issue} ${goal.title} go on? Its goal came back ${goal.tries} times; the last build said: ${reason}`,
+        `How should #${goal.issue} ${goal.title} go on? Its goal came back ${goal.tries} times.`,
         { kind: "charter", blocking: true, issue: goal.issue },
       );
+      this.update(app, {
+        note: `Waiting for you on #${goal.issue}. The last build said: ${reason}`,
+      });
       return;
     }
     const issue = JSON.parse(
@@ -954,7 +1088,7 @@ export class Orchestrator {
     const answer = await askModels(
       this.deps.engine,
       rewritePrompt({
-        charter: this.charterText(app),
+        charter: await this.charterText(app),
         issue: goal.issue,
         title: goal.title,
         goal: goalOf(body) ?? "(The issue has no goal.)",
@@ -976,7 +1110,7 @@ export class Orchestrator {
     await this.gh(
       ["issue", "edit", String(goal.issue), "--repo", app.repo ?? "", "--body-file", "-"],
       app.folder,
-      replaceGoal(body, answer.result.goal),
+      replaceGoal(body, cleanDraft(answer.result.goal)),
     );
     goal.tries += 1;
     this.update(app, {
@@ -993,13 +1127,16 @@ export class Orchestrator {
   }
 
   /** git keeps GitHub tokens, which a credential helper such as gh's may push with. */
-  private git(args: string[], cwd: string): Promise<string> {
-    this.live();
-    const env = {
+  private gitEnv(): Env {
+    return {
       ...withoutSecrets(this.deps.env ?? process.env, { keepGithubTokens: true }),
       GIT_TERMINAL_PROMPT: "0",
     };
-    return this.deps.exec("git", args, { cwd, env });
+  }
+
+  private git(args: string[], cwd: string): Promise<string> {
+    this.live();
+    return this.deps.exec("git", args, { cwd, env: this.gitEnv() });
   }
 
   private gh(args: string[], cwd: string, input?: string): Promise<string> {
