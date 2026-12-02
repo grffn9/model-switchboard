@@ -10,6 +10,7 @@
   "scripts": {
     "start": "node --env-file-if-exists=.env src/main.ts --open",
     "dev": "node --watch --env-file-if-exists=.env src/main.ts",
+    "deploy": "node --env-file-if-exists=.env src/deploy.ts",
     "test": "node --test \"test/**/*.test.ts\"",
     "lint": "eslint . && prettier --check .",
     "format": "prettier --write .",

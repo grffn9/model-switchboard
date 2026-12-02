@@ -187,6 +187,52 @@ Paid overage is never used automatically: an account at its included allowance i
 
 A refusal is shown rather than retried on another provider. A reply that a limit cuts off midway is dropped and answered again in full by the next backend, never spliced with its output; one that fails midway for any other reason stops there. An agent that takes over from one that stopped partway is told the folder may already hold some of the changes.
 
+## Run on a server
+
+The dashboard can run around the clock on a Linux server, such as a VPS, so autopilot keeps building issues while your computer is off. It needs no changes for that: it opens no browser where there is no screen, and it still listens only on `127.0.0.1`, so you reach it through an SSH tunnel. [`deploy/systemd`](deploy/systemd) has a service for the dashboard and a timer that keeps it up to date, written as systemd user services so nothing runs as root.
+
+1. **Prepare the server.** Install Node.js 24 or later, git and the [GitHub CLI](https://cli.github.com). Give the dashboard a user of its own, since its agents run with approvals skipped and can read anything that user can, and about 4 GB of memory or more, since an agent and the checks' `npm ci` and tests run side by side. The user needs an SSH key with no passphrase that can read `grffn9/model-backends`, such as a deploy key on that repo, and a git identity, since the agents and autopilot commit:
+
+   ```bash
+   git config --global user.name "Your Name"
+   git config --global user.email "you@example.com"
+   ```
+
+2. **Install it and sign in.** Clone the repo into the user's home folder as `~/model-switchboard`, where the units expect it, and run `npm ci`. Clone `prompt-library-mcp` beside it if you use it. Copy your `.env` over, or paste keys in setup later. Then install each CLI you use and sign in to it on the server; a CLI that isn't there just shows as unavailable. Sign-ins can't be copied from a Mac, which keeps Claude's in the keychain:
+   - **Claude:** `claude auth login` prints a link to open on your own computer. If the code it gives you there doesn't finish the sign-in, look at the link's `redirect_uri`: when it is `http://localhost:<port>/…`, reconnect with `ssh -L <port>:localhost:<port> your-vps`, run it again and open the new link. A `claude setup-token` token doesn't work here, since the dashboard keeps `CLAUDE_CODE_*` variables away from the CLIs, and live usage reads the sign-in file that `claude auth login` writes.
+   - **Codex:** `codex login --device-auth` gives you a code to enter on your own computer. Turn on device code sign-in in your ChatGPT security settings first, or copy `~/.codex/auth.json` from a computer where you are signed in; it holds your tokens, so treat it like a password.
+   - **GitHub:** `gh auth login` gives you a code to enter on GitHub. Autopilot and Copilot's live usage use it.
+
+3. **Run it as a service.** Copy the three files in `deploy/systemd` to `~/.config/systemd/user/`. The dashboard finds programs only on the `PATH` set in the two `.service` files, so check that it covers every folder `command -v node git gh claude codex copilot agy` prints. Then:
+
+   ```bash
+   systemctl --user daemon-reload
+   systemctl --user enable --now model-switchboard.service model-switchboard-deploy.timer
+   sudo loginctl enable-linger "$USER"
+   ```
+
+   Lingering starts the services at boot and keeps them running after you log out. `journalctl --user -u model-switchboard -f` follows the dashboard's log.
+
+4. **Open the dashboard** from your computer through a tunnel, `ssh -L 4319:localhost:4319 your-vps`, at <http://localhost:4319>. Finish setup there, turn autopilot on in `config/switchboard.yaml`, and restart with `systemctl --user restart model-switchboard`.
+
+### Updates
+
+The deploy timer checks 15 minutes after each check ends whether the branch the server runs has new commits upstream, such as an autopilot PR you merged. When it has, [`src/deploy.ts`](src/deploy.ts):
+
+1. Pauses autopilot, so no new build starts, and waits up to 12 hours for every build and running session to finish, since a restart would cut them short. If it can't tell what the dashboard is doing, such as when a request times out, it keeps waiting rather than assume it is idle.
+2. Fast-forwards the checkout, runs `npm ci` if `package.json`, `package-lock.json` or `.npmrc` changed, waits again for anything started meanwhile, and restarts the dashboard.
+3. Resumes autopilot once the dashboard answers. A pause you set yourself stays.
+
+If `npm ci` fails, or the new version doesn't answer within 2 minutes of the restart, it goes back to the commit it was on, restarts that, and skips the failed commit until a newer one lands. An update or rollback cut short, such as by a reboot, is finished by the next check, which runs `npm ci` and restarts whatever changed. It only fast-forwards and never discards anything: your local edits, such as to `config/switchboard.yaml`, are kept, and an update that changes a file you edited isn't applied, with the log naming the file. `journalctl --user -u model-switchboard-deploy` shows what each check did. To run one by hand, or on another system, give it the command that restarts your dashboard:
+
+```bash
+npm run deploy -- systemctl --user restart model-switchboard.service
+```
+
+### What still needs you
+
+Autopilot never merges, so its PRs wait for you or your own merge step, and issues it gives up on are labelled `autopilot: needs-you`. The dashboard never refreshes the Claude and Codex sign-ins; their CLIs do that each time they run, so a busy server keeps them fresh, but a sign-in that is revoked, such as by a password change, takes that account out of routing until you sign in again. Nothing alerts you to any of these yet, so check the dashboard now and then.
+
 ## Security
 
 The server binds to `127.0.0.1` and rejects other hosts and cross-site requests, because it can spend your quota. Setup can write only the variables the config uses for API keys and sign-in folders to `.env`, one line each, so a request can't set something like `NODE_OPTIONS` that would run code on the next start. `.env` and `data/settings.json` are created readable only by you. On a VPS, reach it through an SSH tunnel:

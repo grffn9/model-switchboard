@@ -1,0 +1,20 @@
+# Runs the dashboard as a systemd user service on a Linux server. See "Run on a server" in README.md.
+# Copy to ~/.config/systemd/user/ and change WorkingDirectory and PATH if yours differ.
+
+[Unit]
+Description=Model Switchboard
+
+[Service]
+Type=simple
+WorkingDirectory=%h/model-switchboard
+# The only places the dashboard looks for node, git, gh and the model CLIs (claude, codex,
+# copilot, agy). Check where yours are with: command -v node git gh claude codex copilot agy
+Environment=PATH=%h/.local/bin:%h/.npm-global/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/usr/bin/env node --env-file-if-exists=.env src/main.ts
+Restart=always
+RestartSec=10
+# Time to stop sessions and save autopilot's state before systemd ends what is left.
+TimeoutStopSec=30
+
+[Install]
+WantedBy=default.target
