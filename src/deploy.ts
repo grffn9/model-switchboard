@@ -44,6 +44,12 @@ export interface DeployState {
   failed: { commit: string; reason: string; at: number } | null;
   /** Autopilot was paused by a deploy that ended before it could resume it. */
   resume: boolean;
+  /**
+   * An update under way: the commit the dashboard last ran on, and the one it is moving to. Set
+   * before the checkout changes and cleared once the dashboard runs on a commit with the
+   * dependencies to match, so the next run finishes an update that was cut short.
+   */
+  pending: { from: string; to: string } | null;
 }
 
 export interface DeployDeps {
@@ -119,17 +125,26 @@ function reasonOf(error: unknown): string {
 export function readState(file: string): DeployState {
   try {
     const data = JSON.parse(readFileSync(file, "utf8")) as Partial<DeployState>;
-    const failed = data.failed;
+    const { failed, pending } = data;
     return {
       failed:
         failed && typeof failed.commit === "string"
           ? { commit: failed.commit, reason: String(failed.reason ?? ""), at: Number(failed.at) }
           : null,
       resume: data.resume === true,
+      pending:
+        pending && typeof pending.from === "string" && typeof pending.to === "string"
+          ? { from: pending.from, to: pending.to }
+          : null,
     };
   } catch {
-    return { failed: null, resume: false };
+    return { failed: null, resume: false, pending: null };
   }
+}
+
+/** True when nothing listens on the port, so the dashboard isn't running. */
+function refused(error: unknown): boolean {
+  return (error as { cause?: { code?: unknown } } | null)?.cause?.code === "ECONNREFUSED";
 }
 
 function writeState(file: string, state: DeployState): void {
@@ -184,23 +199,68 @@ export async function deploy(deps: DeployDeps): Promise<DeployResult> {
     );
   }
   await git("fetch", "--quiet");
-  const current = await git("rev-parse", "HEAD");
+  const head = await git("rev-parse", "HEAD");
   const target = await git("rev-parse", "@{upstream}");
-  if (current === target)
-    return { outcome: "up-to-date", message: `Up to date at ${short(current)}.` };
+  const pending = state.pending;
+  // The last commit the dashboard is known to run on, with the dependencies to match.
+  const base = pending?.from ?? head;
+  if (!pending && head === target) {
+    return { outcome: "up-to-date", message: `Up to date at ${short(head)}.` };
+  }
   try {
-    await git("merge-base", "--is-ancestor", current, target);
+    await git("merge-base", "--is-ancestor", head, target);
   } catch {
     return failed(
-      `${short(current)} has commits its upstream doesn't, and a deploy only fast-forwards.`,
+      `${short(head)} has commits its upstream doesn't, and a deploy only fast-forwards.`,
     );
   }
-  if (state.failed?.commit === target) {
+  // A commit that was rolled back is never deployed again, so an update it cut short goes back.
+  const goal = state.failed?.commit === target ? base : target;
+  if (!pending && goal === head) {
     return {
       outcome: "skipped",
-      message: `${short(target)} was rolled back (${state.failed.reason}). Waiting for a newer commit.`,
+      message: `${short(target)} was rolled back (${state.failed?.reason}). Waiting for a newer commit.`,
     };
   }
+  if (pending) {
+    log(
+      `An update from ${short(pending.from)} to ${short(pending.to)} was cut short. Finishing it.`,
+    );
+  }
+
+  /** What the dashboard is doing: null when it isn't running, undefined when that's unknown. */
+  const look = async (): Promise<Activity | null | undefined> => {
+    try {
+      return await api.activity();
+    } catch (error) {
+      log(`Couldn't tell what the dashboard is doing: ${reasonOf(error)}`);
+      return undefined;
+    }
+  };
+  const started = now();
+  let said = "";
+  /** Waits until nothing runs or the dashboard is down. Returns why it stopped waiting early. */
+  const waitForIdle = async (): Promise<string | null> => {
+    let activity = await look();
+    while (activity === undefined || (activity && (activity.builds || activity.sessions))) {
+      if (signal?.aborted) break;
+      if (now() - started >= maxWaitMs) {
+        return `Still busy after ${minutes(maxWaitMs)}. The next run tries again.`;
+      }
+      if (activity) {
+        const busy = [
+          activity.builds ? plural(activity.builds, "autopilot build") : "",
+          activity.sessions ? plural(activity.sessions, "session") : "",
+        ].filter(Boolean);
+        const line = `Waiting for ${busy.join(" and ")} to finish.`;
+        if (line !== said) log(line);
+        said = line;
+      }
+      await sleep(pollMs, signal);
+      activity = await look();
+    }
+    return signal?.aborted ? "Stopped while waiting for the dashboard to be idle." : null;
+  };
 
   /** True once the restarted dashboard answers, false if it doesn't within startupMs. */
   const comesUp = async (): Promise<boolean> => {
@@ -213,78 +273,103 @@ export async function deploy(deps: DeployDeps): Promise<DeployResult> {
   };
 
   const update = async (): Promise<DeployResult> => {
-    try {
-      await git("merge", "--ff-only", "--quiet", target);
-    } catch (error) {
-      // Nothing changed: git refuses before touching a file, such as one you edited locally.
-      return failed(`Couldn't fast-forward to ${short(target)}: ${reasonOf(error)}`);
+    const waited = await waitForIdle();
+    if (waited) return failed(waited);
+    state.pending = { from: base, to: goal };
+    save();
+    if (head !== goal) {
+      try {
+        // Going back only finishes a rollback that was cut short; it keeps local edits too.
+        if (goal === base) await git("reset", "--keep", "--quiet", goal);
+        else await git("merge", "--ff-only", "--quiet", goal);
+      } catch (error) {
+        // Nothing changed: git refuses before touching a file, such as one you edited locally.
+        if (!pending) {
+          state.pending = null;
+          save();
+        }
+        return failed(`Couldn't move to ${short(goal)}: ${reasonOf(error)}`);
+      }
     }
-    const dependencies =
-      (await git("diff", "--name-only", current, target, "--", ...DEPENDENCY_FILES)) !== "";
+    // After an update was cut short, the installed dependencies may match neither commit.
+    const reinstall =
+      pending !== null ||
+      (await git("diff", "--name-only", base, goal, "--", ...DEPENDENCY_FILES)) !== "";
     const install = async () => {
-      log("Dependencies changed. Running npm ci.");
+      log("Running npm ci.");
       return runCheck("npm ci", cwd, new AbortController().signal);
     };
+    const restartOn = async (commit: string): Promise<string | null> => {
+      log(`Restarting on ${short(commit)}.`);
+      try {
+        await exec(restart[0] ?? "", restart.slice(1), { cwd });
+      } catch (error) {
+        return `The restart failed: ${reasonOf(error)}`;
+      }
+      return (await comesUp())
+        ? null
+        : `The dashboard didn't answer within ${minutes(startupMs)} of restarting`;
+    };
+    const done = (): void => {
+      state.pending = null;
+      save();
+    };
 
+    /** Goes back to base. Pending stays set when that fails too, for the next run to retry. */
     const rollBack = async (reason: string, restarted: boolean): Promise<DeployResult> => {
-      log(`${reason}. Going back to ${short(current)}.`);
-      state.failed = { commit: target, reason, at: now() };
+      if (goal === base) return failed(`${reason}. The next run tries again.`);
+      log(`${reason}. Going back to ${short(base)}.`);
+      state.failed = { commit: goal, reason, at: now() };
       save();
       // --keep, unlike --hard, keeps local edits. The fast-forward didn't touch any of them.
-      await git("reset", "--keep", "--quiet", current);
-      if (dependencies) {
-        const reinstall = await install();
-        if (!reinstall.ok) {
+      await git("reset", "--keep", "--quiet", base);
+      if (reinstall) {
+        const installed = await install();
+        if (!installed.ok) {
           return failed(
-            `${reason}, and npm ci for ${short(current)} failed too: ${brief(reinstall.output)}`,
+            `${reason}, and npm ci for ${short(base)} failed too: ${brief(installed.output)}`,
           );
         }
       }
       if (restarted) {
-        try {
-          await exec(restart[0] ?? "", restart.slice(1), { cwd });
-        } catch (error) {
-          return failed(
-            `${reason}, and restarting ${short(current)} failed too: ${reasonOf(error)}`,
-          );
-        }
-        if (!(await comesUp())) {
-          return failed(
-            `${reason}, and ${short(current)} didn't come back either. See the server's logs.`,
-          );
-        }
+        const again = await restartOn(base);
+        if (again) return failed(`${reason}, and on ${short(base)}: ${again}`);
       }
+      done();
       return {
         outcome: "rolled-back",
-        message: `${reason}. Back on ${short(current)}; ${short(target)} is skipped until a newer commit lands.`,
+        message: `${reason}. Back on ${short(base)}; ${short(goal)} is skipped until a newer commit lands.`,
       };
     };
 
-    if (dependencies) {
+    if (reinstall) {
       const installed = await install();
       if (!installed.ok) return rollBack(`npm ci failed: ${brief(installed.output)}`, false);
     }
-    log(`Restarting on ${short(target)}.`);
-    try {
-      await exec(restart[0] ?? "", restart.slice(1), { cwd });
-    } catch (error) {
-      return rollBack(`The restart failed: ${reasonOf(error)}`, true);
-    }
-    if (!(await comesUp())) {
-      return rollBack(
-        `The dashboard didn't answer within ${minutes(startupMs)} of restarting`,
-        true,
-      );
+    // A session started while npm ci ran would be cut short by the restart.
+    const idle = await waitForIdle();
+    if (idle) return failed(`${idle} The update to ${short(goal)} is finished by the next run.`);
+    const why = await restartOn(goal);
+    if (why) return rollBack(why, true);
+    done();
+    if (goal === base) {
+      return {
+        outcome: "deployed",
+        message: `Back on ${short(base)}, which a rollback was cut short on the way to; ${short(target)} stays skipped.`,
+      };
     }
     state.failed = null;
     save();
-    return { outcome: "deployed", message: `Deployed ${short(target)} (was ${short(current)}).` };
+    return { outcome: "deployed", message: `Deployed ${short(goal)} (was ${short(base)}).` };
   };
 
-  let activity = await api.activity();
+  const first = await look();
+  if (first === undefined) {
+    return failed("Couldn't tell whether the dashboard is busy, so nothing changed.");
+  }
   // A pause an earlier run couldn't lift is this run's to lift.
   let pausedHere = state.resume;
-  if (activity?.autopilot && !activity.paused) {
+  if (first?.autopilot && !first.paused) {
     // Saved first, so a run that is killed partway still gets autopilot going again.
     state.resume = true;
     save();
@@ -293,23 +378,7 @@ export async function deploy(deps: DeployDeps): Promise<DeployResult> {
     log("Paused autopilot, so no new build starts.");
   }
   try {
-    const started = now();
-    let said = "";
-    while (activity && (activity.builds > 0 || activity.sessions > 0)) {
-      if (signal?.aborted) return failed("Stopped while waiting for the dashboard to be idle.");
-      if (now() - started >= maxWaitMs) {
-        return failed(`Still busy after ${minutes(maxWaitMs)}. The next run tries again.`);
-      }
-      const busy = [
-        activity.builds ? plural(activity.builds, "autopilot build") : "",
-        activity.sessions ? plural(activity.sessions, "session") : "",
-      ].filter(Boolean);
-      const line = `Waiting for ${busy.join(" and ")} to finish.`;
-      if (line !== said) log(line);
-      said = line;
-      await sleep(pollMs, signal);
-      activity = await api.activity();
-    }
+    // The wait looks again, so a build that started just before the pause is waited for too.
     return await update();
   } finally {
     if (pausedHere) await resume();
@@ -317,14 +386,20 @@ export async function deploy(deps: DeployDeps): Promise<DeployResult> {
 }
 
 /** The dashboard's own API on this machine. */
-export function dashboardApi(port: number, fetchFn: typeof fetch = fetch): DashboardApi {
+export function dashboardApi(
+  port: number,
+  fetchFn: typeof fetch = fetch,
+  timeoutMs = REQUEST_TIMEOUT_MS,
+): DashboardApi {
   const base = `http://127.0.0.1:${port}`;
   const get = async <T>(url: string): Promise<T | null> => {
     let res: Response;
     try {
-      res = await fetchFn(`${base}${url}`, { signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
-    } catch {
-      return null; // Not listening, or not answering.
+      res = await fetchFn(`${base}${url}`, { signal: AbortSignal.timeout(timeoutMs) });
+    } catch (error) {
+      // Only a refused connection shows it isn't running. A timeout says nothing about its work.
+      if (refused(error)) return null;
+      throw new Error(`GET ${url} failed: ${reasonOf(error)}`, { cause: error });
     }
     if (!res.ok) throw new Error(`GET ${url} answered ${res.status}`);
     return (await res.json()) as T;
@@ -350,7 +425,7 @@ export function dashboardApi(port: number, fetchFn: typeof fetch = fetch): Dashb
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ paused }),
-        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+        signal: AbortSignal.timeout(timeoutMs),
       });
       if (!res.ok) {
         throw new Error(`Couldn't ${paused ? "pause" : "resume"} autopilot: HTTP ${res.status}`);
