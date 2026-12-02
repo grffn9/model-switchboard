@@ -1,5 +1,7 @@
+import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
+import { Alerts, takeAlertChannel } from "./alerts.ts";
 import { ExecError, execText, shellCheck } from "./commands.ts";
 import type { Exec, RunCheck } from "./commands.ts";
 import type { AutopilotView } from "./autopilot.ts";
@@ -359,6 +361,33 @@ export function dashboardApi(port: number, fetchFn: typeof fetch = fetch): Dashb
   };
 }
 
+/** Deploy alerts' keys, all cleared by a deploy that works. */
+const DEPLOY_PREFIX = "deploy:";
+
+/**
+ * Tells you about a deploy that failed or was rolled back, once per distinct failure: a check
+ * that fails the same way every 15 minutes alerts once. A deploy that works, or finds nothing
+ * to do, clears them. A skipped commit or a deploy that was stopped says nothing.
+ */
+export async function alertDeploy(
+  alerts: Pick<Alerts, "raise" | "resolveAll">,
+  result: DeployResult,
+  stopped = false,
+): Promise<void> {
+  if (result.outcome === "deployed" || result.outcome === "up-to-date") {
+    alerts.resolveAll(DEPLOY_PREFIX);
+    return;
+  }
+  if (result.outcome !== "failed" && result.outcome !== "rolled-back") return;
+  // Stopped by you or by systemd, such as at shutdown: nothing went wrong.
+  if (stopped && result.outcome === "failed") return;
+  const hash = createHash("sha256").update(result.message).digest("hex").slice(0, 16);
+  await alerts.raise(`${DEPLOY_PREFIX}${hash}`, {
+    title: result.outcome === "rolled-back" ? "A deploy was rolled back" : "A deploy failed",
+    message: `${result.message} The deploy's log has the details (journalctl --user -u model-switchboard-deploy under systemd).`,
+  });
+}
+
 const USAGE = `Usage: node src/deploy.ts -- <command that restarts the dashboard>
 Example: node src/deploy.ts -- systemctl --user restart model-switchboard.service`;
 
@@ -374,21 +403,33 @@ export async function main(argv: string[], env = process.env): Promise<number> {
     console.error("SWITCHBOARD_PORT must be a port number");
     return 2;
   }
+  // Taken out of the environment before npm ci or a restart runs.
+  const alerts = new Alerts({
+    channel: takeAlertChannel(env),
+    file: path.join(REPO_ROOT, "data", "alerts.json"),
+    env,
+  });
   const controller = new AbortController();
   const stop = () => controller.abort();
   process.once("SIGINT", stop);
   process.once("SIGTERM", stop);
   try {
-    const result = await deploy({
-      cwd: REPO_ROOT,
-      exec: execText,
-      runCheck: shellCheck(env),
-      api: dashboardApi(port),
-      restart,
-      stateFile: path.join(REPO_ROOT, "data", "deploy.json"),
-      signal: controller.signal,
-    });
+    let result: DeployResult;
+    try {
+      result = await deploy({
+        cwd: REPO_ROOT,
+        exec: execText,
+        runCheck: shellCheck(env),
+        api: dashboardApi(port),
+        restart,
+        stateFile: path.join(REPO_ROOT, "data", "deploy.json"),
+        signal: controller.signal,
+      });
+    } catch (error) {
+      result = { outcome: "failed", message: `The deploy stopped on an error: ${reasonOf(error)}` };
+    }
     console.log(result.message);
+    await alertDeploy(alerts, result, controller.signal.aborted);
     return result.outcome === "failed" || result.outcome === "rolled-back" ? 1 : 0;
   } finally {
     process.off("SIGINT", stop);

@@ -7,8 +7,10 @@ import { after, test } from "node:test";
 import { UsageLedger } from "model-backends";
 import { ExecError } from "../src/commands.ts";
 import type { Exec, RunCheck } from "../src/commands.ts";
-import { dashboardApi, deploy, main, readState } from "../src/deploy.ts";
-import type { DashboardApi, DeployState } from "../src/deploy.ts";
+import { alertChannel, Alerts } from "../src/alerts.ts";
+import type { Alert } from "../src/alerts.ts";
+import { alertDeploy, dashboardApi, deploy, main, readState } from "../src/deploy.ts";
+import type { DashboardApi, DeployResult, DeployState } from "../src/deploy.ts";
 import { Engine } from "../src/engine.ts";
 import { createServer } from "../src/server.ts";
 import type { ServerExtras } from "../src/server.ts";
@@ -388,4 +390,50 @@ test("dashboardApi reads the real server's activity and pauses autopilot through
     ledger.close();
   }
   assert.equal(await api.activity(), null);
+});
+
+test("a failed or rolled-back deploy alerts once per failure, and a working one clears them", async () => {
+  const sent: Alert[] = [];
+  const alerts = new Alerts({
+    channel: alertChannel({ SWITCHBOARD_ALERT_URL: "https://ntfy.sh/deploys-123" }),
+    file: null,
+    env: {},
+    send: async (alert) => {
+      sent.push(alert);
+    },
+    log: () => {},
+  });
+  const rolledBack: DeployResult = {
+    outcome: "rolled-back",
+    message:
+      "npm ci failed: ERESOLVE. Back on aaaaaaa; bbbbbbb is skipped until a newer commit lands.",
+  };
+  const refused: DeployResult = {
+    outcome: "failed",
+    message: "Couldn't fast-forward to ccccccc: config/switchboard.yaml would be overwritten",
+  };
+
+  await alertDeploy(alerts, rolledBack);
+  // The next checks skip the rolled-back commit, or fail the same way: no new alert.
+  await alertDeploy(alerts, { outcome: "skipped", message: "bbbbbbb was rolled back." });
+  await alertDeploy(alerts, refused);
+  await alertDeploy(alerts, refused);
+  assert.deepEqual(
+    sent.map((alert) => alert.title),
+    ["A deploy was rolled back", "A deploy failed"],
+  );
+  assert.match(sent[0]?.message ?? "", /^npm ci failed: ERESOLVE\. Back on aaaaaaa;/);
+  assert.match(sent[1]?.message ?? "", /journalctl --user -u model-switchboard-deploy/);
+
+  // Stopped by systemd while it waited: nothing went wrong.
+  await alertDeploy(
+    alerts,
+    { outcome: "failed", message: "Stopped while waiting for the dashboard to be idle." },
+    true,
+  );
+  assert.equal(sent.length, 2);
+
+  await alertDeploy(alerts, { outcome: "up-to-date", message: "Up to date at ccccccc." });
+  await alertDeploy(alerts, refused);
+  assert.equal(sent.length, 3);
 });
