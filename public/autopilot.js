@@ -9,6 +9,7 @@ export const STATE_LABELS = {
   fixing: "Fixing",
   opening: "Opening PR",
   "pr-open": "PR open",
+  merged: "Merged",
   "refine-goal": "Refine goal",
   "needs-you": "Needs you",
   skipped: "Skipped",
@@ -24,7 +25,7 @@ const ACTIVE = new Set(["drafting", "building", "checking", "reviewing", "fixing
  */
 export function stateTone(state) {
   if (ACTIVE.has(state)) return "running";
-  if (state === "pr-open") return "good";
+  if (state === "pr-open" || state === "merged") return "good";
   if (state === "needs-you" || state === "refine-goal") return "warning";
   return "off";
 }

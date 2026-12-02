@@ -90,6 +90,7 @@ async function main(): Promise<void> {
     runCheck: shellCheck(process.env),
     file: path.join(REPO_ROOT, "data", "autopilot.json"),
     worktrees: path.join(REPO_ROOT, "data", "worktrees"),
+    ownFolder: checkoutRoot(),
   });
   const server = createServer(engine, mcp, path.join(REPO_ROOT, "public"), {
     sessions,

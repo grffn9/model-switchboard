@@ -172,11 +172,23 @@ function parseAutopilot(value: unknown, base: string): AutopilotConfig {
   const repos = asList(raw.repos, "autopilot.repos").map((entry, index) => {
     const where = `autopilot.repos[${index}]`;
     const repo = asRecord(entry, where);
+    if (repo.autoMerge !== undefined && typeof repo.autoMerge !== "boolean") {
+      throw new ConfigError(`${where}.autoMerge must be true or false`);
+    }
+    const folder = resolveRoot(text(repo.folder, `${where}.folder`), base);
+    // A merge here could change the rules autopilot runs by, so it always waits for you.
+    if (repo.autoMerge === true && path.resolve(folder) === path.resolve(base)) {
+      throw new ConfigError(`${where}.autoMerge can't be on for Model Switchboard's own repo`);
+    }
     return {
-      folder: resolveRoot(text(repo.folder, `${where}.folder`), base),
+      folder,
       checks: asList(repo.checks, `${where}.checks`).map((check) =>
         text(check, `${where}.checks[]`),
       ),
+      locked: asList(repo.locked, `${where}.locked`).map((entry) =>
+        text(entry, `${where}.locked[]`).trim(),
+      ),
+      autoMerge: repo.autoMerge === true,
     };
   });
   const folders = repos.map((repo) => repo.folder);

@@ -601,7 +601,9 @@ backends:
   const config = parseConfig(
     source(`autopilot:
   enabled: true
-  repos: [{ folder: ".", checks: ["npm test"] }, { folder: "../other" }]
+  repos:
+    - { folder: ".", checks: ["npm test"] }
+    - { folder: "../other", locked: ["acceptance/"], autoMerge: true }
   pollMinutes: 10
   maxRunning: 2
   maxPerDay: 8
@@ -614,8 +616,13 @@ backends:
   assert.deepEqual(config, {
     enabled: true,
     repos: [
-      { folder: checkout, checks: ["npm test"] },
-      { folder: path.join(path.dirname(checkout), "other"), checks: [] },
+      { folder: checkout, checks: ["npm test"], locked: [], autoMerge: false },
+      {
+        folder: path.join(path.dirname(checkout), "other"),
+        checks: [],
+        locked: ["acceptance/"],
+        autoMerge: true,
+      },
     ],
     pollMs: 10 * 60_000,
     maxRunning: 2,
@@ -637,6 +644,12 @@ backends:
     ["{ fixRounds: 1.5 }", /autopilot.fixRounds must be a whole number/],
     ["{ repos: [{ checks: [] }] }", /autopilot.repos\[0\].folder must be a non-empty string/],
     ["{ repos: [{ folder: a }, { folder: ./a }] }", /lists the same folder twice/],
+    ["{ repos: [{ folder: a, autoMerge: yes }] }", /autopilot.repos\[0\].autoMerge must be true/],
+    ["{ repos: [{ folder: a, locked: [''] }] }", /autopilot.repos\[0\].locked\[\] must be a non/],
+    [
+      "{ repos: [{ folder: '.', autoMerge: true }] }",
+      /autoMerge can't be on for Model Switchboard's own repo/,
+    ],
   ] as const) {
     assert.throws(() => parseConfig(source(bad), {}), message, bad);
   }
@@ -646,6 +659,11 @@ test("the shipped config has autopilot off, set up for this repo's own checks", 
   const { autopilot } = parseConfig(shipped, {});
   assert.equal(autopilot.enabled, false);
   assert.deepEqual(autopilot.repos, [
-    { folder: checkoutRoot(), checks: ["npm ci", "npm test", "npm run lint", "npm run typecheck"] },
+    {
+      folder: checkoutRoot(),
+      checks: ["npm ci", "npm test", "npm run lint", "npm run typecheck"],
+      locked: [],
+      autoMerge: false,
+    },
   ]);
 });

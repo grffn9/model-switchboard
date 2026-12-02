@@ -54,6 +54,8 @@ test("every build state has a label and a light: pulsing while it works", () => 
     assert.ok(STATE_LABELS[state]);
   }
   assert.equal(stateTone("pr-open"), "good");
+  assert.equal(stateTone("merged"), "good");
+  assert.equal(STATE_LABELS.merged, "Merged");
   assert.equal(stateTone("needs-you"), "warning");
   assert.equal(stateTone("refine-goal"), "warning", "a goal waiting on you needs you too");
   assert.equal(STATE_LABELS["refine-goal"], "Refine goal");
