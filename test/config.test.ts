@@ -646,6 +646,8 @@ backends:
     ["{ repos: [{ folder: a }, { folder: ./a }] }", /lists the same folder twice/],
     ["{ repos: [{ folder: a, autoMerge: yes }] }", /autopilot.repos\[0\].autoMerge must be true/],
     ["{ repos: [{ folder: a, locked: [''] }] }", /autopilot.repos\[0\].locked\[\] must be a non/],
+    ["{ repos: [{ folder: a, locked: ['tests/*.js'] }] }", /no wildcards/],
+    ["{ repos: [{ folder: a, locked: ['../x'] }] }", /a file or folder inside the repo/],
     [
       "{ repos: [{ folder: '.', autoMerge: true }] }",
       /autoMerge can't be on for Model Switchboard's own repo/,

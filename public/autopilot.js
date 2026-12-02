@@ -60,6 +60,9 @@ export function autopilotStatus(view) {
  * @returns {string}
  */
 export function autopilotSummary(view) {
+  if (!view.enabled && view.paused) {
+    return "Paused: builds asked for from elsewhere wait until you resume. Looking for ready issues is off; turn it on under autopilot in config/switchboard.yaml.";
+  }
   if (!view.enabled) {
     return "Builds issues labelled “autopilot: ready” into pull requests that meet a goal you agree. Turn it on under autopilot in config/switchboard.yaml.";
   }

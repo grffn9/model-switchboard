@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { ConfigError, parseConnections } from "model-backends";
 import { APP_ADAPTERS } from "./adapters/index.ts";
+import { lockedEntry, sameFolder } from "./autopilot.ts";
 import { mainCheckoutRoot } from "./checkout.ts";
 import { TASKS } from "./types.ts";
 import type { Backend } from "model-backends";
@@ -177,7 +178,7 @@ function parseAutopilot(value: unknown, base: string): AutopilotConfig {
     }
     const folder = resolveRoot(text(repo.folder, `${where}.folder`), base);
     // A merge here could change the rules autopilot runs by, so it always waits for you.
-    if (repo.autoMerge === true && path.resolve(folder) === path.resolve(base)) {
+    if (repo.autoMerge === true && sameFolder(folder, base)) {
       throw new ConfigError(`${where}.autoMerge can't be on for Model Switchboard's own repo`);
     }
     return {
@@ -185,9 +186,15 @@ function parseAutopilot(value: unknown, base: string): AutopilotConfig {
       checks: asList(repo.checks, `${where}.checks`).map((check) =>
         text(check, `${where}.checks[]`),
       ),
-      locked: asList(repo.locked, `${where}.locked`).map((entry) =>
-        text(entry, `${where}.locked[]`).trim(),
-      ),
+      locked: asList(repo.locked, `${where}.locked`).map((entry) => {
+        const locked = lockedEntry(text(entry, `${where}.locked[]`));
+        if (!locked) {
+          throw new ConfigError(
+            `${where}.locked has ${JSON.stringify(entry)}: give a file or folder inside the repo, with no wildcards`,
+          );
+        }
+        return locked;
+      }),
       autoMerge: repo.autoMerge === true,
     };
   });

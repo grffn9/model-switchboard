@@ -27,6 +27,10 @@ test("the panel says whether autopilot is off, paused or watching, and where", (
   assert.equal(autopilotStatus({ ...view, enabled: false }), "Off");
   assert.match(autopilotSummary({ ...view, enabled: false }), /config\/switchboard\.yaml/);
   assert.equal(autopilotStatus({ ...view, paused: true }), "Paused");
+  assert.match(
+    autopilotSummary({ ...view, enabled: false, paused: true }),
+    /^Paused: builds asked for from elsewhere wait until you resume\./,
+  );
   assert.match(autopilotSummary({ ...view, paused: true }), /no new builds start/);
   assert.equal(autopilotStatus(view), "On");
   assert.equal(
