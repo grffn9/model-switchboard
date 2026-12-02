@@ -7,6 +7,15 @@ import {
   STATE_LABELS,
   stateTone,
 } from "./autopilot.js";
+import {
+  answerControl,
+  appStatus,
+  appTone,
+  CHARTER_HINT,
+  goalsText,
+  openQuestions,
+  renderKey as appsRenderKey,
+} from "./apps.js";
 import { ARTIFICIAL_ANALYSIS_SITE, benchmarkNote, benchmarkSummary } from "./benchmarks.js";
 import { isSetUp, limitModelName, readyGroups, usageGroups } from "./limits.js";
 import { parseMarkdown } from "./markdown.js";
@@ -882,8 +891,246 @@ async function refreshAutopilot() {
   }
 }
 
+function externalLink(text, href, label, focus) {
+  const link = el("a", "", text);
+  link.href = href;
+  link.target = "_blank";
+  link.rel = "noopener noreferrer";
+  if (label) link.setAttribute("aria-label", label);
+  if (focus) link.dataset.focus = focus;
+  return link;
+}
+
+/** The New app form: a name and a charter. It sits apart from the list, so a redraw keeps it. */
+function renderNewApp() {
+  const container = $("apps-new");
+  const open = el("button", "quiet mini", "New app");
+  open.type = "button";
+  open.setAttribute("aria-expanded", "false");
+  const form = el("form", "app-form");
+  form.hidden = true;
+  const name = el("input");
+  name.type = "text";
+  name.id = "app-name";
+  name.maxLength = 60;
+  name.required = true;
+  name.autocomplete = "off";
+  const nameLabel = el("label", "field-label", "Name");
+  nameLabel.htmlFor = name.id;
+  const charter = el("textarea", "app-charter");
+  charter.id = "app-charter";
+  charter.rows = 10;
+  charter.required = true;
+  charter.placeholder = CHARTER_HINT;
+  const charterLabel = el("label", "field-label", "Charter");
+  charterLabel.htmlFor = charter.id;
+  const start = el("button", "", "Start");
+  start.type = "submit";
+  const cancel = el("button", "quiet", "Cancel");
+  cancel.type = "button";
+  const actions = el("div", "field-row");
+  actions.append(start, cancel);
+  const note = el(
+    "p",
+    "footnote",
+    "It makes a GitHub repo beside this one with your gh sign-in, has an agent set it up with acceptance tests from your charter, then builds it goal by goal through autopilot, within autopilot's caps, merging each goal once it is met. It asks you only what the charter can't settle.",
+  );
+  const status = el("p", "footnote autopilot-error");
+  status.setAttribute("role", "status");
+  form.append(nameLabel, name, charterLabel, charter, actions, note, status);
+  const toggle = (show) => {
+    form.hidden = !show;
+    open.hidden = show;
+    open.setAttribute("aria-expanded", String(show));
+    if (show) name.focus();
+  };
+  open.addEventListener("click", () => toggle(true));
+  cancel.addEventListener("click", () => {
+    toggle(false);
+    open.focus();
+  });
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    start.disabled = true;
+    status.textContent = "";
+    try {
+      renderApps(await api("/api/apps", { name: name.value, charter: charter.value }));
+      name.value = "";
+      charter.value = "";
+      toggle(false);
+      open.focus();
+    } catch (error) {
+      status.textContent = error.message;
+    } finally {
+      start.disabled = false;
+    }
+  });
+  container.replaceChildren(open, form);
+}
+
+function appButton(text, label, focus, onClick) {
+  const button = el("button", "quiet mini", text);
+  button.type = "button";
+  button.dataset.focus = focus;
+  button.setAttribute("aria-label", label);
+  button.addEventListener("click", async () => {
+    button.disabled = true;
+    try {
+      renderApps(await onClick(), focus);
+    } catch (error) {
+      showStatusError(error);
+      button.disabled = false;
+    }
+  });
+  return button;
+}
+
+function questionItem(app, question) {
+  const item = el("li", "app-question");
+  item.append(el("p", "", question.text));
+  const control = answerControl(question.kind);
+  const answer = async (text) =>
+    api(`/api/apps/${app.id}/answer`, { question: question.id, answer: text });
+  if (!control.text) {
+    const label = `${control.label}: ${question.text}`;
+    item.append(appButton(control.label, label, `q:${question.id}`, () => answer("")));
+    return item;
+  }
+  const form = el("form", "field-row");
+  const box = el("textarea", "app-answer");
+  box.rows = 2;
+  box.required = true;
+  box.setAttribute("aria-label", `Your answer: ${question.text}`);
+  box.dataset.focus = `a:${question.id}`;
+  box.dataset.keep = `a:${question.id}`;
+  const send = el("button", "quiet mini", control.label);
+  send.type = "submit";
+  form.append(box, send);
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    send.disabled = true;
+    try {
+      renderApps(await answer(box.value));
+    } catch (error) {
+      showStatusError(error);
+      send.disabled = false;
+    }
+  });
+  item.append(form);
+  return item;
+}
+
+function appItem(app) {
+  const item = el("li", "autopilot-build");
+  const head = el("div", "build-head");
+  head.append(
+    el("span", "build-title app-name", app.name),
+    el("span", `status ${appTone(app)}`, appStatus(app)),
+  );
+  item.append(head);
+  if (app.note) item.append(el("p", "footnote build-note", app.note.replaceAll("`", "")));
+  item.append(el("p", "footnote", goalsText(app)));
+  const questions = openQuestions(app);
+  if (questions.length) {
+    const list = el("ul", "app-questions");
+    list.append(...questions.map((question) => questionItem(app, question)));
+    item.append(list);
+  }
+  const actions = el("div", "account-actions");
+  if (app.url)
+    actions.append(externalLink("Repo", app.url, `${app.name} on GitHub`, `repo:${app.id}`));
+  const current = app.goals.findLast((goal) => goal.state === "building");
+  if (current && app.step !== "done") {
+    actions.append(
+      externalLink(
+        `#${current.issue}`,
+        current.url,
+        `Goal ${current.issue} on GitHub`,
+        `goal:${app.id}`,
+      ),
+    );
+  }
+  // Forgetting an app keeps its folder and repo; it's offered once the app has stopped.
+  if (app.paused || app.step === "done") {
+    actions.append(
+      appButton("Remove", `Remove ${app.name} from this list`, `remove:${app.id}`, () =>
+        api(`/api/apps/${app.id}/remove`, {}),
+      ),
+    );
+  }
+  if (app.step === "done") {
+    actions.append(
+      appButton(
+        "Check again",
+        `Check ${app.name} against its charter again`,
+        `recheck:${app.id}`,
+        () => api(`/api/apps/${app.id}/recheck`, {}),
+      ),
+    );
+  } else {
+    actions.append(
+      appButton(
+        app.paused ? "Resume" : "Pause",
+        `${app.paused ? "Resume" : "Pause"} ${app.name}`,
+        `pause:${app.id}`,
+        () => api(`/api/apps/${app.id}/pause`, { paused: !app.paused }),
+      ),
+    );
+  }
+  item.append(actions);
+  return item;
+}
+
+/** What the Apps panel last drew, so a refresh that changes nothing leaves it alone. */
+let appsDrawn = "";
+
+/**
+ * Draws the Apps panel when what it shows has changed. Focus stays on the same control, and
+ * answers you were typing are kept across the redraw.
+ */
+function renderApps(view, focus = null) {
+  const container = $("apps");
+  const key = appsRenderKey(
+    view,
+    state.sessions.map((session) => session.id),
+  );
+  if (key === appsDrawn && !focus) return;
+  appsDrawn = key;
+  const active = document.activeElement;
+  const focused = focus ?? (container.contains(active) ? active?.dataset?.focus : null);
+  const typed = new Map(
+    [...container.querySelectorAll("[data-keep]")].map((node) => [node.dataset.keep, node.value]),
+  );
+  if (!view.apps.length) {
+    container.replaceChildren(
+      el("p", "muted autopilot-empty", "No apps yet. Write a charter with New app to start one."),
+    );
+    return;
+  }
+  const list = el("ul", "autopilot-builds");
+  list.append(...view.apps.map(appItem));
+  container.replaceChildren(list);
+  for (const node of container.querySelectorAll("[data-keep]")) {
+    if (typed.has(node.dataset.keep)) node.value = typed.get(node.dataset.keep);
+  }
+  if (!focused) return;
+  for (const node of container.querySelectorAll("[data-focus]")) {
+    if (node.dataset.focus === focused) node.focus();
+  }
+}
+
+async function refreshApps() {
+  try {
+    renderApps(await api("/api/apps"));
+  } catch (error) {
+    appsDrawn = "";
+    $("apps").replaceChildren(el("p", "muted", `Couldn't load apps: ${error.message}`));
+  }
+}
+
 async function refresh() {
   refreshAutopilot();
+  refreshApps();
   try {
     const status = await api("/api/status");
     renderUsage(status);
@@ -2009,6 +2256,7 @@ $("prompt-form").addEventListener("submit", async (event) => {
 const setup = createSetup({ api, el, onChange: refresh });
 $("open-setup").addEventListener("click", () => setup.open(1));
 
+renderNewApp();
 refresh();
 setInterval(refresh, 10_000);
 // The first run opens on setup, to link accounts before anything is routed.

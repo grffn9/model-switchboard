@@ -15,6 +15,7 @@ import { Engine } from "./engine.ts";
 import { EnvFile } from "./env-file.ts";
 import { PriceList } from "./pricing.ts";
 import { Benchmarks } from "./benchmarks.ts";
+import { Orchestrator } from "./orchestrator.ts";
 import { McpHub } from "./mcp.ts";
 import { openBrowser, shouldOpenBrowser } from "./open-browser.ts";
 import { createServer } from "./server.ts";
@@ -92,11 +93,23 @@ async function main(): Promise<void> {
     worktrees: path.join(REPO_ROOT, "data", "worktrees"),
     ownFolder: checkoutRoot(),
   });
+  // Builds whole apps from a charter, each in a repo of its own beside this one.
+  const apps = new Orchestrator({
+    config: config.apps,
+    engine,
+    sessions,
+    autopilot,
+    exec: execText,
+    runCheck: shellCheck(process.env),
+    file: path.join(REPO_ROOT, "data", "apps.json"),
+    worktrees: path.join(REPO_ROOT, "data", "worktrees"),
+  });
   const server = createServer(engine, mcp, path.join(REPO_ROOT, "public"), {
     sessions,
     workspaceRoots: config.workspaces.roots,
     setup,
     autopilot,
+    apps,
   });
 
   server.on("error", (error: NodeJS.ErrnoException) => {
@@ -125,14 +138,19 @@ async function main(): Promise<void> {
     }
     if (shouldOpenBrowser(process.argv, process.env, process.platform)) openBrowser(url);
   });
-  void autopilot.start().catch((error: unknown) => {
-    console.error("Autopilot could not start:", error instanceof Error ? error.message : error);
-  });
+  // Apps go on once autopilot has handed back the builds a restart cut short.
+  void autopilot
+    .start()
+    .catch((error: unknown) => {
+      console.error("Autopilot could not start:", error instanceof Error ? error.message : error);
+    })
+    .finally(() => apps.start());
 
   let stopping = false;
   const shutdown = () => {
     if (stopping) return;
     stopping = true;
+    apps.stop();
     autopilot.stop();
     sessions.stopAll();
     server.closeAllConnections();

@@ -135,6 +135,18 @@ export interface AutopilotConfig {
   labelers: string[];
 }
 
+/** The app orchestrator: whole apps built from a charter you write, in repos it makes. */
+export interface AppsConfig {
+  /** Where new app repos are made, each in a folder named after the app. */
+  folder: string;
+  /** Whether the GitHub repos it makes are private. */
+  private: boolean;
+  /** Goals one app may file before it asks you whether to go on. */
+  maxGoals: number;
+  /** Builds and rewrites a goal gets before it comes to you. */
+  goalTries: number;
+}
+
 export interface Config {
   router: RouterConfig;
   accounts: Map<string, Account>;
@@ -142,6 +154,7 @@ export interface Config {
   mcpServers: McpServerConfig[];
   workspaces: WorkspacesConfig;
   autopilot: AutopilotConfig;
+  apps: AppsConfig;
 }
 
 export interface RunHints {
