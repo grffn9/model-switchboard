@@ -196,11 +196,11 @@ The dashboard can run around the clock on a Linux server, such as a VPS, so auto
 
 The deploy timer checks 15 minutes after each check ends whether the branch the server runs has new commits upstream, such as an autopilot PR you merged. When it has, [`src/deploy.ts`](src/deploy.ts):
 
-1. Pauses autopilot, so no new build starts, and waits up to 12 hours for every build and running session to finish, since a restart would cut them short.
-2. Fast-forwards the checkout, runs `npm ci` if `package.json`, `package-lock.json` or `.npmrc` changed, and restarts the dashboard.
+1. Pauses autopilot, so no new build starts, and waits up to 12 hours for every build and running session to finish, since a restart would cut them short. If it can't tell what the dashboard is doing, such as when a request times out, it keeps waiting rather than assume it is idle.
+2. Fast-forwards the checkout, runs `npm ci` if `package.json`, `package-lock.json` or `.npmrc` changed, waits again for anything started meanwhile, and restarts the dashboard.
 3. Resumes autopilot once the dashboard answers. A pause you set yourself stays.
 
-If `npm ci` fails, or the new version doesn't answer within 2 minutes of the restart, it goes back to the commit it was on, restarts that, and skips the failed commit until a newer one lands. It only fast-forwards and never discards anything: your local edits, such as to `config/switchboard.yaml`, are kept, and an update that changes a file you edited isn't applied, with the log naming the file. `journalctl --user -u model-switchboard-deploy` shows what each check did. To run one by hand, or on another system, give it the command that restarts your dashboard:
+If `npm ci` fails, or the new version doesn't answer within 2 minutes of the restart, it goes back to the commit it was on, restarts that, and skips the failed commit until a newer one lands. An update or rollback cut short, such as by a reboot, is finished by the next check, which runs `npm ci` and restarts whatever changed. It only fast-forwards and never discards anything: your local edits, such as to `config/switchboard.yaml`, are kept, and an update that changes a file you edited isn't applied, with the log naming the file. `journalctl --user -u model-switchboard-deploy` shows what each check did. To run one by hand, or on another system, give it the command that restarts your dashboard:
 
 ```bash
 npm run deploy -- systemctl --user restart model-switchboard.service
