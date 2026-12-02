@@ -260,15 +260,29 @@ function quoted(commands: string[]): string {
 const HEADING = /^ {0,3}(#{1,6})\s+(.*?)\s*#*\s*$/;
 const FENCE = /^ {0,3}(`{3,}|~{3,})/;
 
-/**
- * Where an issue's goal is: the lines of its first heading named Goal, and of what follows up to
- * the next heading as big or bigger. Headings inside code fences don't count.
- */
-function goalLines(body: string): { lines: string[]; start: number; end: number } | null {
-  const lines = body.split(/\r?\n/);
+/** A section of the issue under a heading named Goal: from its heading to the next as big. */
+interface GoalSection {
+  start: number;
+  end: number;
+  /** What it says, without HTML comments such as a template's placeholder. */
+  text: string;
+}
+
+/** Every Goal section in the issue's lines. Headings inside code fences don't count. */
+function goalSections(lines: string[]): GoalSection[] {
+  const sections: GoalSection[] = [];
+  const close = (start: number, end: number) =>
+    sections.push({
+      start,
+      end,
+      text: lines
+        .slice(start + 1, end)
+        .join("\n")
+        .replace(/<!--[\s\S]*?-->/g, "")
+        .trim(),
+    });
   let fence: string | null = null;
-  let start = -1;
-  let level = 0;
+  let open: { start: number; level: number } | null = null;
   for (const [index, line] of lines.entries()) {
     const marks = FENCE.exec(line)?.[1];
     if (marks && (fence === null || marks.startsWith(fence))) {
@@ -279,31 +293,47 @@ function goalLines(body: string): { lines: string[]; start: number; end: number 
     const heading = HEADING.exec(line);
     if (!heading) continue;
     const size = (heading[1] as string).length;
-    if (start === -1) {
-      if (/^goal:?$/i.test(heading[2] as string)) [start, level] = [index, size];
-    } else if (size <= level) {
-      return { lines, start, end: index };
+    if (open && size <= open.level) {
+      close(open.start, index);
+      open = null;
     }
+    if (!open && /^goal:?$/i.test(heading[2] as string)) open = { start: index, level: size };
   }
-  return start === -1 ? null : { lines, start, end: lines.length };
+  if (open) close(open.start, lines.length);
+  return sections;
 }
 
-/** The issue's goal: what its Goal section says, or null when it has none or it's empty. */
+/** The issue's goal: what its first Goal section with anything in it says, or null. */
 export function goalOf(body: string): string | null {
-  const found = goalLines(body);
-  if (!found) return null;
-  const goal = found.lines
-    .slice(found.start + 1, found.end)
+  return goalSections(body.split(/\r?\n/)).find((section) => section.text)?.text ?? null;
+}
+
+/** The issue's text without its Goal sections, which prompts give on their own. */
+export function withoutGoal(body: string): string {
+  const lines = body.split(/\r?\n/);
+  const sections = goalSections(lines);
+  return lines
+    .filter(
+      (_, index) => !sections.some((section) => index >= section.start && index < section.end),
+    )
     .join("\n")
     .trim();
-  return goal || null;
 }
 
-/** The issue's text without its Goal section, which prompts give on its own. */
-export function withoutGoal(body: string): string {
-  const found = goalLines(body);
-  if (!found) return body.trim();
-  return [...found.lines.slice(0, found.start), ...found.lines.slice(found.end)].join("\n").trim();
+/**
+ * The issue's body with `goal` as its goal: in place of what its goal says now, in an empty Goal
+ * section if that is all it has, or under a new Goal heading at the end.
+ */
+export function replaceGoal(body: string, goal: string): string {
+  const lines = body.split(/\r?\n/);
+  const sections = goalSections(lines);
+  const target = sections.find((section) => section.text) ?? sections[0];
+  if (!target) {
+    const before = body.trimEnd();
+    return `${before ? `${before}\n\n` : ""}## Goal\n\n${goal.trim()}\n`;
+  }
+  const after = lines.slice(target.end);
+  return [...lines.slice(0, target.start + 1), "", goal.trim(), "", ...after].join("\n");
 }
 
 /** What a model is asked so you have a goal to refine instead of a blank page. */
@@ -338,19 +368,25 @@ export function cleanDraft(text: string): string {
     .trim();
 }
 
-/** The issue's body with a drafted goal added at the end, under a Goal heading. */
-export function withDraftedGoal(body: string, goal: string): string {
-  const before = body.trimEnd();
-  return `${before ? `${before}\n\n` : ""}## Goal\n\n${goal}\n`;
+/**
+ * What follows `tag` when a reply starts with it, on its first line, as the prompt asks; null
+ * otherwise. Markdown emphasis around the tag is allowed, and the tag's case must match, so a
+ * finished description that mentions such a phrase isn't read as one.
+ */
+export function taggedReply(reply: string, tag: string): string | null {
+  const first = reply.trimStart().replace(/^[>*_#-]*\s*/, "");
+  if (!first.startsWith(tag)) return null;
+  return (
+    first
+      .slice(tag.length)
+      .replace(/^[*_]*/, "")
+      .trim() || "(The agent didn't say what.)"
+  );
 }
-
-const GOAL_QUESTION = /^[\s>*_#-]*GOAL QUESTION\s*:\s*[*_]*/im;
 
 /** What the agent says the goal needs, when it stopped because the goal can't be met as written. */
 export function goalQuestion(reply: string): string | null {
-  const match = GOAL_QUESTION.exec(reply);
-  if (!match) return null;
-  return reply.slice(match.index + match[0].length).trim() || "(The agent didn't say what.)";
+  return taggedReply(reply, "GOAL QUESTION:");
 }
 
 /** What the building agent is asked to do. */
@@ -368,15 +404,15 @@ export function buildPrompt(input: {
   resumed?: string | null;
 }): string {
   const { repo, issue, goal, branch, base, checks, resumed } = input;
-  const why = resumed ? ` That build stopped because: ${resumed}` : "";
   const where =
     typeof resumed === "string"
-      ? `You are in a git worktree on branch ${branch}, which already has the commits of an earlier build toward this goal: carry on from them.${why} The goal may have been refined since.`
+      ? `You are in a git worktree on branch ${branch}, which already has the commits of an earlier build toward this goal: carry on from them. The goal may have been refined since.`
       : `You are in a git worktree on branch ${branch}, made from ${base}.`;
   const background = withoutGoal(issue.body);
   return [
     `Work on GitHub issue #${issue.number} in ${repo} until its goal is met. ${where} No one is watching, so make the decisions yourself instead of asking questions.`,
     "",
+    ...(resumed ? ["Why the earlier build stopped:", "", resumed.trim(), ""] : []),
     "The goal is the definition of done, and its author agreed it before this build started. When you finish, the repo's checks run and a model from another company checks your diff against every point of the goal. Anything it finds unmet comes back to you.",
     "",
     "Goal:",
@@ -471,20 +507,24 @@ const VERDICTS: Record<string, "met" | "unmet" | "impossible"> = {
   IMPOSSIBLE: "impossible",
 };
 
-/** A reviewer's verdict on the goal and its findings, or null when it gave no verdict line. */
+const VERDICT_LINE =
+  /^[\s>*_#-]*VERDICT\s*:\s*[*_]*\s*(MET|NOT[\s_-]+MET|UNMET|IMPOSSIBLE)\s*[*_.]*\s*$/i;
+
+/**
+ * A reviewer's verdict on the goal and its findings, or null unless its first line is exactly a
+ * verdict, as the prompt asks, so a verdict quoted further down is never the one read.
+ */
 export function parseVerdict(
   text: string,
 ): { verdict: "met" | "unmet" | "impossible"; findings: string } | null {
-  const match = /^[\s>*_#-]*VERDICT\s*:\s*[*_]*\s*(MET|NOT[\s_-]+MET|UNMET|IMPOSSIBLE)\b/im.exec(
-    text,
-  );
+  const trimmed = text.trim();
+  const lineEnd = trimmed.indexOf("\n");
+  const match = VERDICT_LINE.exec(lineEnd === -1 ? trimmed : trimmed.slice(0, lineEnd));
   if (!match) return null;
   const word = (match[1] as string).toUpperCase().replace(/[\s_-]+/, " ");
-  const rest = text.slice(match.index);
-  const lineEnd = rest.indexOf("\n");
   return {
     verdict: VERDICTS[word] ?? "unmet",
-    findings: lineEnd === -1 ? "" : rest.slice(lineEnd + 1).trim(),
+    findings: lineEnd === -1 ? "" : trimmed.slice(lineEnd + 1).trim(),
   };
 }
 
@@ -781,18 +821,63 @@ export class Autopilot {
     const issues = (JSON.parse(listed) as Issue[]).sort((a, b) => a.number - b.number);
     for (const issue of issues) {
       if (!this.canLaunch()) return;
-      const id = `${info.name}#${issue.number}`;
-      if (this.running.has(id)) continue;
-      // Its labels don't show where it is yet: a drafted goal still has the ready label until
-      // GitHub takes the move to refine-goal, and mustn't be built before you refine it.
-      if (this.saved.builds.some((build) => build.id === id && build.pending)) continue;
+      if (!this.mayStart(`${info.name}#${issue.number}`)) continue;
       const labeler = await this.labeler(info, issue.number, repo.folder);
       const allowed = await this.mayLabel(labeler, repo.folder);
       // Those lookups take a moment: a pause or shutdown since then wins.
       if (!this.canLaunch()) return;
-      if (allowed) this.launch(info, repo, issue);
-      else await this.skip(info, repo, issue, labeler);
+      if (!allowed) {
+        await this.skip(info, repo, issue, labeler);
+        continue;
+      }
+      // The list is a moment old, and a draft may have finished since: start only from the issue
+      // as GitHub has it now, and only while it's still labelled ready.
+      const now = await this.issueNow(info, issue.number, repo.folder);
+      if (!this.canLaunch()) return;
+      if (now.ready && this.mayStart(`${info.name}#${issue.number}`)) {
+        this.launch(info, repo, now.issue);
+      }
     }
+  }
+
+  /**
+   * Whether an issue may start now: it isn't already running, and its labels show where it is.
+   * A drafted goal keeps the ready label until GitHub takes the move to refine-goal, and mustn't
+   * be built before you refine it.
+   */
+  private mayStart(id: string): boolean {
+    if (this.running.has(id)) return false;
+    return !this.saved.builds.some((build) => build.id === id && build.pending);
+  }
+
+  /** The issue as GitHub has it now, and whether it is open and labelled ready. */
+  private async issueNow(
+    info: RepoInfo,
+    number: number,
+    folder: string,
+  ): Promise<{ issue: Issue; ready: boolean }> {
+    const data = JSON.parse(
+      await this.gh(
+        [
+          "issue",
+          "view",
+          String(number),
+          "--repo",
+          info.name,
+          "--json",
+          "number,title,body,url,labels,state",
+        ],
+        folder,
+      ),
+    ) as Partial<Issue> & { labels?: { name: string }[]; state?: string };
+    const issue: Issue = {
+      number,
+      title: data.title ?? "",
+      body: data.body ?? "",
+      url: data.url ?? "",
+    };
+    const labelled = (data.labels ?? []).some((label) => label.name === LABELS.ready.name);
+    return { issue, ready: labelled && data.state?.toUpperCase() === "OPEN" };
   }
 
   private async repoInfo(repo: AutopilotRepo): Promise<RepoInfo> {
@@ -909,12 +994,17 @@ export class Autopilot {
   private launch(info: RepoInfo, repo: AutopilotRepo, issue: Issue): void {
     const now = this.now();
     const id = `${info.name}#${issue.number}`;
+    // The latest build of this issue, if it left work on a branch and no pull request.
     const earlier = this.saved.builds.find(
-      (entry) => entry.id === id && entry.state === "refine-goal",
+      (entry) =>
+        entry.id === id &&
+        (entry.state === "refine-goal" || entry.state === "needs-you") &&
+        entry.branch &&
+        !entry.prUrl,
     );
     const build = this.blank(info, repo, issue, now);
-    // The branch a goal went back to you from is kept, even across a new draft.
-    if (earlier?.branch) {
+    // That branch is carried on from, even across a new draft.
+    if (earlier) {
       Object.assign(build, { branch: earlier.branch, handback: earlier.handback });
     }
     const goal = goalOf(issue.body);
@@ -952,7 +1042,17 @@ export class Autopilot {
           comment: `${why} Add a \`## Goal\` section to the issue saying what done means, ${ready}.`,
         });
       }
-      const body = withDraftedGoal(issue.body, answer.result);
+      // You may have edited the issue while the models worked: the draft goes into it as it is now.
+      const { issue: now } = await this.issueNow(info, issue.number, repo.folder);
+      this.live();
+      if (goalOf(now.body)) {
+        this.update(build, {
+          state: "skipped",
+          note: "The issue got a goal while autopilot drafted one, so the draft was dropped. Autopilot builds toward the issue's goal while it is labelled ready.",
+        });
+        return;
+      }
+      const body = replaceGoal(now.body, answer.result);
       await this.gh(
         ["issue", "edit", String(issue.number), "--repo", info.name, "--body-file", "-"],
         repo.folder,
@@ -969,8 +1069,22 @@ export class Autopilot {
       });
     } catch (error) {
       if (this.stopping) return;
-      await this.giveUp(build, `Autopilot hit an error while drafting a goal: ${message(error)}.`);
+      await this.draftCutShort(
+        build,
+        `Autopilot hit an error while drafting a goal: ${message(error)}.`,
+      );
     }
+  }
+
+  /**
+   * Hands back an issue whose draft was cut short. The draft may already be in the issue, so it
+   * goes to refine-goal, never straight to a build you could start without reading it.
+   */
+  private draftCutShort(build: Build, why: string): Promise<void> {
+    return this.handBack(build, {
+      note: why,
+      comment: `${why} The issue's Goal section may hold a draft you haven't seen. Check what it says, then add the \`${LABELS.ready.name}\` label again to start the build.`,
+    });
   }
 
   private async build(
@@ -988,21 +1102,31 @@ export class Autopilot {
     try {
       await this.relabel(info.name, folder, issue.number, LABELS.building.name);
       await this.git(["fetch", "origin", "--prune"], folder);
-      const carryOn =
-        build.branch !== "" && (await this.refExists(folder, `refs/heads/${build.branch}`));
-      const branch = carryOn
-        ? build.branch
-        : await this.freeBranch(folder, `switchboard/${issue.number}-${slugify(issue.title)}`);
-      worktree = this.freeWorktree(info, issue.number);
-      mkdirSync(this.deps.worktrees, { recursive: true });
       // Forgets worktrees whose folders were deleted by hand.
       await this.git(["worktree", "prune"], folder);
-      await this.git(
-        carryOn
-          ? ["worktree", "add", worktree, branch]
-          : ["worktree", "add", "-b", branch, worktree, `origin/${info.base}`],
-        folder,
-      );
+      const earlier =
+        build.branch && (await this.refExists(folder, `refs/heads/${build.branch}`))
+          ? build.branch
+          : null;
+      const carryOn = earlier !== null;
+      const target = this.freeWorktree(info, issue.number);
+      let branch: string;
+      let add: string[];
+      if (earlier && !(await this.checkedOut(folder, earlier))) {
+        branch = earlier;
+        add = ["worktree", "add", target, earlier];
+      } else {
+        // A branch checked out elsewhere, such as where you looked at it, can't be built in
+        // again, so its work carries on in a new branch made from it.
+        branch = await this.freeBranch(
+          folder,
+          `switchboard/${issue.number}-${slugify(issue.title)}`,
+        );
+        add = ["worktree", "add", "-b", branch, target, earlier ?? `origin/${info.base}`];
+      }
+      mkdirSync(this.deps.worktrees, { recursive: true });
+      await this.git(add, folder);
+      worktree = target;
       this.live();
       const session = this.deps.sessions.create(worktree, {
         group: folder,
@@ -1196,9 +1320,19 @@ export class Autopilot {
           ? `The end of \`${failed.command}\`'s output:\n\n${fenced(tail(failed.output, MAX_OUTPUT_IN_PR) || "(no output)")}`
           : "",
       ];
+      // What the next build is told: the reason, with a trimmed copy of the findings or output.
+      const handback = [
+        outcome.refine,
+        review?.reviewer && review.findings
+          ? `${review.reviewer}'s findings:\n${tail(review.findings, 2_000)}`
+          : "",
+        failed ? `The end of \`${failed.command}\`'s output:\n${tail(failed.output, 1_500)}` : "",
+      ]
+        .filter(Boolean)
+        .join("\n\n");
       return this.handBack(build, {
         note: `${outcome.refine}${kept}`,
-        handback: outcome.refine,
+        handback,
         comment: [
           `The goal is back with you. ${outcome.refine}`,
           ...details.filter(Boolean),
@@ -1290,12 +1424,15 @@ export class Autopilot {
 
   /** Moves the issue to needs-you and says why on it, retrying later if GitHub is down. */
   private async giveUp(build: Build, reason: string): Promise<void> {
+    // With no pull request, the next build carries on from the branch.
+    const again = !build.prUrl && build.branch ? "to carry on from its branch" : "to start over";
     this.update(build, {
       state: "needs-you",
       note: reason,
+      handback: reason,
       pending: {
         label: LABELS.needsYou.name,
-        comment: `Autopilot needs you: ${reason}\n\nAdd the \`${LABELS.ready.name}\` label again to start over.`,
+        comment: `Autopilot needs you: ${reason}\n\nAdd the \`${LABELS.ready.name}\` label again ${again}.`,
       },
     });
     await this.deliver(build);
@@ -1345,6 +1482,13 @@ export class Autopilot {
   /** Builds a restart cut short go back to you, keeping their work on their branches. */
   private async recover(): Promise<void> {
     for (const build of this.saved.builds.filter((entry) => ACTIVE.includes(entry.state))) {
+      if (build.state === "drafting") {
+        await this.draftCutShort(
+          build,
+          "The dashboard stopped while autopilot was drafting a goal.",
+        );
+        continue;
+      }
       let unsaved: string | null = null;
       if (build.worktree && existsSync(build.worktree)) {
         unsaved = await this.saveWork(build.worktree, "Save the work in progress");
@@ -1499,6 +1643,12 @@ export class Autopilot {
     } catch (error) {
       return message(error);
     }
+  }
+
+  /** Whether a worktree, such as the main checkout, has the branch checked out. */
+  private async checkedOut(folder: string, branch: string): Promise<boolean> {
+    const listed = await this.git(["worktree", "list", "--porcelain"], folder);
+    return listed.split(/\r?\n/).some((line) => line.trim() === `branch refs/heads/${branch}`);
   }
 
   private async refExists(folder: string, ref: string): Promise<boolean> {
