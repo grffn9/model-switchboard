@@ -1,0 +1,15 @@
+# Updates the dashboard to its branch's upstream once nothing is running, then restarts it.
+# Started by model-switchboard-deploy.timer. See "Run on a server" in README.md.
+# Copy to ~/.config/systemd/user/ and keep WorkingDirectory and PATH the same as in
+# model-switchboard.service.
+
+[Unit]
+Description=Update Model Switchboard once it is idle
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/model-switchboard
+Environment=PATH=%h/.local/bin:%h/.npm-global/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/usr/bin/env node --env-file-if-exists=.env src/deploy.ts -- systemctl --user restart model-switchboard.service
+# Waiting for builds and sessions to finish can take hours.
+TimeoutStartSec=infinity

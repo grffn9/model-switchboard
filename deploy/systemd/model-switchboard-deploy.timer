@@ -1,0 +1,12 @@
+# Checks for an update 5 minutes after boot, then 15 minutes after each check ends.
+# A check still waiting for builds to finish is never started twice.
+
+[Unit]
+Description=Check for a Model Switchboard update every 15 minutes
+
+[Timer]
+OnBootSec=5min
+OnUnitInactiveSec=15min
+
+[Install]
+WantedBy=timers.target
