@@ -1,0 +1,664 @@
+import assert from "node:assert/strict";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { after, test } from "node:test";
+import { UsageLedger } from "model-backends";
+import { jsonIn } from "../src/agents.ts";
+import type { Build } from "../src/autopilot.ts";
+import { ExecError } from "../src/commands.ts";
+import type { CheckOutcome, Exec } from "../src/commands.ts";
+import { Engine } from "../src/engine.ts";
+import {
+  AppError,
+  charterQuestion,
+  LOCKED,
+  Orchestrator,
+  parseAppVerdict,
+  parsePlan,
+  parseRewrite,
+  readAppFile,
+  withDecisions,
+} from "../src/orchestrator.ts";
+import type { App, OrchestratorDeps } from "../src/orchestrator.ts";
+import { SessionStore } from "../src/sessions.ts";
+import type { AppsConfig, AutopilotRepo, RoutedInput } from "../src/types.ts";
+import { makeBackend, makeConfig, scriptedAdapters } from "./helpers.ts";
+import type { Script } from "./helpers.ts";
+
+const temp: string[] = [];
+function tempDir(prefix: string): string {
+  const dir = mkdtempSync(path.join(os.tmpdir(), prefix));
+  temp.push(dir);
+  return dir;
+}
+const ledgers: UsageLedger[] = [];
+after(() => {
+  for (const ledger of ledgers) ledger.close();
+  for (const dir of temp) rmSync(dir, { recursive: true, force: true });
+});
+
+const CHARTER = "A trip planner for two.\n\n## Done when\n- You can add a stop.";
+const APP_FILE = { checks: ["npm ci", "npm test"], acceptance: "npm run acceptance" };
+
+const prompt = (input: RoutedInput) => input.messages.at(-1)?.content ?? "";
+
+interface Models {
+  /** What the setup agent replies, in turn; it writes the app file unless told not to. */
+  setup?: { reply: string; writeAppFile?: boolean }[];
+  plans?: string[];
+  rewrites?: string[];
+  verdicts?: string[];
+}
+
+/** One script for every backend, answering by what it is asked. */
+function models(options: Models) {
+  const setup = [...(options.setup ?? [{ reply: "Set up a Node app." }])];
+  const plans = [...(options.plans ?? [])];
+  const rewrites = [...(options.rewrites ?? [])];
+  const verdicts = [...(options.verdicts ?? ["VERDICT: DONE"])];
+  const asked: { kind: string; text: string }[] = [];
+  const script: Script = async function* (input) {
+    const text = prompt(input);
+    let reply = "";
+    if (text.startsWith("Set up this repo")) {
+      asked.push({ kind: "setup", text });
+      const turn = setup.shift() ?? { reply: "Done." };
+      if (turn.writeAppFile !== false && input.folder) {
+        mkdirSync(path.join(input.folder, ".switchboard"), { recursive: true });
+        writeFileSync(
+          path.join(input.folder, ".switchboard", "app.json"),
+          JSON.stringify(APP_FILE),
+        );
+      }
+      reply = turn.reply;
+    } else if (text.includes("app.json")) {
+      asked.push({ kind: "setup-fix", text });
+      reply = "Fixed.";
+    } else if (text.startsWith("You are planning")) {
+      asked.push({ kind: "plan", text });
+      reply = plans.shift() ?? "";
+    } else if (text.startsWith("An AI agent was building a goal")) {
+      asked.push({ kind: "rewrite", text });
+      reply = rewrites.shift() ?? "";
+    } else if (text.startsWith("Judge whether an app")) {
+      asked.push({ kind: "judge", text });
+      reply = verdicts.shift() ?? "VERDICT: DONE";
+    }
+    yield { type: "text", text: reply };
+  };
+  return { script, asked };
+}
+
+const plan = (title: string, goal = "Stops exist.\n\nDone when:\n- A stop can be added.") =>
+  JSON.stringify({ title, goal, questions: [] });
+
+interface GitOptions {
+  /** Calls that fail, matched against "file args…", each a number of times. */
+  failures?: { pattern: RegExp; times: number }[];
+}
+
+/** A pretend git and gh that records calls and keeps the issues it was asked to make. */
+function fakeGit(options: GitOptions = {}) {
+  const calls: { file: string; args: string[]; cwd: string; input?: string }[] = [];
+  const issues = new Map<number, { title: string; body: string }>();
+  let remote = false;
+  // The new app's folder holds an uncommitted charter until the first commit.
+  let dirty = true;
+  let next = 1;
+  const failures = (options.failures ?? []).map((failure) => ({ ...failure }));
+  const exec: Exec = async (file, args, { cwd, input }) => {
+    calls.push({ file, args, cwd, input });
+    const line = `${file} ${args.join(" ")}`;
+    const failure = failures.find((entry) => entry.times > 0 && entry.pattern.test(line));
+    if (failure) {
+      failure.times -= 1;
+      throw new ExecError(`${file} ${args[0]} failed: refused`, "refused");
+    }
+    const [first, second] = args;
+    if (file === "git") {
+      if (first === "remote") {
+        if (!remote) throw new ExecError("git remote failed: no such remote", "");
+        return "git@github.com:me/trip-planner.git\n";
+      }
+      if (first === "worktree" && second === "add") mkdirSync(args.at(-2) as string);
+      if (first === "worktree" && second === "remove") {
+        rmSync(args.at(-1) as string, { recursive: true, force: true });
+      }
+      if (first === "ls-files" || first === "ls-tree") return "CHARTER.md\npackage.json\n";
+      if (first === "status") return dirty ? "?? CHARTER.md\n" : "";
+      if (first === "commit") dirty = false;
+      return "";
+    }
+    if (first === "repo" && second === "create") {
+      remote = true;
+      return "https://github.com/me/trip-planner\n";
+    }
+    if (first === "repo" && second === "view") {
+      return JSON.stringify({
+        nameWithOwner: "me/trip-planner",
+        url: "https://github.com/me/trip-planner",
+        defaultBranchRef: { name: "main" },
+      });
+    }
+    if (first === "issue" && second === "create") {
+      const number = next++;
+      issues.set(number, { title: args[args.indexOf("--title") + 1] ?? "", body: input ?? "" });
+      return `https://github.com/me/trip-planner/issues/${number}\n`;
+    }
+    if (first === "issue" && second === "view") {
+      return JSON.stringify({ body: issues.get(Number(args[2]))?.body ?? "" });
+    }
+    if (first === "issue" && second === "edit") {
+      const issue = issues.get(Number(args[2]));
+      if (issue) issue.body = input ?? "";
+      return "";
+    }
+    return "";
+  };
+  const ran = (pattern: RegExp) =>
+    calls.filter((call) => pattern.test(`${call.file} ${call.args.join(" ")}`));
+  return { exec, calls, issues, ran };
+}
+
+type Outcome = Partial<Build> | null;
+
+interface Setup {
+  models?: Models;
+  /** What each autopilot build ends as, in turn; merged once they run out. */
+  builds?: Outcome[];
+  /** What each check command gives, in turn per command; passing once they run out. */
+  checks?: Record<string, CheckOutcome[]>;
+  git?: GitOptions;
+  config?: Partial<AppsConfig>;
+  file?: string | null;
+}
+
+const clock = { now: 1_800_000_000_000 };
+
+function setup(options: Setup = {}) {
+  const folder = tempDir("apps-");
+  const { script, asked } = models(options.models ?? {});
+  const backends = [
+    makeBackend({ id: "builder", adapter: "claude-cli", model: "claude-opus-5-5" }),
+    makeBackend({ id: "other", adapter: "openai", model: "gpt-6" }),
+  ];
+  const { adapters } = scriptedAdapters({ builder: script, other: script });
+  const ledger = new UsageLedger(":memory:");
+  ledgers.push(ledger);
+  const engine = new Engine({
+    config: makeConfig(backends),
+    ledger,
+    adapters,
+    env: {},
+    hasCommand: () => true,
+  });
+  const sessions = new SessionStore(engine, null);
+  const git = fakeGit(options.git);
+  const builds = [...(options.builds ?? [])];
+  const built: { repo: AutopilotRepo; issue: number }[] = [];
+  const checks = Object.fromEntries(
+    Object.entries(options.checks ?? {}).map(([command, outcomes]) => [command, [...outcomes]]),
+  );
+  const checked: string[] = [];
+  const config: AppsConfig = {
+    folder,
+    private: true,
+    maxGoals: 40,
+    goalTries: 3,
+    ...options.config,
+  };
+  const deps: OrchestratorDeps = {
+    config,
+    engine,
+    sessions,
+    autopilot: {
+      buildIssue: async (repo, issue) => {
+        built.push({ repo, issue });
+        const outcome = builds.length ? builds.shift() : { state: "merged" };
+        return outcome ? ({ note: "", handback: null, ...outcome } as Build) : null;
+      },
+    },
+    exec: git.exec,
+    runCheck: async (command) => {
+      checked.push(command);
+      return checks[command]?.shift() ?? { ok: true, code: 0, output: `${command} passed` };
+    },
+    file: options.file ?? null,
+    worktrees: path.join(tempDir("apps-data-"), "worktrees"),
+    env: {},
+    now: () => clock.now,
+    tickMs: 60 * 60_000,
+  };
+  const orchestrator = new Orchestrator(deps);
+  const settle = async () => {
+    await orchestrator.idle();
+    return orchestrator.view().apps[0] as App;
+  };
+  const start = async (name = "Trip planner", charter = CHARTER) => {
+    orchestrator.create({ name, charter });
+    return settle();
+  };
+  return { orchestrator, deps, git, asked, built, checked, sessions, folder, settle, start };
+}
+
+const failing = (output: string): CheckOutcome[] => [{ ok: false, code: 1, output }];
+
+test("an app goes from a charter to a repo, a setup, a merged goal and done", async () => {
+  const { git, asked, built, checked, sessions, folder, start } = setup({
+    models: { plans: [plan("Add stops")] },
+    checks: { "npm run acceptance": failing("1 failing: add a stop") },
+  });
+  const app = await start();
+
+  assert.equal(app.step, "done");
+  assert.match(app.note, /^Done: the acceptance tests pass, and builder judged/);
+  const appFolder = path.join(folder, "trip-planner");
+  assert.equal(app.folder, appFolder);
+  assert.equal(
+    readFileSync(path.join(appFolder, "CHARTER.md"), "utf8"),
+    `# Trip planner\n\n${CHARTER}\n`,
+  );
+
+  // A private repo, made from the folder with the charter committed.
+  assert.deepEqual(git.ran(/^gh repo create/)[0]?.args, [
+    "repo",
+    "create",
+    "trip-planner",
+    "--private",
+    "--source",
+    ".",
+    "--remote",
+    "origin",
+    "--push",
+  ]);
+  assert.equal(app.repo, "me/trip-planner");
+  assert.ok(git.ran(/^git commit -m Add the charter$/).length);
+
+  // The setup ran as an agent session in the repo, read the app file and pushed to main.
+  assert.deepEqual(app.checks, APP_FILE.checks);
+  assert.equal(app.acceptance, APP_FILE.acceptance);
+  assert.match(asked[0]?.text ?? "", new RegExp(`acceptance tests under ${LOCKED}`));
+  assert.equal(sessions.list()[0]?.folder, appFolder);
+  assert.match(sessions.list()[0]?.held ?? "", /setup of Trip planner is over/);
+  assert.ok(git.ran(/^git push origin HEAD:refs\/heads\/main$/).length);
+
+  // The first check failed on the acceptance tests, so a goal was planned from what it said.
+  const planned = asked.find((entry) => entry.kind === "plan")?.text ?? "";
+  assert.match(planned, /1 failing: add a stop/);
+  assert.match(planned, /A trip planner for two\./);
+  const issue = git.issues.get(1);
+  assert.equal(issue?.title, "Add stops");
+  assert.match(
+    issue?.body ?? "",
+    /\n## Goal\n\nStops exist\.\n\nDone when:\n- A stop can be added\./,
+  );
+
+  // Autopilot built it with the acceptance tests locked and merging on.
+  assert.deepEqual(built, [
+    {
+      repo: { folder: appFolder, checks: APP_FILE.checks, locked: [LOCKED], autoMerge: true },
+      issue: 1,
+    },
+  ]);
+  assert.deepEqual(app.goals, [
+    {
+      issue: 1,
+      title: "Add stops",
+      url: "https://github.com/me/trip-planner/issues/1",
+      tries: 0,
+      state: "merged",
+    },
+  ]);
+  // Each check runs the build checks, then the acceptance tests, in a throwaway checkout.
+  assert.deepEqual(checked, [
+    "npm ci",
+    "npm test",
+    "npm run acceptance",
+    "npm ci",
+    "npm test",
+    "npm run acceptance",
+  ]);
+  assert.equal(git.ran(/^git worktree add --detach/).length, 2);
+  assert.equal(git.ran(/^git worktree remove --force/).length, 2);
+  assert.ok(asked.some((entry) => entry.kind === "judge"));
+});
+
+test("the charter stays in the app's repo, not in the dashboard's saved apps", async () => {
+  const file = path.join(tempDir("apps-state-"), "apps.json");
+  const { start } = setup({ file, models: { plans: [plan("Add stops")] } });
+  await start();
+  const saved = readFileSync(file, "utf8");
+  assert.doesNotMatch(saved, /A trip planner for two/);
+  assert.match(saved, /"step":"done"/);
+});
+
+test("a goal that comes back is rewritten from the charter and built again", async () => {
+  const { git, asked, built, start } = setup({
+    models: {
+      plans: [plan("Add stops")],
+      rewrites: [JSON.stringify({ goal: "Stops exist, without maps.\n\nDone when:\n- A stop." })],
+    },
+    builds: [{ state: "refine-goal", handback: "other judged the goal can't be met as written." }],
+    checks: { "npm run acceptance": failing("not yet") },
+  });
+  const app = await start();
+  assert.equal(app.step, "done");
+  assert.equal(built.length, 2);
+  const rewrite = asked.find((entry) => entry.kind === "rewrite")?.text ?? "";
+  assert.match(rewrite, /Why it came back: other judged the goal can't be met as written\./);
+  assert.match(rewrite, /The goal of #1 Add stops:\n\nStops exist\./);
+  assert.match(git.issues.get(1)?.body ?? "", /## Goal\n\nStops exist, without maps\./);
+  assert.equal(app.goals[0]?.tries, 1);
+});
+
+test("what the charter can't settle comes to you, and your answer goes into the charter", async () => {
+  const { orchestrator, git, asked, built, settle, start } = setup({
+    models: {
+      plans: [plan("Add stops")],
+      rewrites: [
+        JSON.stringify({ question: "Should stops have times?" }),
+        JSON.stringify({ goal: "Stops with times.\n\nDone when:\n- A stop has a time." }),
+      ],
+    },
+    builds: [{ state: "refine-goal", handback: "The agent says the goal needs a decision." }],
+    checks: { "npm run acceptance": failing("not yet") },
+  });
+  const waiting = await start();
+  assert.equal(waiting.step, "answer");
+  assert.match(waiting.note, /^Waiting for you: Should stops have times\?/);
+  const [question] = waiting.questions;
+  assert.equal(question?.kind, "charter");
+  assert.equal(built.length, 1, "nothing more is built while it waits");
+
+  assert.throws(() => orchestrator.answer(waiting.id, question?.id, "  "), AppError);
+  orchestrator.answer(waiting.id, question?.id, "Yes, a start time.");
+  const app = await settle();
+  assert.equal(app.step, "done");
+  const charter = readFileSync(path.join(app.folder, "CHARTER.md"), "utf8");
+  assert.match(
+    charter,
+    /\n## Decisions\n\n- \*\*Should stops have times\?\*\* Yes, a start time\.\n$/,
+  );
+  assert.ok(git.ran(/^git commit -m Add your answers to the charter$/).length);
+  assert.deepEqual(app.decisions, [], "the answer isn't kept once it's in the charter");
+  // The rewrite after your answer read the charter with it.
+  const rewrites = asked.filter((entry) => entry.kind === "rewrite");
+  assert.match(rewrites[1]?.text ?? "", /Yes, a start time\./);
+});
+
+test("a question that doesn't block the plan is asked while the goal is built", async () => {
+  const { start } = setup({
+    models: {
+      plans: [
+        JSON.stringify({
+          title: "Add stops",
+          goal: "Stops exist.\n\nDone when:\n- A stop.",
+          questions: ["Which currency for costs?"],
+        }),
+      ],
+    },
+    checks: { "npm run acceptance": failing("not yet") },
+  });
+  const app = await start();
+  assert.equal(app.step, "done");
+  assert.equal(app.goals.length, 1);
+  assert.deepEqual(
+    app.questions.map((question) => [question.text, question.blocking, question.answered]),
+    [["Which currency for costs?", false, false]],
+  );
+});
+
+test("a setup that needs a decision asks you before going on", async () => {
+  const { orchestrator, asked, settle, start } = setup({
+    models: {
+      setup: [
+        { reply: "CHARTER QUESTION: Web or mobile?", writeAppFile: false },
+        { reply: "Set up a web app." },
+      ],
+      plans: [plan("Add stops")],
+    },
+  });
+  const waiting = await start();
+  assert.equal(waiting.step, "scaffold");
+  assert.equal(waiting.questions[0]?.text, "Web or mobile?");
+  orchestrator.answer(waiting.id, waiting.questions[0]?.id, "Web.");
+  const app = await settle();
+  assert.equal(app.step, "done");
+  assert.equal(asked.filter((entry) => entry.kind === "setup").length, 2);
+});
+
+test("a setup that leaves no app file is told once, then the step fails", async () => {
+  const { asked, start } = setup({
+    models: { setup: [{ reply: "Done.", writeAppFile: false }] },
+  });
+  const app = await start();
+  assert.equal(app.step, "scaffold");
+  assert.equal(asked.filter((entry) => entry.kind === "setup-fix").length, 1);
+  assert.equal(app.failures, 1);
+  assert.match(
+    app.note,
+    /The setup step failed: \.switchboard.app\.json is missing\. Trying again in 2 minutes\./,
+  );
+});
+
+test("a failing step is retried after a wait, then comes to you", async () => {
+  const { orchestrator, git, settle, start } = setup({
+    git: { failures: [{ pattern: /^gh repo create/, times: 9 }] },
+  });
+  let app = await start();
+  assert.equal(app.failures, 1);
+  assert.match(app.note, /Trying again in 2 minutes/);
+  orchestrator.wake();
+  assert.equal((await settle()).failures, 1, "not before its wait is over");
+  clock.now += 2 * 60_000;
+  orchestrator.wake();
+  app = await settle();
+  assert.equal(app.failures, 2);
+  clock.now += 4 * 60_000;
+  orchestrator.wake();
+  app = await settle();
+  assert.equal(app.failures, 0);
+  const [question] = app.questions;
+  assert.equal(question?.kind, "retry");
+  assert.match(
+    question?.text ?? "",
+    /The repo step failed: gh repo failed: refused, 3 times in a row/,
+  );
+  assert.equal(git.ran(/^gh repo create/).length, 3);
+
+  git.calls.length = 0;
+  orchestrator.answer(app.id, question?.id, "");
+  await settle();
+  assert.equal(git.ran(/^gh repo create/).length, 1, "answering tries it again");
+});
+
+test("a build that can't start waits for a free slot", async () => {
+  const { orchestrator, built, settle, start } = setup({
+    models: { plans: [plan("Add stops")] },
+    checks: { "npm run acceptance": failing("not yet") },
+    builds: [null],
+  });
+  let app = await start();
+  assert.equal(app.step, "build");
+  assert.match(app.note, /waits for a free build slot/);
+  clock.now += 2 * 60_000;
+  orchestrator.wake();
+  app = await settle();
+  assert.equal(app.step, "done");
+  assert.equal(built.length, 2);
+});
+
+test("a goal that keeps failing to build comes to you, and an answer starts its tries over", async () => {
+  const stopped = { state: "needs-you" as const, note: "The agent's run failed." };
+  const { orchestrator, built, settle, start } = setup({
+    models: { plans: [plan("Add stops")] },
+    checks: { "npm run acceptance": failing("not yet") },
+    builds: [stopped, stopped, stopped],
+    config: { goalTries: 3 },
+  });
+  let app = await start();
+  for (let wait = 0; wait < 2; wait += 1) {
+    clock.now += 2 * 60_000;
+    orchestrator.wake();
+    app = await settle();
+  }
+  assert.equal(built.length, 3);
+  const [question] = app.questions;
+  assert.equal(question?.kind, "retry");
+  assert.match(question?.text ?? "", /#1 Add stops didn't build after 3 tries/);
+  orchestrator.answer(app.id, question?.id, "");
+  app = await settle();
+  assert.equal(app.step, "done");
+  assert.equal(app.goals[0]?.state, "merged");
+});
+
+test("the judge's findings go to the next plan when the acceptance tests pass but more is due", async () => {
+  const { asked, start } = setup({
+    models: {
+      plans: [plan("Add stops"), plan("Add sharing")],
+      verdicts: ["VERDICT: NOT DONE\n- Sharing a trip is missing.", "VERDICT: DONE"],
+    },
+    checks: { "npm run acceptance": failing("not yet") },
+  });
+  const app = await start();
+  assert.equal(app.step, "done");
+  assert.equal(app.goals.length, 2);
+  const plans = asked.filter((entry) => entry.kind === "plan");
+  assert.match(
+    plans[1]?.text ?? "",
+    /judged that the app doesn't meet its charter yet:\n\n- Sharing a trip is missing\./,
+  );
+  assert.match(plans[1]?.text ?? "", /#1 Add stops \(merged\)/);
+});
+
+test("an app that runs out of goals asks you before filing more", async () => {
+  const { orchestrator, settle, start } = setup({
+    models: { plans: [plan("Add stops"), plan("Add sharing")] },
+    checks: { "npm run acceptance": [...failing("not yet"), ...failing("still not")] },
+    config: { maxGoals: 1 },
+  });
+  // The first goal merged; the next check still fails, and the cap is reached.
+  let app = await start();
+  assert.equal(app.goals.length, 1);
+  assert.equal(app.step, "plan");
+  const [question] = app.questions;
+  assert.equal(question?.kind, "goals");
+  orchestrator.answer(app.id, question?.id, "");
+  app = await settle();
+  assert.equal(app.maxGoals, 2);
+  assert.equal(app.goals.length, 2);
+});
+
+test("a paused app finishes its step and starts no other; a done app can be checked again", async () => {
+  const { orchestrator, asked, settle, start } = setup({
+    models: { plans: [plan("Add stops")] },
+  });
+  const done = await start();
+  assert.equal(done.step, "done");
+  assert.equal(asked.filter((entry) => entry.kind === "judge").length, 1);
+  assert.throws(() => orchestrator.setPaused("nope", true), AppError);
+  orchestrator.setPaused(done.id, true);
+  assert.throws(() => orchestrator.recheck("nope"), AppError);
+  orchestrator.recheck(done.id);
+  let app = await settle();
+  assert.equal(app.step, "check", "paused, so the check waits");
+  orchestrator.setPaused(done.id, false);
+  app = await settle();
+  assert.equal(app.step, "done");
+  assert.equal(asked.filter((entry) => entry.kind === "judge").length, 2);
+});
+
+test("a new app needs a name, a charter and a folder no one uses", () => {
+  const { orchestrator, folder } = setup();
+  for (const input of [
+    { name: "", charter: CHARTER },
+    { name: "x".repeat(61), charter: CHARTER },
+    { name: "Trip", charter: " " },
+    { name: 5, charter: CHARTER },
+  ]) {
+    assert.throws(
+      () => orchestrator.create(input),
+      (error: AppError) => error.status === 400,
+    );
+  }
+  mkdirSync(path.join(folder, "taken"));
+  assert.throws(
+    () => orchestrator.create({ name: "Taken", charter: CHARTER }),
+    (error: AppError) => error.status === 409,
+  );
+  assert.equal(existsSync(path.join(folder, "trip")), false);
+});
+
+test("a restart picks an app up at the step it was on", async () => {
+  const file = path.join(tempDir("apps-state-"), "apps.json");
+  const first = setup({
+    file,
+    models: { plans: [plan("Add stops")] },
+    checks: { "npm run acceptance": failing("not yet") },
+    builds: [null],
+  });
+  const waiting = await first.start();
+  assert.equal(waiting.step, "build");
+  first.orchestrator.stop();
+
+  const restarted = new Orchestrator({ ...first.deps, file });
+  restarted.start();
+  restarted.stop();
+  await restarted.idle();
+  assert.equal(restarted.view().apps[0]?.step, "build");
+});
+
+test("the planner's, rewriter's and judge's replies are read strictly", () => {
+  assert.deepEqual(
+    parsePlan('```json\n{"title": " Add  stops ", "goal": "G", "questions": []}\n```'),
+    {
+      goal: { title: "Add stops", text: "G" },
+      questions: [],
+    },
+  );
+  assert.deepEqual(parsePlan('{"questions": ["Web?", "", 3]}'), {
+    goal: null,
+    questions: ["Web?"],
+  });
+  assert.equal(parsePlan('{"title": "T"}'), null, "a title with no goal is no plan");
+  assert.equal(parsePlan("no json"), null);
+
+  assert.deepEqual(parseRewrite('{"goal": " G "}'), { goal: "G" });
+  assert.deepEqual(parseRewrite('Here: {"question": "Q?"}'), { question: "Q?" });
+  assert.equal(parseRewrite("{}"), null);
+
+  assert.deepEqual(parseAppVerdict("VERDICT: NOT DONE\n- x"), { done: false, findings: "- x" });
+  assert.deepEqual(parseAppVerdict("**VERDICT: DONE**"), { done: true, findings: "" });
+  assert.equal(parseAppVerdict("Looks good.\nVERDICT: DONE"), null);
+
+  assert.equal(charterQuestion("CHARTER QUESTION: Web?"), "Web?");
+  assert.equal(charterQuestion("Set up.\n\nCHARTER QUESTION: Web?"), null);
+
+  assert.deepEqual(jsonIn('Sure.\n```\n{"a": 1}\n```\nDone.'), { a: 1 });
+  assert.equal(jsonIn("[1, 2]"), null);
+});
+
+test("your answers are added to the charter under one Decisions heading", () => {
+  const once = withDecisions("# App\n\nText.\n", [{ question: "Web?", answer: "Yes.\nWeb." }]);
+  assert.equal(once, "# App\n\nText.\n\n## Decisions\n\n- **Web?** Yes. Web.\n");
+  const twice = withDecisions(once, [{ question: "Dark?", answer: "No." }]);
+  assert.equal(twice.match(/## Decisions/g)?.length, 1);
+  assert.match(twice, /- \*\*Web\?\*\* Yes\. Web\.\n- \*\*Dark\?\*\* No\.\n$/);
+});
+
+test("the app file must name the checks and the acceptance command", () => {
+  const folder = tempDir("app-file-");
+  assert.equal(readAppFile(folder), "is missing");
+  mkdirSync(path.join(folder, ".switchboard"));
+  const write = (text: string) =>
+    writeFileSync(path.join(folder, ".switchboard", "app.json"), text);
+  write("{");
+  assert.equal(readAppFile(folder), "isn't valid JSON");
+  write('{"checks": "npm test", "acceptance": "x"}');
+  assert.match(readAppFile(folder) as string, /needs "checks"/);
+  write('{"checks": [], "acceptance": ""}');
+  assert.match(readAppFile(folder) as string, /needs "acceptance"/);
+  write('{"checks": ["npm test"], "acceptance": "npm run acceptance"}');
+  assert.deepEqual(readAppFile(folder), { checks: ["npm test"], acceptance: "npm run acceptance" });
+});

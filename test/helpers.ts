@@ -53,6 +53,7 @@ export function makeConfig(
       fixRounds: 2,
       labelers: [],
     },
+    apps: { folder: os.tmpdir(), private: true, maxGoals: 40, goalTries: 3 },
   };
 }
 

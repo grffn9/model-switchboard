@@ -135,3 +135,26 @@ export async function runAgentTurn(
     backends,
   };
 }
+
+/**
+ * The first JSON object in a model's reply, such as one in a ```json fence, or null when there is
+ * none that parses.
+ */
+export function jsonIn(text: string): Record<string, unknown> | null {
+  const fenced = /```(?:json)?\s*\n([\s\S]*?)\n\s*```/i.exec(text)?.[1];
+  for (const candidate of [fenced, text]) {
+    if (!candidate) continue;
+    const start = candidate.indexOf("{");
+    const end = candidate.lastIndexOf("}");
+    if (start === -1 || end <= start) continue;
+    try {
+      const value: unknown = JSON.parse(candidate.slice(start, end + 1));
+      if (value && typeof value === "object" && !Array.isArray(value)) {
+        return value as Record<string, unknown>;
+      }
+    } catch {
+      // Not JSON: try the next place.
+    }
+  }
+  return null;
+}

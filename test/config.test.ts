@@ -657,6 +657,36 @@ backends:
   }
 });
 
+test("apps default to private repos beside this one, and refuse values out of range", () => {
+  const source = (apps: string) =>
+    `${apps}accounts: { a: { label: A } }
+backends:
+  - { id: x, account: a, adapter: agy, model: m, skills: { chat: 5 } }`;
+  const checkout = path.resolve(os.tmpdir(), "dev", "model-switchboard");
+  assert.deepEqual(parseConfig(source(""), {}, checkout).apps, {
+    folder: path.dirname(checkout),
+    private: true,
+    maxGoals: 40,
+    goalTries: 3,
+  });
+  assert.deepEqual(
+    parseConfig(
+      source("apps: { folder: ~/apps, private: false, maxGoals: 5, goalTries: 1 }\n"),
+      {},
+      checkout,
+    ).apps,
+    { folder: path.join(os.homedir(), "apps"), private: false, maxGoals: 5, goalTries: 1 },
+  );
+  for (const [bad, message] of [
+    ["{ private: maybe }", /apps.private must be true or false/],
+    ["{ maxGoals: 0 }", /apps.maxGoals must be a whole number from 1 to 500/],
+    ["{ goalTries: 11 }", /apps.goalTries must be a whole number from 1 to 10/],
+  ] as const) {
+    assert.throws(() => parseConfig(source(`apps: ${bad}\n`), {}, checkout), message, bad);
+  }
+  assert.deepEqual(parseConfig(shipped, {}).apps.maxGoals, 40);
+});
+
 test("the shipped config has autopilot off, set up for this repo's own checks", () => {
   const { autopilot } = parseConfig(shipped, {});
   assert.equal(autopilot.enabled, false);
