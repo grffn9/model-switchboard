@@ -31,19 +31,26 @@ export const LABELS = {
     color: "d93f0b",
     description: "Autopilot stopped and needs you to look",
   },
+  refineGoal: {
+    name: "autopilot: refine-goal",
+    color: "5319e7",
+    description: "Refine the goal in the issue, then label it ready",
+  },
 } as const;
 
 export type BuildState =
+  | "drafting"
   | "building"
   | "checking"
   | "reviewing"
   | "fixing"
   | "opening"
   | "pr-open"
+  | "refine-goal"
   | "needs-you"
   | "skipped";
 
-const ACTIVE: BuildState[] = ["building", "checking", "reviewing", "fixing", "opening"];
+const ACTIVE: BuildState[] = ["drafting", "building", "checking", "reviewing", "fixing", "opening"];
 
 /** One issue autopilot took up, as the panel shows it. */
 export interface Build {
@@ -73,6 +80,11 @@ export interface Build {
   pending: { label: string | null; comment: string | null } | null;
   /** Why the last try at that update failed. */
   handoffError: string | null;
+  /**
+   * Why the build handed the goal back to you, which the next build on its branch is told. Model
+   * output and check results only, never issue text.
+   */
+  handback: string | null;
   startedAt: number;
   updatedAt: number;
 }
@@ -84,9 +96,13 @@ export interface CheckResult {
   output: string;
 }
 
+/** A model from another maker's judgement of the diff against the goal. */
 export interface Review {
-  /** "none" when no model from another maker could review it. */
-  verdict: "approve" | "changes" | "none";
+  /**
+   * "impossible" when the goal can't be met as written, and "none" when no model from another
+   * maker could judge it.
+   */
+  verdict: "met" | "unmet" | "impossible" | "none";
   reviewer: string | null;
   /** The reviewer's findings, or why there was no review. */
   findings: string;
@@ -136,8 +152,13 @@ interface AgentRun {
 
 interface Outcome {
   stopped: boolean;
-  /** Why the build isn't ready to merge, or null when checks pass and the review approved. */
+  /** Why the build isn't ready to merge, or null when checks pass and the goal is met. */
   failure: string | null;
+  /**
+   * Why the goal goes back to you rather than to a pull request: it can't be met as written, or
+   * the rounds ran out before it was.
+   */
+  refine: string | null;
   description: string;
   checks: CheckResult[];
   review: Review | null;
@@ -166,8 +187,8 @@ const DAY_MS = 24 * 60 * 60_000;
 const MAX_KEPT = 30;
 /** Bigger diffs are left unreviewed rather than cut, since a partial review could approve. */
 const MAX_REVIEW_DIFF = 200_000;
-/** Reviewers tried before the build is left unreviewed. */
-const MAX_REVIEWERS = 3;
+/** Models asked for a draft or a verdict before autopilot gives up on one. */
+const MAX_ASKED = 3;
 const MAX_OUTPUT_IN_PR = 3_000;
 const MAX_OUTPUT_IN_PROMPT = 8_000;
 const MAX_BODY = 60_000;
@@ -226,33 +247,154 @@ function message(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+/** The start of a model's text on one line, for a note. */
+function brief(text: string, max = 300): string {
+  const line = text.replace(/\s+/g, " ").trim();
+  return line.length > max ? `${line.slice(0, max - 1)}…` : line;
+}
+
 function quoted(commands: string[]): string {
   return commands.map((command) => `\`${command}\``).join(", ");
+}
+
+const HEADING = /^ {0,3}(#{1,6})\s+(.*?)\s*#*\s*$/;
+const FENCE = /^ {0,3}(`{3,}|~{3,})/;
+
+/**
+ * Where an issue's goal is: the lines of its first heading named Goal, and of what follows up to
+ * the next heading as big or bigger. Headings inside code fences don't count.
+ */
+function goalLines(body: string): { lines: string[]; start: number; end: number } | null {
+  const lines = body.split(/\r?\n/);
+  let fence: string | null = null;
+  let start = -1;
+  let level = 0;
+  for (const [index, line] of lines.entries()) {
+    const marks = FENCE.exec(line)?.[1];
+    if (marks && (fence === null || marks.startsWith(fence))) {
+      fence = fence === null ? marks : null;
+      continue;
+    }
+    if (fence !== null) continue;
+    const heading = HEADING.exec(line);
+    if (!heading) continue;
+    const size = (heading[1] as string).length;
+    if (start === -1) {
+      if (/^goal:?$/i.test(heading[2] as string)) [start, level] = [index, size];
+    } else if (size <= level) {
+      return { lines, start, end: index };
+    }
+  }
+  return start === -1 ? null : { lines, start, end: lines.length };
+}
+
+/** The issue's goal: what its Goal section says, or null when it has none or it's empty. */
+export function goalOf(body: string): string | null {
+  const found = goalLines(body);
+  if (!found) return null;
+  const goal = found.lines
+    .slice(found.start + 1, found.end)
+    .join("\n")
+    .trim();
+  return goal || null;
+}
+
+/** The issue's text without its Goal section, which prompts give on its own. */
+export function withoutGoal(body: string): string {
+  const found = goalLines(body);
+  if (!found) return body.trim();
+  return [...found.lines.slice(0, found.start), ...found.lines.slice(found.end)].join("\n").trim();
+}
+
+/** What a model is asked so you have a goal to refine instead of a blank page. */
+export function draftGoalPrompt(input: { repo: string; issue: Issue; checks: string[] }): string {
+  const { repo, issue, checks } = input;
+  return [
+    `Draft the goal for GitHub issue #${issue.number} in ${repo}. An AI agent will build the issue on its own, and after each of its rounds a model from another company will check the diff against this goal, so the goal is the definition of done. The issue's author refines your draft before any build starts.`,
+    "",
+    "Write it in Markdown, with no heading:",
+    "- One sentence on the end state once the issue is done.",
+    '- "Done when:", then 2 to 7 points, one line each. Make each one something a reviewer can confirm from the diff and the check results alone, such as a behavior and the test that shows it.',
+    '- "Out of scope:", then what the build must leave alone, if the issue suggests anything.',
+    '- "Open questions:", then only the decisions the issue leaves open that change what done means, for the author to settle. Leave it out when there are none.',
+    "",
+    `Don't invent requirements the issue doesn't ask for${checks.length ? `, and don't list the repo's checks (${quoted(checks)}), which must pass anyway` : ""}. Keep it under 1,500 characters. Reply with only the goal.`,
+    "",
+    `Issue #${issue.number}: ${issue.title}`,
+    "",
+    issue.body.trim() || "(The issue has no description.)",
+  ].join("\n");
+}
+
+/**
+ * A drafted goal, ready to go under the issue's Goal heading: without a Goal heading of its own,
+ * and with its headings made smaller, so none of them ends the section.
+ */
+export function cleanDraft(text: string): string {
+  return text
+    .trim()
+    .replace(/^ {0,3}#{1,6}\s+goal:?\s*#*\s*\n+/i, "")
+    .replace(/^ {0,3}#{1,2}(?=\s)/gm, "###")
+    .trim();
+}
+
+/** The issue's body with a drafted goal added at the end, under a Goal heading. */
+export function withDraftedGoal(body: string, goal: string): string {
+  const before = body.trimEnd();
+  return `${before ? `${before}\n\n` : ""}## Goal\n\n${goal}\n`;
+}
+
+const GOAL_QUESTION = /^[\s>*_#-]*GOAL QUESTION\s*:\s*[*_]*/im;
+
+/** What the agent says the goal needs, when it stopped because the goal can't be met as written. */
+export function goalQuestion(reply: string): string | null {
+  const match = GOAL_QUESTION.exec(reply);
+  if (!match) return null;
+  return reply.slice(match.index + match[0].length).trim() || "(The agent didn't say what.)";
 }
 
 /** What the building agent is asked to do. */
 export function buildPrompt(input: {
   repo: string;
   issue: Issue;
+  goal: string;
   branch: string;
   base: string;
   checks: string[];
+  /**
+   * Set when this build carries on from an earlier one's branch: why that build handed the goal
+   * back, or "" when that isn't known.
+   */
+  resumed?: string | null;
 }): string {
-  const { repo, issue, branch, base, checks } = input;
+  const { repo, issue, goal, branch, base, checks, resumed } = input;
+  const why = resumed ? ` That build stopped because: ${resumed}` : "";
+  const where =
+    typeof resumed === "string"
+      ? `You are in a git worktree on branch ${branch}, which already has the commits of an earlier build toward this goal: carry on from them.${why} The goal may have been refined since.`
+      : `You are in a git worktree on branch ${branch}, made from ${base}.`;
+  const background = withoutGoal(issue.body);
   return [
-    `Work on GitHub issue #${issue.number} in ${repo} until it is done. You are in a git worktree on branch ${branch}, made from ${base}. No one is watching, so make the decisions yourself instead of asking questions.`,
+    `Work on GitHub issue #${issue.number} in ${repo} until its goal is met. ${where} No one is watching, so make the decisions yourself instead of asking questions.`,
+    "",
+    "The goal is the definition of done, and its author agreed it before this build started. When you finish, the repo's checks run and a model from another company checks your diff against every point of the goal. Anything it finds unmet comes back to you.",
+    "",
+    "Goal:",
+    "",
+    goal,
     "",
     `Issue #${issue.number}: ${issue.title}`,
     "",
-    issue.body.trim() || "(The issue has no description.)",
+    background || "(The issue says nothing beyond its goal.)",
     "",
     "How to work:",
     "- Work only in this folder, and follow the repo's AGENTS.md or CLAUDE.md if it has one.",
-    "- Commit in small, logical steps with clear messages. Don't push and don't open a pull request: Model Switchboard does that once the checks pass and a model from another company has reviewed the diff.",
+    "- Commit in small, logical steps with clear messages. Don't push and don't open a pull request: Model Switchboard does that once the checks pass and the goal is met.",
     checks.length
       ? `- The checks are ${quoted(checks)}. Run them yourself before you finish.`
       : "- The repo has no checks set up here, so test your change yourself.",
     "- Never weaken, skip or delete existing tests to get the checks to pass.",
+    "- Do only what the goal asks. If it can't be met as written, because it contradicts itself or the code or needs a decision only its author can make, commit what you have and reply with only a line that starts GOAL QUESTION: and says what in the goal has to change. Never do that because the work is hard or slow.",
     `- When you are done, reply with only the pull request description. Follow the repo's pull request template if it has one (such as .github/pull_request_template.md), and include "Closes #${issue.number}".`,
   ].join("\n");
 }
@@ -282,31 +424,39 @@ export function fixChangedFilesPrompt(porcelain: string): string {
   return `Running the checks changed or added these files: ${changedFiles(porcelain).join(", ")}. Commit them if they belong in this change, such as code a formatter rewrote, or stop the checks from leaving them, such as by adding them to .gitignore. Then commit, and reply again with only the full pull request description.`;
 }
 
-/** Sends review findings back to the agent. */
-export function fixReviewPrompt(review: Review): string {
+/** Sends the goal points a reviewer found unmet back to the agent. */
+export function fixGoalPrompt(review: Review): string {
   return [
-    `${review.reviewer ?? "A reviewer"} reviewed the diff and asked for changes. Fix the real problems and commit, then reply again with only the full pull request description, saying which findings you didn't act on and why.`,
+    `${review.reviewer ?? "A reviewer"} checked the diff against the goal and found it isn't met yet. Fix what's missing and commit, then reply again with only the full pull request description, saying which findings you didn't act on and why. If a finding shows the goal can't be met as written, reply with only a GOAL QUESTION: line instead.`,
     "",
     review.findings || "(No findings were given.)",
   ].join("\n");
 }
 
-/** What the reviewing model is asked. */
-export function reviewPrompt(input: {
+/** What the model that judges the build against its goal is asked. */
+export function goalCheckPrompt(input: {
   repo: string;
   issue: Issue;
+  goal: string;
   checks: string[];
   diff: string;
 }): string {
-  const { repo, issue, checks, diff } = input;
+  const { repo, issue, goal, checks, diff } = input;
+  const background = withoutGoal(issue.body);
   return [
-    `Review a pull request that an AI agent made for GitHub issue #${issue.number} in ${repo}.${checks.length ? ` The repo's checks (${quoted(checks)}) pass.` : ""} Judge the diff against the issue: does it do what the issue asks, is it correct, and does it weaken, skip or delete tests to get the checks to pass? Ignore style and naming unless they cause a bug.`,
+    `Check whether a pull request that an AI agent made meets its goal. The goal was agreed for GitHub issue #${issue.number} in ${repo}, and the issue is background.${checks.length ? ` The repo's checks (${quoted(checks)}) pass.` : ""}`,
     "",
-    "Start your answer with one line that is exactly VERDICT: APPROVE or VERDICT: CHANGES, then list your findings, most important first. Ask for changes only for real problems.",
+    "For each point of the goal, decide whether this diff meets it. A real bug in the change, or a test weakened, skipped or deleted to get the checks to pass, also means the goal isn't met. Ignore style and naming unless they cause a bug, and don't ask for anything the goal doesn't.",
+    "",
+    "Start your answer with one line that is exactly VERDICT: MET, VERDICT: NOT MET or VERDICT: IMPOSSIBLE, then list your findings, most important first. For NOT MET, name each point that isn't met and what's missing. Use IMPOSSIBLE only when the goal can't be met as written, because it contradicts itself or the code or needs a decision only its author can make, and say what in the goal has to change. Never use it because the work is unfinished.",
+    "",
+    "Goal:",
+    "",
+    goal,
     "",
     `Issue #${issue.number}: ${issue.title}`,
     "",
-    issue.body.trim() || "(The issue has no description.)",
+    background || "(The issue says nothing beyond its goal.)",
     "",
     "The diff:",
     "",
@@ -314,16 +464,26 @@ export function reviewPrompt(input: {
   ].join("\n");
 }
 
-/** A reviewer's verdict and findings, or null when it gave no verdict line. */
-export function parseReview(
+const VERDICTS: Record<string, "met" | "unmet" | "impossible"> = {
+  MET: "met",
+  "NOT MET": "unmet",
+  UNMET: "unmet",
+  IMPOSSIBLE: "impossible",
+};
+
+/** A reviewer's verdict on the goal and its findings, or null when it gave no verdict line. */
+export function parseVerdict(
   text: string,
-): { verdict: "approve" | "changes"; findings: string } | null {
-  const match = /^[\s>*_#-]*VERDICT\s*:\s*[*_]*\s*(APPROVE|CHANGES)\b/im.exec(text);
+): { verdict: "met" | "unmet" | "impossible"; findings: string } | null {
+  const match = /^[\s>*_#-]*VERDICT\s*:\s*[*_]*\s*(MET|NOT[\s_-]+MET|UNMET|IMPOSSIBLE)\b/im.exec(
+    text,
+  );
   if (!match) return null;
+  const word = (match[1] as string).toUpperCase().replace(/[\s_-]+/, " ");
   const rest = text.slice(match.index);
   const lineEnd = rest.indexOf("\n");
   return {
-    verdict: (match[1] as string).toUpperCase() === "APPROVE" ? "approve" : "changes",
+    verdict: VERDICTS[word] ?? "unmet",
     findings: lineEnd === -1 ? "" : rest.slice(lineEnd + 1).trim(),
   };
 }
@@ -342,10 +502,17 @@ export function testFileChanges(nameStatus: string): string[] {
 
 const CHECK_LABELS = { passed: "Passed", failed: "Failed", skipped: "Not run" };
 
-/** The pull request's description: the agent's, then what autopilot checked. */
+const VERDICT_LABELS = {
+  met: "Goal met",
+  unmet: "Goal not met",
+  impossible: "Goal can't be met as written",
+};
+
+/** The pull request's description: the agent's, then the goal and what autopilot checked. */
 export function prBody(input: {
   issue: number;
   description: string;
+  goal: string;
   checks: CheckResult[];
   review: Review | null;
   testChanges: string[];
@@ -354,7 +521,7 @@ export function prBody(input: {
   fixRounds: number;
   failure: string | null;
 }): string {
-  const { issue, checks, review, testChanges, models, rounds, fixRounds, failure } = input;
+  const { issue, goal, checks, review, testChanges, models, rounds, fixRounds, failure } = input;
   let description = input.description.trim() || "(The agent gave no description.)";
   const closes = new RegExp(`\\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\\s+#${issue}\\b`, "i");
   if (!closes.test(description)) description = `Closes #${issue}\n\n${description}`;
@@ -366,6 +533,13 @@ export function prBody(input: {
   if (failure) lines.push(`**Needs you:** ${failure}`, "");
   lines.push(
     `Built by Model Switchboard autopilot with ${models.join(", ") || "an unknown model"}, using ${rounds} of ${fixRounds} fix rounds.`,
+    "",
+    "### Goal",
+    "",
+    tail(goal.trim(), 10_000)
+      .split("\n")
+      .map((line) => `> ${line}`.trimEnd())
+      .join("\n"),
     "",
     "### Checks",
     "",
@@ -387,12 +561,11 @@ export function prBody(input: {
       "  </details>",
     );
   }
-  lines.push("", "### Review", "");
-  if (!review) lines.push("Not reviewed.");
-  else if (review.verdict === "none") lines.push(`Not reviewed: ${review.findings}`);
+  lines.push("", "### Goal check", "");
+  if (!review) lines.push("Not checked.");
+  else if (review.verdict === "none") lines.push(`Not checked: ${review.findings}`);
   else {
-    const verdict = review.verdict === "approve" ? "Approved" : "Changes requested";
-    lines.push(`**${verdict}** by ${review.reviewer}.`);
+    lines.push(`**${VERDICT_LABELS[review.verdict]}**, judged by ${review.reviewer}.`);
     if (review.findings) lines.push("", tail(review.findings, 10_000));
   }
   lines.push("", "### Existing tests changed", "");
@@ -402,10 +575,14 @@ export function prBody(input: {
 }
 
 /**
- * Builds issues labelled `autopilot: ready` into pull requests. Each build is an ordinary agent
- * session in its own worktree, held so only autopilot can send to it; the dashboard then runs the
- * repo's checks, has a model from another maker review the diff, sends failures back to the
- * agent, and opens the PR from exactly the commit that was checked and reviewed. It never merges.
+ * Builds issues labelled `autopilot: ready` into pull requests, working toward a goal you agreed.
+ * An issue without a Goal section gets one drafted into it and comes back to you to refine; you
+ * label it ready again to start the build. Each build is an ordinary agent session in its own
+ * worktree, held so only autopilot can send to it; the dashboard then runs the repo's checks, has
+ * a model from another maker judge the diff against the goal, sends failures and unmet points back
+ * to the agent, and opens the PR from exactly the commit that was checked and judged. A goal that
+ * can't be met as written, or isn't met when the rounds run out, comes back to you to refine, and
+ * the next build carries on from the same branch. It never merges.
  */
 export class Autopilot {
   private readonly deps: AutopilotDeps;
@@ -439,9 +616,13 @@ export class Autopilot {
       return {
         paused: data.paused === true,
         started: Array.isArray(data.started) ? data.started.filter(Number.isFinite) : [],
-        // Builds saved before handoffs were retried have no pending update.
+        // Builds saved before handoffs were retried, or before goals, lack those fields.
         builds: Array.isArray(data.builds)
-          ? data.builds.map((build) => ({ ...build, pending: build.pending ?? null }))
+          ? data.builds.map((build) => ({
+              ...build,
+              pending: build.pending ?? null,
+              handback: build.handback ?? null,
+            }))
           : [],
       };
     } catch {
@@ -600,7 +781,11 @@ export class Autopilot {
     const issues = (JSON.parse(listed) as Issue[]).sort((a, b) => a.number - b.number);
     for (const issue of issues) {
       if (!this.canLaunch()) return;
-      if (this.running.has(`${info.name}#${issue.number}`)) continue;
+      const id = `${info.name}#${issue.number}`;
+      if (this.running.has(id)) continue;
+      // Its labels don't show where it is yet: a drafted goal still has the ready label until
+      // GitHub takes the move to refine-goal, and mustn't be built before you refine it.
+      if (this.saved.builds.some((build) => build.id === id && build.pending)) continue;
       const labeler = await this.labeler(info, issue.number, repo.folder);
       const allowed = await this.mayLabel(labeler, repo.folder);
       // Those lookups take a moment: a pause or shutdown since then wins.
@@ -710,38 +895,114 @@ export class Autopilot {
       models: [],
       pending: null,
       handoffError: null,
+      handback: null,
       startedAt: now,
       updatedAt: now,
     };
   }
 
+  /**
+   * Starts on a ready issue: drafts its goal when it has none, which doesn't count toward the
+   * daily cap, or builds toward it. A build after the goal came back to you carries on from the
+   * last build's branch.
+   */
   private launch(info: RepoInfo, repo: AutopilotRepo, issue: Issue): void {
     const now = this.now();
+    const id = `${info.name}#${issue.number}`;
+    const earlier = this.saved.builds.find(
+      (entry) => entry.id === id && entry.state === "refine-goal",
+    );
     const build = this.blank(info, repo, issue, now);
-    this.saved.started.push(now);
+    // The branch a goal went back to you from is kept, even across a new draft.
+    if (earlier?.branch) {
+      Object.assign(build, { branch: earlier.branch, handback: earlier.handback });
+    }
+    const goal = goalOf(issue.body);
+    if (goal) this.saved.started.push(now);
+    else Object.assign(build, { state: "drafting", note: "Drafting a goal from the issue" });
     this.saved.builds = [build, ...this.saved.builds.filter((entry) => entry.id !== build.id)];
     this.save();
-    const pipeline = this.build(build, info, repo, issue).finally(() => {
+    const work = goal
+      ? this.build(build, info, repo, issue, goal)
+      : this.draft(build, info, repo, issue);
+    const pipeline = work.finally(() => {
       this.running.delete(build.id);
     });
     this.running.set(build.id, pipeline);
   }
 
-  private async build(build: Build, info: RepoInfo, repo: AutopilotRepo, issue: Issue) {
+  /**
+   * Has a model draft the issue's goal, with no tools, adds it to the issue under a Goal heading,
+   * and hands it to you to refine. Nothing is built until you label the issue ready again.
+   */
+  private async draft(build: Build, info: RepoInfo, repo: AutopilotRepo, issue: Issue) {
+    try {
+      const answer = await this.ask(
+        draftGoalPrompt({ repo: info.name, issue, checks: repo.checks }),
+        new Set(),
+        (text) => cleanDraft(text) || null,
+        "no model gave a draft",
+      );
+      this.live();
+      const ready = `then add the \`${LABELS.ready.name}\` label again to start the build`;
+      if ("why" in answer) {
+        const why = `Autopilot couldn't draft a goal for this issue: ${answer.why}.`;
+        return await this.handBack(build, {
+          note: why,
+          comment: `${why} Add a \`## Goal\` section to the issue saying what done means, ${ready}.`,
+        });
+      }
+      const body = withDraftedGoal(issue.body, answer.result);
+      await this.gh(
+        ["issue", "edit", String(issue.number), "--repo", info.name, "--body-file", "-"],
+        repo.folder,
+        body,
+      );
+      this.live();
+      await this.handBack(build, {
+        note: `${answer.label} drafted a goal at the end of the issue. Refine it there, then label the issue ready.`,
+        comment: [
+          `Autopilot drafted a goal for this issue with ${answer.label} and added it at the end, under **Goal**. Refine it there: a build works until a model from another maker confirms every point of it, so make each point something it can check from the diff and the check results.`,
+          "",
+          `Settle or delete any open questions, ${ready}.`,
+        ].join("\n"),
+      });
+    } catch (error) {
+      if (this.stopping) return;
+      await this.giveUp(build, `Autopilot hit an error while drafting a goal: ${message(error)}.`);
+    }
+  }
+
+  private async build(
+    build: Build,
+    info: RepoInfo,
+    repo: AutopilotRepo,
+    issue: Issue,
+    goal: string,
+  ) {
     const { folder } = repo;
     let worktree: string | null = null;
+    // Why the last build on the branch handed the goal back, told to this one if it carries on.
+    const resumed = build.handback ?? "";
+    build.handback = null;
     try {
       await this.relabel(info.name, folder, issue.number, LABELS.building.name);
       await this.git(["fetch", "origin", "--prune"], folder);
-      const branch = await this.freeBranch(
-        folder,
-        `switchboard/${issue.number}-${slugify(issue.title)}`,
-      );
+      const carryOn =
+        build.branch !== "" && (await this.refExists(folder, `refs/heads/${build.branch}`));
+      const branch = carryOn
+        ? build.branch
+        : await this.freeBranch(folder, `switchboard/${issue.number}-${slugify(issue.title)}`);
       worktree = this.freeWorktree(info, issue.number);
       mkdirSync(this.deps.worktrees, { recursive: true });
       // Forgets worktrees whose folders were deleted by hand.
       await this.git(["worktree", "prune"], folder);
-      await this.git(["worktree", "add", "-b", branch, worktree, `origin/${info.base}`], folder);
+      await this.git(
+        carryOn
+          ? ["worktree", "add", worktree, branch]
+          : ["worktree", "add", "-b", branch, worktree, `origin/${info.base}`],
+        folder,
+      );
       this.live();
       const session = this.deps.sessions.create(worktree, {
         group: folder,
@@ -753,8 +1014,12 @@ export class Autopilot {
         `Autopilot is building issue #${issue.number} here. You can stop the agent while it works; sending is off until the build is over.`,
       );
       this.update(build, { branch, worktree, sessionId: session.id });
-      const outcome = await this.work(build, info, repo, issue, session.id, key, worktree);
-      await this.finish(build, info, issue, worktree, outcome);
+      const outcome = await this.work(build, info, repo, issue, goal, carryOn ? resumed : null, {
+        sessionId: session.id,
+        key,
+        worktree,
+      });
+      await this.finish(build, info, issue, goal, worktree, outcome);
     } catch (error) {
       // Shutting down: the build stays in progress, and the next start hands it back.
       if (this.stopping) return;
@@ -788,26 +1053,31 @@ export class Autopilot {
   }
 
   /**
-   * The agent's rounds of work. After each, the dashboard commits what the agent left, runs the
-   * checks on that commit and, once they pass without changing any file, has it reviewed.
+   * The agent's rounds of work toward the goal. After each, the dashboard commits what the agent
+   * left, runs the checks on that commit and, once they pass without changing any file, has a
+   * model from another maker judge it against the goal. What fails or is unmet goes back to the
+   * agent until the rounds run out.
    */
   private async work(
     build: Build,
     info: RepoInfo,
     repo: AutopilotRepo,
     issue: Issue,
-    sessionId: string,
-    key: string,
-    worktree: string,
+    goal: string,
+    resumed: string | null,
+    run: { sessionId: string; key: string; worktree: string },
   ): Promise<Outcome> {
+    const { sessionId, key, worktree } = run;
     const { fixRounds } = this.config;
     const makers = new Set<string>();
     let prompt = buildPrompt({
       repo: info.name,
       issue,
+      goal,
       branch: build.branch,
       base: info.base,
       checks: repo.checks,
+      resumed,
     });
     let description = "";
     for (let round = 0; ; round += 1) {
@@ -816,10 +1086,10 @@ export class Autopilot {
         round,
         note: round ? `Fix round ${round} of ${fixRounds}` : "The agent is working",
       });
-      const run = await this.runAgent(sessionId, key, prompt);
+      const agent = await this.runAgent(sessionId, key, prompt);
       this.live();
       const models = this.models();
-      for (const id of run.backends) {
+      for (const id of agent.backends) {
         const backend = models.get(id);
         makers.add(modelMaker(backend?.model ?? id));
         const label = backend?.label ?? id;
@@ -828,6 +1098,7 @@ export class Autopilot {
       const outcome = (fields: Partial<Outcome>): Outcome => ({
         stopped: false,
         failure: null,
+        refine: null,
         description,
         checks: [],
         review: null,
@@ -835,12 +1106,19 @@ export class Autopilot {
         sha: null,
         ...fields,
       });
-      if (run.stopped) return outcome({ stopped: true, failure: "The build was stopped" });
+      if (agent.stopped) return outcome({ stopped: true, failure: "The build was stopped" });
       // Earlier checks don't describe the agent's latest work, so none are reported.
-      if (run.error) return outcome({ failure: `The agent's run failed: ${run.error}` });
-      description = run.reply.trim() || description;
+      if (agent.error) return outcome({ failure: `The agent's run failed: ${agent.error}` });
+      const question = goalQuestion(agent.reply);
+      if (question) {
+        return outcome({
+          refine: `The agent says the goal can't be met as written: ${brief(question)}`,
+        });
+      }
+      description = agent.reply.trim() || description;
       await this.commitLeftovers(worktree, "Commit changes the agent left uncommitted");
       const sha = (await this.git(["rev-parse", "HEAD"], worktree)).trim();
+      const after = `after ${round} of ${fixRounds} fix rounds`;
 
       this.update(build, { state: "checking", note: "Running the checks" });
       const checks = await this.runChecks(repo.checks, worktree);
@@ -853,45 +1131,81 @@ export class Autopilot {
           prompt = failed ? fixChecksPrompt(failed) : fixChangedFilesPrompt(changed);
           continue;
         }
-        const after = `after ${round} of ${fixRounds} fix rounds`;
         return outcome({
           description,
           checks,
           sha,
-          failure: failed
-            ? `\`${failed.command}\` still fails ${after}`
-            : `The checks still change files ${after}: ${changedFiles(changed).join(", ")}`,
+          refine: failed
+            ? `\`${failed.command}\` still fails ${after}.`
+            : `The checks still change files ${after}: ${changedFiles(changed).join(", ")}.`,
         });
       }
 
-      this.update(build, { state: "reviewing", note: "A model from another maker is reviewing" });
-      const review = await this.review(info, issue, repo.checks, worktree, sha, makers);
+      this.update(build, {
+        state: "reviewing",
+        note: "A model from another maker is checking the goal",
+      });
+      const review = await this.review(info, issue, goal, repo.checks, worktree, sha, makers);
       this.live();
-      if (review.verdict === "changes" && round < fixRounds) {
-        prompt = fixReviewPrompt(review);
+      if (review.verdict === "unmet" && round < fixRounds) {
+        prompt = fixGoalPrompt(review);
         continue;
       }
-      const failure =
-        review.verdict === "approve"
-          ? null
-          : review.verdict === "changes"
-            ? `${review.reviewer} still asks for changes after ${round} of ${fixRounds} fix rounds`
-            : `It wasn't reviewed: ${review.findings}`;
-      return outcome({ description, checks, review, sha, failure });
+      const fields = { description, checks, review, sha };
+      if (review.verdict === "met") return outcome(fields);
+      if (review.verdict === "none") {
+        return outcome({ ...fields, failure: `The goal wasn't checked: ${review.findings}` });
+      }
+      return outcome({
+        ...fields,
+        refine:
+          review.verdict === "impossible"
+            ? `${review.reviewer} judged that the goal can't be met as written.`
+            : `${review.reviewer} still finds the goal unmet ${after}.`,
+      });
     }
   }
 
   /**
-   * Pushes the commit that was checked and reviewed, never anything added after, and opens the
-   * pull request; or hands the issue back when there is nothing to open.
+   * Pushes the commit that was checked and judged, never anything added after, and opens the pull
+   * request; or hands the goal back to you to refine, or the issue when there is nothing to open.
    */
   private async finish(
     build: Build,
     info: RepoInfo,
     issue: Issue,
+    goal: string,
     worktree: string,
     outcome: Outcome,
   ) {
+    if (outcome.refine) {
+      const unsaved = await this.saveWork(
+        worktree,
+        "Save the work in progress when the goal went back to you",
+      );
+      const kept = unsaved
+        ? ` Its last changes couldn't be committed: ${unsaved}`
+        : ` Its work so far is on the local branch \`${build.branch}\`, and the next build carries on from it.`;
+      const { review } = outcome;
+      const failed = outcome.checks.find((check) => check.status === "failed");
+      const details = [
+        review?.reviewer && review.findings
+          ? `${review.reviewer}'s findings:\n\n${tail(review.findings, 10_000)}`
+          : "",
+        failed
+          ? `The end of \`${failed.command}\`'s output:\n\n${fenced(tail(failed.output, MAX_OUTPUT_IN_PR) || "(no output)")}`
+          : "",
+      ];
+      return this.handBack(build, {
+        note: `${outcome.refine}${kept}`,
+        handback: outcome.refine,
+        comment: [
+          `The goal is back with you. ${outcome.refine}`,
+          ...details.filter(Boolean),
+          `${kept.trim()} Refine the **Goal** section of this issue: narrow it, settle what's unclear, or split it into smaller issues, or leave it as it is to give the build another try. Then add the \`${LABELS.ready.name}\` label again.`,
+        ].join("\n\n"),
+      });
+    }
     if (outcome.stopped) {
       const unsaved = await this.saveWork(
         worktree,
@@ -924,6 +1238,7 @@ export class Autopilot {
     const body = prBody({
       issue: issue.number,
       description: outcome.description,
+      goal,
       checks: outcome.checks,
       review: outcome.review,
       testChanges,
@@ -967,7 +1282,7 @@ export class Autopilot {
     this.update(build, {
       state: "pr-open",
       prUrl,
-      note: "Checks pass and the review approved",
+      note: "Checks pass and the goal is met",
       pending: { label: LABELS.prOpen.name, comment: null },
     });
     await this.deliver(build);
@@ -982,6 +1297,23 @@ export class Autopilot {
         label: LABELS.needsYou.name,
         comment: `Autopilot needs you: ${reason}\n\nAdd the \`${LABELS.ready.name}\` label again to start over.`,
       },
+    });
+    await this.deliver(build);
+  }
+
+  /**
+   * Hands the goal back to you to refine: the issue gets the refine-goal label and a comment, and
+   * labelling it ready again starts the next build, on the same branch if there is one.
+   */
+  private async handBack(
+    build: Build,
+    input: { note: string; comment: string; handback?: string },
+  ): Promise<void> {
+    this.update(build, {
+      state: "refine-goal",
+      note: input.note,
+      handback: input.handback ?? build.handback,
+      pending: { label: LABELS.refineGoal.name, comment: input.comment },
     });
     await this.deliver(build);
   }
@@ -1076,10 +1408,61 @@ export class Autopilot {
     return results;
   }
 
-  /** A tool-free review of commit `sha` by a model whose maker made none that built it. */
+  /**
+   * Asks models for a tool-free answer, best ranked first and none by a maker in `avoid`, until
+   * one finishes a reply that `accept` takes. Returns what it took and who gave it, or why none did.
+   */
+  private async ask<T>(
+    prompt: string,
+    avoid: Set<string>,
+    accept: (text: string) => T | null,
+    noAnswer: string,
+  ): Promise<{ result: T; label: string } | { why: string }> {
+    const messages: ChatMessage[] = [{ role: "user", content: prompt }];
+    const hints = { task: "code" as const, priority: "quality" as const };
+    let candidates;
+    try {
+      const decision = await this.deps.engine.route(
+        { messages, hints: { ...hints, useDecisionModel: false } },
+        this.controller.signal,
+      );
+      candidates = decision.candidates;
+    } catch (error) {
+      return { why: `no model could take it (${message(error)})` };
+    }
+    const models = this.models();
+    const others = candidates.filter(
+      (candidate) => !avoid.has(modelMaker(models.get(candidate.id)?.model ?? candidate.id)),
+    );
+    if (!others.length) {
+      return {
+        why: avoid.size
+          ? `no model from a maker other than ${[...avoid].join(", ")} is available`
+          : "no model is available",
+      };
+    }
+    for (const candidate of others.slice(0, MAX_ASKED)) {
+      this.live();
+      let text = "";
+      let finished = false;
+      for await (const event of this.deps.engine.run(
+        { messages, hints: { ...hints, backend: candidate.id }, alone: true },
+        this.controller.signal,
+      )) {
+        if (event.type === "text") text += event.text;
+        if (event.type === "done") finished = true;
+      }
+      const result = finished ? accept(text) : null;
+      if (result !== null) return { result, label: candidate.label };
+    }
+    return { why: noAnswer };
+  }
+
+  /** A tool-free judgement of commit `sha` against the goal, by a maker that built none of it. */
   private async review(
     info: RepoInfo,
     issue: Issue,
+    goal: string,
     checks: string[],
     worktree: string,
     sha: string,
@@ -1092,42 +1475,14 @@ export class Autopilot {
         `the diff is ${diff.length.toLocaleString("en")} characters, too large to review`,
       );
     }
-    const messages: ChatMessage[] = [
-      { role: "user", content: reviewPrompt({ repo: info.name, issue, checks, diff }) },
-    ];
-    const hints = { task: "code" as const, priority: "quality" as const };
-    let candidates;
-    try {
-      const decision = await this.deps.engine.route(
-        { messages, hints: { ...hints, useDecisionModel: false } },
-        this.controller.signal,
-      );
-      candidates = decision.candidates;
-    } catch (error) {
-      return none(`no model could take the review (${message(error)})`);
-    }
-    const models = this.models();
-    const others = candidates.filter(
-      (candidate) => !makers.has(modelMaker(models.get(candidate.id)?.model ?? candidate.id)),
+    const answer = await this.ask(
+      goalCheckPrompt({ repo: info.name, issue, goal, checks, diff }),
+      makers,
+      parseVerdict,
+      "no model from another maker gave a verdict",
     );
-    if (!others.length) {
-      return none(`no model from a maker other than ${[...makers].join(", ")} is available`);
-    }
-    for (const candidate of others.slice(0, MAX_REVIEWERS)) {
-      this.live();
-      let text = "";
-      let finished = false;
-      for await (const event of this.deps.engine.run(
-        { messages, hints: { ...hints, backend: candidate.id }, alone: true },
-        this.controller.signal,
-      )) {
-        if (event.type === "text") text += event.text;
-        if (event.type === "done") finished = true;
-      }
-      const parsed = finished ? parseReview(text) : null;
-      if (parsed) return { ...parsed, reviewer: candidate.label };
-    }
-    return none("no reviewer from another maker gave a verdict");
+    if ("why" in answer) return none(answer.why);
+    return { ...answer.result, reviewer: answer.label };
   }
 
   private async commitLeftovers(worktree: string, text: string): Promise<void> {

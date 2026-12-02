@@ -107,7 +107,10 @@ export interface AutopilotRepo {
   checks: string[];
 }
 
-/** Autopilot builds issues labelled `autopilot: ready` into pull requests. Off unless enabled. */
+/**
+ * Autopilot builds issues labelled `autopilot: ready` into pull requests that meet the goal in
+ * each issue, drafting one for you to refine when an issue has none. Off unless enabled.
+ */
 export interface AutopilotConfig {
   enabled: boolean;
   repos: AutopilotRepo[];
@@ -116,7 +119,10 @@ export interface AutopilotConfig {
   maxRunning: number;
   /** Your cap on builds started in any 24 hours. */
   maxPerDay: number;
-  /** How many times a build goes back to the agent with failed checks or review findings. */
+  /**
+   * How many times a build goes back to the agent with failed checks or unmet goal points before
+   * the goal comes back to you.
+   */
   fixRounds: number;
   /** GitHub logins allowed to label an issue ready. Empty means the one `gh` is signed in as. */
   labelers: string[];
