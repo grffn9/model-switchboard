@@ -91,6 +91,15 @@ test("the selection bar is not displayed while hidden", async () => {
   assert.ok(hides, "no rule sets display: none on .select-bar[hidden]");
 });
 
+// The New app form is a grid, which would override [hidden] too, showing it before it's opened.
+test("the New app form is not displayed while hidden", async () => {
+  const all = await rules();
+  const hides = all.find(
+    (rule) => rule.selectors.includes(".app-form[hidden]") && /display:\s*none\s*;/.test(rule.body),
+  );
+  assert.ok(hides, "no rule sets display: none on .app-form[hidden]");
+});
+
 test("the red Delete label in the sidebar is readable in both themes", async () => {
   const all = await rules();
   const danger = all.find((rule) => rule.selectors.includes(".mini.danger"));
