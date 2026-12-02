@@ -15,6 +15,7 @@ import {
   slugify,
   testFileChanges,
 } from "../src/autopilot.ts";
+import type { Alert } from "../src/alerts.ts";
 import type { AutopilotDeps, Build, Issue } from "../src/autopilot.ts";
 import { ExecError } from "../src/commands.ts";
 import type { CheckOutcome, Exec } from "../src/commands.ts";
@@ -469,6 +470,70 @@ test("a failed agent run with no commits hands the issue back with the error", a
   assert.equal(github.prs.length, 0);
 });
 
+/** Records the alerts autopilot raises. */
+function recordAlerts(deps: AutopilotDeps) {
+  const raised: { key: string; alert: Alert }[] = [];
+  deps.alerts = {
+    raise: async (key, alert) => {
+      raised.push({ key, alert });
+      return true;
+    },
+  };
+  return raised;
+}
+
+test("an issue handed back alerts you once, with a link but no issue text or agent output", async () => {
+  const { deps, run } = setup({
+    builder: async function* () {
+      yield* [];
+      throw new BackendError("bad_request", "The model refused: <prompt words>");
+    },
+    github: { commits: 0 },
+  });
+  const raised = recordAlerts(deps);
+  const build = await run();
+  assert.equal(build.state, "needs-you");
+  assert.deepEqual(raised, [
+    {
+      key: `autopilot:me/app#12:${NOW}`,
+      alert: {
+        title: "Autopilot needs you on me/app#12",
+        message:
+          "The agent made no commits, so there is no pull request. The issue says why. Add the `autopilot: ready` label again to start over.",
+        link: "https://x/12",
+      },
+    },
+  ]);
+  const text = JSON.stringify(raised);
+  for (const words of ["Add dark mode", "Add a dark theme", "prompt words", "refused"]) {
+    assert.ok(!text.includes(words), words);
+  }
+});
+
+test("a draft PR's alert links the PR, and a ready PR doesn't alert", async () => {
+  const draft = setup({ noOtherMaker: true });
+  const drafts = recordAlerts(draft.deps);
+  await draft.run();
+  assert.equal(drafts.length, 1);
+  assert.match(
+    drafts[0]?.alert.message ?? "",
+    /^Its pull request isn't ready, so it was opened as a draft\. The issue says why\. Its draft pull request is https:\/\/github\.com\/me\/app\/pull\/99\./,
+  );
+
+  const ready = setup();
+  const readies = recordAlerts(ready.deps);
+  assert.equal((await ready.run()).state, "pr-open");
+  assert.deepEqual(readies, []);
+});
+
+test("an alert channel that is down doesn't hold up handing the issue back", async () => {
+  const { deps, github, run } = setup({ github: { commits: 0 } });
+  deps.alerts = { raise: () => Promise.reject(new Error("ntfy.sh answered HTTP 503")) };
+  const build = await run();
+  assert.equal(build.state, "needs-you");
+  assert.deepEqual([...(github.labels.get(12) ?? [])], [LABELS.needsYou.name]);
+});
+
 test("a retry picks a branch name that doesn't overwrite the earlier attempt's", async () => {
   const { run } = setup({
     github: {
@@ -542,6 +607,7 @@ test("a build the dashboard stopped in the middle of goes back to you after a re
     file,
     JSON.stringify({ paused: false, started: [], builds: [{ ...interrupted, folder: repo }] }),
   );
+  const raised = recordAlerts(deps);
   const restarted = new Autopilot({ ...deps, file });
   await restarted.start();
   restarted.stop();
@@ -550,6 +616,8 @@ test("a build the dashboard stopped in the middle of goes back to you after a re
   const [build] = restarted.view().builds;
   assert.equal(build?.state, "needs-you");
   assert.match(build?.note ?? "", /stopped while this build was running/);
+  assert.equal(raised[0]?.key, "autopilot:me/app#7:1");
+  assert.match(raised[0]?.alert.message ?? "", /^The dashboard restarted while it was building\./);
   assert.equal(github.ran(/^git worktree remove/)[0]?.args.at(-1), worktree);
   assert.match(github.comments[0]?.body ?? "", /local branch `switchboard\/7-old-work`/);
   assert.deepEqual([...(github.labels.get(7) ?? [])], [LABELS.needsYou.name]);

@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { withoutSecrets } from "model-backends";
+import type { Alert, Alerts } from "./alerts.ts";
 import type { Exec, RunCheck } from "./commands.ts";
 import type { Engine } from "./engine.ts";
 import { folderName } from "./folders.ts";
@@ -159,6 +160,8 @@ export interface AutopilotDeps {
   worktrees: string;
   env?: Env;
   now?: () => number;
+  /** Where an issue handed back to you is announced. */
+  alerts?: Pick<Alerts, "raise">;
 }
 
 const DAY_MS = 24 * 60 * 60_000;
@@ -228,6 +231,25 @@ function message(error: unknown): string {
 
 function quoted(commands: string[]): string {
   return commands.map((command) => `\`${command}\``).join(", ");
+}
+
+/**
+ * What a build handed back to you sends: a short fixed summary and a link. The issue's comment
+ * has the full reason, which can quote agent or tool output, so the alert never does.
+ */
+export function needsYouAlert(
+  build: Pick<Build, "id" | "repo" | "issue" | "url" | "prUrl" | "startedAt">,
+  summary: string,
+): { key: string; alert: Alert } {
+  const draft = build.prUrl ? ` Its draft pull request is ${build.prUrl}.` : "";
+  return {
+    key: `autopilot:${build.id}:${build.startedAt}`,
+    alert: {
+      title: `Autopilot needs you on ${build.repo}#${build.issue}`,
+      message: `${summary}. The issue says why.${draft} Add the \`${LABELS.ready.name}\` label again to start over.`,
+      link: build.url,
+    },
+  };
 }
 
 /** What the building agent is asked to do. */
@@ -763,7 +785,11 @@ export class Autopilot {
           ? await this.saveWork(worktree, "Save the work in progress")
           : null;
       const why = unsaved ? ` Its unfinished changes couldn't be committed: ${unsaved}` : "";
-      await this.giveUp(build, `Autopilot hit an error: ${message(error)}.${why}`);
+      await this.giveUp(
+        build,
+        `Autopilot hit an error: ${message(error)}.${why}`,
+        "Autopilot hit an error",
+      );
     } finally {
       if (!this.stopping) await this.close(build, worktree);
     }
@@ -900,7 +926,7 @@ export class Autopilot {
       const saved = unsaved
         ? ` Its last changes couldn't be committed: ${unsaved}`
         : ` Its work so far is on the local branch \`${build.branch}\`.`;
-      return this.giveUp(build, `The build was stopped.${saved}`);
+      return this.giveUp(build, `The build was stopped.${saved}`, "The build was stopped");
     }
     let sha = outcome.sha;
     if (!sha) {
@@ -913,7 +939,11 @@ export class Autopilot {
     );
     if (!commits) {
       const why = outcome.failure ? `${outcome.failure}, and the` : "The";
-      return this.giveUp(build, `${why} agent made no commits, so there is no pull request.`);
+      return this.giveUp(
+        build,
+        `${why} agent made no commits, so there is no pull request.`,
+        "The agent made no commits, so there is no pull request",
+      );
     }
     const testChanges = testFileChanges(
       await this.git(["diff", "--name-status", `origin/${info.base}...${sha}`], worktree),
@@ -962,6 +992,7 @@ export class Autopilot {
       return this.giveUp(
         build,
         `${outcome.failure}. The draft pull request ${prUrl} has the details.`,
+        "Its pull request isn't ready, so it was opened as a draft",
       );
     }
     this.update(build, {
@@ -973,8 +1004,11 @@ export class Autopilot {
     await this.deliver(build);
   }
 
-  /** Moves the issue to needs-you and says why on it, retrying later if GitHub is down. */
-  private async giveUp(build: Build, reason: string): Promise<void> {
+  /**
+   * Moves the issue to needs-you and says why on it, retrying later if GitHub is down, and
+   * alerts you with `summary`, which never quotes agent or tool output.
+   */
+  private async giveUp(build: Build, reason: string, summary: string): Promise<void> {
     this.update(build, {
       state: "needs-you",
       note: reason,
@@ -982,6 +1016,11 @@ export class Autopilot {
         label: LABELS.needsYou.name,
         comment: `Autopilot needs you: ${reason}\n\nAdd the \`${LABELS.ready.name}\` label again to start over.`,
       },
+    });
+    const { key, alert } = needsYouAlert(build, summary);
+    // The alert doesn't wait for GitHub, and a channel that is down doesn't hold up the build.
+    void this.deps.alerts?.raise(key, alert).catch((error: unknown) => {
+      console.error("Could not send the autopilot alert:", message(error));
     });
     await this.deliver(build);
   }
@@ -1021,7 +1060,11 @@ export class Autopilot {
         ? ` Its work so far is on the local branch \`${build.branch}\`.`
         : "";
       const why = unsaved ? ` Its last changes couldn't be committed: ${unsaved}` : kept;
-      await this.giveUp(build, `The dashboard stopped while this build was running.${why}`);
+      await this.giveUp(
+        build,
+        `The dashboard stopped while this build was running.${why}`,
+        "The dashboard restarted while it was building",
+      );
       await this.close(build, build.worktree && existsSync(build.worktree) ? build.worktree : null);
     }
   }

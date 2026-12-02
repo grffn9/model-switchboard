@@ -8,6 +8,7 @@ import {
   UsageLedger,
 } from "model-backends";
 import { appAdapters } from "./adapters/index.ts";
+import { Alerts, AlertWatch, takeAlertChannel } from "./alerts.ts";
 import { Autopilot } from "./autopilot.ts";
 import { execText, shellCheck } from "./commands.ts";
 import { checkoutRoot, ConfigError, loadConfig, REPO_ROOT } from "./config.ts";
@@ -25,6 +26,11 @@ import { SetupService } from "./setup.ts";
 const HOST = "127.0.0.1"; // The API can spend quota, so it is never exposed to the network.
 
 async function main(): Promise<void> {
+  // First, so no MCP server, CLI or check started from here can see where alerts go.
+  const alerts = new Alerts({
+    channel: takeAlertChannel(process.env),
+    file: path.join(REPO_ROOT, "data", "alerts.json"),
+  });
   const config = loadConfig();
   const port = Number(process.env.SWITCHBOARD_PORT || 4319);
   if (!Number.isInteger(port) || port < 1 || port > 65535) {
@@ -90,7 +96,10 @@ async function main(): Promise<void> {
     runCheck: shellCheck(process.env),
     file: path.join(REPO_ROOT, "data", "autopilot.json"),
     worktrees: path.join(REPO_ROOT, "data", "worktrees"),
+    alerts,
   });
+  // Only with somewhere to send alerts: it reads provider usage on a timer to spot expired sign-ins.
+  const watch = alerts.enabled ? new AlertWatch({ alerts, engine }) : null;
   const server = createServer(engine, mcp, path.join(REPO_ROOT, "public"), {
     sessions,
     workspaceRoots: config.workspaces.roots,
@@ -122,6 +131,8 @@ async function main(): Promise<void> {
       const repos = config.autopilot.repos.length;
       console.log(`Autopilot: watching ${repos} repo${repos === 1 ? "" : "s"}`);
     }
+    if (alerts.enabled) console.log("Alerts: on");
+    watch?.start();
     if (shouldOpenBrowser(process.argv, process.env, process.platform)) openBrowser(url);
   });
   void autopilot.start().catch((error: unknown) => {
@@ -132,6 +143,7 @@ async function main(): Promise<void> {
   const shutdown = () => {
     if (stopping) return;
     stopping = true;
+    watch?.stop();
     autopilot.stop();
     sessions.stopAll();
     server.closeAllConnections();
