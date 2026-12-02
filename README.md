@@ -180,7 +180,7 @@ The dashboard can run around the clock on a Linux server, such as a VPS, so auto
    - **Codex:** `codex login --device-auth` gives you a code to enter on your own computer. Turn on device code sign-in in your ChatGPT security settings first, or copy `~/.codex/auth.json` from a computer where you are signed in; it holds your tokens, so treat it like a password.
    - **GitHub:** `gh auth login` gives you a code to enter on GitHub. Autopilot and Copilot's live usage use it.
 
-3. **Run it as a service.** Copy the three files in `deploy/systemd` to `~/.config/systemd/user/`. The dashboard finds programs only on the `PATH` set in the two `.service` files, so check that it covers every folder `command -v node git gh claude codex copilot agy` prints. Then:
+3. **Run it as a service.** Copy the files in `deploy/systemd` to `~/.config/systemd/user/`. The dashboard finds programs only on the `PATH` set in the `.service` files, so check that it covers every folder `command -v node git gh claude codex copilot agy` prints. To hear when it needs you, set `SWITCHBOARD_ALERT_URL` in `.env`, as [Alerts](#alerts) describes. Then:
 
    ```bash
    systemctl --user daemon-reload
@@ -206,9 +206,22 @@ If `npm ci` fails, or the new version doesn't answer within 2 minutes of the res
 npm run deploy -- systemctl --user restart model-switchboard.service
 ```
 
+### Alerts
+
+Set `SWITCHBOARD_ALERT_URL` in `.env` and the dashboard tells you when it needs you. An [ntfy](https://ntfy.sh) topic such as `https://ntfy.sh/<a-long-random-name>` pushes to the ntfy phone app, a Slack or Discord webhook posts to its channel, and any other URL gets a JSON POST with `title`, `message`, `link`, `priority` and `text`. For an ntfy server of your own, also set `SWITCHBOARD_ALERT_FORMAT=ntfy`, since its URL can't tell. Anyone with the URL can post to it, and anyone who knows an ntfy.sh topic can read it, so treat it like a password. Send a test with `npm run alert -- test`, then restart the dashboard.
+
+Each event alerts once:
+
+- **Autopilot needs you:** an issue it handed back as `autopilot: needs-you`, linked. The issue's comment says why.
+- **A sign-in expired or was revoked:** an account's Claude, Codex or GitHub sign-in is missing, expired or rejected, so its usage can't be read. While alerts are on, the dashboard reads usage every 5 minutes, even with no one using it. You hear again only after a reading has worked in between.
+- **The dashboard crashed:** `model-switchboard.service` runs `model-switchboard-alert@.service` through `OnFailure=` each time it fails. A crash loop sends one alert, then none until the dashboard has stayed up for 10 minutes.
+- **A deploy failed or was rolled back:** once per distinct failure, so an update refused every 15 minutes for the same reason alerts once. A deploy that works, or finds nothing to do, clears them.
+
+An alert never carries prompt or issue text; one from autopilot names the repo and issue number instead. Values of environment variables that look secret, and the alert URL, are taken out of every alert, and the URL is removed from the environment the dashboard's CLIs, MCP servers and checks inherit. An alert that can't be sent is tried again for a day, and what was sent is kept in `data/alerts.json`, so a restart doesn't send it twice.
+
 ### What still needs you
 
-Autopilot never merges, so its PRs wait for you or your own merge step, and issues it gives up on are labelled `autopilot: needs-you`. The dashboard never refreshes the Claude and Codex sign-ins; their CLIs do that each time they run, so a busy server keeps them fresh, but a sign-in that is revoked, such as by a password change, takes that account out of routing until you sign in again. Nothing alerts you to any of these yet, so check the dashboard now and then.
+Autopilot never merges, so its PRs wait for you or your own merge step, and issues it gives up on are labelled `autopilot: needs-you`. The dashboard never refreshes the Claude and Codex sign-ins; their CLIs do that each time they run, so a busy server keeps them fresh, but a sign-in that is revoked, such as by a password change, takes that account out of routing until you sign in again. With `SWITCHBOARD_ALERT_URL` set, you hear about both, and about crashes and failed deploys, as [Alerts](#alerts) describes; PRs waiting for your review don't alert, so check GitHub for those. Without it nothing alerts you, so check the dashboard now and then.
 
 ## Security
 
@@ -218,7 +231,7 @@ The server binds to `127.0.0.1` and rejects other hosts and cross-site requests,
 ssh -L 4319:localhost:4319 your-vps
 ```
 
-In a chat, CLI backends run with tools disabled in an empty folder, so a routed prompt can only produce text. In a session with a folder they run there with tools on and approvals skipped, so pick only folders you would let Claude Code or Copilot change on their own; an agent that times out (after two hours) is not restarted on another backend, since it may have changed files. API keys are removed from their environment in both cases, which also stops a subscription CLI from silently billing an API key. Prompt text is not stored in the usage database. Sessions, prompts included, are saved as JSON under `data/sessions` on this machine (`SWITCHBOARD_SESSIONS` moves them), and deleting a session removes its file. Live usage checks send the GitHub token only to `api.github.com`, the Claude Code sign-in only to `api.anthropic.com` and the Codex sign-in only to `chatgpt.com`, and none appears in the dashboard's API. Autopilot builds only issues labelled ready by the GitHub accounts you list, never merges, pushes and opens PRs itself with your `gh` sign-in rather than leaving that to the agent, and runs check commands without API keys or GitHub tokens. Its state, with issue titles but no issue text, is in `data/autopilot.json`. In a chat, Codex runs with every tool feature off, web search off and a read-only sandbox, and ignores your Codex config and rules, so it can't load your MCP servers or plugins.
+In a chat, CLI backends run with tools disabled in an empty folder, so a routed prompt can only produce text. In a session with a folder they run there with tools on and approvals skipped, so pick only folders you would let Claude Code or Copilot change on their own; an agent that times out (after two hours) is not restarted on another backend, since it may have changed files. API keys are removed from their environment in both cases, which also stops a subscription CLI from silently billing an API key. Prompt text is not stored in the usage database. Sessions, prompts included, are saved as JSON under `data/sessions` on this machine (`SWITCHBOARD_SESSIONS` moves them), and deleting a session removes its file. Live usage checks send the GitHub token only to `api.github.com`, the Claude Code sign-in only to `api.anthropic.com` and the Codex sign-in only to `chatgpt.com`, and none appears in the dashboard's API. Autopilot builds only issues labelled ready by the GitHub accounts you list, never merges, pushes and opens PRs itself with your `gh` sign-in rather than leaving that to the agent, and runs check commands without API keys or GitHub tokens. Its state, with issue titles but no issue text, is in `data/autopilot.json`. Alerts go only to the URL in `SWITCHBOARD_ALERT_URL`, which no CLI, MCP server or check can see, and carry no prompt or issue text. In a chat, Codex runs with every tool feature off, web search off and a read-only sandbox, and ignores your Codex config and rules, so it can't load your MCP servers or plugins.
 
 ## Develop
 
