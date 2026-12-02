@@ -830,9 +830,10 @@ function renderAutopilot(view, focus = null) {
   const head = el("div", "row");
   const tone = view.enabled && !view.paused ? "good" : "off";
   head.append(el("span", `status ${tone}`, autopilotStatus(view)));
-  if (view.enabled) {
+  // Builds can be asked for with polling off, so a pause can still be lifted then.
+  if (view.enabled || view.paused) {
     const actions = el("span", "autopilot-actions");
-    if (!view.paused) {
+    if (view.enabled && !view.paused) {
       const check = autopilotButton("Check now", "Check GitHub for ready issues now", "check", () =>
         api("/api/autopilot/poll", {}),
       );
@@ -852,11 +853,11 @@ function renderAutopilot(view, focus = null) {
   const nodes = [head, el("p", "footnote", autopilotSummary(view))];
   if (view.enabled) {
     nodes.push(el("p", "footnote", `${lastChecked(view, Date.now())} ${capsText(view)}`));
-    if (view.error) {
-      const error = el("p", "footnote autopilot-error", `Last check failed: ${view.error}`);
-      error.setAttribute("role", "status");
-      nodes.push(error);
-    }
+  }
+  if (view.error) {
+    const error = el("p", "footnote autopilot-error", `Last check failed: ${view.error}`);
+    error.setAttribute("role", "status");
+    nodes.push(error);
   }
   if (view.builds.length) {
     const list = el("ul", "autopilot-builds");

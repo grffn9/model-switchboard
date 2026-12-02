@@ -9,6 +9,7 @@ export const STATE_LABELS = {
   fixing: "Fixing",
   opening: "Opening PR",
   "pr-open": "PR open",
+  merged: "Merged",
   "refine-goal": "Refine goal",
   "needs-you": "Needs you",
   skipped: "Skipped",
@@ -24,7 +25,7 @@ const ACTIVE = new Set(["drafting", "building", "checking", "reviewing", "fixing
  */
 export function stateTone(state) {
   if (ACTIVE.has(state)) return "running";
-  if (state === "pr-open") return "good";
+  if (state === "pr-open" || state === "merged") return "good";
   if (state === "needs-you" || state === "refine-goal") return "warning";
   return "off";
 }
@@ -59,6 +60,9 @@ export function autopilotStatus(view) {
  * @returns {string}
  */
 export function autopilotSummary(view) {
+  if (!view.enabled && view.paused) {
+    return "Paused: builds asked for from elsewhere wait until you resume. Looking for ready issues is off; turn it on under autopilot in config/switchboard.yaml.";
+  }
   if (!view.enabled) {
     return "Builds issues labelled “autopilot: ready” into pull requests that meet a goal you agree. Turn it on under autopilot in config/switchboard.yaml.";
   }

@@ -1,11 +1,21 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  writeFileSync,
+} from "node:fs";
 import path from "node:path";
 import { withoutSecrets } from "model-backends";
+import { askModels, backendModels, message, modelMaker, runAgentTurn } from "./agents.ts";
 import type { Exec, RunCheck } from "./commands.ts";
 import type { Engine } from "./engine.ts";
 import { folderName } from "./folders.ts";
 import type { SessionStore } from "./sessions.ts";
-import type { AutopilotConfig, AutopilotRepo, ChatMessage } from "./types.ts";
+import type { AutopilotConfig, AutopilotRepo } from "./types.ts";
+
+export { modelMaker };
 
 type Env = Record<string, string | undefined>;
 
@@ -46,6 +56,7 @@ export type BuildState =
   | "fixing"
   | "opening"
   | "pr-open"
+  | "merged"
   | "refine-goal"
   | "needs-you"
   | "skipped";
@@ -143,13 +154,6 @@ export interface AutopilotView {
   builds: Build[];
 }
 
-interface AgentRun {
-  reply: string;
-  error: string | null;
-  stopped: boolean;
-  backends: string[];
-}
-
 interface Outcome {
   stopped: boolean;
   /** Why the build isn't ready to merge, or null when checks pass and the goal is met. */
@@ -180,6 +184,11 @@ export interface AutopilotDeps {
   worktrees: string;
   env?: Env;
   now?: () => number;
+  /**
+   * Model Switchboard's own main checkout, where autopilot never merges, whatever a repo's
+   * `autoMerge` says: a merge there could change the rules autopilot runs by.
+   */
+  ownFolder?: string;
 }
 
 const DAY_MS = 24 * 60 * 60_000;
@@ -187,33 +196,11 @@ const DAY_MS = 24 * 60 * 60_000;
 const MAX_KEPT = 30;
 /** Bigger diffs are left unreviewed rather than cut, since a partial review could approve. */
 const MAX_REVIEW_DIFF = 200_000;
-/** Models asked for a draft or a verdict before autopilot gives up on one. */
-const MAX_ASKED = 3;
 const MAX_OUTPUT_IN_PR = 3_000;
 const MAX_OUTPUT_IN_PROMPT = 8_000;
 const MAX_BODY = 60_000;
 const TEST_FILE =
   /(^|\/)(tests?|__tests__|specs?)\/|\.(test|spec)\.[cm]?[jt]sx?$|_test\.(go|py|rb)$|(^|\/)test_[^/]+\.py$/i;
-
-/** Which company made a model, read from its id, so a review can come from somewhere else. */
-const MAKERS: [RegExp, string][] = [
-  [/claude|fable|opus|sonnet|haiku/i, "Anthropic"],
-  [/gpt|codex|(^|\/)o\d/i, "OpenAI"],
-  [/gemini|gemma/i, "Google"],
-  [/grok/i, "xAI"],
-  [/mistral|codestral|devstral|magistral/i, "Mistral"],
-  [/deepseek/i, "DeepSeek"],
-  [/llama/i, "Meta"],
-  [/qwen/i, "Qwen"],
-  [/kimi|moonshot/i, "Moonshot"],
-  [/(^|\/)mai-|microsoft\//i, "Microsoft"],
-];
-
-/** A model's maker, or the model id itself when it isn't one we know, so it matches only itself. */
-export function modelMaker(model: string): string {
-  return MAKERS.find(([pattern]) => pattern.test(model))?.[1] ?? model.toLowerCase();
-}
-
 /** The part of a branch name that comes from the issue's title. */
 export function slugify(title: string): string {
   const slug = title
@@ -226,6 +213,22 @@ export function slugify(title: string): string {
     .slice(0, 40)
     .replace(/-+$/, "");
   return slug || "issue";
+}
+
+/** Whether two folders are the same one, through links and the case the disk ignores. */
+export function sameFolder(a: string, b: string): boolean {
+  const real = (folder: string) => {
+    try {
+      return realpathSync.native(folder);
+    } catch {
+      return path.resolve(folder);
+    }
+  };
+  const [first, second] = [real(a), real(b)];
+  if (process.platform === "win32" || process.platform === "darwin") {
+    return first.toLowerCase() === second.toLowerCase();
+  }
+  return first === second;
 }
 
 /** A code fence longer than any run of backticks in `text`, so the text can't close it. */
@@ -241,10 +244,6 @@ function fenced(text: string, language = ""): string {
 
 function tail(text: string, max: number): string {
   return text.length > max ? `…${text.slice(-max)}` : text;
-}
-
-function message(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
 }
 
 /** The start of a model's text on one line, for a note. */
@@ -397,13 +396,17 @@ export function buildPrompt(input: {
   branch: string;
   base: string;
   checks: string[];
+  /** Paths the build may not change, such as acceptance tests. */
+  locked?: string[];
   /**
    * Set when this build carries on from an earlier one's branch: why that build handed the goal
    * back, or "" when that isn't known.
    */
   resumed?: string | null;
+  /** Whether the branch is behind the default branch, which merging in would conflict with. */
+  behind?: boolean;
 }): string {
-  const { repo, issue, goal, branch, base, checks, resumed } = input;
+  const { repo, issue, goal, branch, base, checks, locked = [], resumed, behind } = input;
   const where =
     typeof resumed === "string"
       ? `You are in a git worktree on branch ${branch}, which already has the commits of an earlier build toward this goal: carry on from them. The goal may have been refined since.`
@@ -413,6 +416,12 @@ export function buildPrompt(input: {
     `Work on GitHub issue #${issue.number} in ${repo} until its goal is met. ${where} No one is watching, so make the decisions yourself instead of asking questions.`,
     "",
     ...(resumed ? ["Why the earlier build stopped:", "", resumed.trim(), ""] : []),
+    ...(behind
+      ? [
+          `This branch is behind ${base}, and merging it in conflicts. Start by merging origin/${base} and resolving the conflicts, then carry on.`,
+          "",
+        ]
+      : []),
     "The goal is the definition of done, and its author agreed it before this build started. When you finish, the repo's checks run and a model from another company checks your diff against every point of the goal. Anything it finds unmet comes back to you.",
     "",
     "Goal:",
@@ -430,6 +439,11 @@ export function buildPrompt(input: {
       ? `- The checks are ${quoted(checks)}. Run them yourself before you finish.`
       : "- The repo has no checks set up here, so test your change yourself.",
     "- Never weaken, skip or delete existing tests to get the checks to pass.",
+    ...(locked.length
+      ? [
+          `- These paths are locked, and a build that changes them doesn't count: ${quoted(locked)}. They hold the acceptance tests that check your work from outside, so make them pass without touching them.`,
+        ]
+      : []),
     "- Do only what the goal asks. If it can't be met as written, because it contradicts itself or the code or needs a decision only its author can make, commit what you have and reply with only a line that starts GOAL QUESTION: and says what in the goal has to change. Never do that because the work is hard or slow.",
     `- When you are done, reply with only the pull request description. Follow the repo's pull request template if it has one (such as .github/pull_request_template.md), and include "Closes #${issue.number}".`,
   ].join("\n");
@@ -458,6 +472,69 @@ export function changedFiles(porcelain: string): string[] {
 /** Sends files the checks changed or added back to the agent to commit or prevent. */
 export function fixChangedFilesPrompt(porcelain: string): string {
   return `Running the checks changed or added these files: ${changedFiles(porcelain).join(", ")}. Commit them if they belong in this change, such as code a formatter rewrote, or stop the checks from leaving them, such as by adding them to .gitignore. Then commit, and reply again with only the full pull request description.`;
+}
+
+/**
+ * A locked entry as a repo-relative path with `/` between folders, or null when it can't name
+ * anything in the repo: empty, absolute, outside it, or a pattern rather than a path.
+ */
+export function lockedEntry(entry: string): string | null {
+  const slashed = entry.trim().replaceAll("\\", "/");
+  if (!slashed || slashed.startsWith("/") || /^[a-z]:/i.test(slashed) || /[*?[\]]/.test(slashed)) {
+    return null;
+  }
+  const bare = path.posix.normalize(slashed).replace(/\/+$/, "");
+  if (!bare || bare === "." || bare === ".." || bare.startsWith("../")) return null;
+  return slashed.endsWith("/") ? `${bare}/` : bare;
+}
+
+/** Whether a path, with `/` between folders, is under a locked entry: a file or a folder. */
+function isLocked(file: string, entry: string): boolean {
+  const locked = lockedEntry(entry);
+  if (!locked) return false;
+  if (locked.endsWith("/")) return file.startsWith(locked);
+  return file === locked || file.startsWith(`${locked}/`);
+}
+
+/**
+ * The paths in `git diff --name-status` output: NUL-separated with `-z`, which keeps names as
+ * they are, or one change per line with tabs. Renames and copies give both their paths.
+ */
+function changedPaths(nameStatus: string): string[] {
+  if (!nameStatus.includes("\0")) {
+    return nameStatus
+      .split(/\r?\n/)
+      .filter((line) => line.trim())
+      .flatMap((line) => line.split("\t").slice(1));
+  }
+  const fields = nameStatus.split("\0");
+  const paths: string[] = [];
+  for (let index = 0; index < fields.length;) {
+    const status = fields[index] ?? "";
+    if (!status) {
+      index += 1;
+      continue;
+    }
+    const count = /^[RC]/.test(status) ? 2 : 1;
+    paths.push(...fields.slice(index + 1, index + 1 + count));
+    index += 1 + count;
+  }
+  return paths;
+}
+
+/** The locked paths a diff adds, changes, renames or deletes, from `git diff --name-status`. */
+export function lockedChanges(nameStatus: string, locked: string[]): string[] {
+  if (!locked.length) return [];
+  const touched = new Set<string>();
+  for (const file of changedPaths(nameStatus).map((entry) => entry.replaceAll("\\", "/"))) {
+    if (locked.some((entry) => isLocked(file, entry))) touched.add(file);
+  }
+  return [...touched];
+}
+
+/** Sends locked paths the build changed back to the agent to restore. */
+export function fixLockedPrompt(paths: string[], base: string): string {
+  return `You changed paths that are locked: ${paths.join(", ")}. Builds may not change them, since they hold the acceptance tests that check the work from outside. Put each back as it is on ${base} (\`git checkout origin/${base} -- <path>\`, or delete a file you added), and meet the goal without changing them. Then commit, and reply again with only the full pull request description.`;
 }
 
 /** Sends the goal points a reviewer found unmet back to the agent. */
@@ -632,6 +709,10 @@ export class Autopilot {
   private readonly running = new Map<string, Promise<void>>();
   private readonly repos = new Map<string, RepoInfo>();
   private viewer: string | null = null;
+  /** Model Switchboard's own repo on GitHub, where autopilot never merges; "" when unknown. */
+  private ownName: string | null = null;
+  /** Handing back builds a restart cut short; nothing starts until it's done. */
+  private recovering: Promise<void> = Promise.resolve();
   private timer: ReturnType<typeof setInterval> | null = null;
   private polling: Promise<void> | null = null;
   private lastPollAt: number | null = null;
@@ -693,10 +774,13 @@ export class Autopilot {
     this.save();
   }
 
-  /** Hands back builds a restart cut short, then checks GitHub on the configured interval. */
+  /**
+   * Hands back builds a restart cut short, then checks GitHub on the configured interval. With
+   * polling off this still runs, since builds asked for with `buildIssue` need both.
+   */
   async start(): Promise<void> {
-    if (!this.config.enabled) return;
-    await this.recover();
+    this.recovering = this.recover();
+    await this.recovering;
     void this.poll();
     this.timer = setInterval(() => void this.poll(), this.config.pollMs);
     this.timer.unref();
@@ -766,11 +850,11 @@ export class Autopilot {
   }
 
   /**
-   * Retries issue updates that failed earlier, then, unless paused, checks every repo for ready
-   * issues and starts what the caps allow. One check at a time.
+   * Retries issue updates that failed earlier, then, when polling is on and not paused, checks
+   * every repo for ready issues and starts what the caps allow. One check at a time.
    */
   poll(): Promise<void> {
-    if (!this.config.enabled || this.stopping) return Promise.resolve();
+    if (this.stopping) return Promise.resolve();
     this.polling ??= this.pollAll().finally(() => {
       this.polling = null;
     });
@@ -778,13 +862,14 @@ export class Autopilot {
   }
 
   private async pollAll(): Promise<void> {
+    await this.recovering;
     const errors: string[] = [];
     for (const build of this.saved.builds.filter((entry) => entry.pending)) {
       if (!(await this.deliver(build))) {
         errors.push(`#${build.issue}: couldn't update the issue yet (${build.handoffError})`);
       }
     }
-    if (!this.saved.paused) {
+    if (this.config.enabled && !this.saved.paused) {
       for (const repo of this.config.repos) {
         try {
           await this.pollRepo(repo);
@@ -835,7 +920,7 @@ export class Autopilot {
       const now = await this.issueNow(info, issue.number, repo.folder);
       if (!this.canLaunch()) return;
       if (now.ready && this.mayStart(`${info.name}#${issue.number}`)) {
-        this.launch(info, repo, now.issue);
+        void this.launch(info, repo, now.issue);
       }
     }
   }
@@ -855,7 +940,7 @@ export class Autopilot {
     info: RepoInfo,
     number: number,
     folder: string,
-  ): Promise<{ issue: Issue; ready: boolean }> {
+  ): Promise<{ issue: Issue; ready: boolean; open: boolean }> {
     const data = JSON.parse(
       await this.gh(
         [
@@ -877,7 +962,8 @@ export class Autopilot {
       url: data.url ?? "",
     };
     const labelled = (data.labels ?? []).some((label) => label.name === LABELS.ready.name);
-    return { issue, ready: labelled && data.state?.toUpperCase() === "OPEN" };
+    const open = data.state?.toUpperCase() === "OPEN";
+    return { issue, ready: labelled && open, open };
   }
 
   private async repoInfo(repo: AutopilotRepo): Promise<RepoInfo> {
@@ -991,7 +1077,7 @@ export class Autopilot {
    * daily cap, or builds toward it. A build after the goal came back to you carries on from the
    * last build's branch.
    */
-  private launch(info: RepoInfo, repo: AutopilotRepo, issue: Issue): void {
+  private launch(info: RepoInfo, repo: AutopilotRepo, issue: Issue): Promise<void> {
     const now = this.now();
     const id = `${info.name}#${issue.number}`;
     // The latest build of this issue, if it left work on a branch and no pull request.
@@ -1019,6 +1105,35 @@ export class Autopilot {
       this.running.delete(build.id);
     });
     this.running.set(build.id, pipeline);
+    return pipeline;
+  }
+
+  /**
+   * Builds one issue now, for the app orchestrator: no poll and no labeller check, since the
+   * caller filed the issue from your charter itself. Pause and your caps still apply. Resolves
+   * with the build once it is over, or null when it can't start now: paused, at a cap, shutting
+   * down, already building, or with an issue update GitHub hasn't taken yet.
+   */
+  async buildIssue(repo: AutopilotRepo, number: number): Promise<Build | null> {
+    // A build recovery is still handing back mustn't be confused with a new one.
+    await this.recovering;
+    if (!this.canLaunch()) return null;
+    const info = await this.repoInfo(repo);
+    const id = `${info.name}#${number}`;
+    if (!this.mayStart(id)) return null;
+    const now = await this.issueNow(info, number, repo.folder);
+    const last = () => this.saved.builds.find((entry) => entry.id === id);
+    if (!now.open) {
+      // Its pull request merged and closed it, such as just before a restart: that's the result.
+      const merged = last();
+      if (merged?.state === "merged") return structuredClone(merged);
+      throw new Error(`issue #${number} is closed`);
+    }
+    if (!this.canLaunch() || !this.mayStart(id)) return null;
+    await this.launch(info, repo, now.issue);
+    const build = last();
+    // Shutting down mid-build leaves it in progress, for the next start to hand back.
+    return build && !ACTIVE.includes(build.state) ? structuredClone(build) : null;
   }
 
   /**
@@ -1029,9 +1144,10 @@ export class Autopilot {
     try {
       const answer = await this.ask(
         draftGoalPrompt({ repo: info.name, issue, checks: repo.checks }),
-        new Set(),
-        (text) => cleanDraft(text) || null,
-        "no model gave a draft",
+        {
+          accept: (text) => cleanDraft(text) || null,
+          noAnswer: "no model gave a draft",
+        },
       );
       this.live();
       const ready = `then add the \`${LABELS.ready.name}\` label again to start the build`;
@@ -1128,6 +1244,9 @@ export class Autopilot {
       await this.git(add, folder);
       worktree = target;
       this.live();
+      // Carried-on work is brought up to date, so it is checked and judged against the base as
+      // it is now, acceptance tests included.
+      const behind = carryOn && !(await this.mergeBase(worktree, info.base));
       const session = this.deps.sessions.create(worktree, {
         group: folder,
         title: `#${issue.number} ${issue.title}`,
@@ -1142,8 +1261,9 @@ export class Autopilot {
         sessionId: session.id,
         key,
         worktree,
+        behind,
       });
-      await this.finish(build, info, issue, goal, worktree, outcome);
+      await this.finish(build, info, repo, issue, goal, worktree, outcome);
     } catch (error) {
       // Shutting down: the build stays in progress, and the next start hands it back.
       if (this.stopping) return;
@@ -1189,9 +1309,9 @@ export class Autopilot {
     issue: Issue,
     goal: string,
     resumed: string | null,
-    run: { sessionId: string; key: string; worktree: string },
+    run: { sessionId: string; key: string; worktree: string; behind: boolean },
   ): Promise<Outcome> {
-    const { sessionId, key, worktree } = run;
+    const { sessionId, key, worktree, behind } = run;
     const { fixRounds } = this.config;
     const makers = new Set<string>();
     let prompt = buildPrompt({
@@ -1201,7 +1321,9 @@ export class Autopilot {
       branch: build.branch,
       base: info.base,
       checks: repo.checks,
+      locked: repo.locked,
       resumed,
+      behind,
     });
     let description = "";
     for (let round = 0; ; round += 1) {
@@ -1210,9 +1332,10 @@ export class Autopilot {
         round,
         note: round ? `Fix round ${round} of ${fixRounds}` : "The agent is working",
       });
-      const agent = await this.runAgent(sessionId, key, prompt);
       this.live();
-      const models = this.models();
+      const agent = await runAgentTurn(this.deps.sessions, sessionId, key, prompt);
+      this.live();
+      const models = backendModels(this.deps.engine);
       for (const id of agent.backends) {
         const backend = models.get(id);
         makers.add(modelMaker(backend?.model ?? id));
@@ -1243,6 +1366,24 @@ export class Autopilot {
       await this.commitLeftovers(worktree, "Commit changes the agent left uncommitted");
       const sha = (await this.git(["rev-parse", "HEAD"], worktree)).trim();
       const after = `after ${round} of ${fixRounds} fix rounds`;
+
+      // Against the base's tip, not where the branch left it, so restoring a path from the base
+      // always clears it, and a branch behind the base can't keep old acceptance tests.
+      const touched = lockedChanges(
+        await this.git(["diff", "-z", "--name-status", `origin/${info.base}`, sha], worktree),
+        repo.locked ?? [],
+      );
+      if (touched.length) {
+        if (round < fixRounds) {
+          prompt = fixLockedPrompt(touched, info.base);
+          continue;
+        }
+        return outcome({
+          description,
+          sha,
+          refine: `The build still changes locked paths ${after}: ${touched.join(", ")}.`,
+        });
+      }
 
       this.update(build, { state: "checking", note: "Running the checks" });
       const checks = await this.runChecks(repo.checks, worktree);
@@ -1297,6 +1438,7 @@ export class Autopilot {
   private async finish(
     build: Build,
     info: RepoInfo,
+    repo: AutopilotRepo,
     issue: Issue,
     goal: string,
     worktree: string,
@@ -1413,13 +1555,85 @@ export class Autopilot {
         `${outcome.failure}. The draft pull request ${prUrl} has the details.`,
       );
     }
+    if (!(await this.merges(repo, info))) {
+      this.update(build, {
+        state: "pr-open",
+        prUrl,
+        note: "Checks pass and the goal is met",
+        pending: { label: LABELS.prOpen.name, comment: null },
+      });
+      return this.deliver(build);
+    }
+    this.update(build, { prUrl, note: "Merging the pull request" });
+    // Only what was checked and judged against the base as it is now may merge.
+    await this.git(["fetch", "origin", "--prune"], worktree);
+    if (!(await this.contains(worktree, sha, `origin/${info.base}`))) {
+      return this.giveUp(
+        build,
+        `${info.base} moved on while this built, so ${prUrl} wasn't merged: it was never checked against the new ${info.base}.`,
+      );
+    }
+    try {
+      const number = prUrl.match(/\/pull\/(\d+)/)?.[1] ?? prUrl;
+      await this.gh(
+        ["pr", "merge", number, "--repo", info.name, "--squash", "--match-head-commit", sha],
+        worktree,
+      );
+    } catch (error) {
+      return this.giveUp(
+        build,
+        `The goal is met and ${prUrl} is open, but autopilot couldn't merge it: ${message(error)}.`,
+      );
+    }
+    // Merging closes the issue, through the pull request's "Closes" line.
     this.update(build, {
-      state: "pr-open",
-      prUrl,
-      note: "Checks pass and the goal is met",
+      state: "merged",
+      note: "Checks pass, the goal is met, and the pull request is merged",
       pending: { label: LABELS.prOpen.name, comment: null },
     });
     await this.deliver(build);
+  }
+
+  /**
+   * Whether autopilot merges the repo's met goals: when it says so, and never in its own repo,
+   * whether reached through the same folder, a link to it, or another clone of it.
+   */
+  private async merges(repo: AutopilotRepo, info: RepoInfo): Promise<boolean> {
+    if (!repo.autoMerge) return false;
+    const own = this.deps.ownFolder;
+    if (!own) return true;
+    if (sameFolder(repo.folder, own)) return false;
+    this.ownName ??= await this.gh(
+      ["repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"],
+      own,
+    )
+      .then((name) => name.trim())
+      .catch(() => "");
+    return !this.ownName || this.ownName.toLowerCase() !== info.name.toLowerCase();
+  }
+
+  /** Whether `commit` has `ancestor` in its history. */
+  private async contains(worktree: string, commit: string, ancestor: string): Promise<boolean> {
+    try {
+      await this.git(["merge-base", "--is-ancestor", ancestor, commit], worktree);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Merges the default branch into a carried-on branch. Returns whether it went in; on a conflict
+   * the merge is undone, and the agent is asked to do it.
+   */
+  private async mergeBase(worktree: string, base: string): Promise<boolean> {
+    try {
+      await this.git(["merge", "--no-edit", `origin/${base}`], worktree);
+      return true;
+    } catch {
+      await this.git(["merge", "--abort"], worktree).catch(() => "");
+      return false;
+    }
   }
 
   /** Moves the issue to needs-you and says why on it, retrying later if GitHub is down. */
@@ -1502,35 +1716,6 @@ export class Autopilot {
     }
   }
 
-  private async runAgent(sessionId: string, key: string, text: string): Promise<AgentRun> {
-    this.live();
-    this.deps.sessions.send(sessionId, { text }, key);
-    const backends: string[] = [];
-    for await (const event of this.deps.sessions.follow(sessionId, 0)) {
-      if (event.type === "attempt" && !backends.includes(event.backend)) {
-        backends.push(event.backend);
-      }
-    }
-    const last = this.deps.sessions.get(sessionId).messages.at(-1);
-    if (last?.role !== "assistant") {
-      return { reply: "", error: "The run ended early", stopped: true, backends };
-    }
-    return {
-      reply: last.content,
-      error: last.error ?? null,
-      stopped: last.stopped === true,
-      backends,
-    };
-  }
-
-  private models(): Map<string, { label: string; model: string }> {
-    return new Map(
-      this.deps.engine
-        .status()
-        .backends.map((backend) => [backend.id, { label: backend.label, model: backend.model }]),
-    );
-  }
-
   private async runChecks(commands: string[], worktree: string): Promise<CheckResult[]> {
     const results: CheckResult[] = [];
     let failed = false;
@@ -1552,56 +1737,6 @@ export class Autopilot {
     return results;
   }
 
-  /**
-   * Asks models for a tool-free answer, best ranked first and none by a maker in `avoid`, until
-   * one finishes a reply that `accept` takes. Returns what it took and who gave it, or why none did.
-   */
-  private async ask<T>(
-    prompt: string,
-    avoid: Set<string>,
-    accept: (text: string) => T | null,
-    noAnswer: string,
-  ): Promise<{ result: T; label: string } | { why: string }> {
-    const messages: ChatMessage[] = [{ role: "user", content: prompt }];
-    const hints = { task: "code" as const, priority: "quality" as const };
-    let candidates;
-    try {
-      const decision = await this.deps.engine.route(
-        { messages, hints: { ...hints, useDecisionModel: false } },
-        this.controller.signal,
-      );
-      candidates = decision.candidates;
-    } catch (error) {
-      return { why: `no model could take it (${message(error)})` };
-    }
-    const models = this.models();
-    const others = candidates.filter(
-      (candidate) => !avoid.has(modelMaker(models.get(candidate.id)?.model ?? candidate.id)),
-    );
-    if (!others.length) {
-      return {
-        why: avoid.size
-          ? `no model from a maker other than ${[...avoid].join(", ")} is available`
-          : "no model is available",
-      };
-    }
-    for (const candidate of others.slice(0, MAX_ASKED)) {
-      this.live();
-      let text = "";
-      let finished = false;
-      for await (const event of this.deps.engine.run(
-        { messages, hints: { ...hints, backend: candidate.id }, alone: true },
-        this.controller.signal,
-      )) {
-        if (event.type === "text") text += event.text;
-        if (event.type === "done") finished = true;
-      }
-      const result = finished ? accept(text) : null;
-      if (result !== null) return { result, label: candidate.label };
-    }
-    return { why: noAnswer };
-  }
-
   /** A tool-free judgement of commit `sha` against the goal, by a maker that built none of it. */
   private async review(
     info: RepoInfo,
@@ -1619,14 +1754,25 @@ export class Autopilot {
         `the diff is ${diff.length.toLocaleString("en")} characters, too large to review`,
       );
     }
-    const answer = await this.ask(
-      goalCheckPrompt({ repo: info.name, issue, goal, checks, diff }),
-      makers,
-      parseVerdict,
-      "no model from another maker gave a verdict",
-    );
+    const answer = await this.ask(goalCheckPrompt({ repo: info.name, issue, goal, checks, diff }), {
+      accept: parseVerdict,
+      noAnswer: "no model from another maker gave a verdict",
+      avoid: makers,
+    });
     if ("why" in answer) return none(answer.why);
     return { ...answer.result, reviewer: answer.label };
+  }
+
+  /** A tool-free question to the best models, stopped with the dashboard. */
+  private ask<T>(
+    prompt: string,
+    options: { accept: (text: string) => T | null; noAnswer: string; avoid?: Set<string> },
+  ) {
+    return askModels(this.deps.engine, prompt, {
+      ...options,
+      signal: this.controller.signal,
+      live: () => this.live(),
+    });
   }
 
   private async commitLeftovers(worktree: string, text: string): Promise<void> {

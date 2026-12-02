@@ -7,11 +7,13 @@ import { UsageLedger } from "model-backends";
 import {
   Autopilot,
   changedFiles,
-  fixChangedFilesPrompt,
   cleanDraft,
+  fixChangedFilesPrompt,
   goalOf,
   goalQuestion,
   LABELS,
+  lockedChanges,
+  lockedEntry,
   modelMaker,
   parseVerdict,
   prBody,
@@ -26,7 +28,7 @@ import type { CheckOutcome, Exec } from "../src/commands.ts";
 import { Engine } from "../src/engine.ts";
 import { SessionStore } from "../src/sessions.ts";
 import { BackendError } from "../src/types.ts";
-import type { AutopilotConfig, RoutedInput } from "../src/types.ts";
+import type { AutopilotConfig, AutopilotRepo, RoutedInput } from "../src/types.ts";
 import { makeBackend, makeConfig, scriptedAdapters } from "./helpers.ts";
 import type { Script } from "./helpers.ts";
 
@@ -57,12 +59,16 @@ interface GitHubOptions {
   refs?: string[];
   diff?: string;
   nameStatus?: string;
+  /** What each `git diff --name-status` returns in turn, before falling back to nameStatus. */
+  nameStatuses?: string[];
   /** What each `git status --porcelain` returns in turn; clean once they run out. */
   statuses?: string[];
   /** Calls that fail, matched against "file args…", each a number of times. */
   failures?: { pattern: RegExp; times: number }[];
   /** Branches some worktree has checked out, as `git worktree list` reports them. */
   checkedOut?: string[];
+  /** Whether the issues are closed on GitHub. */
+  closed?: boolean;
 }
 
 /** The commit the pretend git reports as HEAD. */
@@ -86,6 +92,7 @@ function fakeGitHub(options: GitHubOptions = {}) {
   const comments: { issue: number; body: string }[] = [];
   const prs: { args: string[]; body: string }[] = [];
   const statuses = [...(options.statuses ?? [])];
+  const nameStatuses = [...(options.nameStatuses ?? [])];
   const failures = (options.failures ?? []).map((failure) => ({ ...failure }));
   const exec: Exec = async (file, args, { cwd, input }) => {
     calls.push({ file, args, cwd, input });
@@ -110,7 +117,8 @@ function fakeGitHub(options: GitHubOptions = {}) {
       if (first === "issue" && second === "view") {
         const issue = issues.find((entry) => entry.number === Number(args[2]));
         const names = [...(labels.get(Number(args[2])) ?? [])];
-        return JSON.stringify({ ...issue, labels: names.map((name) => ({ name })), state: "OPEN" });
+        const state = options.closed ? "CLOSED" : "OPEN";
+        return JSON.stringify({ ...issue, labels: names.map((name) => ({ name })), state });
       }
       if (first === "issue" && second === "edit" && args.includes("--body-file")) {
         const issue = issues.find((entry) => entry.number === Number(args[2]));
@@ -151,7 +159,9 @@ function fakeGitHub(options: GitHubOptions = {}) {
       if (first === "status") return statuses.shift() ?? "";
       if (first === "rev-parse") return `${SHA}\n`;
       if (first === "rev-list") return `${options.commits ?? 2}\n`;
-      if (first === "diff" && second === "--name-status") return options.nameStatus ?? "";
+      if (first === "diff" && args.includes("--name-status")) {
+        return nameStatuses.shift() ?? options.nameStatus ?? "";
+      }
       if (first === "diff") return options.diff ?? "diff --git a/x b/x\n+dark mode\n";
     }
     return "";
@@ -184,6 +194,8 @@ interface Setup {
   noOtherMaker?: boolean;
   checks?: CheckOutcome[];
   config?: Partial<AutopilotConfig>;
+  /** Settings for the one repo autopilot watches, beside its folder and checks. */
+  repo?: Partial<AutopilotRepo>;
   file?: string | null;
 }
 
@@ -237,7 +249,7 @@ function setup(options: Setup = {}) {
   const checked: string[] = [];
   const config: AutopilotConfig = {
     enabled: true,
-    repos: [{ folder: repo, checks: ["npm test"] }],
+    repos: [{ folder: repo, checks: ["npm test"], ...options.repo }],
     pollMs: 60 * 60_000,
     maxRunning: 1,
     maxPerDay: 5,
@@ -1261,6 +1273,290 @@ test("a goal question is read only from the start of the agent's reply", () => {
   // A finished description that mentions the phrase isn't one.
   assert.equal(goalQuestion("Closes #4\n\n**Goal question:** none, it was clear."), null);
   assert.equal(goalQuestion("Goal question: which page?"), null);
+});
+
+test("a build that changes a locked path is sent back to restore it, then opens its PR", async () => {
+  const { github, agentCalls, checked, run } = setup({
+    repo: { locked: ["acceptance/"] },
+    builder: inTurn(["First try.", "Closes #12\n\nRestored the acceptance test."]),
+    github: { nameStatuses: ["M\tacceptance/theme.test.ts\nM\tsrc/theme.ts\n", ""] },
+  });
+  const build = await run();
+  assert.equal(build.state, "pr-open");
+  assert.match(lastPrompt(agentCalls()[0]!.input), /These paths are locked[^\n]*`acceptance\/`/);
+  assert.match(
+    lastPrompt(agentCalls()[1]!.input),
+    /^You changed paths that are locked: acceptance\/theme\.test\.ts\. [^\n]*git checkout origin\/main -- <path>/,
+  );
+  assert.deepEqual(checked, ["npm test"], "the checks wait until the locked paths are back");
+  assert.equal(github.prs.length, 1);
+});
+
+test("a build still changing a locked path when the rounds run out hands the goal back", async () => {
+  const touched = "A\tacceptance/new.test.ts\n";
+  const { github, checked, run } = setup({
+    repo: { locked: ["acceptance/"] },
+    github: { nameStatuses: [touched, touched, touched] },
+  });
+  const build = await run();
+  assert.equal(build.state, "refine-goal");
+  assert.deepEqual(checked, []);
+  assert.equal(github.prs.length, 0);
+  assert.match(
+    build.note,
+    /^The build still changes locked paths after 2 of 2 fix rounds: acceptance\/new\.test\.ts\./,
+  );
+});
+
+test("a repo set to auto-merge merges a met goal's PR itself", async () => {
+  const { github, run } = setup({ repo: { autoMerge: true } });
+  const build = await run();
+  assert.equal(build.state, "merged");
+  assert.equal(build.prUrl, "https://github.com/me/app/pull/99");
+  const [merge] = github.ran(/^gh pr merge/);
+  assert.deepEqual(merge?.args, [
+    "pr",
+    "merge",
+    "99",
+    "--repo",
+    "me/app",
+    "--squash",
+    "--match-head-commit",
+    "c0ffee",
+  ]);
+  // Only after checking the judged commit has the base as it is now.
+  assert.equal(github.ran(/^git merge-base --is-ancestor origin\/main c0ffee$/).length, 1);
+  assert.deepEqual([...(github.labels.get(12) ?? [])], [LABELS.prOpen.name]);
+});
+
+test("a merge that fails leaves the PR open and the issue with you", async () => {
+  const { github, run } = setup({
+    repo: { autoMerge: true },
+    github: { failures: [{ pattern: /^gh pr merge/, times: 1 }] },
+  });
+  const build = await run();
+  assert.equal(build.state, "needs-you");
+  assert.equal(build.prUrl, "https://github.com/me/app/pull/99");
+  assert.match(
+    build.note,
+    /^The goal is met and https:\/\/github\.com\/me\/app\/pull\/99 is open, but autopilot couldn't merge it/,
+  );
+  assert.match(github.comments[0]?.body ?? "", /label again to start over\.$/);
+});
+
+test("autopilot never merges in Model Switchboard's own repo, whatever the repo says", async () => {
+  const { deps, github, repo, run } = setup({ repo: { autoMerge: true } });
+  deps.ownFolder = repo;
+  const build = await run();
+  assert.equal(build.state, "pr-open");
+  assert.equal(github.ran(/^gh pr merge/).length, 0);
+});
+
+test("buildIssue builds an issue now, with no poll or labeller check, and returns the result", async () => {
+  const { autopilot, deps, github } = setup({
+    config: { enabled: false },
+    repo: { autoMerge: true, locked: ["acceptance/"] },
+  });
+  github.labels.get(12)?.clear();
+  const repo = deps.config.repos[0] as AutopilotRepo;
+  const build = await autopilot.buildIssue(repo, 12);
+  assert.equal(build?.state, "merged");
+  assert.equal(build?.issue, 12);
+  assert.equal(github.ran(/^gh issue list/).length, 0);
+  assert.equal(github.ran(/^gh api repos\//).length, 0, "no labeller lookup");
+  assert.equal(autopilot.view().startedToday, 1, "it counts toward the daily cap");
+});
+
+test("buildIssue starts nothing while paused or at a cap", async () => {
+  const { autopilot, deps, github } = setup({ config: { maxPerDay: 1 } });
+  const repo = deps.config.repos[0] as AutopilotRepo;
+  autopilot.setPaused(true);
+  assert.equal(await autopilot.buildIssue(repo, 12), null);
+  assert.equal(github.calls.length, 0);
+  autopilot.setPaused(false);
+  assert.equal((await autopilot.buildIssue(repo, 12))?.state, "pr-open");
+  assert.equal(await autopilot.buildIssue(repo, 12), null, "the day's one build has run");
+});
+
+test("with polling off, a restart still hands back builds it cut short", async () => {
+  const file = path.join(tempDir("autopilot-state-"), "autopilot.json");
+  const { deps, github, repo } = setup({
+    github: { issues: [] },
+    file,
+    config: { enabled: false },
+  });
+  const interrupted: Partial<Build> = {
+    id: "me/app#7",
+    repo: "me/app",
+    folder: repo,
+    issue: 7,
+    title: "Old work",
+    url: "https://x/7",
+    state: "building",
+    branch: "",
+    worktree: "",
+    sessionId: null,
+    prUrl: null,
+    note: "The agent is working",
+    round: 0,
+    models: [],
+    startedAt: 1,
+    updatedAt: 1,
+  };
+  writeFileSync(file, JSON.stringify({ paused: false, started: [], builds: [interrupted] }));
+  const restarted = new Autopilot({ ...deps, file });
+  await restarted.start();
+  restarted.stop();
+  await restarted.idle();
+  assert.equal(restarted.view().builds[0]?.state, "needs-you");
+  assert.deepEqual([...(github.labels.get(7) ?? [])], [LABELS.needsYou.name]);
+  assert.equal(github.ran(/^gh issue list/).length, 0, "it doesn't look for ready issues");
+});
+
+test("locked paths match files and folders, renames on either side", () => {
+  const diff = [
+    "M\tacceptance/a.test.ts",
+    "R090\tsrc/x.ts\tacceptance/x.ts",
+    "D\tLOCK.md",
+    "M\tacceptance-notes.md",
+    "M\tsrc/y.ts",
+  ].join("\n");
+  assert.deepEqual(lockedChanges(diff, ["acceptance/", "./LOCK.md"]), [
+    "acceptance/a.test.ts",
+    "acceptance/x.ts",
+    "LOCK.md",
+  ]);
+  assert.deepEqual(lockedChanges(diff, ["acceptance"]), [
+    "acceptance/a.test.ts",
+    "acceptance/x.ts",
+  ]);
+  assert.deepEqual(lockedChanges(diff, []), []);
+});
+
+test("a goal met against an old base isn't merged", async () => {
+  const { github, run } = setup({
+    repo: { autoMerge: true },
+    github: { failures: [{ pattern: /^git merge-base --is-ancestor/, times: 1 }] },
+  });
+  const build = await run();
+  assert.equal(build.state, "needs-you");
+  assert.equal(github.ran(/^gh pr merge/).length, 0);
+  assert.match(
+    build.note,
+    /^main moved on while this built, so https:\/\/github\.com\/me\/app\/pull\/99 wasn't merged/,
+  );
+});
+
+test("autopilot never merges in another clone of its own repo either", async () => {
+  const { deps, github, run } = setup({ repo: { autoMerge: true } });
+  deps.ownFolder = tempDir("own-clone-");
+  deps.exec = async (file, args, options) =>
+    file === "gh" && args[0] === "repo" && args.includes("--jq")
+      ? "ME/App\n"
+      : github.exec(file, args, options);
+  const build = await run();
+  assert.equal(build.state, "pr-open");
+  assert.equal(github.ran(/^gh pr merge/).length, 0);
+});
+
+test("a carried-on branch takes the base in first, or the agent is told to", async () => {
+  const branch = "switchboard/12-add-dark-mode";
+  const handedBack = { reviews: ["VERDICT: IMPOSSIBLE\n- Contradiction."] };
+  const carryOn = async (conflict: boolean) => {
+    const { deps, github, agentCalls, run } = setup(handedBack);
+    await run();
+    deps.exec = async (file, args, options) => {
+      if (file === "git" && args[0] === "show-ref" && args[3] === `refs/heads/${branch}`) return "";
+      if (conflict && file === "git" && args[0] === "merge" && args[1] === "--no-edit") {
+        throw new ExecError("git merge failed: CONFLICT", "CONFLICT");
+      }
+      return github.exec(file, args, options);
+    };
+    github.labels.get(12)?.add(READY);
+    clock.now += 60_000;
+    await run();
+    return { github, prompt: lastPrompt(agentCalls()[1]!.input) };
+  };
+  const clean = await carryOn(false);
+  assert.equal(clean.github.ran(/^git merge --no-edit origin\/main$/).length, 1);
+  assert.doesNotMatch(clean.prompt, /behind main/);
+  const conflicted = await carryOn(true);
+  assert.equal(conflicted.github.ran(/^git merge --abort$/).length, 1);
+  assert.match(conflicted.prompt, /This branch is behind main, and merging it in conflicts\./);
+});
+
+test("buildIssue on a closed issue returns its merged build, or says it's closed", async () => {
+  const merged = setup({ repo: { autoMerge: true } });
+  const repo = merged.deps.config.repos[0] as AutopilotRepo;
+  assert.equal((await merged.autopilot.buildIssue(repo, 12))?.state, "merged");
+  const closed = setup({ github: { closed: true } });
+  await assert.rejects(
+    closed.autopilot.buildIssue(closed.deps.config.repos[0] as AutopilotRepo, 12),
+    /issue #12 is closed/,
+  );
+  // GitHub now has it closed, as merging left it: the merged build is the answer, not a new one.
+  merged.deps.exec = async (file, args, options) => {
+    const out = await merged.github.exec(file, args, options);
+    return file === "gh" && args[1] === "view" ? out.replace('"OPEN"', '"CLOSED"') : out;
+  };
+  assert.equal((await merged.autopilot.buildIssue(repo, 12))?.state, "merged");
+  assert.equal(merged.github.ran(/^git worktree add/).length, 1);
+});
+
+test("buildIssue waits for a restart's hand-backs before starting anything", async () => {
+  const file = path.join(tempDir("autopilot-state-"), "autopilot.json");
+  const { deps, github, repo } = setup({ file });
+  const stale: Partial<Build> = {
+    id: "me/app#12",
+    repo: "me/app",
+    folder: repo,
+    issue: 12,
+    title: "Add dark mode",
+    url: "https://x/12",
+    state: "building",
+    branch: "",
+    worktree: "",
+    sessionId: null,
+    prUrl: null,
+    note: "The agent is working",
+    round: 0,
+    models: [],
+    startedAt: 1,
+    updatedAt: 1,
+  };
+  writeFileSync(file, JSON.stringify({ paused: false, started: [], builds: [stale] }));
+  const restarted = new Autopilot({ ...deps, file });
+  const started = restarted.start();
+  const build = await restarted.buildIssue(deps.config.repos[0] as AutopilotRepo, 12);
+  await started;
+  restarted.stop();
+  assert.equal(build?.state, "pr-open", "the new build isn't the one handed back");
+  // The stale build was handed back before the new one started, so its comment came first.
+  assert.match(github.comments[0]?.body ?? "", /stopped while this build was running/);
+  assert.deepEqual([...(github.labels.get(12) ?? [])], [LABELS.prOpen.name]);
+});
+
+test("locked entries are paths in the repo; NUL-separated diffs keep any name", () => {
+  assert.equal(lockedEntry("./acceptance/"), "acceptance/");
+  assert.equal(lockedEntry("acceptance\\\\e2e"), "acceptance/e2e");
+  assert.equal(lockedEntry("a/../b/"), "b/");
+  for (const bad of ["", "/acceptance/", "C:/x", "acceptance/*.js", "../x", "./", "a/[b]"]) {
+    assert.equal(lockedEntry(bad), null, bad);
+  }
+  const zDiff = [
+    "A",
+    "acceptance/ñ.setup.js",
+    "R090",
+    "src/x.ts",
+    'acceptance/"q".ts',
+    "M",
+    "src/y.ts",
+    "",
+  ].join("\0");
+  assert.deepEqual(lockedChanges(zDiff, ["acceptance/"]), [
+    "acceptance/ñ.setup.js",
+    'acceptance/"q".ts',
+  ]);
 });
 
 test("the helpers name the files a check changed", () => {

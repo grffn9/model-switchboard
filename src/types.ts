@@ -105,6 +105,13 @@ export interface AutopilotRepo {
   folder: string;
   /** Run in order in the build's worktree; the first that fails stops the rest. */
   checks: string[];
+  /**
+   * Paths no build may add, change, rename or delete, such as acceptance tests: a file, or a
+   * folder ending in `/`, relative to the repo with `/` between folders.
+   */
+  locked?: string[];
+  /** Whether a build merges its own pull request once the checks pass and the goal is met. */
+  autoMerge?: boolean;
 }
 
 /**
