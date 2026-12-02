@@ -49,12 +49,14 @@ test("the last check is shown in minutes, or as in progress", () => {
 });
 
 test("every build state has a label and a light: pulsing while it works", () => {
-  for (const state of ["building", "checking", "reviewing", "fixing", "opening"]) {
+  for (const state of ["drafting", "building", "checking", "reviewing", "fixing", "opening"]) {
     assert.equal(stateTone(state), "running");
     assert.ok(STATE_LABELS[state]);
   }
   assert.equal(stateTone("pr-open"), "good");
   assert.equal(stateTone("needs-you"), "warning");
+  assert.equal(stateTone("refine-goal"), "warning", "a goal waiting on you needs you too");
+  assert.equal(STATE_LABELS["refine-goal"], "Refine goal");
   assert.equal(stateTone("skipped"), "off");
 });
 

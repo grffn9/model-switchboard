@@ -787,6 +787,16 @@ function buildItem(build) {
     open.addEventListener("click", () => openSession(build.sessionId));
     actions.append(open);
   }
+  if (build.state === "refine-goal") {
+    // The goal lives in the issue, so that's where you refine it.
+    const goal = el("a", "", "Edit goal");
+    goal.href = build.url;
+    goal.target = "_blank";
+    goal.rel = "noopener noreferrer";
+    goal.setAttribute("aria-label", `Edit the goal of issue ${build.issue} on GitHub`);
+    goal.dataset.focus = `goal:${build.id}`;
+    actions.append(goal);
+  }
   if (build.prUrl) {
     const pr = el("a", "", "Pull request");
     pr.href = build.prUrl;
