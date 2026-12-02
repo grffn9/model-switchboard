@@ -1119,11 +1119,23 @@ function renderApps(view, focus = null) {
   }
 }
 
+/** Says a refresh of the Apps panel failed, or clears that once one works. */
+function showAppsError(text) {
+  const status = $("apps-status");
+  status.textContent = text;
+  status.hidden = !text;
+}
+
 async function refreshApps() {
   try {
     renderApps(await api("/api/apps"));
+    showAppsError("");
   } catch (error) {
-    appsDrawn = "";
+    // A panel already drawn stays, so answers you're typing aren't lost to one failed refresh.
+    if (appsDrawn) {
+      showAppsError(`Couldn't refresh apps: ${error.message}`);
+      return;
+    }
     $("apps").replaceChildren(el("p", "muted", `Couldn't load apps: ${error.message}`));
   }
 }
