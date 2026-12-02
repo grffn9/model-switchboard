@@ -1,0 +1,391 @@
+import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import type { AddressInfo } from "node:net";
+import os from "node:os";
+import path from "node:path";
+import { after, test } from "node:test";
+import { UsageLedger } from "model-backends";
+import { ExecError } from "../src/commands.ts";
+import type { Exec, RunCheck } from "../src/commands.ts";
+import { dashboardApi, deploy, main, readState } from "../src/deploy.ts";
+import type { DashboardApi, DeployState } from "../src/deploy.ts";
+import { Engine } from "../src/engine.ts";
+import { createServer } from "../src/server.ts";
+import type { ServerExtras } from "../src/server.ts";
+import { makeBackend, makeConfig, replies, scriptedAdapters } from "./helpers.ts";
+
+const temp: string[] = [];
+after(() => {
+  for (const dir of temp) rmSync(dir, { recursive: true, force: true });
+});
+
+function stateFile(state?: DeployState): string {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "switchboard-deploy-"));
+  temp.push(dir);
+  const file = path.join(dir, "data", "deploy.json");
+  if (state) {
+    mkdirSync(path.dirname(file), { recursive: true });
+    writeFileSync(file, JSON.stringify(state));
+  }
+  return file;
+}
+
+const OLD = "aaaaaaa1111111";
+const NEW = "bbbbbbb2222222";
+const NEWER = "ccccccc3333333";
+const RESTART = ["systemctl", "--user", "restart", "model-switchboard.service"];
+
+interface Scenario {
+  /** The upstream's commit, or null for a branch with none. HEAD starts at OLD. */
+  upstream?: string | null;
+  ancestor?: boolean;
+  /** What git prints when it refuses the fast-forward. */
+  mergeError?: string;
+  /** `git diff --name-only` of the dependency files. */
+  dependencies?: string;
+  autopilot?: boolean;
+  paused?: boolean;
+  /** Builds and other sessions in progress on each look before the restart; idle after. */
+  busy?: { builds: number; sessions: number }[];
+  /** Always busy. */
+  stuck?: boolean;
+  /** Whether the dashboard answers before any restart. */
+  running?: boolean;
+  /** Whether the dashboard answers after each restart, in turn. */
+  comesUp?: boolean[];
+  restartFails?: boolean;
+  /** Whether each `npm ci` passes, in turn. */
+  installs?: boolean[];
+  maxWaitMs?: number;
+  signal?: AbortSignal;
+  onSleep?: () => void;
+}
+
+async function run(scenario: Scenario = {}, file = stateFile()) {
+  const calls: string[] = [];
+  const logs: string[] = [];
+  const upstream = scenario.upstream === undefined ? NEW : scenario.upstream;
+  const busy = [...(scenario.busy ?? [])];
+  const comesUp = [...(scenario.comesUp ?? [])];
+  const installs = [...(scenario.installs ?? [])];
+  let head = OLD;
+  let up = scenario.running ?? true;
+  let paused = scenario.paused ?? false;
+  let clock = 0;
+
+  const exec: Exec = async (command, args) => {
+    const line = `${command} ${args.join(" ")}`;
+    calls.push(line);
+    if (command !== "git") {
+      if (scenario.restartFails) throw new ExecError(`${command} failed`, "Job failed.");
+      up = comesUp.shift() ?? true;
+      return "";
+    }
+    switch (args[0]) {
+      case "rev-parse":
+        if (args[1] === "--abbrev-ref") {
+          if (!upstream) throw new ExecError("git rev-parse failed", "fatal: no upstream");
+          return "origin/main\n";
+        }
+        return `${args[1] === "HEAD" ? head : upstream}\n`;
+      case "fetch":
+        return "";
+      case "merge-base":
+        if (scenario.ancestor === false) throw new ExecError("git merge-base failed", "");
+        return "";
+      case "merge":
+        if (scenario.mergeError) throw new ExecError("git merge failed", scenario.mergeError);
+        head = args.at(-1) ?? head;
+        return "";
+      case "diff":
+        return scenario.dependencies ?? "";
+      case "reset":
+        head = args.at(-1) ?? head;
+        return "";
+    }
+    throw new Error(`unexpected ${line}`);
+  };
+  const runCheck: RunCheck = async (command) => {
+    calls.push(command);
+    const ok = installs.shift() ?? true;
+    return { ok, code: ok ? 0 : 1, output: ok ? "" : "npm error code E404\nnpm error 404 nope" };
+  };
+  const api: DashboardApi = {
+    async activity() {
+      if (!up) return null;
+      const now = scenario.stuck ? { builds: 0, sessions: 1 } : busy.shift();
+      return {
+        autopilot: scenario.autopilot ?? true,
+        paused,
+        ...(now ?? { builds: 0, sessions: 0 }),
+      };
+    },
+    async setPaused(value) {
+      calls.push(`setPaused ${value}`);
+      paused = value;
+    },
+  };
+  const result = await deploy({
+    cwd: "/srv/switchboard",
+    exec,
+    runCheck,
+    api,
+    restart: RESTART,
+    stateFile: file,
+    log: (line) => logs.push(line),
+    sleep: async (ms) => {
+      clock += ms;
+      scenario.onSleep?.();
+    },
+    now: () => clock,
+    signal: scenario.signal,
+    maxWaitMs: scenario.maxWaitMs,
+  });
+  return { result, calls, logs, head, paused, state: readState(file) };
+}
+
+const restarted = (calls: string[]) => calls.filter((call) => call.startsWith("systemctl")).length;
+
+test("an up-to-date checkout is left alone", async () => {
+  const { result, calls } = await run({ upstream: OLD });
+  assert.equal(result.outcome, "up-to-date");
+  assert.deepEqual(
+    calls.filter((call) => !call.startsWith("git rev-parse")),
+    ["git fetch --quiet"],
+  );
+});
+
+test("pauses autopilot, waits for builds and sessions, fast-forwards, restarts and resumes", async () => {
+  const { result, calls, logs, head, paused, state } = await run({
+    busy: [
+      { builds: 1, sessions: 0 },
+      { builds: 1, sessions: 1 },
+      { builds: 0, sessions: 1 },
+    ],
+  });
+  assert.equal(result.outcome, "deployed");
+  assert.equal(result.message, "Deployed bbbbbbb (was aaaaaaa).");
+  assert.equal(head, NEW);
+  assert.equal(paused, false);
+  assert.deepEqual(state, { failed: null, resume: false });
+  assert.deepEqual(
+    calls.filter((call) => !call.startsWith("git rev-parse")),
+    [
+      "git fetch --quiet",
+      `git merge-base --is-ancestor ${OLD} ${NEW}`,
+      "setPaused true",
+      `git merge --ff-only --quiet ${NEW}`,
+      `git diff --name-only ${OLD} ${NEW} -- package.json package-lock.json .npmrc`,
+      RESTART.join(" "),
+      "setPaused false",
+    ],
+  );
+  assert.deepEqual(
+    logs.filter((line) => line.startsWith("Waiting")),
+    [
+      "Waiting for 1 autopilot build to finish.",
+      "Waiting for 1 autopilot build and 1 session to finish.",
+      "Waiting for 1 session to finish.",
+    ],
+  );
+});
+
+test("runs npm ci before the restart only when dependencies changed", async () => {
+  const { result, calls } = await run({ dependencies: "package-lock.json\n" });
+  assert.equal(result.outcome, "deployed");
+  assert.ok(calls.indexOf("npm ci") < calls.indexOf(RESTART.join(" ")));
+  assert.ok(calls.indexOf("npm ci") > -1);
+});
+
+test("leaves a pause you set, and autopilot that is off, alone", async () => {
+  for (const scenario of [{ paused: true }, { autopilot: false }]) {
+    const { result, calls, paused } = await run(scenario);
+    assert.equal(result.outcome, "deployed");
+    assert.equal(calls.filter((call) => call.startsWith("setPaused")).length, 0);
+    assert.equal(paused, scenario.paused ?? false);
+  }
+});
+
+test("updates a dashboard that isn't running without waiting for it", async () => {
+  const { result, calls } = await run({ running: false });
+  assert.equal(result.outcome, "deployed");
+  assert.equal(calls.filter((call) => call.startsWith("setPaused")).length, 0);
+  assert.equal(restarted(calls), 1);
+});
+
+test("rolls back a version that doesn't come up, then skips it until a newer commit lands", async () => {
+  const file = stateFile();
+  const first = await run(
+    { dependencies: "package.json\n", comesUp: [false, true], busy: [{ builds: 1, sessions: 0 }] },
+    file,
+  );
+  assert.equal(first.result.outcome, "rolled-back");
+  assert.match(first.result.message, /didn't answer within 2 minutes.*Back on aaaaaaa/);
+  assert.equal(first.head, OLD);
+  assert.equal(first.paused, false);
+  assert.deepEqual(
+    first.calls.filter((call) => /^(git (merge --ff|reset)|npm|systemctl|setPaused)/.test(call)),
+    [
+      "setPaused true",
+      `git merge --ff-only --quiet ${NEW}`,
+      "npm ci",
+      RESTART.join(" "),
+      `git reset --keep --quiet ${OLD}`,
+      "npm ci",
+      RESTART.join(" "),
+      "setPaused false",
+    ],
+  );
+  assert.equal(first.state.failed?.commit, NEW);
+
+  const second = await run({}, file);
+  assert.equal(second.result.outcome, "skipped");
+  assert.equal(second.calls.filter((call) => /merge --ff|setPaused/.test(call)).length, 0);
+
+  const third = await run({ upstream: NEWER }, file);
+  assert.equal(third.result.outcome, "deployed");
+  assert.equal(third.head, NEWER);
+  assert.equal(third.state.failed, null);
+});
+
+test("a failed npm ci goes back to the old version without restarting", async () => {
+  const { result, calls, head, state } = await run({
+    dependencies: "package-lock.json\n",
+    installs: [false, true],
+  });
+  assert.equal(result.outcome, "rolled-back");
+  assert.match(result.message, /npm ci failed: .*404 nope/);
+  assert.equal(head, OLD);
+  assert.equal(restarted(calls), 0);
+  assert.equal(state.failed?.commit, NEW);
+});
+
+test("a restart command that fails is rolled back and restarted on the old version", async () => {
+  const { result, calls, head } = await run({ restartFails: true });
+  assert.equal(result.outcome, "failed");
+  assert.match(
+    result.message,
+    /The restart failed: Job failed\., and restarting aaaaaaa failed too/,
+  );
+  assert.equal(head, OLD);
+  assert.equal(restarted(calls), 2);
+});
+
+test("a fast-forward git refuses changes nothing and resumes autopilot", async () => {
+  const { result, calls, paused, state } = await run({
+    mergeError:
+      "error: Your local changes to the following files would be overwritten by merge:\n\tconfig/switchboard.yaml\nAborting",
+  });
+  assert.equal(result.outcome, "failed");
+  assert.match(result.message, /would be overwritten by merge: config\/switchboard\.yaml Aborting/);
+  assert.equal(restarted(calls), 0);
+  assert.equal(paused, false);
+  // The commit itself didn't fail, so the next run tries it again.
+  assert.equal(state.failed, null);
+});
+
+test("gives up on a dashboard still busy after the wait limit, resuming autopilot", async () => {
+  const { result, calls, paused, state } = await run({ stuck: true, maxWaitMs: 60 * 60_000 });
+  assert.equal(result.outcome, "failed");
+  assert.equal(result.message, "Still busy after 60 minutes. The next run tries again.");
+  assert.equal(calls.filter((call) => call.startsWith("git merge --ff")).length, 0);
+  assert.equal(paused, false);
+  assert.equal(state.resume, false);
+});
+
+test("stopping a deploy while it waits resumes autopilot and changes nothing", async () => {
+  const controller = new AbortController();
+  const { result, calls, paused } = await run({
+    stuck: true,
+    signal: controller.signal,
+    onSleep: () => controller.abort(),
+  });
+  assert.equal(result.outcome, "failed");
+  assert.match(result.message, /^Stopped while waiting/);
+  assert.equal(calls.filter((call) => call.startsWith("git merge --ff")).length, 0);
+  assert.equal(paused, false);
+});
+
+test("a pause an earlier run couldn't lift is lifted by the next", async () => {
+  const file = stateFile({ failed: null, resume: true });
+  const { result, calls, paused, state } = await run({ upstream: OLD, paused: true }, file);
+  assert.equal(result.outcome, "up-to-date");
+  assert.ok(calls.includes("setPaused false"));
+  assert.equal(paused, false);
+  assert.equal(state.resume, false);
+});
+
+test("refuses a branch with no upstream, or with commits its upstream lacks", async () => {
+  const none = await run({ upstream: null });
+  assert.equal(none.result.outcome, "failed");
+  assert.match(none.result.message, /no upstream/);
+  const ahead = await run({ ancestor: false });
+  assert.equal(ahead.result.outcome, "failed");
+  assert.match(ahead.result.message, /only fast-forwards/);
+  assert.equal(ahead.calls.filter((call) => call.startsWith("setPaused")).length, 0);
+});
+
+test("main needs a restart command", async () => {
+  const errors: unknown[] = [];
+  const original = console.error;
+  console.error = (...args: unknown[]) => errors.push(args.join(" "));
+  try {
+    assert.equal(await main([]), 2);
+    assert.equal(await main(["--"]), 2);
+    assert.equal(await main(["systemctl"], { SWITCHBOARD_PORT: "nope" }), 2);
+  } finally {
+    console.error = original;
+  }
+  assert.match(String(errors[0]), /^Usage: node src\/deploy\.ts -- /);
+});
+
+test("dashboardApi reads the real server's activity and pauses autopilot through it", async () => {
+  const view = {
+    enabled: true,
+    paused: false,
+    running: 1,
+    builds: [{ sessionId: "build-session" }, { sessionId: null }],
+  };
+  const autopilot = {
+    view: () => structuredClone(view),
+    setPaused: (paused: boolean) => {
+      view.paused = paused;
+      return structuredClone(view);
+    },
+  } as unknown as NonNullable<ServerExtras["autopilot"]>;
+  const sessions = {
+    list: () => [
+      { id: "build-session", status: "running" },
+      { id: "chat", status: "running" },
+      { id: "done", status: "idle" },
+    ],
+  } as unknown as NonNullable<ServerExtras["sessions"]>;
+  const ledger = new UsageLedger(":memory:");
+  const { adapters } = scriptedAdapters({ only: replies("hi") });
+  const engine = new Engine({
+    config: makeConfig([makeBackend({ id: "only", skills: { chat: 8 } })]),
+    ledger,
+    adapters,
+    env: {},
+  });
+  const app = createServer(engine, undefined, path.resolve(import.meta.dirname, "..", "public"), {
+    autopilot,
+    sessions,
+  });
+  await new Promise<void>((resolve) => app.listen(0, "127.0.0.1", resolve));
+  const api = dashboardApi((app.address() as AddressInfo).port);
+  try {
+    assert.deepEqual(await api.activity(), {
+      autopilot: true,
+      paused: false,
+      builds: 1,
+      sessions: 1,
+    });
+    await api.setPaused(true);
+    assert.equal(view.paused, true);
+  } finally {
+    await new Promise((resolve) => app.close(resolve));
+    ledger.close();
+  }
+  assert.equal(await api.activity(), null);
+});
