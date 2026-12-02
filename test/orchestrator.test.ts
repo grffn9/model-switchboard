@@ -734,8 +734,8 @@ test("answering a question the app isn't waiting on leaves its back-off alone", 
   assert.equal(app.failures, 1);
 });
 
-test("an answer given after an app is done still goes into its charter", async () => {
-  const { orchestrator, git, settle, start } = setup({
+test("an answer given after an app is done goes into its charter, and the app is checked again", async () => {
+  const { orchestrator, git, asked, settle, start } = setup({
     models: {
       plans: [JSON.stringify({ title: "Add stops", goal: "G.", questions: ["Which currency?"] })],
     },
@@ -743,10 +743,13 @@ test("an answer given after an app is done still goes into its charter", async (
   });
   const done = await start();
   assert.equal(done.step, "done");
+  assert.equal(asked.filter((entry) => entry.kind === "judge").length, 1);
   orchestrator.answer(done.id, done.questions[0]?.id, "Euros.");
   const app = await settle();
   assert.equal(app.step, "done");
   assert.deepEqual(app.decisions, []);
+  assert.equal(asked.filter((entry) => entry.kind === "judge").length, 2, "checked again");
+  assert.match(asked.at(-1)?.text ?? "", /Euros\./, "against the charter with your answer");
   assert.match(git.charter() ?? "", /- \*\*Which currency\?\*\* Euros\.\n$/);
 });
 
@@ -798,6 +801,21 @@ test("your answers are added to the charter under one Decisions heading", () => 
   const twice = withDecisions(once, [{ question: "Dark?", answer: "No." }]);
   assert.equal(twice.match(/## Decisions/g)?.length, 1);
   assert.match(twice, /- \*\*Web\?\*\* Yes\. Web\.\n- \*\*Dark\?\*\* No\.\n$/);
+  // A section after Decisions stays after it, and the answer goes in Decisions, not under it.
+  const middle = "# App\n\n## Decisions\n\n- **Web?** Yes.\n\n## Non-goals\n- Ads.\n";
+  assert.equal(
+    withDecisions(middle, [{ question: "Dark?", answer: "No." }]),
+    "# App\n\n## Decisions\n\n- **Web?** Yes.\n- **Dark?** No.\n\n## Non-goals\n- Ads.\n",
+  );
+  // An empty Decisions section gets the answer under its heading; a smaller heading inside it is part of it.
+  assert.equal(
+    withDecisions("## Decisions\n### Early\n- a\n## Next\n", [{ question: "Q?", answer: "A." }]),
+    "## Decisions\n### Early\n- a\n- **Q?** A.\n\n## Next\n",
+  );
+  assert.equal(
+    withDecisions("## Decisions\n\n## Next\n", [{ question: "Q?", answer: "A." }]),
+    "## Decisions\n\n- **Q?** A.\n\n## Next\n",
+  );
 });
 
 test("the app file must name the checks and the acceptance command", () => {

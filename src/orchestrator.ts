@@ -376,13 +376,38 @@ export function decisionLine({ question, answer }: { question: string; answer: s
   return `- **${question.replace(/\s+/g, " ").trim()}** ${answer.replace(/\s+/g, " ").trim()}`;
 }
 
+/**
+ * The charter with your answers added at the end of its Decisions section, before any section
+ * that follows it, or under a new Decisions heading at the end when it has none.
+ */
 export function withDecisions(
   charter: string,
   decisions: { question: string; answer: string }[],
 ): string {
-  let text = charter.trimEnd();
-  if (!/^#{1,6}\s+decisions\s*$/im.test(text)) text += "\n\n## Decisions\n";
-  return `${text}\n${decisions.map(decisionLine).join("\n")}\n`;
+  const lines = charter.trimEnd().split(/\r?\n/);
+  const added = decisions.map(decisionLine);
+  const start = lines.findIndex((line) => /^ {0,3}#{1,6}\s+decisions\s*#*\s*$/i.test(line));
+  if (start === -1) return `${lines.join("\n")}\n\n## Decisions\n\n${added.join("\n")}\n`;
+  const level = (/^ {0,3}(#+)/.exec(lines[start] as string)?.[1] ?? "#").length;
+  let end = lines.length;
+  for (let index = start + 1; index < lines.length; index += 1) {
+    const heading = /^ {0,3}(#{1,6})\s/.exec(lines[index] as string);
+    if (heading && (heading[1] as string).length <= level) {
+      end = index;
+      break;
+    }
+  }
+  const section = lines.slice(start + 1, end);
+  while (section.length && !(section.at(-1) as string).trim()) section.pop();
+  const rest = lines.slice(end);
+  return [
+    ...lines.slice(0, start + 1),
+    ...(section.length ? section : [""]),
+    ...added,
+    ...(rest.length ? ["", ...rest] : []),
+  ]
+    .join("\n")
+    .concat("\n");
 }
 
 /**
@@ -614,9 +639,18 @@ export class Orchestrator {
 
   private async advance(app: App): Promise<void> {
     try {
-      if (app.step !== "create") await this.syncCharter(app);
+      const changed = app.step !== "create" && (await this.syncCharter(app));
       this.live();
-      if (app.step === "done") return;
+      if (app.step === "done") {
+        // Your answer changed the charter, so whether the app meets it is checked again.
+        if (changed) {
+          this.update(app, {
+            step: "check",
+            note: "Your answer is in the charter. Checking the app again",
+          });
+        }
+        return;
+      }
       if (app.step === "create") await this.createRepo(app);
       else if (app.step === "scaffold") await this.scaffold(app);
       else if (app.step === "check") await this.check(app);
@@ -676,9 +710,9 @@ export class Orchestrator {
    * throwaway checkout of the main branch, so nothing else in the app's checkout goes with them.
    * An answer already in the charter, such as after a restart mid-push, isn't added twice.
    */
-  private async syncCharter(app: App): Promise<void> {
+  private async syncCharter(app: App): Promise<boolean> {
     await this.git(["fetch", "origin", "--prune"], app.folder);
-    if (!app.decisions.length) return;
+    if (!app.decisions.length) return false;
     const decisions = [...app.decisions];
     const charter = await this.charterText(app);
     const fresh = decisions.filter((decision) => !charter.includes(decisionLine(decision)));
@@ -695,6 +729,7 @@ export class Orchestrator {
       await this.git(["fetch", "origin", "--prune"], app.folder);
     }
     this.update(app, { decisions: app.decisions.slice(decisions.length) });
+    return fresh.length > 0;
   }
 
   /** A detached checkout of the main branch, under the worktrees folder, for one job. */
