@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, test } from "node:test";
@@ -658,6 +659,33 @@ backends:
     ],
   ] as const) {
     assert.throws(() => parseConfig(source(bad), {}), message, bad);
+  }
+});
+
+test("autoMerge is refused for a worktree of Model Switchboard's own repo too", () => {
+  const base = realpathSync(mkdtempSync(path.join(os.tmpdir(), "own-repo-")));
+  const main = path.join(base, "model-switchboard");
+  const worktree = path.join(base, "another-worktree");
+  const git = (cwd: string, ...args: string[]) =>
+    execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.com", ...args], {
+      cwd,
+      stdio: "ignore",
+    });
+  try {
+    mkdirSync(main);
+    git(main, "init", "--quiet");
+    git(main, "commit", "--quiet", "--allow-empty", "-m", "first");
+    git(main, "worktree", "add", "--quiet", "-b", "other", worktree);
+    const source = `autopilot: { repos: [{ folder: ${JSON.stringify(worktree)}, autoMerge: true }] }
+accounts: { a: { label: A } }
+backends:
+  - { id: x, account: a, adapter: agy, model: m, skills: { chat: 5 } }`;
+    assert.throws(
+      () => parseConfig(source, {}, main),
+      /can't be on for Model Switchboard's own repo/,
+    );
+  } finally {
+    rmSync(base, { recursive: true, force: true });
   }
 });
 

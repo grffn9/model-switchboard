@@ -180,7 +180,8 @@ function parseAutopilot(value: unknown, base: string): AutopilotConfig {
     }
     const folder = resolveRoot(text(repo.folder, `${where}.folder`), base);
     // A merge here could change the rules autopilot runs by, so it always waits for you.
-    if (repo.autoMerge === true && sameFolder(folder, base)) {
+    // A worktree of it counts as it, since it shares its history.
+    if (repo.autoMerge === true && sameFolder(mainCheckoutRoot(folder), base)) {
       throw new ConfigError(`${where}.autoMerge can't be on for Model Switchboard's own repo`);
     }
     return {
