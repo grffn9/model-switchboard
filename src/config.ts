@@ -214,6 +214,7 @@ function parseAutopilot(value: unknown, base: string): AutopilotConfig {
     labelers: asList(raw.labelers, "autopilot.labelers").map((login) =>
       text(login, "autopilot.labelers[]").trim(),
     ),
+    askMinutes: count(raw.askMinutes, "autopilot.askMinutes", 3, 1, 30),
   };
 }
 

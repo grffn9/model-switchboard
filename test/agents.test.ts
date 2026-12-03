@@ -50,12 +50,20 @@ function engineFor(scripts: [string, Script][]) {
   return { engine, asked: () => calls.map((call) => call.backend) };
 }
 
-const ask = (engine: Engine) =>
+const ask = (engine: Engine, signal = new AbortController().signal, timeoutMs?: number) =>
   askModels(engine, "Judge this.", {
     accept: (text) => (text.startsWith("VERDICT") ? text : null),
     noAnswer: "no verdict",
-    signal: new AbortController().signal,
+    signal,
+    timeoutMs,
   });
+
+/** A model that thinks until its run is stopped. */
+const hangs: Script = async function* (input) {
+  yield* [];
+  await new Promise((resolve) => input.signal.addEventListener("abort", resolve));
+  throw new BackendError("cancelled", "Request cancelled");
+};
 
 test("models that can't take the question are skipped without using up a try", async () => {
   const { engine, asked } = engineFor([
@@ -80,4 +88,40 @@ test("three models that answer without a verdict are all the tries there are", a
   ]);
   assert.deepEqual(await ask(engine), { why: "no verdict" });
   assert.deepEqual(asked(), ["a", "b", "c", "d"]);
+});
+
+test("a model that runs past the limit is stopped, counts as a try, and the next is asked", async () => {
+  const { engine, asked } = engineFor([
+    ["slow", hangs],
+    ["quick", answers("VERDICT: MET")],
+  ]);
+  const started = Date.now();
+  const answer = await ask(engine, undefined, 50);
+  assert.deepEqual(answer, { result: "VERDICT: MET", label: "quick" });
+  assert.deepEqual(asked(), ["slow", "quick"]);
+  assert.ok(Date.now() - started < 2_000, "it didn't wait for anything longer than the limit");
+
+  const { engine: allSlow, asked: askedSlow } = engineFor([
+    ["a", hangs],
+    ["b", hangs],
+    ["c", hangs],
+    ["d", answers("VERDICT: MET")],
+  ]);
+  assert.deepEqual(await ask(allSlow, undefined, 20), { why: "no verdict" });
+  assert.deepEqual(askedSlow(), ["a", "b", "c"], "three timeouts are all the tries");
+});
+
+test("stopping the dashboard stops a question at once, whatever the limit", async () => {
+  const { engine, asked } = engineFor([
+    ["slow", hangs],
+    ["next", answers("VERDICT: MET")],
+  ]);
+  const controller = new AbortController();
+  const pending = ask(engine, controller.signal, 60 * 60_000);
+  setTimeout(() => controller.abort(), 20);
+  const started = Date.now();
+  const answer = await pending;
+  assert.ok(Date.now() - started < 2_000);
+  assert.ok("why" in answer);
+  assert.deepEqual(asked(), ["slow"], "no other model is asked once the dashboard stops");
 });

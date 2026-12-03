@@ -110,6 +110,7 @@ async function main(): Promise<void> {
     runCheck: shellCheck(process.env),
     file: path.join(REPO_ROOT, "data", "apps.json"),
     worktrees: path.join(REPO_ROOT, "data", "worktrees"),
+    askMs: config.autopilot.askMinutes * 60_000,
   });
   // Only with somewhere to send alerts: it reads provider usage on a timer to spot expired sign-ins.
   const watch = alerts.enabled ? new AlertWatch({ alerts, engine }) : null;

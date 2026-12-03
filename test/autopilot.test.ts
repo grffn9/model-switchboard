@@ -256,6 +256,7 @@ function setup(options: Setup = {}) {
     maxPerDay: 5,
     fixRounds: 2,
     labelers: [],
+    askMinutes: 3,
     ...options.config,
   };
   const deps: AutopilotDeps = {

@@ -133,6 +133,8 @@ export interface OrchestratorDeps {
   now?: () => number;
   /** How often waiting apps are looked at again. */
   tickMs?: number;
+  /** How long one model may take over a plan, a goal rewrite or a judgement of the app. */
+  askMs?: number;
 }
 
 /** The folder builds may never change: the acceptance tests the setup wrote from the charter. */
@@ -919,6 +921,7 @@ export class Orchestrator {
           noAnswer: "no model gave a verdict",
           signal: this.controller.signal,
           live: () => this.live(),
+          timeoutMs: this.deps.askMs,
         },
       );
       this.live();
@@ -972,6 +975,7 @@ export class Orchestrator {
         noAnswer: "no model gave a plan",
         signal: this.controller.signal,
         live: () => this.live(),
+        timeoutMs: this.deps.askMs,
       },
     );
     this.live();
@@ -1134,6 +1138,7 @@ export class Orchestrator {
         noAnswer: "no model rewrote the goal",
         signal: this.controller.signal,
         live: () => this.live(),
+        timeoutMs: this.deps.askMs,
       },
     );
     this.live();

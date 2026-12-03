@@ -133,6 +133,11 @@ export interface AutopilotConfig {
   fixRounds: number;
   /** GitHub logins allowed to label an issue ready. Empty means the one `gh` is signed in as. */
   labelers: string[];
+  /**
+   * How long one model may take over a question with no tools: a goal draft, a verdict, and the
+   * app orchestrator's plans, rewrites and judgements. Past it, the next model is asked.
+   */
+  askMinutes: number;
 }
 
 /** The app orchestrator: whole apps built from a charter you write, in repos it makes. */
