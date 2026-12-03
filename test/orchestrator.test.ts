@@ -816,6 +816,12 @@ test("your answers are added to the charter under one Decisions heading", () => 
     withDecisions("## Decisions\n\n## Next\n", [{ question: "Q?", answer: "A." }]),
     "## Decisions\n\n- **Q?** A.\n\n## Next\n",
   );
+  // A heading inside a code fence in Decisions is part of the section, not its end.
+  const fenced = "## Decisions\n- **Web?** Yes.\n```md\n## Summary\n```\n\n## Next\n";
+  assert.equal(
+    withDecisions(fenced, [{ question: "Q?", answer: "A." }]),
+    "## Decisions\n- **Web?** Yes.\n```md\n## Summary\n```\n- **Q?** A.\n\n## Next\n",
+  );
 });
 
 test("the app file must name the checks and the acceptance command", () => {

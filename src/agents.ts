@@ -109,6 +109,7 @@ export async function askModels<T>(
     live();
     let text = "";
     let finished = false;
+    let started = false;
     let refused = false;
     // The model's own limit, beside the dashboard's: either stops it.
     const limit = AbortSignal.timeout(timeoutMs);
@@ -116,12 +117,15 @@ export async function askModels<T>(
       { messages, hints: { ...hints, backend: candidate.id }, alone: true },
       AbortSignal.any([signal, limit]),
     )) {
+      if (event.type === "attempt") started = true;
       if (event.type === "text") text += event.text;
       if (event.type === "done") finished = true;
       if (event.type === "error" && !text && event.kind && REFUSALS.includes(event.kind)) {
         refused = true;
       }
     }
+    // A model that never ran, such as one an account-wide refusal paused, didn't take it either.
+    if (!started && !text) refused = true;
     // Stopping the dashboard ends the question, not just this model's part in it.
     if (signal.aborted) break;
     // It never took the question, so the next model is asked in its place.

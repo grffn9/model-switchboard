@@ -64,6 +64,14 @@ export type BuildState =
 
 const ACTIVE: BuildState[] = ["drafting", "building", "checking", "reviewing", "fixing", "opening"];
 
+/** States a build can end in with work on its branch for the next build to carry on from. */
+const RESUMABLE: BuildState[] = ["refine-goal", "needs-you", "skipped"];
+
+/** Whether the next build of the issue carries on from this one's branch: it has one, and no PR. */
+function resumable(build: Build): boolean {
+  return RESUMABLE.includes(build.state) && build.branch !== "" && !build.prUrl;
+}
+
 /** One issue autopilot took up, as the panel shows it. */
 export interface Build {
   /** `owner/name#number`. */
@@ -83,8 +91,13 @@ export interface Build {
   note: string;
   /** Fix rounds used so far. */
   round: number;
-  /** The models that worked on it, by label. */
+  /** The models that worked on it, by label, including on earlier builds of its branch. */
   models: string[];
+  /**
+   * The makers of every model that worked on its branch, earlier builds included, none of which
+   * may judge it.
+   */
+  makers: string[];
   /**
    * An issue update still to make, kept until GitHub takes it: the label to set ("" clears every
    * autopilot label), then the comment. Each is null once done.
@@ -262,47 +275,86 @@ function quoted(commands: string[]): string {
 const HEADING = /^ {0,3}(#{1,6})\s+(.*?)\s*#*\s*$/;
 const FENCE = /^ {0,3}(`{3,}|~{3,})/;
 
+/**
+ * Each line's heading level and title, or level 0 for a line that isn't a heading. Lines inside
+ * code fences or HTML comments don't count, since they show as code or not at all.
+ */
+export function headingLevels(lines: string[]): { level: number; title: string }[] {
+  const none = { level: 0, title: "" };
+  let fence: string | null = null;
+  let comment = false;
+  return lines.map((line) => {
+    if (comment) {
+      if (line.includes("-->")) comment = false;
+      return none;
+    }
+    const marks = FENCE.exec(line)?.[1];
+    if (marks && (fence === null || marks.startsWith(fence))) {
+      fence = fence === null ? marks : null;
+      return none;
+    }
+    if (fence !== null) return none;
+    let visible = line.replace(/<!--.*?-->/g, "");
+    const opens = visible.indexOf("<!--");
+    if (opens !== -1) {
+      comment = true;
+      visible = visible.slice(0, opens);
+    }
+    const heading = HEADING.exec(visible);
+    return heading ? { level: (heading[1] as string).length, title: heading[2] as string } : none;
+  });
+}
+
 /** A section of the issue under a heading named Goal: from its heading to the next as big. */
 interface GoalSection {
   start: number;
   end: number;
+  level: number;
   /** What it says, without HTML comments such as a template's placeholder. */
   text: string;
 }
 
-/** Every Goal section in the issue's lines. Headings inside code fences don't count. */
+/** Every Goal section in the issue's lines. */
 function goalSections(lines: string[]): GoalSection[] {
   const sections: GoalSection[] = [];
-  const close = (start: number, end: number) =>
+  const close = (start: number, level: number, end: number) =>
     sections.push({
       start,
       end,
+      level,
       text: lines
         .slice(start + 1, end)
         .join("\n")
-        .replace(/<!--[\s\S]*?-->/g, "")
+        .replace(/<!--[\s\S]*?(-->|$)/g, "")
         .trim(),
     });
-  let fence: string | null = null;
   let open: { start: number; level: number } | null = null;
-  for (const [index, line] of lines.entries()) {
-    const marks = FENCE.exec(line)?.[1];
-    if (marks && (fence === null || marks.startsWith(fence))) {
-      fence = fence === null ? marks : null;
-      continue;
-    }
-    if (fence !== null) continue;
-    const heading = HEADING.exec(line);
-    if (!heading) continue;
-    const size = (heading[1] as string).length;
-    if (open && size <= open.level) {
-      close(open.start, index);
+  for (const [index, { level, title }] of headingLevels(lines).entries()) {
+    if (!level) continue;
+    if (open && level <= open.level) {
+      close(open.start, open.level, index);
       open = null;
     }
-    if (!open && /^goal:?$/i.test(heading[2] as string)) open = { start: index, level: size };
+    if (!open && /^goal:?$/i.test(title)) open = { start: index, level };
   }
-  if (open) close(open.start, lines.length);
+  if (open) close(open.start, open.level, lines.length);
   return sections;
+}
+
+/**
+ * `text` with its headings moved below `level`, so none ends a section at that level. Past the
+ * smallest heading there is, a heading becomes a bold line.
+ */
+export function nestHeadings(text: string, level: number): string {
+  const lines = text.split(/\r?\n/);
+  const levels = headingLevels(lines);
+  return lines
+    .map((line, index) => {
+      const own = levels[index] as { level: number; title: string };
+      if (!own.level || own.level > level) return line;
+      return level >= 6 ? `**${own.title}**` : `${"#".repeat(level + 1)} ${own.title}`;
+    })
+    .join("\n");
 }
 
 /** The issue's goal: what its first Goal section with anything in it says, or null. */
@@ -332,10 +384,12 @@ export function replaceGoal(body: string, goal: string): string {
   const target = sections.find((section) => section.text) ?? sections[0];
   if (!target) {
     const before = body.trimEnd();
-    return `${before ? `${before}\n\n` : ""}## Goal\n\n${goal.trim()}\n`;
+    return `${before ? `${before}\n\n` : ""}## Goal\n\n${nestHeadings(goal.trim(), 2)}\n`;
   }
+  // Its headings go below the Goal heading's level, so the whole goal stays in its section.
+  const nested = nestHeadings(goal.trim(), target.level);
   const after = lines.slice(target.end);
-  return [...lines.slice(0, target.start + 1), "", goal.trim(), "", ...after].join("\n");
+  return [...lines.slice(0, target.start + 1), "", nested, "", ...after].join("\n");
 }
 
 /** What a model is asked so you have a goal to refine instead of a blank page. */
@@ -771,6 +825,7 @@ export class Autopilot {
               ...build,
               pending: build.pending ?? null,
               handback: build.handback ?? null,
+              makers: build.makers ?? [],
             }))
           : [],
       };
@@ -783,8 +838,11 @@ export class Autopilot {
     const day = this.now() - DAY_MS;
     this.saved.started = this.saved.started.filter((time) => time > day);
     // Old entries drop off, but never one in progress or with an issue update still to make.
+    // Old entries drop off, but never one in progress, with an issue update still to make, or
+    // with work on its branch that the next build of its issue carries on from.
     this.saved.builds = this.saved.builds.filter(
-      (build, index) => index < MAX_KEPT || ACTIVE.includes(build.state) || build.pending,
+      (build, index) =>
+        index < MAX_KEPT || ACTIVE.includes(build.state) || build.pending || resumable(build),
     );
     if (!this.deps.file) return;
     try {
@@ -1058,11 +1116,30 @@ export class Autopilot {
   }
 
   /** Turns down an issue whose ready label came from someone not allowed to start builds. */
+  /**
+   * A new record for the issue that keeps what the next build carries on from: the branch of
+   * the last build that left one with no PR, why that build stopped, and who worked on it.
+   */
+  private fresh(info: RepoInfo, repo: AutopilotRepo, issue: Issue, now: number): Build {
+    const build = this.blank(info, repo, issue, now);
+    const earlier = this.saved.builds.find((entry) => entry.id === build.id && resumable(entry));
+    if (earlier) {
+      Object.assign(build, {
+        branch: earlier.branch,
+        handback: earlier.handback,
+        models: [...earlier.models],
+        makers: [...(earlier.makers ?? [])],
+      });
+    }
+    return build;
+  }
+
   private async skip(info: RepoInfo, repo: AutopilotRepo, issue: Issue, labeler: string | null) {
     const who = labeler ? `\`${labeler}\`` : "someone autopilot couldn't identify";
     const reason = `The \`${LABELS.ready.name}\` label was added by ${who}, who isn't allowed to start autopilot builds.`;
+    // The branch an earlier build left is kept for the next allowed launch.
     const build: Build = {
-      ...this.blank(info, repo, issue, this.now()),
+      ...this.fresh(info, repo, issue, this.now()),
       state: "skipped",
       note: reason,
       // The label goes first, so the issue isn't turned down again on every check.
@@ -1092,6 +1169,7 @@ export class Autopilot {
       note: "Starting",
       round: 0,
       models: [],
+      makers: [],
       pending: null,
       handoffError: null,
       handback: null,
@@ -1107,20 +1185,8 @@ export class Autopilot {
    */
   private launch(info: RepoInfo, repo: AutopilotRepo, issue: Issue): Promise<void> {
     const now = this.now();
-    const id = `${info.name}#${issue.number}`;
-    // The latest build of this issue, if it left work on a branch and no pull request.
-    const earlier = this.saved.builds.find(
-      (entry) =>
-        entry.id === id &&
-        (entry.state === "refine-goal" || entry.state === "needs-you") &&
-        entry.branch &&
-        !entry.prUrl,
-    );
-    const build = this.blank(info, repo, issue, now);
-    // That branch is carried on from, even across a new draft.
-    if (earlier) {
-      Object.assign(build, { branch: earlier.branch, handback: earlier.handback });
-    }
+    // The branch the last build left is carried on from, even across a new draft.
+    const build = this.fresh(info, repo, issue, now);
     const goal = goalOf(issue.body);
     if (goal) this.saved.started.push(now);
     else Object.assign(build, { state: "drafting", note: "Drafting a goal from the issue" });
@@ -1253,6 +1319,8 @@ export class Autopilot {
           ? build.branch
           : null;
       const carryOn = earlier !== null;
+      // Starting over from the base, nothing an earlier build did is in this one.
+      if (!carryOn) Object.assign(build, { models: [], makers: [] });
       const target = this.freeWorktree(info, issue.number);
       let branch: string;
       let add: string[];
@@ -1345,7 +1413,8 @@ export class Autopilot {
   ): Promise<Outcome> {
     const { sessionId, key, worktree, behind } = run;
     const { fixRounds } = this.config;
-    const makers = new Set<string>();
+    // Every maker that worked on the branch, earlier builds included, so none judges its own work.
+    const makers = new Set<string>(build.makers);
     let prompt = buildPrompt({
       repo: info.name,
       issue,
@@ -1374,6 +1443,7 @@ export class Autopilot {
         const label = backend?.label ?? id;
         if (!build.models.includes(label)) build.models.push(label);
       }
+      if (agent.backends.length) this.update(build, { makers: [...makers] });
       const outcome = (fields: Partial<Outcome>): Outcome => ({
         stopped: false,
         failure: null,
@@ -1624,6 +1694,16 @@ export class Autopilot {
         "The goal is met, but autopilot couldn't merge its pull request",
       );
     }
+    // A repo with a merge queue, or one that merges when its own checks pass, takes the merge
+    // without doing it yet: only GitHub saying it's merged counts.
+    const merged = await this.prMerged(info, prUrl, worktree);
+    if (!merged) {
+      return this.giveUp(
+        build,
+        `The goal is met, but GitHub doesn't show ${prUrl} merged yet: it may be queued or set to merge on its own. It isn't counted as merged.`,
+        "The goal is met, but its pull request isn't merged yet",
+      );
+    }
     // Merging closes the issue, through the pull request's "Closes" line.
     this.update(build, {
       state: "merged",
@@ -1649,6 +1729,15 @@ export class Autopilot {
       .then((name) => name.trim())
       .catch(() => "");
     return !this.ownName || this.ownName.toLowerCase() !== info.name.toLowerCase();
+  }
+
+  /** Whether GitHub shows the pull request merged. */
+  private async prMerged(info: RepoInfo, prUrl: string, cwd: string): Promise<boolean> {
+    const number = prUrl.match(/\/pull\/(\d+)/)?.[1] ?? prUrl;
+    const data = JSON.parse(
+      await this.gh(["pr", "view", number, "--repo", info.name, "--json", "state"], cwd),
+    ) as { state?: string };
+    return data.state?.toUpperCase() === "MERGED";
   }
 
   /** Whether `commit` has `ancestor` in its history. */
