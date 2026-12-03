@@ -450,7 +450,7 @@ export async function alertDeploy(
   stopped = false,
 ): Promise<void> {
   if (result.outcome === "deployed" || result.outcome === "up-to-date") {
-    alerts.resolveAll(DEPLOY_PREFIX);
+    await alerts.resolveAll(DEPLOY_PREFIX);
     return;
   }
   if (result.outcome !== "failed" && result.outcome !== "rolled-back") return;

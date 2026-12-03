@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { execFile, spawnSync } from "node:child_process";
+import { existsSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { after, test } from "node:test";
+import { pathToFileURL } from "node:url";
 import {
   ALERT_FORMAT,
   ALERT_URL,
@@ -11,6 +13,7 @@ import {
   Alerts,
   AlertWatch,
   isSignInError,
+  lockFile,
   main,
   redact,
   sender,
@@ -196,7 +199,7 @@ test("an alert is sent once per key until it is resolved", async () => {
   assert.equal(await alerts.raise("sign-in:pro", ALERT), true);
   assert.equal(sent.length, 2);
 
-  alerts.resolve("sign-in:max");
+  await alerts.resolve("sign-in:max");
   assert.equal(await alerts.raise("sign-in:max", ALERT), true);
   assert.equal(await alerts.raise("sign-in:pro", ALERT), false);
   assert.equal(sent.length, 3);
@@ -206,10 +209,10 @@ test("resolving one key leaves keys that only start the same", async () => {
   const { alerts, sent } = makeAlerts();
   await alerts.raise("sign-in:max", ALERT);
   await alerts.raise("sign-in:max-2", ALERT);
-  alerts.resolve("sign-in:max");
+  await alerts.resolve("sign-in:max");
   await alerts.raise("sign-in:max-2", ALERT);
   assert.equal(sent.length, 2);
-  alerts.resolveAll("sign-in:");
+  await alerts.resolveAll("sign-in:");
   await alerts.raise("sign-in:max-2", ALERT);
   assert.equal(sent.length, 3);
 });
@@ -223,7 +226,7 @@ test("what was sent is kept in a file, so a restart or another process doesn't r
   assert.equal(first.sent.length + second.sent.length, 1);
 
   // Another process resolves it, as the dashboard does once it has stayed up.
-  second.alerts.resolveAll(UNIT_PREFIX);
+  await second.alerts.resolveAll(UNIT_PREFIX);
   assert.equal(await first.alerts.raise("unit:model-switchboard.service", ALERT), true);
 });
 
@@ -505,4 +508,155 @@ test("the alert command checks its arguments and says when there is nowhere to s
   assert.match(logs.at(-1) ?? "", /SWITCHBOARD_ALERT_URL isn't set/);
   assert.equal(await main(["test"], { [ALERT_URL]: "nope" }, { log }), 1);
   assert.match(logs.at(-1) ?? "", /isn't a URL/);
+});
+
+interface Saved {
+  raised: Record<string, number>;
+  outbox: { id: string; key: string; claim?: { by: string; until: number } | null }[];
+}
+
+function saved(file: string): Saved {
+  return JSON.parse(readFileSync(file, "utf8")) as Saved;
+}
+
+const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+test("a repeat of a raised key retries what couldn't be sent, as when the dashboard is down", async () => {
+  const file = stateFile();
+  const { sent, send, state } = recorder();
+  const env = () => ({ [ALERT_URL]: "https://ntfy.sh/topic-123" });
+  const options = { file, send, log: () => {} };
+  state.down = true;
+  assert.equal(await main(["failed", "model-switchboard.service"], env(), options), 0);
+  assert.equal(sent.length, 0);
+
+  // systemd reports the next crash. Its key is raised already, but the queued alert goes now.
+  state.down = false;
+  assert.equal(await main(["failed", "model-switchboard.service"], env(), options), 0);
+  assert.deepEqual(
+    sent.map((alert) => alert.title),
+    ["The dashboard stopped unexpectedly"],
+  );
+  assert.deepEqual(saved(file).outbox, []);
+});
+
+test("processes changing the alert state at once never lose each other's alerts", async () => {
+  const file = stateFile();
+  const dir = mkdtempSync(path.join(os.tmpdir(), "switchboard-alerts-child-"));
+  temp.push(dir);
+  const child = path.join(dir, "raise.mjs");
+  const source = pathToFileURL(path.resolve(import.meta.dirname, "../src/alerts.ts")).href;
+  writeFileSync(
+    child,
+    `import { Alerts } from ${JSON.stringify(source)};
+const [file, who] = process.argv.slice(2);
+const alerts = new Alerts({
+  channel: { url: new URL("https://ntfy.sh/topic-123"), format: "ntfy" },
+  file,
+  env: {},
+  log: () => {},
+  send: async () => {
+    throw new Error("down");
+  },
+});
+for (let index = 0; index < 15; index += 1) {
+  await alerts.raise(\`\${who}:\${index}\`, { title: \`\${who} \${index}\`, message: "m" });
+}
+`,
+  );
+  const run = (who: string) =>
+    new Promise<void>((resolve, reject) =>
+      execFile(process.execPath, [child, file, who], (error) =>
+        error ? reject(error) : resolve(),
+      ),
+    );
+  // Each raise also tries to send, and fails, so the processes claim and release alerts too.
+  await Promise.all(["a", "b", "c", "d"].map(run));
+
+  const state = saved(file);
+  assert.equal(Object.keys(state.raised).length, 60);
+  assert.equal(state.outbox.length, 60);
+  assert.equal(new Set(state.outbox.map((pending) => pending.key)).size, 60);
+  assert.ok(state.outbox.every((pending) => !pending.claim));
+  assert.equal(existsSync(`${file}.lock`), false);
+});
+
+test("a lock left by a crashed process is broken, and a live one is waited for", async () => {
+  const file = stateFile();
+  const lock = `${file}.lock`;
+  const { pid: exited } = spawnSync(process.execPath, ["-e", ""]);
+  assert.ok(exited);
+  await lockFile(file).then((release) => release());
+
+  // Its owner has exited.
+  writeFileSync(lock, JSON.stringify({ pid: exited, token: "crashed" }));
+  (await lockFile(file))();
+  assert.equal(existsSync(lock), false);
+
+  // Its owner runs, but no change takes this long.
+  writeFileSync(lock, JSON.stringify({ pid: process.pid, token: "stuck" }));
+  const old = new Date(Date.now() - 60_000);
+  utimesSync(lock, old, old);
+  (await lockFile(file))();
+  assert.equal(existsSync(lock), false);
+
+  // A live lock is waited for until it is released.
+  const held = await lockFile(file);
+  let taken = false;
+  const waiting = lockFile(file).then((release) => {
+    taken = true;
+    return release;
+  });
+  await pause(100);
+  assert.equal(taken, false);
+  held();
+  (await waiting)();
+  assert.equal(existsSync(lock), false);
+
+  // Releasing a lock that was broken and taken by another leaves the new one alone.
+  const broken = await lockFile(file);
+  writeFileSync(lock, JSON.stringify({ pid: process.pid, token: "newer" }));
+  broken();
+  assert.equal(existsSync(lock), true);
+});
+
+test("a pending alert stays on disk until it is delivered, and a crashed sender's claim runs out", async () => {
+  const file = stateFile();
+  const clock = { now: 1_000_000 };
+  let finish = () => {};
+  const crashing = new Alerts({
+    channel: NTFY,
+    file,
+    env: {},
+    log: () => {},
+    now: () => clock.now,
+    // Never answers while the test looks, as when the process dies mid-send.
+    send: () =>
+      new Promise<void>((resolve) => {
+        finish = resolve;
+      }),
+  });
+  const raising = crashing.raise("unit:model-switchboard.service", ALERT);
+  const claimed = () => existsSync(file) && Boolean(saved(file).outbox[0]?.claim);
+  for (let tries = 0; tries < 100 && !claimed(); tries += 1) await pause(10);
+
+  const [pending] = saved(file).outbox;
+  assert.ok(pending?.claim, "claimed while it is sent, and still on disk");
+
+  // Another sender leaves it alone while the claim holds.
+  const other = makeAlerts({ file, now: () => clock.now });
+  await other.alerts.flush();
+  assert.equal(other.sent.length, 0);
+  assert.equal(saved(file).outbox.length, 1);
+
+  // Once the claim runs out, the next flush sends it and only then removes it.
+  clock.now += 3 * 60_000;
+  await other.alerts.flush();
+  assert.deepEqual(
+    other.sent.map((alert) => alert.title),
+    ["Something broke"],
+  );
+  assert.deepEqual(saved(file).outbox, []);
+  finish();
+  await raising;
 });

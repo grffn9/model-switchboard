@@ -1,5 +1,16 @@
 import { randomUUID } from "node:crypto";
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import {
+  closeSync,
+  linkSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  renameSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+  writeSync,
+} from "node:fs";
 import path from "node:path";
 import { REPO_ROOT } from "./config.ts";
 import type { Engine } from "./engine.ts";
@@ -48,6 +59,14 @@ const MAX_TITLE = 150;
 const MAX_MESSAGE = 1_500;
 /** Discord turns away longer messages. */
 const MAX_DISCORD = 2_000;
+/** How long a sender may hold a pending alert before another may send it: far past a send's timeout. */
+const CLAIM_MS = 2 * 60_000;
+/**
+ * A lock this old was left by a process that crashed while holding it: a change under the lock
+ * only reads and writes a small file.
+ */
+const LOCK_STALE_MS = 10_000;
+const LOCK_RETRY_MS = 20;
 /** How often the dashboard reads sign-ins and retries alerts it couldn't send. */
 const WATCH_MS = 5 * 60_000;
 /** How long the dashboard stays up before a crash alerts again. */
@@ -235,6 +254,11 @@ interface Pending {
   key: string;
   alert: Alert;
   at: number;
+  /**
+   * The sender delivering it now, so no other sends it too. Kept on disk until delivery works; a
+   * sender that crashes leaves a claim that runs out, and the next flush takes over.
+   */
+  claim?: { by: string; until: number } | null;
 }
 
 interface AlertState {
@@ -242,6 +266,104 @@ interface AlertState {
   raised: Record<string, number>;
   /** Alerts not delivered yet, tried again until they go or a day has passed. */
   outbox: Pending[];
+}
+
+function errorCode(error: unknown): string | undefined {
+  return (error as NodeJS.ErrnoException | null)?.code;
+}
+
+/** Whether a process with this id is running on this machine. */
+function running(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    // EPERM: it runs, as another user.
+    return errorCode(error) === "EPERM";
+  }
+}
+
+function lockOwner(file: string): { pid: number; token: string } | null {
+  try {
+    const owner = JSON.parse(readFileSync(file, "utf8")) as { pid?: unknown; token?: unknown };
+    return typeof owner.pid === "number" && typeof owner.token === "string"
+      ? { pid: owner.pid, token: owner.token }
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Whether the lock was left by a process that crashed, or one that has held it far too long. */
+function staleLock(file: string, token: string | undefined): boolean {
+  try {
+    if (Date.now() - statSync(file).mtimeMs > LOCK_STALE_MS) return true;
+  } catch {
+    return false; // Gone already.
+  }
+  const owner = lockOwner(file);
+  // A lock with no owner yet is still being written, unless it is old.
+  return owner !== null && owner.token === token && owner.pid > 0 && !running(owner.pid);
+}
+
+/**
+ * Takes a lock on `file` that works across processes on every OS: whoever creates `<file>.lock`
+ * holds it. Resolves to the function that releases it. A lock left by a crashed process is broken.
+ */
+export async function lockFile(file: string): Promise<() => void> {
+  const lock = `${file}.lock`;
+  const token = randomUUID();
+  mkdirSync(path.dirname(lock), { recursive: true });
+  for (;;) {
+    try {
+      const fd = openSync(lock, "wx");
+      try {
+        writeSync(fd, JSON.stringify({ pid: process.pid, token }));
+      } finally {
+        closeSync(fd);
+      }
+      return () => {
+        // Only our own lock: one broken as stale belongs to someone else now.
+        if (lockOwner(lock)?.token !== token) return;
+        try {
+          unlinkSync(lock);
+        } catch {
+          // Already gone.
+        }
+      };
+    } catch (error) {
+      if (errorCode(error) !== "EEXIST") throw error;
+    }
+    const seen = lockOwner(lock)?.token;
+    if (staleLock(lock, seen)) breakLock(lock, seen);
+    else await new Promise((resolve) => setTimeout(resolve, LOCK_RETRY_MS));
+  }
+}
+
+/**
+ * Moves a stale lock aside. Two processes may both find it stale; if the one that loses moved
+ * the winner's new lock instead, it puts that lock back.
+ */
+function breakLock(lock: string, stale: string | undefined): void {
+  const aside = `${lock}.${randomUUID()}.stale`;
+  try {
+    renameSync(lock, aside);
+  } catch {
+    return; // Someone else moved it first.
+  }
+  const moved = lockOwner(aside)?.token;
+  if (moved !== stale) {
+    try {
+      linkSync(aside, lock);
+    } catch {
+      // A newer lock is already there.
+    }
+  }
+  try {
+    unlinkSync(aside);
+  } catch {
+    // Nothing to tidy.
+  }
 }
 
 function isAlert(value: unknown): value is Alert {
@@ -276,6 +398,8 @@ export class Alerts {
   private readonly log: (line: string) => void;
   private memory: AlertState = { raised: {}, outbox: [] };
   private flushing: Promise<void> | null = null;
+  /** Names this instance's claims on pending alerts. */
+  private readonly sender = `${process.pid}-${randomUUID()}`;
 
   constructor(options: AlertsOptions) {
     const { channel } = options;
@@ -297,37 +421,37 @@ export class Alerts {
 
   /**
    * Sends `alert` unless `key` was raised and hasn't been resolved since, and returns whether it
-   * was new. An alert that can't be sent now is kept and tried again by `flush`.
+   * was new. Either way, alerts that couldn't be sent earlier are tried again.
    */
   async raise(key: string, alert: Alert): Promise<boolean> {
     if (!this.enabled) return false;
-    const state = this.read();
-    if (key in state.raised) return false;
-    const now = this.now();
-    state.raised[key] = now;
-    state.outbox.push({ id: randomUUID(), key, alert: this.clean(alert), at: now });
-    this.write(state);
+    const added = await this.change((state) => {
+      if (key in state.raised) return false;
+      const now = this.now();
+      state.raised[key] = now;
+      state.outbox.push({ id: randomUUID(), key, alert: this.clean(alert), at: now, claim: null });
+      return true;
+    });
+    // A repeat is the one chance to retry when nothing else runs, as when the dashboard is down.
     await this.flush();
-    return true;
+    return added;
   }
 
   /** Forgets `key`, so the next time it is raised it alerts again. */
-  resolve(key: string): void {
-    this.forget((raised) => raised === key);
+  resolve(key: string): Promise<void> {
+    return this.forget((raised) => raised === key);
   }
 
   /** Forgets every key that starts with `prefix`. */
-  resolveAll(prefix: string): void {
-    this.forget((raised) => raised.startsWith(prefix));
+  resolveAll(prefix: string): Promise<void> {
+    return this.forget((raised) => raised.startsWith(prefix));
   }
 
-  private forget(match: (key: string) => boolean): void {
+  private async forget(match: (key: string) => boolean): Promise<void> {
     if (!this.enabled) return;
-    const state = this.read();
-    const keys = Object.keys(state.raised).filter(match);
-    if (!keys.length) return;
-    for (const key of keys) delete state.raised[key];
-    this.write(state);
+    await this.change((state) => {
+      for (const key of Object.keys(state.raised).filter(match)) delete state.raised[key];
+    });
   }
 
   /** Sends what is waiting, oldest first, stopping at the first that fails. One at a time. */
@@ -341,30 +465,57 @@ export class Alerts {
 
   private async flushAll(): Promise<void> {
     for (;;) {
-      // Taken out before it is sent, so another process flushing the same file can't send it too.
-      const state = this.read();
-      const now = this.now();
-      const stale = state.outbox.filter((pending) => now - pending.at > OUTBOX_MS);
-      for (const pending of stale) {
-        this.log(`Dropped the alert "${pending.alert.title}": it couldn't be sent for a day.`);
-      }
-      const [next, ...rest] = state.outbox.filter((pending) => now - pending.at <= OUTBOX_MS);
-      if (next || stale.length) {
-        state.outbox = rest;
-        this.write(state);
-      }
+      // Claimed, not removed, so it survives a crash mid-send and no other sender sends it too.
+      const next = await this.change((state) => {
+        const now = this.now();
+        for (const pending of state.outbox.filter((entry) => now - entry.at > OUTBOX_MS)) {
+          this.log(`Dropped the alert "${pending.alert.title}": it couldn't be sent for a day.`);
+        }
+        state.outbox = state.outbox.filter((entry) => now - entry.at <= OUTBOX_MS);
+        const free = state.outbox.find((entry) => !entry.claim || entry.claim.until <= now);
+        if (!free) return null;
+        free.claim = { by: this.sender, until: now + CLAIM_MS };
+        return structuredClone(free);
+      });
       if (!next) return;
       try {
         await this.sendAlert(next.alert);
-        this.log(`Sent the alert "${next.alert.title}".`);
       } catch (error) {
         const reason = error instanceof Error ? error.message : String(error);
         this.log(`Couldn't send the alert "${next.alert.title}" (${reason}). It is tried again.`);
-        const again = this.read();
-        again.outbox.unshift(next);
-        this.write(again);
+        await this.change((state) => {
+          const pending = state.outbox.find((entry) => entry.id === next.id);
+          if (pending?.claim?.by === this.sender) pending.claim = null;
+        });
         return;
       }
+      await this.change((state) => {
+        state.outbox = state.outbox.filter((entry) => entry.id !== next.id);
+      });
+      this.log(`Sent the alert "${next.alert.title}".`);
+    }
+  }
+
+  /**
+   * Reads the state, lets `apply` change it and saves it, as one step no other process can come
+   * between, so none overwrites what another just queued or claimed.
+   */
+  private async change<T>(apply: (state: AlertState) => T): Promise<T> {
+    if (!this.file) {
+      const state = this.read();
+      const result = apply(state);
+      this.write(state);
+      return result;
+    }
+    const release = await lockFile(this.file);
+    try {
+      // Nothing between here and the release waits, so this process can't interleave either.
+      const state = this.read();
+      const result = apply(state);
+      this.write(state);
+      return result;
+    } finally {
+      release();
     }
   }
 
@@ -396,13 +547,21 @@ export class Alerts {
         if (fresh(at)) raised[key] = at;
       }
       const outbox = Array.isArray(data.outbox)
-        ? data.outbox.filter(
-            (pending) =>
-              typeof pending?.id === "string" &&
-              typeof pending.key === "string" &&
-              Number.isFinite(pending.at) &&
-              isAlert(pending.alert),
-          )
+        ? data.outbox
+            .filter(
+              (pending) =>
+                typeof pending?.id === "string" &&
+                typeof pending.key === "string" &&
+                Number.isFinite(pending.at) &&
+                isAlert(pending.alert),
+            )
+            .map((pending) => ({
+              ...pending,
+              claim:
+                typeof pending.claim?.by === "string" && Number.isFinite(pending.claim.until)
+                  ? pending.claim
+                  : null,
+            }))
         : [];
       return { raised, outbox };
     } catch {
@@ -505,11 +664,18 @@ export class AlertWatch {
     this.timer = null;
   }
 
-  /** One check at a time. */
+  /** One check at a time. A problem with the alert state is logged, never thrown. */
   check(): Promise<void> {
-    this.checking ??= this.checkOnce().finally(() => {
-      this.checking = null;
-    });
+    this.checking ??= this.checkOnce()
+      .catch((error: unknown) => {
+        console.error(
+          "Could not check for alerts:",
+          error instanceof Error ? error.message : error,
+        );
+      })
+      .finally(() => {
+        this.checking = null;
+      });
     return this.checking;
   }
 
@@ -528,11 +694,11 @@ export class AlertWatch {
       if (account.liveError && isSignInError(account.liveError)) {
         await alerts.raise(signInKey(account.id), signInAlert(account));
       } else if (!account.liveError && account.checkedAt !== null) {
-        alerts.resolve(signInKey(account.id));
+        await alerts.resolve(signInKey(account.id));
       }
     }
     if (this.now() - this.startedAt >= (this.options.upMs ?? UP_MS)) {
-      alerts.resolveAll(UNIT_PREFIX);
+      await alerts.resolveAll(UNIT_PREFIX);
     }
     await alerts.flush();
   }
