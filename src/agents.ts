@@ -4,7 +4,7 @@
  */
 import type { Engine } from "./engine.ts";
 import type { SessionStore } from "./sessions.ts";
-import type { ChatMessage } from "./types.ts";
+import type { ChatMessage, FailureKind } from "./types.ts";
 
 /** Which company made a model, read from its id, so a judgement can come from somewhere else. */
 const MAKERS: [RegExp, string][] = [
@@ -25,8 +25,14 @@ export function modelMaker(model: string): string {
   return MAKERS.find(([pattern]) => pattern.test(model))?.[1] ?? model.toLowerCase();
 }
 
-/** Models asked before giving up on an answer. */
+/** Models that answer, or run out of time, before autopilot gives up on an answer. */
 const MAX_ASKED = 3;
+
+/**
+ * Failures that mean a model couldn't take the question at all, such as one your plan doesn't
+ * include: it is skipped rather than counted as a try.
+ */
+const REFUSALS: FailureKind[] = ["unavailable", "rate_limit", "auth"];
 
 export type Answer<T> = { result: T; label: string } | { why: string };
 
@@ -85,17 +91,26 @@ export async function askModels<T>(
         : "no model is available",
     };
   }
-  for (const candidate of others.slice(0, MAX_ASKED)) {
+  let asked = 0;
+  for (const candidate of others) {
+    if (asked >= MAX_ASKED) break;
     live();
     let text = "";
     let finished = false;
+    let refused = false;
     for await (const event of engine.run(
       { messages, hints: { ...hints, backend: candidate.id }, alone: true },
       signal,
     )) {
       if (event.type === "text") text += event.text;
       if (event.type === "done") finished = true;
+      if (event.type === "error" && !text && event.kind && REFUSALS.includes(event.kind)) {
+        refused = true;
+      }
     }
+    // It never took the question, so the next model is asked in its place.
+    if (refused) continue;
+    asked += 1;
     const result = finished ? accept(text) : null;
     if (result !== null) return { result, label: candidate.label };
   }
