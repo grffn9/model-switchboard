@@ -14,6 +14,7 @@ import {
   LABELS,
   lockedChanges,
   lockedEntry,
+  nestHeadings,
   modelMaker,
   parseVerdict,
   prBody,
@@ -68,6 +69,8 @@ interface GitHubOptions {
   failures?: { pattern: RegExp; times: number }[];
   /** Branches some worktree has checked out, as `git worktree list` reports them. */
   checkedOut?: string[];
+  /** What GitHub says a pull request's state is after autopilot merges it. */
+  prState?: string;
   /** Whether the issues are closed on GitHub. */
   closed?: boolean;
 }
@@ -139,6 +142,10 @@ function fakeGitHub(options: GitHubOptions = {}) {
         comments.push({ issue: Number(args[2]), body: input ?? "" });
         return "";
       }
+      if (first === "pr" && second === "view") {
+        return JSON.stringify({ state: options.prState ?? "MERGED" });
+      }
+      if (first === "pr" && second === "merge") return "";
       if (first === "pr") {
         prs.push({ args, body: input ?? "" });
         return "https://github.com/me/app/pull/99\n";
@@ -1632,6 +1639,144 @@ test("locked entries are paths in the repo; NUL-separated diffs keep any name", 
     "acceptance/ñ.setup.js",
     'acceptance/"q".ts',
   ]);
+});
+
+/** A finished build of issue 12, as saved, for tests that start from earlier work. */
+function savedBuild(repo: string, fields: Partial<Build>): Build {
+  return {
+    id: "me/app#12",
+    repo: "me/app",
+    folder: repo,
+    issue: 12,
+    title: "Add dark mode",
+    url: "https://x/12",
+    state: "refine-goal",
+    branch: "switchboard/12-add-dark-mode",
+    worktree: "",
+    sessionId: null,
+    prUrl: null,
+    note: "Handed back",
+    round: 0,
+    models: [],
+    makers: [],
+    pending: null,
+    handoffError: null,
+    handback: "It came back.",
+    startedAt: 1,
+    updatedAt: 1,
+    ...fields,
+  };
+}
+
+/** An exec where the earlier build's branch exists locally. */
+const withBranch =
+  (github: ReturnType<typeof fakeGitHub>): Exec =>
+  async (file, args, options) =>
+    file === "git" &&
+    args[0] === "show-ref" &&
+    args[3] === "refs/heads/switchboard/12-add-dark-mode"
+      ? ""
+      : github.exec(file, args, options);
+
+test("a carried-on build is never judged by a maker that worked on the branch before", async () => {
+  const file = path.join(tempDir("autopilot-state-"), "autopilot.json");
+  const { deps, github, repo, reviewCalls } = setup({ file });
+  // An OpenAI model built the first attempt; this one is built by an Anthropic model.
+  const earlier = savedBuild(repo, { models: ["Codex"], makers: ["OpenAI"] });
+  writeFileSync(file, JSON.stringify({ paused: false, started: [], builds: [earlier] }));
+  const autopilot = new Autopilot({ ...deps, file, exec: withBranch(github) });
+  await autopilot.poll();
+  await autopilot.idle();
+  const build = autopilot.view().builds[0] as Build;
+  assert.equal(reviewCalls().length, 0, "neither other-maker (OpenAI) nor same-maker may judge");
+  assert.deepEqual(build.makers.sort(), ["Anthropic", "OpenAI"]);
+  assert.deepEqual(build.models, ["Codex", "builder"]);
+  assert.match(
+    github.prs[0]?.body ?? "",
+    /Not checked: no model from a maker other than OpenAI, Anthropic/,
+  );
+  assert.match(
+    github.prs[0]?.body ?? "",
+    /Built by Model Switchboard autopilot with Codex, builder/,
+  );
+});
+
+test("a handed-back build outlives the panel's history, so it's still carried on", async () => {
+  const file = path.join(tempDir("autopilot-state-"), "autopilot.json");
+  const { deps, repo } = setup({ github: { issues: [] }, file });
+  const finished = Array.from({ length: 40 }, (_, index) => ({
+    ...savedBuild(repo, {}),
+    id: `me/app#${100 + index}`,
+    issue: 100 + index,
+    state: "pr-open" as const,
+    prUrl: "https://x/pr",
+  }));
+  const handedBack = savedBuild(repo, {});
+  writeFileSync(
+    file,
+    JSON.stringify({ paused: false, started: [], builds: [...finished, handedBack] }),
+  );
+  const autopilot = new Autopilot({ ...deps, file });
+  autopilot.setPaused(false);
+  const kept = autopilot.view().builds;
+  assert.equal(kept.length, 31, "30 recent builds, and the handed-back one");
+  assert.equal(kept.at(-1)?.id, "me/app#12");
+});
+
+test("a build turned down for its labeller keeps the earlier branch, and the next one carries on", async () => {
+  const file = path.join(tempDir("autopilot-state-"), "autopilot.json");
+  const { deps, github, repo, agentCalls } = setup({ file, github: { labeler: "stranger" } });
+  writeFileSync(
+    file,
+    JSON.stringify({ paused: false, started: [], builds: [savedBuild(repo, {})] }),
+  );
+  let labeler = "stranger";
+  const exec: Exec = async (file, args, options) => {
+    if (file === "gh" && args[0] === "api" && args[1] !== "user") return `${labeler}\n`;
+    return withBranch(github)(file, args, options);
+  };
+  const autopilot = new Autopilot({ ...deps, file, exec });
+  await autopilot.poll();
+  await autopilot.idle();
+  const skipped = autopilot.view().builds[0] as Build;
+  assert.equal(skipped.state, "skipped");
+  assert.equal(skipped.branch, "switchboard/12-add-dark-mode");
+
+  labeler = "me";
+  github.labels.get(12)?.add(READY);
+  clock.now += 60_000;
+  await autopilot.poll();
+  await autopilot.idle();
+  const [add] = github.ran(/^git worktree add/);
+  assert.deepEqual(add?.args.slice(3), ["switchboard/12-add-dark-mode"]);
+  assert.match(
+    lastPrompt(agentCalls()[0]!.input),
+    /Why the earlier build stopped:\n\nIt came back\./,
+  );
+});
+
+test("a merge GitHub doesn't show as done leaves the issue with you, not counted as merged", async () => {
+  const { github, run } = setup({ repo: { autoMerge: true }, github: { prState: "OPEN" } });
+  const build = await run();
+  assert.equal(build.state, "needs-you");
+  assert.equal(github.ran(/^gh pr merge/).length, 1);
+  assert.match(
+    build.note,
+    /GitHub doesn't show https:\/\/github\.com\/me\/app\/pull\/99 merged yet/,
+  );
+});
+
+test("headings in HTML comments aren't goals, and a goal nests under its heading", () => {
+  assert.equal(goalOf("<!--\n## Goal\nExample goal\n-->\nReal text."), null);
+  assert.equal(goalOf("## Goal <!-- what done means -->\nShip it."), "Ship it.");
+  assert.equal(goalOf("## Goal\nShip it.\n<!-- left open"), "Ship it.");
+  assert.equal(goalOf("<!-- ## Goal -->\n## Goal\nReal."), "Real.");
+  // A draft under a smaller Goal heading keeps its own headings inside that section.
+  const smaller = replaceGoal("### Goal\n\n## Next\nN.", "End.\n\n### Done when\n- x");
+  assert.equal(smaller, "### Goal\n\nEnd.\n\n#### Done when\n- x\n\n## Next\nN.");
+  assert.equal(goalOf(smaller), "End.\n\n#### Done when\n- x");
+  assert.equal(nestHeadings("# A\n#### B\n```\n## C\n```", 3), "#### A\n#### B\n```\n## C\n```");
+  assert.equal(nestHeadings("## Done when", 6), "**Done when**");
 });
 
 test("the helpers name the files a check changed", () => {

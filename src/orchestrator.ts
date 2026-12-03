@@ -12,7 +12,14 @@ import path from "node:path";
 import { withoutSecrets } from "model-backends";
 import { askModels, jsonIn, message, runAgentTurn } from "./agents.ts";
 import type { Autopilot } from "./autopilot.ts";
-import { cleanDraft, goalOf, replaceGoal, slugify, taggedReply } from "./autopilot.ts";
+import {
+  cleanDraft,
+  goalOf,
+  headingLevels,
+  replaceGoal,
+  slugify,
+  taggedReply,
+} from "./autopilot.ts";
 import type { Exec, RunCheck } from "./commands.ts";
 import type { Engine } from "./engine.ts";
 import type { SessionStore } from "./sessions.ts";
@@ -388,13 +395,15 @@ export function withDecisions(
 ): string {
   const lines = charter.trimEnd().split(/\r?\n/);
   const added = decisions.map(decisionLine);
-  const start = lines.findIndex((line) => /^ {0,3}#{1,6}\s+decisions\s*#*\s*$/i.test(line));
+  // Headings in code fences or HTML comments aren't sections, so they neither start nor end one.
+  const headings = headingLevels(lines);
+  const start = headings.findIndex(({ level, title }) => level > 0 && /^decisions$/i.test(title));
   if (start === -1) return `${lines.join("\n")}\n\n## Decisions\n\n${added.join("\n")}\n`;
-  const level = (/^ {0,3}(#+)/.exec(lines[start] as string)?.[1] ?? "#").length;
+  const level = (headings[start] as { level: number }).level;
   let end = lines.length;
   for (let index = start + 1; index < lines.length; index += 1) {
-    const heading = /^ {0,3}(#{1,6})\s/.exec(lines[index] as string);
-    if (heading && (heading[1] as string).length <= level) {
+    const heading = headings[index] as { level: number };
+    if (heading.level && heading.level <= level) {
       end = index;
       break;
     }
