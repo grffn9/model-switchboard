@@ -1822,6 +1822,7 @@ export class Autopilot {
       ...options,
       signal: this.controller.signal,
       live: () => this.live(),
+      timeoutMs: this.config.askMinutes * 60_000,
     });
   }
 

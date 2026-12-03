@@ -52,6 +52,7 @@ export function makeConfig(
       maxPerDay: 5,
       fixRounds: 2,
       labelers: [],
+      askMinutes: 3,
     },
     apps: { folder: os.tmpdir(), private: true, maxGoals: 40, goalTries: 3 },
   };

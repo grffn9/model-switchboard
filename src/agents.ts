@@ -28,6 +28,9 @@ export function modelMaker(model: string): string {
 /** Models that answer, or run out of time, before autopilot gives up on an answer. */
 const MAX_ASKED = 3;
 
+/** How long one model may take over one question, unless the caller says otherwise. */
+export const ASK_TIMEOUT_MS = 3 * 60_000;
+
 /**
  * Failures that mean a model couldn't take the question at all, such as one your plan doesn't
  * include: it is skipped rather than counted as a try.
@@ -54,7 +57,8 @@ export function backendModels(
 /**
  * Asks models for a tool-free answer, best ranked for a quality code task first and none by a
  * maker in `avoid`, until one finishes a reply that `accept` takes. Returns what it took and who
- * gave it, or why none did. `live` runs before each model is asked and may throw to stop.
+ * gave it, or why none did. `live` runs before each model is asked and may throw to stop. A model
+ * gets `timeoutMs` to answer; one that takes longer is stopped, and counts as a try.
  */
 export async function askModels<T>(
   engine: Pick<Engine, "route" | "run" | "status">,
@@ -65,9 +69,17 @@ export async function askModels<T>(
     signal: AbortSignal;
     avoid?: Set<string>;
     live?: () => void;
+    timeoutMs?: number;
   },
 ): Promise<Answer<T>> {
-  const { accept, noAnswer, signal, avoid = new Set<string>(), live = () => {} } = options;
+  const {
+    accept,
+    noAnswer,
+    signal,
+    avoid = new Set<string>(),
+    live = () => {},
+    timeoutMs = ASK_TIMEOUT_MS,
+  } = options;
   const messages: ChatMessage[] = [{ role: "user", content: prompt }];
   const hints = { task: "code" as const, priority: "quality" as const };
   let candidates;
@@ -98,9 +110,11 @@ export async function askModels<T>(
     let text = "";
     let finished = false;
     let refused = false;
+    // The model's own limit, beside the dashboard's: either stops it.
+    const limit = AbortSignal.timeout(timeoutMs);
     for await (const event of engine.run(
       { messages, hints: { ...hints, backend: candidate.id }, alone: true },
-      signal,
+      AbortSignal.any([signal, limit]),
     )) {
       if (event.type === "text") text += event.text;
       if (event.type === "done") finished = true;
@@ -108,6 +122,8 @@ export async function askModels<T>(
         refused = true;
       }
     }
+    // Stopping the dashboard ends the question, not just this model's part in it.
+    if (signal.aborted) break;
     // It never took the question, so the next model is asked in its place.
     if (refused) continue;
     asked += 1;

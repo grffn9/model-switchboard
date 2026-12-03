@@ -597,6 +597,7 @@ backends:
     maxPerDay: 5,
     fixRounds: 2,
     labelers: [],
+    askMinutes: 3,
   });
   const config = parseConfig(
     source(`autopilot:
@@ -609,6 +610,7 @@ backends:
   maxPerDay: 8
   fixRounds: 0
   labelers: [me]
+  askMinutes: 5
 `),
     {},
     checkout,
@@ -629,6 +631,7 @@ backends:
     maxPerDay: 8,
     fixRounds: 0,
     labelers: ["me"],
+    askMinutes: 5,
   });
 });
 
@@ -642,6 +645,7 @@ backends:
     ["{ enabled: yes please }", /autopilot.enabled must be true or false/],
     ["{ maxRunning: 0 }", /autopilot.maxRunning must be a whole number from 1 to 10/],
     ["{ fixRounds: 1.5 }", /autopilot.fixRounds must be a whole number/],
+    ["{ askMinutes: 0 }", /autopilot.askMinutes must be a whole number from 1 to 30/],
     ["{ repos: [{ checks: [] }] }", /autopilot.repos\[0\].folder must be a non-empty string/],
     ["{ repos: [{ folder: a }, { folder: ./a }] }", /lists the same folder twice/],
     ["{ repos: [{ folder: a, autoMerge: yes }] }", /autopilot.repos\[0\].autoMerge must be true/],

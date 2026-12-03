@@ -62,6 +62,9 @@ autopilot:
   fixRounds: 2
   # GitHub logins allowed to label an issue ready. Empty: only the account gh is signed in as.
   labelers: []
+  # Minutes one model may take over a goal draft, a verdict, or the app orchestrator's plans,
+  # rewrites and judgements, before it's stopped and the next model is asked.
+  askMinutes: 3
 
 apps:
   # The app orchestrator builds a whole app from a charter you write in the Apps panel: it makes
