@@ -125,3 +125,37 @@ test("stopping the dashboard stops a question at once, whatever the limit", asyn
   assert.ok("why" in answer);
   assert.deepEqual(asked(), ["slow"], "no other model is asked once the dashboard stops");
 });
+
+test("models an account-wide refusal paused aren't tries either", async () => {
+  // a to d share an account: a's limit pauses them all, so b, c and d never start.
+  const backends = (["a", "b", "c", "d", "e"] as const).map((id, index) =>
+    makeBackend({
+      id,
+      account: id === "e" ? "other" : "shared",
+      adapter: "openai",
+      model: `model-${id}`,
+      skills: { code: 9 - index },
+    }),
+  );
+  const { adapters, calls } = scriptedAdapters({
+    a: refuses("rate_limit"),
+    b: answers("Should never run."),
+    c: answers("Should never run."),
+    d: answers("Should never run."),
+    e: answers("VERDICT: MET"),
+  });
+  const ledger = new UsageLedger(":memory:");
+  ledgers.push(ledger);
+  const engine = new Engine({
+    config: makeConfig(backends, [makeAccount("shared"), makeAccount("other")]),
+    ledger,
+    adapters,
+    env: {},
+    hasCommand: () => true,
+  });
+  assert.deepEqual(await ask(engine), { result: "VERDICT: MET", label: "e" });
+  assert.deepEqual(
+    calls.map((call) => call.backend),
+    ["a", "e"],
+  );
+});
