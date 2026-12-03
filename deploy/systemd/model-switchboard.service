@@ -3,6 +3,9 @@
 
 [Unit]
 Description=Model Switchboard
+# Each crash sends an alert through model-switchboard-alert@.service, if SWITCHBOARD_ALERT_URL is
+# set; a crash loop sends one, then nothing more until the dashboard stays up for 10 minutes.
+OnFailure=model-switchboard-alert@%n.service
 
 [Service]
 Type=simple

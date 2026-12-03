@@ -1,0 +1,13 @@
+# Sends an alert that a unit failed, to SWITCHBOARD_ALERT_URL in .env. model-switchboard.service
+# starts it with OnFailure=. See "Run on a server" in README.md.
+# Copy to ~/.config/systemd/user/ and keep WorkingDirectory and PATH the same as in
+# model-switchboard.service.
+
+[Unit]
+Description=Alert that %i failed
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/model-switchboard
+Environment=PATH=%h/.local/bin:%h/.npm-global/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/usr/bin/env node --env-file-if-exists=.env src/alerts.ts failed %i
