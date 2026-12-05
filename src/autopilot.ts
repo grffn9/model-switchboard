@@ -533,7 +533,7 @@ export function buildPrompt(input: {
         ]
       : []),
     "- Do only what the goal asks. If it can't be met as written, because it contradicts itself or the code or needs a decision only its author can make, commit what you have and reply with only a line that starts GOAL QUESTION: and says what in the goal has to change. Never do that because the work is hard or slow.",
-    `- When you are done, reply with only the pull request description. Follow the repo's pull request template if it has one (such as .github/pull_request_template.md), and include "Closes #${issue.number}".`,
+    `- When you are done, reply with only the pull request description. Follow the repo's pull request template if it has one (such as .github/pull_request_template.md), and include "Closes #${issue.number}". Refer to files by their path in the repo, such as src/app.ts, never by a path on this machine or a file:// link.`,
   ].join("\n");
 }
 
@@ -703,6 +703,54 @@ export function testFileChanges(nameStatus: string): string[] {
     changes.push(to ? `${kind} ${from} → ${to}` : `${kind} ${from}`);
   }
   return changes;
+}
+
+/** Characters that end a path written in text or a Markdown link. */
+const PATH_END = "\\s)\\]>\"'`<";
+
+/**
+ * The agent's text with every link to, or mention of, a file in the build's worktree made to point
+ * into the repo instead. A path on the machine that built it opens nowhere on GitHub and shows
+ * where your files live. A link's target becomes the file on GitHub at commit `sha`, with a line
+ * number as an anchor; any other mention becomes the file's path in the repo. Either kind of
+ * slash, a `file://` URL and spaces written as %20 are all recognised.
+ */
+export function repoLinks(text: string, worktree: string, repo: string, sha: string): string {
+  // As given, not resolved: it is already absolute, and resolving a POSIX path on Windows would
+  // add a drive letter it never had.
+  const parts = worktree
+    .split(/[\\/]+/)
+    .filter(Boolean)
+    .map((part) =>
+      part
+        .split(" ")
+        .map((word) => word.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
+        .join("(?: |%20)"),
+    );
+  const pattern = new RegExp(
+    // The worktree, then a path inside it or nothing, ending where a path ends: a folder whose
+    // name only starts the same, such as a later attempt's, isn't matched.
+    `(?:file:\\/\\/\\/?)?[\\\\/]?${parts.join("[\\\\/]+")}((?:[\\\\/][^${PATH_END}]*)?)(?![^${PATH_END}])`,
+    "gi",
+  );
+  return text.replace(pattern, (match, captured: string, offset: number) => {
+    // Punctuation that ends a sentence isn't part of the path.
+    const trailing = /[.,;:!?]+$/.exec(captured)?.[0] ?? "";
+    const rest = captured.slice(0, captured.length - trailing.length);
+    let inRepo = rest.replace(/^[\\/]+/, "").replaceAll("\\", "/");
+    try {
+      inRepo = decodeURI(inRepo);
+    } catch {
+      // A stray % stays as written.
+    }
+    const line = /(?::|#L)(\d+)(?::\d+)?$/.exec(inRepo);
+    const file = line ? inRepo.slice(0, line.index) : inRepo;
+    const before = text.slice(Math.max(0, offset - 4), offset);
+    const isTarget = /\]\(\s*$|<$|\]:\s*$/.test(before);
+    if (!isTarget) return `${inRepo || "."}${trailing}`;
+    const where = file ? `blob/${sha}/${encodeURI(file)}` : `tree/${sha}`;
+    return `https://github.com/${repo}/${where}${line ? `#L${line[1]}` : ""}${trailing}`;
+  });
 }
 
 const CHECK_LABELS = { passed: "Passed", failed: "Failed", skipped: "Not run" };
@@ -1641,7 +1689,8 @@ export class Autopilot {
     const draft = outcome.failure !== null;
     const body = prBody({
       issue: issue.number,
-      description: outcome.description,
+      // Links into this worktree would point at this machine; they point at the pushed commit.
+      description: repoLinks(outcome.description, worktree, info.name, sha),
       goal,
       checks: outcome.checks,
       review: outcome.review,
