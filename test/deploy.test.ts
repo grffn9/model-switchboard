@@ -478,6 +478,8 @@ test("dashboardApi reads the real server's activity and pauses autopilot through
     autopilot,
     sessions,
   });
+  const connections: (string | undefined)[] = [];
+  app.on("request", (req: http.IncomingMessage) => connections.push(req.headers.connection));
   await new Promise<void>((resolve) => app.listen(0, "127.0.0.1", resolve));
   const api = dashboardApi((app.address() as AddressInfo).port);
   try {
@@ -493,6 +495,9 @@ test("dashboardApi reads the real server's activity and pauses autopilot through
     await new Promise((resolve) => app.close(resolve));
     ledger.close();
   }
+  // No request keeps its connection, so the one after the close is refused, not reset as a kept
+  // connection is on Windows.
+  assert.deepEqual(connections, ["close", "close", "close"]);
   assert.equal(await api.activity(), null);
 });
 
