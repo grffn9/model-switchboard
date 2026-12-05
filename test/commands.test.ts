@@ -104,3 +104,49 @@ test("stopping a check ends everything it started", async () => {
   await sleep(3_000 - (Date.now() - started));
   assert.equal(existsSync(late), false);
 });
+
+// Windows has no process groups: taskkill /T ends the tree, which the tests above cover.
+test(
+  "on macOS and Linux, a process that ignores SIGTERM and outlives the shell is still ended",
+  { skip: process.platform === "win32" && "no process groups on Windows" },
+  async () => {
+    const late = path.join(dir, "stubborn-late.txt");
+    const script = path.join(dir, "stubborn.cjs");
+    writeFileSync(
+      script,
+      [
+        `process.on("SIGTERM", () => {});`,
+        `setTimeout(() => require("node:fs").writeFileSync(${JSON.stringify(late)}, "x"), 2500);`,
+        `setInterval(() => {}, 1000);`,
+      ].join("\n"),
+    );
+    // Its output goes elsewhere, so the shell's pipes close as soon as the shell exits.
+    const command = `"${process.execPath}" "${script}" > /dev/null 2>&1 & sleep 30`;
+    const started = Date.now();
+    const result = await shellCheck(baseEnv, 1_000, 200)(command, dir, signal);
+    assert.equal(result.ok, false);
+    assert.match(result.output, /Timed out after 1 second\.$/);
+    await sleep(3_000 - (Date.now() - started));
+    assert.equal(existsSync(late), false, "the process that ignored SIGTERM was killed");
+  },
+);
+
+test(
+  "on macOS and Linux, processes a passing check leaves running are ended before it resolves",
+  { skip: process.platform === "win32" && "no process groups on Windows" },
+  async () => {
+    const late = path.join(dir, "leftover-late.txt");
+    const script = path.join(dir, "leftover.cjs");
+    writeFileSync(
+      script,
+      `setTimeout(() => require("node:fs").writeFileSync(${JSON.stringify(late)}, "x"), 1500);`,
+    );
+    const command = `"${process.execPath}" "${script}" > /dev/null 2>&1 &`;
+    const started = Date.now();
+    const result = await shellCheck(baseEnv, 60_000, 200)(command, dir, signal);
+    assert.equal(result.ok, true);
+    assert.match(result.output, /It left processes running, which were ended\.$/);
+    await sleep(2_000 - (Date.now() - started));
+    assert.equal(existsSync(late), false);
+  },
+);
