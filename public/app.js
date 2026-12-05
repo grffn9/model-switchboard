@@ -1948,11 +1948,14 @@ let reloading = null;
 async function refreshSessions({ onlyIfChanged = false } = {}) {
   try {
     const { sessions } = await api("/api/sessions");
-    if (onlyIfChanged && !sessionsChanged(state.sessions, sessions)) return;
-    state.sessions = sessions;
-    renderSessions();
-    renderHold();
+    if (!onlyIfChanged || sessionsChanged(state.sessions, sessions)) {
+      state.sessions = sessions;
+      renderSessions();
+      renderHold();
+    }
     // Autopilot moves its sessions on by itself: show its next turn, or the end of its build.
+    // Asked on every poll, not only when the list changed, so a session that moved on while the
+    // page was following or loading something is picked up once the page is free.
     const active = sessions.find((session) => session.id === state.activeId);
     const busy = Boolean(state.follow) || state.sending || reloading !== null;
     if (shouldReload(active, state.session, busy)) {

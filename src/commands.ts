@@ -85,6 +85,21 @@ function killTree(child: ChildProcess, signal: NodeJS.Signals): void {
   }
 }
 
+/**
+ * Whether any process of the check's group is still running. On Windows there is no group to
+ * ask, and `taskkill /T` has already ended the tree by the time the shell closes.
+ */
+function groupAlive(child: ChildProcess): boolean {
+  if (process.platform === "win32" || child.pid === undefined) return false;
+  try {
+    process.kill(-child.pid, 0);
+    return true;
+  } catch (error) {
+    // EPERM: it exists but belongs to someone else, which still counts as running.
+    return (error as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
 function duration(ms: number): string {
   const [amount, unit] =
     ms < 120_000 ? [Math.round(ms / 1000), "second"] : [Math.round(ms / 60_000), "minute"];
@@ -95,7 +110,8 @@ function duration(ms: number): string {
  * Runs check commands through the system shell (cmd.exe on Windows, sh elsewhere), so a command
  * such as `npm test` works as typed on every OS. The checks run code an agent wrote, so they get
  * no API keys or GitHub tokens. On a timeout or abort the whole process tree is ended, forcibly
- * after `graceMs`, and the check resolves once it has stopped.
+ * after `graceMs`. The check resolves once every process it started has stopped, including any
+ * left running after the shell exits, or reports within three grace periods that some didn't.
  */
 export function shellCheck(env: Env, timeoutMs = CHECK_TIMEOUT_MS, graceMs = 5_000): RunCheck {
   return (command, cwd, signal) =>
@@ -143,8 +159,33 @@ export function shellCheck(env: Env, timeoutMs = CHECK_TIMEOUT_MS, graceMs = 5_0
         finish({ ok: false, code: null, output: `${output}\n${error.message}`.trim() });
       });
       child.on("close", (code) => {
-        if (stopped) finish({ ok: false, code: null, output: `${output}\n${stopped}.`.trim() });
-        else finish({ ok: code === 0, code, output });
+        const outcome = stopped
+          ? { ok: false, code: null, output: `${output}\n${stopped}.`.trim() }
+          : { ok: code === 0, code, output };
+        if (!groupAlive(child)) return finish(outcome);
+        // The shell is gone, but something it started isn't, such as a process that ignored the
+        // first signal or that its own output no longer ties to the shell. It could go on
+        // changing the worktree, so it is ended too, and the check waits for that.
+        if (!stopped) {
+          stopped = "It left processes running";
+          killTree(child, "SIGTERM");
+          timers.push(setTimeout(() => killTree(child, "SIGKILL"), graceMs));
+          timers.push(
+            setTimeout(() => {
+              const note = "It left processes running that didn't stop.";
+              finish({ ok: false, code: null, output: `${output}\n${note}`.trim() });
+            }, graceMs * 3),
+          );
+        }
+        const left = stopped === "It left processes running";
+        const ended = left
+          ? { ...outcome, output: `${output}\nIt left processes running, which were ended.`.trim() }
+          : outcome;
+        const wait = () => {
+          if (!groupAlive(child)) finish(ended);
+          else timers.push(setTimeout(wait, 50));
+        };
+        wait();
       });
     });
 }

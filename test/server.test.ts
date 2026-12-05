@@ -753,3 +753,28 @@ test("without autopilot, its routes are not found", async () => {
     404,
   );
 });
+
+test("no session or direct run can start in a folder a build holds", async () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "switchboard-roots-"));
+  const worktree = mkdtempSync(path.join(os.tmpdir(), "switchboard-held-"));
+  const { call, sessions, close } = await sessionServer(dir);
+  try {
+    const build = sessions.create(worktree, { title: "#12 Add dark mode" });
+    sessions.hold(build.id, "Autopilot is building issue #12 here.");
+    const created = await call("POST", "/api/sessions", { folder: worktree });
+    assert.equal(created.status, 409);
+    assert.match(String(created.body.error), /holds this folder for a build/);
+    const run = await call("POST", "/api/run", {
+      messages: [{ role: "user", content: "edit things" }],
+      folder: worktree,
+    });
+    assert.equal(run.status, 409);
+    assert.match(String(run.body.error), /holds this folder for a build/);
+    const sent = await call("POST", `/api/sessions/${build.id}/messages`, { text: "sneak in" });
+    assert.equal(sent.status, 409);
+  } finally {
+    await close();
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(worktree, { recursive: true, force: true });
+  }
+});

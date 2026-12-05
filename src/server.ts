@@ -2,7 +2,7 @@ import { readFile } from "node:fs/promises";
 import http from "node:http";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import path from "node:path";
-import { Engine, RequestError } from "./engine.ts";
+import { checkFolder, Engine, RequestError } from "./engine.ts";
 import { canPickFolder, FolderPickerError, pickFolder } from "./folder-picker.ts";
 import { firstExistingFolder, folderName, listFolders } from "./folders.ts";
 import type { Autopilot } from "./autopilot.ts";
@@ -386,7 +386,15 @@ export function createServer(
       const decision = await engine.route((await readJson(req)) as unknown as RunRequest);
       return sendJson(res, 200, decision);
     }
-    if (key === "POST /api/run") return streamRun(engine, await readJson(req), res);
+    if (key === "POST /api/run") {
+      const body = await readJson(req);
+      // An agent run in a folder a build holds would change it under the build.
+      if (typeof body.folder === "string" && sessions) {
+        const reason = sessions.reserved(checkFolder(body.folder));
+        if (reason) throw new HttpError(409, reason);
+      }
+      return streamRun(engine, body, res);
+    }
 
     const cooldown = url.match(/^\/api\/accounts\/([\w-]+)\/cooldown$/);
     if (cooldown && req.method === "POST") {

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { after, test } from "node:test";
@@ -702,4 +702,50 @@ test("a hold is saved, so a session held when the server stopped stays shut", ()
   assert.throws(() => second.store.send(session.id, { text: "x" }), /building here/);
   // Nothing holds its key any more, so it can be cleaned up.
   second.store.remove(session.id);
+});
+
+test("a held session's folder is reserved: no other session can start or run in it until it's sealed", async () => {
+  const worktree = tempDir("switchboard-worktree-");
+  const inside = path.join(worktree, "src");
+  mkdirSync(inside);
+  const { store, calls } = setup({ cli: replies("Done.") });
+  // A session made there before the hold, which must not run there during it either.
+  const earlier = store.create(worktree);
+  const build = store.create(worktree, { title: "#12 Add dark mode" });
+  const key = store.hold(build.id, "Autopilot is building here.");
+
+  for (const folder of [worktree, inside, `${worktree}${path.sep}`]) {
+    assert.throws(
+      () => store.create(folder),
+      (error: unknown) =>
+        error instanceof SessionError &&
+        error.status === 409 &&
+        /#12 Add dark mode holds this folder for a build/.test(error.message),
+      folder,
+    );
+  }
+  assert.throws(() => store.send(earlier.id, { text: "mine" }), /holds this folder/);
+  assert.match(store.reserved(inside) ?? "", /holds this folder/);
+  // A folder beside it, or the one it sits in, isn't reserved.
+  assert.equal(store.reserved(path.dirname(worktree)), null);
+  // The build itself still works there.
+  store.send(build.id, { text: "build" }, key);
+  await store.idle();
+  assert.equal(calls.length, 1);
+
+  store.seal(build.id, "The build is over.");
+  assert.equal(store.reserved(worktree), null);
+  store.create(worktree);
+});
+
+test("a hold a restart interrupted keeps its folder reserved until it's sealed", () => {
+  const dir = tempDir("switchboard-sessions-");
+  const worktree = tempDir("switchboard-worktree-");
+  const first = setup({ cli: replies("Done.") }, dir);
+  const build = first.store.create(worktree);
+  first.store.hold(build.id, "Autopilot is building here.");
+  const second = setup({ cli: replies("Done.") }, dir);
+  assert.throws(() => second.store.create(worktree), /holds this folder/);
+  second.store.seal(build.id, "Over.");
+  second.store.create(worktree);
 });
