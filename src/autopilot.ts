@@ -106,6 +106,12 @@ export interface Build {
   /** Why the last try at that update failed. */
   handoffError: string | null;
   /**
+   * Its worktree and session are still to be closed: set before the worktree is made, cleared
+   * once it is removed or kept and the session sealed. A shutdown in between leaves it set, and
+   * the next start closes them, whatever state the build ended in.
+   */
+  cleanup: boolean;
+  /**
    * Why the build handed the goal back to you, which the next build on its branch is told. Model
    * output and check results only, never issue text.
    */
@@ -800,6 +806,8 @@ export class Autopilot {
   private lastPollAt: number | null = null;
   private error: string | null = null;
   private readonly controller = new AbortController();
+  /** Each build's issue update in flight, so two callers never send the same one twice. */
+  private readonly delivering = new Map<string, Promise<boolean>>();
 
   constructor(deps: AutopilotDeps) {
     this.deps = deps;
@@ -825,6 +833,7 @@ export class Autopilot {
               ...build,
               pending: build.pending ?? null,
               handback: build.handback ?? null,
+              cleanup: build.cleanup ?? false,
               makers: build.makers ?? [],
             }))
           : [],
@@ -842,7 +851,11 @@ export class Autopilot {
     // with work on its branch that the next build of its issue carries on from.
     this.saved.builds = this.saved.builds.filter(
       (build, index) =>
-        index < MAX_KEPT || ACTIVE.includes(build.state) || build.pending || resumable(build),
+        index < MAX_KEPT ||
+        ACTIVE.includes(build.state) ||
+        build.pending ||
+        build.cleanup ||
+        resumable(build),
     );
     if (!this.deps.file) return;
     try {
@@ -1018,7 +1031,7 @@ export class Autopilot {
    */
   private mayStart(id: string): boolean {
     if (this.running.has(id)) return false;
-    return !this.saved.builds.some((build) => build.id === id && build.pending);
+    return !this.saved.builds.some((build) => build.id === id && (build.pending || build.cleanup));
   }
 
   /** The issue as GitHub has it now, and whether it is open and labelled ready. */
@@ -1173,6 +1186,7 @@ export class Autopilot {
       pending: null,
       handoffError: null,
       handback: null,
+      cleanup: false,
       startedAt: now,
       updatedAt: now,
     };
@@ -1337,6 +1351,8 @@ export class Autopilot {
         add = ["worktree", "add", "-b", branch, target, earlier ?? `origin/${info.base}`];
       }
       mkdirSync(this.deps.worktrees, { recursive: true });
+      // Saved first, so a shutdown while git makes them still leaves them for the next start.
+      this.update(build, { branch, worktree: target, cleanup: true });
       await this.git(add, folder);
       worktree = target;
       this.live();
@@ -1352,7 +1368,7 @@ export class Autopilot {
         session.id,
         `Autopilot is building issue #${issue.number} here. You can stop the agent while it works; sending is off until the build is over.`,
       );
-      this.update(build, { branch, worktree, sessionId: session.id });
+      this.update(build, { sessionId: session.id });
       const outcome = await this.work(build, info, repo, issue, goal, carryOn ? resumed : null, {
         sessionId: session.id,
         key,
@@ -1383,17 +1399,23 @@ export class Autopilot {
    * session read-only for good, since a later attempt may build in a folder like it.
    */
   private async close(build: Build, worktree: string | null): Promise<void> {
+    const there = worktree && existsSync(worktree) ? worktree : null;
+    const removed = there ? await this.removeWorktree(build.folder, there) : "removed";
+    // Shutting down partway: the build still owes its cleanup, and the next start finishes it.
+    if (removed === "stopped" || this.stopping) return;
     let kept = "";
-    if (worktree && !(await this.removeWorktree(build.folder, worktree))) {
-      kept = ` Its worktree is kept at ${worktree}, since it has changes that aren't on the branch.`;
+    if (removed === "kept") {
+      kept = ` Its worktree is kept at ${there}, since it has changes that aren't on the branch.`;
       this.update(build, { note: `${build.note}${kept}` });
     }
-    if (!build.sessionId) return;
-    const where = build.branch ? ` Its work is on the branch ${build.branch}.` : "";
-    this.deps.sessions.seal(
-      build.sessionId,
-      `Autopilot's build of issue #${build.issue} is over, so this session is read-only.${where}${kept}`,
-    );
+    if (build.sessionId) {
+      const where = build.branch ? ` Its work is on the branch ${build.branch}.` : "";
+      this.deps.sessions.seal(
+        build.sessionId,
+        `Autopilot's build of issue #${build.issue} is over, so this session is read-only.${where}${kept}`,
+      );
+    }
+    this.update(build, { cleanup: false });
   }
 
   /**
@@ -1488,7 +1510,7 @@ export class Autopilot {
       }
 
       this.update(build, { state: "checking", note: "Running the checks" });
-      const checks = await this.runChecks(repo.checks, worktree);
+      const checks = await this.runChecks(repo.checks, worktree, sha);
       this.live();
       const failed = checks.find((check) => check.status === "failed");
       // A check that rewrites or adds files would leave the PR different from what was checked.
@@ -1805,10 +1827,25 @@ export class Autopilot {
   }
 
   /**
+   * Makes the issue update a build still owes, one attempt at a time per build: a check retrying
+   * it while the build itself delivers waits for that attempt, then finds nothing left to send.
+   * Returns whether nothing is left.
+   */
+  private deliver(build: Build): Promise<boolean> {
+    const before = this.delivering.get(build.id) ?? Promise.resolve(true);
+    const attempt = before.then(() => this.deliverNow(build));
+    this.delivering.set(build.id, attempt);
+    void attempt.finally(() => {
+      if (this.delivering.get(build.id) === attempt) this.delivering.delete(build.id);
+    });
+    return attempt;
+  }
+
+  /**
    * Makes the issue update a build still owes: its label, then its comment, each kept until it
    * succeeds so the next check retries only what's left. Returns whether nothing is left.
    */
-  private async deliver(build: Build): Promise<boolean> {
+  private async deliverNow(build: Build): Promise<boolean> {
     const pending = build.pending;
     if (!pending) return true;
     try {
@@ -1851,12 +1888,35 @@ export class Autopilot {
         `The dashboard stopped while this build was running.${why}`,
         "The dashboard restarted while it was building",
       );
-      await this.close(build, build.worktree && existsSync(build.worktree) ? build.worktree : null);
+      await this.close(build, build.worktree || null);
+    }
+    // Builds that ended, but whose cleanup a shutdown cut short, such as while the issue was
+    // being updated: their work is saved and their worktree and session closed now.
+    for (const build of this.saved.builds.filter((entry) => entry.cleanup)) {
+      if (build.worktree && existsSync(build.worktree)) {
+        const unsaved = await this.saveWork(build.worktree, "Save the work in progress");
+        if (unsaved) {
+          this.update(build, {
+            note: `${build.note} Its last changes couldn't be committed: ${unsaved}`,
+          });
+        }
+      }
+      await this.close(build, build.worktree || null);
     }
   }
 
-  private async runChecks(commands: string[], worktree: string): Promise<CheckResult[]> {
+  /**
+   * Runs the checks on commit `sha`, in order, stopping at the first that fails. A check that
+   * leaves another commit or branch checked out fails too, even with the worktree clean, since
+   * the checks after it, the judgement and the push would no longer be about the same commit.
+   */
+  private async runChecks(
+    commands: string[],
+    worktree: string,
+    sha: string,
+  ): Promise<CheckResult[]> {
     const results: CheckResult[] = [];
+    const expected = await this.headState(worktree);
     let failed = false;
     for (const command of commands) {
       if (failed) {
@@ -1865,15 +1925,33 @@ export class Autopilot {
       }
       this.live();
       const outcome = await this.deps.runCheck(command, worktree, this.controller.signal);
+      const now = await this.headState(worktree);
+      const moved =
+        now.head !== sha || now.branch !== expected.branch
+          ? `The check left ${now.branch ?? "a detached HEAD"} at ${now.head} checked out instead of ${expected.branch ?? "a detached HEAD"} at ${sha}. Checks mustn't commit, check out, reset or rebase: put the branch back on your work and make them stop.`
+          : null;
       results.push({
         command,
-        status: outcome.ok ? "passed" : "failed",
+        status: outcome.ok && !moved ? "passed" : "failed",
         code: outcome.code,
-        output: outcome.output,
+        output: moved ? `${outcome.output}\n\n${moved}`.trim() : outcome.output,
       });
-      failed = !outcome.ok;
+      failed = !outcome.ok || moved !== null;
     }
     return results;
+  }
+
+  /** The commit and branch a worktree has checked out; branch is null for a detached HEAD. */
+  private async headState(worktree: string): Promise<{ head: string; branch: string | null }> {
+    const head = (await this.git(["rev-parse", "HEAD"], worktree)).trim();
+    let branch: string | null = null;
+    try {
+      branch = (await this.git(["symbolic-ref", "-q", "--short", "HEAD"], worktree)).trim() || null;
+    } catch {
+      // Detached, unless the dashboard is shutting down.
+      this.live();
+    }
+    return { head, branch };
   }
 
   /** A tool-free judgement of commit `sha` against the goal, by a maker that built none of it. */
@@ -1924,6 +2002,10 @@ export class Autopilot {
   /** Commits what's left in the worktree onto its branch. Returns why it couldn't, or null. */
   private async saveWork(worktree: string, text: string): Promise<string | null> {
     try {
+      // A folder git didn't finish making a worktree of, such as when a shutdown cut it short,
+      // has no repo of its own: git there would commit in whatever repo holds the folder.
+      const top = (await this.git(["rev-parse", "--show-toplevel"], worktree)).trim();
+      if (!sameFolder(top, worktree)) return "the folder isn't a git worktree of its own";
       await this.commitLeftovers(worktree, text);
       return null;
     } catch (error) {
@@ -1972,13 +2054,17 @@ export class Autopilot {
    * Removes a worktree, which also deletes its ignored files such as node_modules. Git refuses
    * while it holds changes that aren't committed, and those are kept rather than lost.
    */
-  private async removeWorktree(folder: string, worktree: string): Promise<boolean> {
+  private async removeWorktree(
+    folder: string,
+    worktree: string,
+  ): Promise<"removed" | "kept" | "stopped"> {
     try {
       await this.git(["worktree", "remove", worktree], folder);
-      return true;
+      return "removed";
     } catch (error) {
+      if (this.stopping) return "stopped";
       console.error(`Kept the worktree ${worktree}:`, message(error));
-      return false;
+      return "kept";
     }
   }
 

@@ -73,6 +73,8 @@ interface GitHubOptions {
   prState?: string;
   /** Whether the issues are closed on GitHub. */
   closed?: boolean;
+  /** What each `git rev-parse HEAD` returns in turn; SHA once they run out. */
+  heads?: string[];
 }
 
 /** The commit the pretend git reports as HEAD. */
@@ -96,6 +98,7 @@ function fakeGitHub(options: GitHubOptions = {}) {
   const comments: { issue: number; body: string }[] = [];
   const prs: { args: string[]; body: string }[] = [];
   const statuses = [...(options.statuses ?? [])];
+  const heads = [...(options.heads ?? [])];
   const nameStatuses = [...(options.nameStatuses ?? [])];
   const failures = (options.failures ?? []).map((failure) => ({ ...failure }));
   const exec: Exec = async (file, args, { cwd, input }) => {
@@ -165,7 +168,9 @@ function fakeGitHub(options: GitHubOptions = {}) {
         return (options.checkedOut ?? []).map((branch) => `branch refs/heads/${branch}\n`).join("");
       }
       if (first === "status") return statuses.shift() ?? "";
-      if (first === "rev-parse") return `${SHA}\n`;
+      // Each worktree is its own; a folder git never finished is set up by a test's own exec.
+      if (first === "rev-parse" && second === "--show-toplevel") return `${cwd}\n`;
+      if (first === "rev-parse") return `${heads.shift() ?? SHA}\n`;
       if (first === "rev-list") return `${options.commits ?? 2}\n`;
       if (first === "diff" && args.includes("--name-status")) {
         return nameStatuses.shift() ?? options.nameStatus ?? "";
@@ -1662,6 +1667,7 @@ function savedBuild(repo: string, fields: Partial<Build>): Build {
     pending: null,
     handoffError: null,
     handback: "It came back.",
+    cleanup: false,
     startedAt: 1,
     updatedAt: 1,
     ...fields,
@@ -1786,4 +1792,171 @@ test("the helpers name the files a check changed", () => {
     "old.ts -> new.ts",
   ]);
   assert.match(fixChangedFilesPrompt("?? a.json\n"), /these files: a\.json\./);
+});
+
+const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+test("a check that moves HEAD fails the round even with the worktree clean", async () => {
+  // HEAD as the round captures it, as the checks start, then after a check that committed.
+  const { github, agentCalls, reviewCalls, run } = setup({
+    builder: inTurn(["First try.", "Closes #12\n\nThe checks no longer commit."]),
+    github: { heads: [SHA, SHA, "beef"] },
+  });
+  const build = await run();
+  assert.equal(build.state, "pr-open");
+  assert.equal(agentCalls().length, 2);
+  assert.match(
+    lastPrompt(agentCalls()[1]!.input),
+    /left a detached HEAD at beef checked out instead of a detached HEAD at c0ffee/,
+  );
+  assert.equal(reviewCalls().length, 1, "the round with the moved HEAD wasn't judged");
+  assert.equal(github.ran(/^git push origin c0ffee:/).length, 1);
+});
+
+test("an issue whose last handoff is still pending isn't started again until it goes through", async () => {
+  const { autopilot, github, sessions, run } = setup({
+    github: { commits: 0, failures: [{ pattern: /^gh issue comment/, times: 2 }] },
+  });
+  const first = await run();
+  assert.equal(first.state, "needs-you");
+  assert.ok(first.pending?.comment);
+  // Someone labels it ready again while the comment still hasn't reached GitHub.
+  github.labels.get(12)?.add(READY);
+  await autopilot.poll();
+  await autopilot.idle();
+  assert.equal(sessions.list().length, 1, "no second build started");
+  assert.ok(autopilot.view().builds[0]?.pending?.comment, "the pending comment is kept");
+  assert.equal(github.comments.length, 0);
+
+  // Once it goes through, the same check starts the issue again.
+  await autopilot.poll();
+  await autopilot.idle();
+  assert.match(github.comments[0]?.body ?? "", /^Autopilot needs you/);
+  assert.equal(sessions.list().length, 2);
+});
+
+test("a shutdown while git makes the worktree leaves it for the next start to clean up", async () => {
+  const file = path.join(tempDir("autopilot-state-"), "autopilot.json");
+  const { autopilot, deps, github, worktrees } = setup({ file });
+  deps.exec = async (file, args, options) => {
+    const out = await github.exec(file, args, options);
+    if (file === "git" && args[0] === "worktree" && args[1] === "add") autopilot.stop();
+    return out;
+  };
+  await autopilot.poll();
+  await autopilot.idle();
+  const saved = JSON.parse(readFileSync(file, "utf8")) as { builds: Build[] };
+  const [cut] = saved.builds;
+  const worktree = path.join(worktrees, WORKTREE);
+  assert.equal(cut?.state, "building");
+  assert.equal(cut?.branch, "switchboard/12-add-dark-mode");
+  assert.equal(cut?.worktree, worktree);
+  assert.equal(cut?.cleanup, true);
+  assert.equal(existsSync(worktree), true);
+
+  deps.exec = github.exec;
+  const restarted = new Autopilot({ ...deps, file });
+  await restarted.start();
+  restarted.stop();
+  await restarted.idle();
+  const [build] = restarted.view().builds;
+  assert.equal(build?.state, "needs-you");
+  assert.equal(build?.cleanup, false);
+  assert.equal(existsSync(worktree), false, "the worktree was removed");
+  assert.match(github.comments.at(-1)?.body ?? "", /local branch `switchboard\/12-add-dark-mode`/);
+});
+
+test("a folder git didn't finish making into a worktree is never committed in", async () => {
+  const file = path.join(tempDir("autopilot-state-"), "autopilot.json");
+  const { deps, github, repo } = setup({ github: { issues: [] }, file });
+  const half = path.join(tempDir("autopilot-half-"), "me-app-7");
+  mkdirSync(half);
+  writeFileSync(
+    file,
+    JSON.stringify({
+      paused: false,
+      started: [],
+      builds: [
+        {
+          ...savedBuild(repo, {}),
+          id: "me/app#7",
+          issue: 7,
+          state: "building",
+          worktree: half,
+          cleanup: true,
+        },
+      ],
+    }),
+  );
+  // git there would find the repo that holds the folder, not one of its own.
+  deps.exec = async (file, args, options) =>
+    file === "git" && args[0] === "rev-parse" && args[1] === "--show-toplevel"
+      ? `${repo}\n`
+      : github.exec(file, args, options);
+  const restarted = new Autopilot({ ...deps, file });
+  await restarted.start();
+  restarted.stop();
+  await restarted.idle();
+  assert.equal(github.ran(/^git (add|commit)/).length, 0);
+  assert.match(
+    github.comments[0]?.body ?? "",
+    /couldn't be committed: the folder isn't a git worktree of its own/,
+  );
+});
+
+test("a shutdown while the issue is updated leaves the build's cleanup for the next start", async () => {
+  const file = path.join(tempDir("autopilot-state-"), "autopilot.json");
+  const { autopilot, deps, github, sessions, worktrees } = setup({ file });
+  deps.exec = async (file, args, options) => {
+    // The last step: moving the issue to pr-open once the PR is open.
+    if (file === "gh" && args[args.indexOf("--add-label") + 1] === LABELS.prOpen.name) {
+      autopilot.stop();
+      throw new ExecError("gh issue failed: interrupted", "");
+    }
+    return github.exec(file, args, options);
+  };
+  await autopilot.poll();
+  await autopilot.idle();
+  const worktree = path.join(worktrees, WORKTREE);
+  const [cut] = autopilot.view().builds;
+  assert.equal(cut?.state, "pr-open");
+  assert.equal(cut?.cleanup, true);
+  assert.equal(existsSync(worktree), true);
+  const [session] = sessions.list();
+  assert.match(session?.held ?? "", /Autopilot is building issue #12 here/);
+  assert.match(sessions.reserved(worktree) ?? "", /holds this folder for a build/);
+
+  deps.exec = github.exec;
+  const restarted = new Autopilot({ ...deps, file });
+  await restarted.start();
+  // The first check delivers the label the shutdown cut off.
+  await restarted.poll();
+  restarted.stop();
+  await restarted.idle();
+  const [build] = restarted.view().builds;
+  assert.equal(build?.cleanup, false);
+  assert.equal(build?.pending, null);
+  assert.equal(existsSync(worktree), false);
+  assert.match(sessions.list()[0]?.held ?? "", /is over, so this session is read-only/);
+  assert.equal(sessions.reserved(worktree), null);
+  assert.deepEqual([...(github.labels.get(12) ?? [])], [LABELS.prOpen.name]);
+});
+
+test("a check retrying an issue update while the build sends it waits, so nothing is sent twice", async () => {
+  const { autopilot, deps, github } = setup({ github: { commits: 0 } });
+  let second: Promise<void> | null = null;
+  deps.exec = async (file, args, options) => {
+    if (file === "gh" && args[0] === "issue" && args[1] === "comment" && !second) {
+      // The build is sending its comment when the next check comes round.
+      second = autopilot.poll();
+      await pause(30);
+    }
+    return github.exec(file, args, options);
+  };
+  await autopilot.poll();
+  await autopilot.idle();
+  await second;
+  assert.equal(github.comments.length, 1);
+  assert.equal(github.ran(/^gh issue edit .*--add-label autopilot: needs-you/).length, 1);
+  assert.equal(autopilot.view().builds[0]?.pending, null);
 });
