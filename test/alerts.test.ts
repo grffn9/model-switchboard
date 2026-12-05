@@ -1,6 +1,17 @@
 import assert from "node:assert/strict";
 import { execFile, spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import {
+  closeSync,
+  constants,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  openSync,
+  readFileSync,
+  rmSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { after, test } from "node:test";
@@ -619,6 +630,52 @@ test("a lock left by a crashed process is broken, and a live one is waited for",
   broken();
   assert.equal(existsSync(lock), true);
 });
+
+test(
+  "a lock its holder is deleting is waited for, though Windows refuses to create it",
+  { skip: process.platform !== "win32" && "only Windows refuses to create a file being deleted" },
+  async () => {
+    const file = stateFile();
+    const lock = `${file}.lock`;
+    mkdirSync(path.dirname(lock), { recursive: true });
+    // Opened to be deleted on close, with a second handle that keeps it half-deleted after that, as
+    // the lock is for an instant while its holder lets go. Until then Windows answers EPERM.
+    const temporary = (constants as Record<string, number | undefined>).UV_FS_O_TEMPORARY;
+    assert.ok(typeof temporary === "number");
+    const deleting = openSync(
+      lock,
+      constants.O_CREAT | constants.O_EXCL | constants.O_RDWR | temporary,
+    );
+    const reader = openSync(lock, "r");
+    type Outcome = "waiting" | "taken" | Error;
+    let outcome: Outcome = "waiting";
+    let meanwhile: Outcome;
+    let taking: Promise<() => void>;
+    try {
+      closeSync(deleting);
+      assert.throws(() => openSync(lock, "wx"), { code: "EPERM" });
+      taking = lockFile(file).then(
+        (release) => {
+          outcome = "taken";
+          return release;
+        },
+        (error: Error) => {
+          outcome = error;
+          return () => {};
+        },
+      );
+      await pause(100);
+      meanwhile = outcome;
+    } finally {
+      // Let go even when it fails, so the folder can be removed after the tests.
+      closeSync(reader);
+    }
+    (await taking)();
+    assert.equal(meanwhile, "waiting");
+    assert.equal(outcome, "taken");
+    assert.equal(existsSync(lock), false);
+  },
+);
 
 test("a pending alert stays on disk until it is delivered, and a crashed sender's claim runs out", async () => {
   const file = stateFile();
