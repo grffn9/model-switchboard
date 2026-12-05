@@ -6,6 +6,7 @@ import { after, test } from "node:test";
 import { UsageLedger } from "model-backends";
 import {
   Autopilot,
+  buildPrompt,
   changedFiles,
   cleanDraft,
   fixChangedFilesPrompt,
@@ -19,6 +20,7 @@ import {
   parseVerdict,
   prBody,
   replaceGoal,
+  repoLinks,
   slugify,
   testFileChanges,
   withoutGoal,
@@ -1959,4 +1961,74 @@ test("a check retrying an issue update while the build sends it waits, so nothin
   assert.equal(github.comments.length, 1);
   assert.equal(github.ran(/^gh issue edit .*--add-label autopilot: needs-you/).length, 1);
   assert.equal(autopilot.view().builds[0]?.pending, null);
+});
+
+test("links into the build's worktree point at the pushed commit on GitHub instead", () => {
+  const windows = String.raw`C:\dev\model-switchboard\data\worktrees\me-app-12-x`;
+  const posix = "/home/me/model-switchboard/data/worktrees/me-app-12-x";
+  const blob = "https://github.com/me/app/blob/c0ffee";
+  const cases: [string, string, string][] = [
+    // A file:// link, as the first real build wrote, with any case of drive letter.
+    [
+      windows,
+      "[test/folders.test.ts](file:///C:/dev/model-switchboard/data/worktrees/me-app-12-x/test/folders.test.ts)",
+      `[test/folders.test.ts](${blob}/test/folders.test.ts)`,
+    ],
+    [
+      windows,
+      "[it](file:///c:/dev/model-switchboard/data/worktrees/me-app-12-x/src/folders.ts:42).",
+      `[it](${blob}/src/folders.ts#L42).`,
+    ],
+    // A plain Windows path in text, with backslashes and a full stop after it.
+    [
+      windows,
+      String.raw`See C:\dev\model-switchboard\data\worktrees\me-app-12-x\src\a.ts.`,
+      "See src/a.ts.",
+    ],
+    // POSIX paths, a space written as %20, and the worktree itself.
+    [posix, `[x](${posix}/src/My%20File.ts)`, `[x](${blob}/src/My%20File.ts)`],
+    [posix, `Read ${posix}/README.md, then`, "Read README.md, then"],
+    [posix, `<file://${posix}>`, "<https://github.com/me/app/tree/c0ffee>"],
+    // A folder that only starts the same, and paths elsewhere, are left alone.
+    [posix, `${posix}0/x and /home/me/other.ts`, `${posix}0/x and /home/me/other.ts`],
+    [windows, "https://example.com/a and `src/b.ts`", "https://example.com/a and `src/b.ts`"],
+  ];
+  for (const [worktree, text, expected] of cases) {
+    assert.equal(repoLinks(text, worktree, "me/app", "c0ffee"), expected, text);
+  }
+});
+
+test("a pull request's description links to the repo, not the worktree that built it", async () => {
+  const { github, run } = setup({
+    builder: async function* (input) {
+      const file = path.join(input.folder as string, "src", "theme.ts").replaceAll("\\", "/");
+      yield { type: "text", text: `Closes #12\n\nAdds [the theme](file:///${file}).` };
+    },
+  });
+  const build = await run();
+  assert.equal(build.state, "pr-open");
+  const body = github.prs[0]?.body ?? "";
+  assert.match(
+    body,
+    /Adds \[the theme\]\(https:\/\/github\.com\/me\/app\/blob\/c0ffee\/src\/theme\.ts\)\./,
+  );
+  assert.doesNotMatch(body, /file:\/\//);
+  assert.doesNotMatch(body, new RegExp(WORKTREE));
+});
+
+test("the agent is told to name files by their path in the repo", () => {
+  assert.match(
+    buildPrompt({
+      repo: "me/app",
+      issue: { number: 12, title: "T", body: "", url: "" },
+      goal: GOAL,
+      branch: "b",
+      base: "main",
+      checks: [],
+      locked: [],
+      resumed: null,
+      behind: false,
+    }),
+    /Refer to files by their path in the repo, such as src\/app\.ts, never by a path on this machine or a file:\/\/ link\./,
+  );
 });
