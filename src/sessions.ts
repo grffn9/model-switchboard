@@ -1,5 +1,13 @@
 import { randomUUID } from "node:crypto";
-import { mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import path from "node:path";
 import { checkFolder, RequestError } from "./engine.ts";
 import type { Engine } from "./engine.ts";
@@ -77,6 +85,26 @@ export interface Session extends SessionSummary {
   decision: Decision | null;
   /** You named it, so its first prompt no longer titles it. */
   renamed?: boolean;
+  /** Its hold is over for good. Until then its folder is reserved for whoever holds it. */
+  sealed?: boolean;
+}
+
+/** A folder as the file system knows it, so two spellings of one folder compare equal. */
+function canonical(folder: string): string {
+  let resolved = path.resolve(folder);
+  try {
+    resolved = realpathSync.native(resolved);
+  } catch {
+    // A folder that's gone is compared as given.
+  }
+  // Windows and macOS compare names without regard to case.
+  return process.platform === "linux" ? resolved : resolved.toLowerCase();
+}
+
+/** Whether `folder` is `root` or inside it. */
+function within(folder: string, root: string): boolean {
+  const relative = path.relative(canonical(root), canonical(folder));
+  return relative === "" || (relative.split(path.sep)[0] !== ".." && !path.isAbsolute(relative));
 }
 
 export interface SendInput {
@@ -223,6 +251,10 @@ export class SessionStore {
   }
 
   create(folder: string | null, options: CreateOptions = {}): Session {
+    if (folder !== null) {
+      const reason = this.reserved(checkFolder(folder));
+      if (reason) throw new SessionError(409, reason);
+    }
     const now = this.now();
     const title = options.title?.replace(/\s+/g, " ").trim().slice(0, MAX_TITLE);
     const session: Session = {
@@ -253,8 +285,25 @@ export class SessionStore {
     const key = randomUUID();
     this.keys.set(id, key);
     session.held = reason;
+    delete session.sealed;
     this.save(session);
     return key;
+  }
+
+  /**
+   * Why no new run may start in `folder`, or null when one may: it is in the folder of a session
+   * held for a build, such as an autopilot worktree. Only that session, with its key, works there
+   * until the hold is sealed. A hold a restart interrupted keeps its folder reserved until whoever
+   * held it seals it. `except` is a session asking about its own folder.
+   */
+  reserved(folder: string, except?: string): string | null {
+    for (const session of this.sessions.values()) {
+      if (session.id === except || !session.held || session.sealed || !session.folder) continue;
+      if (within(folder, session.folder)) {
+        return `${session.title} holds this folder for a build, so nothing else can work in it until the build is over.`;
+      }
+    }
+    return null;
   }
 
   /**
@@ -266,6 +315,7 @@ export class SessionStore {
     if (!session) return;
     this.keys.delete(id);
     session.held = reason;
+    session.sealed = true;
     this.save(session);
   }
 
@@ -273,6 +323,8 @@ export class SessionStore {
     if (session.held && (!key || this.keys.get(session.id) !== key)) {
       throw new SessionError(409, session.held);
     }
+    const reason = session.folder ? this.reserved(session.folder, session.id) : null;
+    if (reason) throw new SessionError(409, reason);
   }
 
   /**
