@@ -394,10 +394,16 @@ export function dashboardApi(
   timeoutMs = REQUEST_TIMEOUT_MS,
 ): DashboardApi {
   const base = `http://127.0.0.1:${port}`;
+  // Each request gets a new connection. One kept from an earlier request can be reset once the
+  // dashboard stops, as on Windows, which says nothing sure; a new one is refused.
+  const close = { connection: "close" };
   const get = async <T>(url: string): Promise<T | null> => {
     let res: Response;
     try {
-      res = await fetchFn(`${base}${url}`, { signal: AbortSignal.timeout(timeoutMs) });
+      res = await fetchFn(`${base}${url}`, {
+        headers: close,
+        signal: AbortSignal.timeout(timeoutMs),
+      });
     } catch (error) {
       // Only a refused connection shows it isn't running. A timeout says nothing about its work.
       if (refused(error)) return null;
@@ -425,7 +431,7 @@ export function dashboardApi(
     async setPaused(paused) {
       const res = await fetchFn(`${base}/api/autopilot/pause`, {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: { ...close, "content-type": "application/json" },
         body: JSON.stringify({ paused }),
         signal: AbortSignal.timeout(timeoutMs),
       });
