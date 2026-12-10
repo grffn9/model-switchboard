@@ -1467,6 +1467,26 @@ test("buildIssue starts nothing while paused or at a cap", async () => {
   assert.equal(await autopilot.buildIssue(repo, 12), null, "the day's one build has run");
 });
 
+test("your cap on builds a day can be changed, lasts a restart, and goes back to the config's", async () => {
+  const file = path.join(tempDir("autopilot-state-"), "autopilot.json");
+  const { autopilot, deps } = setup({ file, config: { maxPerDay: 1 } });
+  const repo = deps.config.repos[0] as AutopilotRepo;
+  await autopilot.buildIssue(repo, 12);
+  assert.equal(await autopilot.buildIssue(repo, 12), null, "the day's one build has run");
+  assert.equal(autopilot.setMaxPerDay(2).maxPerDay, 2);
+  assert.notEqual(await autopilot.buildIssue(repo, 12), null, "the next build counts by it");
+  assert.equal(new Autopilot(deps).view().maxPerDay, 2);
+  for (const cap of [0, 101, 1.5, Number.NaN]) {
+    assert.throws(() => autopilot.setMaxPerDay(cap), RangeError);
+  }
+  assert.equal(autopilot.view().maxPerDay, 2);
+
+  // Set back to the config's, it follows the config again.
+  autopilot.setMaxPerDay(1);
+  deps.config.maxPerDay = 8;
+  assert.equal(new Autopilot(deps).view().maxPerDay, 8);
+});
+
 test("with polling off, a restart still hands back builds it cut short", async () => {
   const file = path.join(tempDir("autopilot-state-"), "autopilot.json");
   const { deps, github, repo } = setup({

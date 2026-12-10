@@ -153,8 +153,17 @@ interface RepoInfo {
   base: string;
 }
 
+/** The most builds a day the config or the dashboard takes. */
+export const MAX_PER_DAY = 100;
+
+function validCap(value: unknown): value is number {
+  return Number.isInteger(value) && (value as number) >= 1 && (value as number) <= MAX_PER_DAY;
+}
+
 interface Saved {
   paused: boolean;
+  /** Your cap on builds a day as set in the dashboard, or null for the config's. */
+  maxPerDay: number | null;
   /** When each build started, for the daily cap. */
   started: number[];
   builds: Build[];
@@ -868,12 +877,13 @@ export class Autopilot {
   }
 
   private load(): Saved {
-    const empty: Saved = { paused: false, started: [], builds: [] };
+    const empty: Saved = { paused: false, maxPerDay: null, started: [], builds: [] };
     if (!this.deps.file) return empty;
     try {
       const data = JSON.parse(readFileSync(this.deps.file, "utf8")) as Partial<Saved>;
       return {
         paused: data.paused === true,
+        maxPerDay: validCap(data.maxPerDay) ? data.maxPerDay : null,
         started: Array.isArray(data.started) ? data.started.filter(Number.isFinite) : [],
         // Builds saved before handoffs were retried, or before goals, lack those fields.
         builds: Array.isArray(data.builds)
@@ -969,7 +979,7 @@ export class Autopilot {
       running: this.running.size,
       maxRunning: this.config.maxRunning,
       startedToday: this.startedToday(),
-      maxPerDay: this.config.maxPerDay,
+      maxPerDay: this.maxPerDay,
       builds: structuredClone(this.saved.builds),
     };
   }
@@ -979,6 +989,21 @@ export class Autopilot {
     this.saved.paused = paused;
     this.save();
     return this.view();
+  }
+
+  /**
+   * Sets your cap on builds a day, in place of the config's until you set it back to that. It
+   * counts from the next build.
+   */
+  setMaxPerDay(cap: number): AutopilotView {
+    if (!validCap(cap)) throw new RangeError(`Give a whole number from 1 to ${MAX_PER_DAY}`);
+    this.saved.maxPerDay = cap === this.config.maxPerDay ? null : cap;
+    this.save();
+    return this.view();
+  }
+
+  private get maxPerDay(): number {
+    return this.saved.maxPerDay ?? this.config.maxPerDay;
   }
 
   private startedToday(): number {
@@ -992,7 +1017,7 @@ export class Autopilot {
       !this.saved.paused &&
       !this.stopping &&
       this.running.size < this.config.maxRunning &&
-      this.startedToday() < this.config.maxPerDay
+      this.startedToday() < this.maxPerDay
     );
   }
 
