@@ -719,13 +719,19 @@ backends:
   assert.deepEqual(parseConfig(shipped, {}).apps.maxGoals, 40);
 });
 
-test("the shipped config has autopilot off, set up for this repo's own checks", () => {
+test("the shipped config has autopilot off, set up with each repo's own checks", () => {
   const { autopilot } = parseConfig(shipped, {});
   assert.equal(autopilot.enabled, false);
   assert.deepEqual(autopilot.repos, [
     {
       folder: checkoutRoot(),
       checks: ["npm ci", "npm test", "npm run lint", "npm run typecheck"],
+      locked: [],
+      autoMerge: false,
+    },
+    {
+      folder: path.join(path.dirname(checkoutRoot()), "outfit-agent"),
+      checks: ["uv sync", "uv run pytest", "uv run ruff check .", "uv run ruff format --check ."],
       locked: [],
       autoMerge: false,
     },

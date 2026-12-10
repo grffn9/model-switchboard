@@ -52,6 +52,8 @@ autopilot:
   repos:
     - folder: "."
       checks: ["npm ci", "npm test", "npm run lint", "npm run typecheck"]
+    - folder: "../outfit-agent"
+      checks: ["uv sync", "uv run pytest", "uv run ruff check .", "uv run ruff format --check ."]
   pollMinutes: 5
   # Builds in progress at once, across every repo.
   maxRunning: 1
