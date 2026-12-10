@@ -1,0 +1,767 @@
+// Epics: the Apps panel in the rail, and the page in the middle of the dashboard that one opens on,
+// to write its charter, follow its goals and answer it. Wording that needs no page is in apps.js.
+
+import {
+  answerControl,
+  appStatus,
+  appTone,
+  buildOf,
+  CHARTER_HINT,
+  EXISTING_HINT,
+  goalsText,
+  goalStatus,
+  openQuestions,
+  renderKey,
+  repoLabel,
+  stages,
+  startNote,
+  waitingEdit,
+} from "./apps.js";
+
+const LEDE =
+  "Say what you want built and a model drafts the charter, or write it yourself. Nothing is built until you start.";
+
+/**
+ * Runs the Apps panel and the epic page. `api` calls the server, `el` makes elements,
+ * `renderMarkdown` fills one, `sessions` and `builds` give what the sidebar and the Autopilot
+ * panel last showed, `openSession` shows a session, and `onToggle` runs as the page comes and goes
+ * with the app it shows.
+ */
+export function createEpics({ api, el, renderMarkdown, sessions, builds, openSession, onToggle }) {
+  const $ = (id) => document.getElementById(id);
+  /** The apps as last loaded. */
+  let view = { apps: [] };
+  /** What the panel last drew, so a refresh that changes nothing leaves it alone. */
+  let drawn = "";
+  /** The page that was last open: a form for a draft, or a started app. It's kept while hidden. */
+  let page = null;
+  /** Whether the panel's message is about a refresh, which the next good one clears. */
+  let refreshFailed = false;
+
+  const shown = () => !$("epic").hidden;
+  const find = (id) => view.apps.find((app) => app.id === id);
+
+  function button(text, className, onClick) {
+    const node = el("button", className, text);
+    node.type = "button";
+    node.addEventListener("click", onClick);
+    return node;
+  }
+
+  function link(text, href, label, focus) {
+    const node = el("a", "", text);
+    node.href = href;
+    node.target = "_blank";
+    node.rel = "noopener noreferrer";
+    if (label) node.setAttribute("aria-label", label);
+    if (focus) node.dataset.focus = focus;
+    return node;
+  }
+
+  function statusLine(className) {
+    const node = el("p", className);
+    node.setAttribute("role", "status");
+    return node;
+  }
+
+  function showPanelError(text, fromRefresh = false) {
+    const status = $("apps-status");
+    if (!text && !(fromRefresh && refreshFailed)) return;
+    refreshFailed = fromRefresh && Boolean(text);
+    status.textContent = text;
+    status.hidden = !text;
+  }
+
+  /** Says that something failed where you can see it: on the page when it's open. */
+  function showError(error) {
+    if (page && shown()) page.status.textContent = error.message;
+    else showPanelError(error.message);
+  }
+
+  function clearError() {
+    if (page) page.status.textContent = "";
+    $("apps-status").hidden = true;
+  }
+
+  /**
+   * Replaces what's in a container. Focus stays on the same control, or goes to the one with the
+   * key `focus`; answers you were typing and anything you had folded open are kept.
+   */
+  function redraw(container, nodes, focus = null) {
+    const active = document.activeElement;
+    const focused = focus ?? (container.contains(active) ? active?.dataset?.focus : null);
+    const all = (selector) => [...container.querySelectorAll(selector)];
+    const typed = new Map(all("[data-keep]").map((node) => [node.dataset.keep, node.value]));
+    const open = new Set(all("details[open]").map((node) => node.dataset.fold));
+    container.replaceChildren(...nodes);
+    for (const node of all("[data-keep]")) {
+      if (typed.has(node.dataset.keep)) node.value = typed.get(node.dataset.keep);
+    }
+    for (const node of all("details")) node.open = open.has(node.dataset.fold);
+    if (focused)
+      all("[data-focus]")
+        .find((node) => node.dataset.focus === focused)
+        ?.focus();
+  }
+
+  /** A button that calls the server and shows what comes back. `place` is "rail" or "page". */
+  function action(place, text, label, key, call, className = "quiet mini") {
+    const focus = `${place}:${key}`;
+    const node = button(text, className, async () => {
+      // Disabling a button moves focus off it, so the redraw is told where focus was.
+      node.disabled = true;
+      clearError();
+      try {
+        render(await call(), focus);
+      } catch (error) {
+        showError(error);
+      } finally {
+        node.disabled = false;
+      }
+    });
+    node.dataset.focus = focus;
+    node.setAttribute("aria-label", label);
+    return node;
+  }
+
+  function questionItem(place, app, question) {
+    const item = el("li", "app-question");
+    item.append(el("p", "", question.text));
+    const control = answerControl(question.kind);
+    const answer = (text) =>
+      api(`/api/apps/${app.id}/answer`, { question: question.id, answer: text });
+    if (!control.text) {
+      const label = `${control.label}: ${question.text}`;
+      item.append(action(place, control.label, label, `q:${question.id}`, () => answer("")));
+      return item;
+    }
+    const form = el("form", "field-row");
+    const box = el("textarea", "app-answer");
+    box.rows = 2;
+    box.required = true;
+    box.setAttribute("aria-label", `Your answer: ${question.text}`);
+    box.dataset.focus = `${place}:a:${question.id}`;
+    box.dataset.keep = question.id;
+    const send = el("button", "quiet mini", control.label);
+    send.type = "submit";
+    form.append(box, send);
+    form.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      send.disabled = true;
+      clearError();
+      try {
+        render(await answer(box.value));
+      } catch (error) {
+        showError(error);
+      } finally {
+        send.disabled = false;
+      }
+    });
+    item.append(form);
+    return item;
+  }
+
+  function questionList(place, app) {
+    const list = el("ul", "app-questions");
+    list.append(...openQuestions(app).map((question) => questionItem(place, app, question)));
+    return list;
+  }
+
+  /** The buttons that move an app along, or take it off the list once it has stopped. */
+  function appActions(place, app) {
+    const nodes = [];
+    if (app.step === "done") {
+      nodes.push(
+        action(
+          place,
+          "Check again",
+          `Check ${app.name} against its charter again`,
+          `recheck:${app.id}`,
+          () => api(`/api/apps/${app.id}/recheck`, {}),
+        ),
+      );
+    } else {
+      const word = app.paused ? "Resume" : "Pause";
+      nodes.push(
+        action(place, word, `${word} ${app.name}`, `pause:${app.id}`, () =>
+          api(`/api/apps/${app.id}/pause`, { paused: !app.paused }),
+        ),
+      );
+    }
+    // Its folder and repo are kept.
+    if (app.paused || app.step === "done") {
+      nodes.push(
+        action(place, "Remove", `Remove ${app.name} from this list`, `remove:${app.id}`, () =>
+          api(`/api/apps/${app.id}/remove`, {}),
+        ),
+      );
+    }
+    return nodes;
+  }
+
+  function statusLight(app) {
+    return el("span", `status ${appTone(app)}`, appStatus(app));
+  }
+
+  /** Notes are also posted on GitHub, where backticks mark code; here they are plain text. */
+  const plain = (note) => note.replaceAll("`", "");
+
+  // The panel.
+
+  function panelItem(app) {
+    const item = el("li", "autopilot-build");
+    const head = el("div", "build-head");
+    head.append(el("span", "build-title app-name", app.name), statusLight(app));
+    item.append(head);
+    if (app.note) item.append(el("p", "footnote build-note", plain(app.note)));
+    const actions = el("div", "account-actions");
+    const draft = app.step === "draft";
+    const word = draft ? "Edit" : "Open";
+    const opener = button(word, "quiet mini", () => open(app.id));
+    opener.setAttribute("aria-label", `${word} ${app.name}`);
+    opener.dataset.focus = `rail:open:${app.id}`;
+    actions.append(opener);
+    if (!draft) {
+      item.append(el("p", "footnote", goalsText(app)));
+      if (openQuestions(app).length) item.append(questionList("rail", app));
+      actions.append(...appActions("rail", app));
+    }
+    item.append(actions);
+    return item;
+  }
+
+  function renderPanel(focus) {
+    const container = $("apps");
+    const key = renderKey(view);
+    if (key === drawn && !focus?.startsWith("rail:")) return;
+    drawn = key;
+    if (!view.apps.length) {
+      redraw(container, [el("p", "muted autopilot-empty", "No epics yet. Start with New epic.")]);
+      return;
+    }
+    const list = el("ul", "autopilot-builds");
+    list.append(...view.apps.map(panelItem));
+    redraw(container, [list], focus?.startsWith("rail:") ? focus : null);
+  }
+
+  /** Draws the panel, and the page if it's open, when what they show has changed. */
+  function render(next, focus = null) {
+    view = next;
+    renderPanel(focus);
+    if (!page?.id) return;
+    const app = find(page.id);
+    if (!app) {
+      // Saving a draft under a new name changes its id, which the page hears of in a moment.
+      if (page.busy) return;
+      // It was removed, or its draft deleted.
+      const wasShown = shown();
+      page = null;
+      if (wasShown) close();
+    } else if (page.draft !== (app.step === "draft")) {
+      // A draft has started.
+      build(app.id);
+      if (shown()) page.title.focus();
+    } else {
+      page.update(app, focus?.startsWith("page:") ? focus : null);
+    }
+  }
+
+  async function refresh() {
+    try {
+      render(await api("/api/apps"));
+      showPanelError("", true);
+    } catch (error) {
+      // A panel already drawn stays, so answers you're typing aren't lost to one failed refresh.
+      if (drawn) showPanelError(`Couldn't refresh apps: ${error.message}`, true);
+      else $("apps").replaceChildren(el("p", "muted", `Couldn't load apps: ${error.message}`));
+    }
+  }
+
+  // The page.
+
+  function heading(text) {
+    const node = el("h2", "setup-title", text);
+    node.tabIndex = -1;
+    return node;
+  }
+
+  function field(label, control) {
+    const wrap = el("div", "epic-field");
+    const name = el("label", "field-label", label);
+    name.htmlFor = control.id;
+    wrap.append(name, control);
+    return wrap;
+  }
+
+  function option(text, value) {
+    const node = el("option", "", text);
+    node.value = value;
+    return node;
+  }
+
+  /** The page for a draft, or for a new epic when `app` is null. */
+  function formPage(app) {
+    const title = heading(app?.name ?? "New epic");
+    const name = el("input");
+    name.type = "text";
+    name.id = "epic-name";
+    name.maxLength = 60;
+    name.required = true;
+    name.autocomplete = "off";
+    const repo = el("select");
+    repo.id = "epic-repo";
+    const idea = el("textarea");
+    idea.id = "epic-idea";
+    idea.rows = 4;
+    idea.maxLength = 10_000;
+    const charter = el("textarea", "epic-charter");
+    charter.id = "epic-charter";
+    charter.rows = 18;
+    charter.maxLength = 50_000;
+    const write = el("button", "quiet");
+    write.type = "button";
+    const writing = statusLine("footnote epic-writing");
+    const note = el("p", "footnote");
+    const status = statusLine("epic-status");
+    const remove = button("Delete draft", "quiet", () => run(discard));
+    const shut = button("Close", "quiet", close);
+    const save = button("Save draft", "quiet", () => run(saveDraft));
+    const start = el("button", "", "Start");
+    start.type = "submit";
+
+    const pair = el("div", "epic-fields");
+    pair.append(field("Name", name), field("Repo", repo));
+    const ask = field("What do you want built?", idea);
+    const askRow = el("div", "epic-ask");
+    askRow.append(write, writing);
+    ask.append(askRow);
+    const fields = el("fieldset", "epic-form");
+    fields.append(pair, ask, field("Charter", charter), note);
+    const actions = el("div", "setup-actions");
+    actions.append(status, remove, shut, save, start);
+    const form = el("form");
+    // What's missing is said beside the buttons, where every other problem is.
+    form.noValidate = true;
+    form.append(fields, actions);
+    const node = el("div");
+    node.append(title, el("p", "setup-lede", LEDE), form);
+
+    const self = {
+      id: app?.id ?? null,
+      draft: true,
+      busy: false,
+      node,
+      title,
+      status,
+      update,
+      dirty,
+    };
+    const read = () => ({ name: name.value, charter: charter.value, folder: repo.value || null });
+    /** The fields as last saved, to tell whether there's anything to lose. */
+    let saved = JSON.stringify(read());
+    let wasWriting = false;
+
+    function dirty() {
+      return JSON.stringify(read()) !== saved || Boolean(idea.value.trim());
+    }
+
+    function describe() {
+      const has = Boolean(charter.value.trim());
+      write.textContent = has ? "Revise the charter" : "Write the charter";
+      idea.placeholder = has
+        ? "What to change in the charter below."
+        : "A few sentences: what it should do, for whom, and anything it must or mustn't do.";
+      charter.placeholder = repo.value ? EXISTING_HINT : CHARTER_HINT;
+      note.textContent = startNote(Boolean(repo.value));
+      title.textContent = self.id ? name.value.trim() || "Draft" : "New epic";
+      remove.hidden = !self.id;
+    }
+
+    /** Runs a button's work with the form locked, and shows what went wrong. */
+    async function run(work) {
+      // Locking a control moves focus off it.
+      const focused = document.activeElement;
+      self.busy = true;
+      lock(true);
+      status.textContent = "";
+      try {
+        await work();
+      } catch (error) {
+        status.textContent = error.message;
+      } finally {
+        self.busy = false;
+        lock(Boolean(find(self.id)?.writing));
+        if (node.contains(focused) && document.activeElement === document.body) focused.focus();
+      }
+    }
+
+    function lock(busy) {
+      fields.disabled = busy;
+      for (const control of [remove, save, start]) control.disabled = busy;
+    }
+
+    async function keep() {
+      if (!name.value.trim()) throw new Error("Give the epic a name first");
+      const input = read();
+      const next = self.id
+        ? await api(`/api/apps/${self.id}/save`, input)
+        : await api("/api/apps", { ...input, draft: true });
+      // A new one is first in the list; a renamed one has a new id.
+      self.id = next.id ?? next.apps[0].id;
+      saved = JSON.stringify(input);
+      describe();
+      onToggle(self.id);
+      render(next);
+    }
+
+    async function saveDraft() {
+      await keep();
+      status.textContent = "Saved.";
+    }
+
+    async function discard() {
+      if (!confirm(`Delete the draft of ${name.value.trim()}? Its charter isn't kept elsewhere.`)) {
+        return;
+      }
+      const next = await api(`/api/apps/${self.id}/remove`, {});
+      self.busy = false;
+      render(next);
+    }
+
+    async function load() {
+      const { charter: text } = await api(`/api/apps/${self.id}/charter`);
+      charter.value = text;
+      saved = JSON.stringify(read());
+      describe();
+    }
+
+    function update(now) {
+      const busy = Boolean(now.writing);
+      writing.textContent = now.note ? plain(now.note) : "";
+      if (busy === wasWriting) return;
+      wasWriting = busy;
+      lock(busy);
+      if (!busy) {
+        const before = charter.value;
+        load()
+          .then(() => {
+            // What you asked for is in the charter now, unless it couldn't be written.
+            if (charter.value !== before) idea.value = "";
+          })
+          .catch((error) => {
+            status.textContent = error.message;
+          });
+      }
+    }
+
+    form.addEventListener("submit", (event) => {
+      event.preventDefault();
+      run(async () => {
+        if (!charter.value.trim()) throw new Error("Write the charter first");
+        await keep();
+        render(await api(`/api/apps/${self.id}/start`, {}));
+      });
+    });
+    write.addEventListener("click", () =>
+      run(async () => {
+        if (!idea.value.trim()) throw new Error("Say what you want built first");
+        await keep();
+        render(await api(`/api/apps/${self.id}/write`, { idea: idea.value }));
+      }),
+    );
+    repo.addEventListener("change", describe);
+    charter.addEventListener("input", describe);
+
+    const own = app?.existing ? app.folder : "";
+    const fillRepos = (repos) => {
+      const chosen = repo.value || own;
+      repo.replaceChildren(
+        option("A new repo", ""),
+        ...repos.map((entry) => option(repoLabel(entry), entry.path)),
+      );
+      // One that isn't listed any more, such as after a change of folders, stays picked.
+      if (chosen && !repos.some((entry) => entry.path === chosen)) {
+        repo.append(option(chosen, chosen));
+      }
+      repo.value = chosen;
+      describe();
+    };
+    name.value = app?.name ?? "";
+    fillRepos([]);
+    saved = JSON.stringify(read());
+    api("/api/apps/repos")
+      .then(({ repos }) => fillRepos(repos))
+      .catch((error) => {
+        status.textContent = `Couldn't list your repos: ${error.message}`;
+      });
+    if (app) {
+      wasWriting = Boolean(app.writing);
+      lock(wasWriting);
+      writing.textContent = plain(app.note ?? "");
+      if (!wasWriting) run(load);
+    }
+    return self;
+  }
+
+  function goalItem(app, goal) {
+    const item = el("li", "autopilot-build");
+    const build = buildOf(app, goal, builds());
+    const { tone, text } = goalStatus(goal, build);
+    const head = el("div", "build-head");
+    const title = el("span", "build-title");
+    const issue = link(
+      `#${goal.issue}`,
+      goal.url,
+      `Goal ${goal.issue} on GitHub`,
+      `page:goal:${goal.issue}`,
+    );
+    issue.className = "build-issue";
+    title.append(issue, ` ${goal.title}`);
+    head.append(title, el("span", `status ${tone}`, text));
+    item.append(head);
+    if (goal.state === "building" && build?.note) {
+      item.append(el("p", "footnote build-note", plain(build.note)));
+    }
+    const actions = el("div", "account-actions");
+    const label = `the session that built goal ${goal.issue}`;
+    const session = sessionButton(build?.sessionId, "Open session", label, goal.issue);
+    if (session) actions.append(session);
+    if (build?.prUrl) {
+      const name = `Pull request for goal ${goal.issue}`;
+      actions.append(link("Pull request", build.prUrl, name, `page:pr:${goal.issue}`));
+    }
+    if (actions.childElementCount) item.append(actions);
+    return item;
+  }
+
+  function sessionButton(id, text, label, key) {
+    if (!id || !sessions().some((session) => session.id === id)) return null;
+    const node = button(text, "quiet mini", () => openSession(id));
+    node.setAttribute("aria-label", `Open ${label}`);
+    node.dataset.focus = `page:session:${key}`;
+    return node;
+  }
+
+  function section(title, ...nodes) {
+    const wrap = el("section", "epic-section");
+    wrap.append(el("h3", "", title), ...nodes);
+    return wrap;
+  }
+
+  /** How far the app has got, then what it needs, its goals and what its last check found. */
+  function appNodes(app) {
+    const steps = el("ol", "setup-steps");
+    steps.setAttribute("aria-label", "Progress");
+    stages(app).forEach(({ label, state }, index) => {
+      const item = el("li", state === "done" ? "passed" : "");
+      if (state === "current") item.setAttribute("aria-current", "step");
+      const number = el("span", "step-number", state === "done" ? "✓" : String(index + 1));
+      item.append(number, label);
+      if (state === "done") item.append(el("span", "visually-hidden", " (done)"));
+      steps.append(item);
+    });
+    const actions = el("div", "account-actions");
+    if (app.url) actions.append(link("Repo", app.url, `${app.name} on GitHub`, "page:repo"));
+    const setup = sessionButton(
+      app.sessionId,
+      "Setup session",
+      `the setup of ${app.name}`,
+      "setup",
+    );
+    if (setup) actions.append(setup);
+    actions.append(...appActions("page", app));
+    const head = el("div", "epic-state");
+    head.append(statusLight(app), actions);
+    const nodes = [steps, head];
+    if (app.note) nodes.push(el("p", "epic-note", plain(app.note)));
+    if (openQuestions(app).length) nodes.push(section("Needs you", questionList("page", app)));
+
+    const goals = section("Goals", el("p", "footnote", goalsText(app)));
+    if (app.goals.length) {
+      const list = el("ul", "autopilot-builds");
+      list.append(...app.goals.toReversed().map((goal) => goalItem(app, goal)));
+      goals.append(list);
+    }
+    if (app.acceptance) {
+      const checks = app.checks.length ? `Each goal must pass ${app.checks.join(", ")}. ` : "";
+      const tests = `The acceptance tests are ${app.acceptance}.`;
+      goals.append(el("p", "footnote build-note", checks + tests));
+    }
+    nodes.push(goals);
+    if (app.findings) {
+      const fold = el("details", "epic-fold");
+      fold.dataset.fold = "findings";
+      fold.append(el("summary", "", "What the last check found"), el("pre", "", app.findings));
+      nodes.push(fold);
+    }
+    return nodes;
+  }
+
+  /** The charter, to read or to edit. It's loaded on its own, so a redraw leaves your edit alone. */
+  function charterSection() {
+    const edit = button("Edit", "quiet mini", async () => {
+      // An edit starts from the charter as it is now, such as after one on GitHub.
+      edit.disabled = true;
+      await load();
+      edit.disabled = false;
+      toggle(true);
+    });
+    const status = statusLine("epic-status");
+    const waiting = el("p", "footnote");
+    const body = el("div", "body epic-charter-text");
+    const box = el("textarea", "epic-charter");
+    box.rows = 24;
+    box.maxLength = 50_000;
+    box.setAttribute("aria-label", "Charter");
+    const save = el("button", "", "Save");
+    save.type = "submit";
+    const cancel = button("Cancel", "quiet", () => toggle(false));
+    const row = el("div", "field-row");
+    row.append(save, cancel, status);
+    const form = el("form", "epic-edit");
+    form.hidden = true;
+    form.append(
+      box,
+      el(
+        "p",
+        "footnote",
+        "Your edit goes into the repo before the app's next step. Once the goal in progress is over, an agent brings the acceptance tests in line with it.",
+      ),
+      row,
+    );
+    const node = section("Charter");
+    const head = el("div", "epic-section-head");
+    head.append(node.firstChild, edit);
+    node.append(head, waiting, body, form);
+
+    let app = null;
+    /** The charter as last loaded, which an edit starts from. */
+    let text = null;
+    let key = "";
+
+    async function load() {
+      try {
+        const loaded = await api(`/api/apps/${app.id}/charter`);
+        // An edit under way keeps the charter it started from, so saving can tell it changed.
+        if (!form.hidden) return;
+        text = loaded.charter;
+        renderMarkdown(body, text);
+        edit.hidden = false;
+      } catch (error) {
+        if (text === null) body.replaceChildren(el("p", "muted", error.message));
+      }
+    }
+
+    function toggle(editing) {
+      form.hidden = !editing;
+      body.hidden = editing;
+      edit.hidden = editing;
+      status.textContent = "";
+      if (editing) {
+        box.value = text;
+        box.focus();
+      } else {
+        edit.focus();
+        load();
+      }
+    }
+
+    form.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      save.disabled = true;
+      status.textContent = "";
+      try {
+        const next = await api(`/api/apps/${app.id}/charter`, { charter: box.value, was: text });
+        toggle(false);
+        render(next);
+      } catch (error) {
+        status.textContent = error.message;
+      } finally {
+        save.disabled = false;
+      }
+    });
+
+    body.append(el("p", "muted", "Loading…"));
+    edit.hidden = true;
+    return {
+      node,
+      dirty: () => !form.hidden && box.value !== text,
+      update(now) {
+        app = now;
+        const note = waitingEdit(now);
+        waiting.textContent = note;
+        waiting.hidden = !note;
+        // The charter changes with a step that pushes your edit or your answers.
+        const next = JSON.stringify([now.step, now.charterWaiting, now.decisions.length]);
+        if (next === key) return;
+        key = next;
+        if (form.hidden) load();
+      },
+    };
+  }
+
+  /** The page for an app that has started. */
+  function appPage(app) {
+    const title = heading(app.name);
+    const head = el("div", "epic-head");
+    head.append(title, button("Close", "quiet", close));
+    const status = statusLine("epic-status");
+    const body = el("div");
+    const charter = charterSection();
+    const node = el("div");
+    node.append(head, status, body, charter.node);
+    let key = "";
+    const self = {
+      id: app.id,
+      draft: false,
+      node,
+      title,
+      status,
+      dirty: charter.dirty,
+      update(now, focus = null) {
+        const ids = sessions().map((session) => session.id);
+        const next = JSON.stringify([now, ids, builds()]);
+        if (next !== key || focus) redraw(body, appNodes(now), focus);
+        key = next;
+        charter.update(now);
+      },
+    };
+    self.update(app);
+    return self;
+  }
+
+  /** Makes the page for an app, or for a new epic when `id` is null, in place of the last one. */
+  function build(id) {
+    const app = id === null ? null : find(id);
+    page = app && app.step !== "draft" ? appPage(app) : formPage(app);
+    $("epic").replaceChildren(page.node);
+    $("epic").scrollTop = 0;
+  }
+
+  function open(id) {
+    if (id !== null && !find(id)) return;
+    const leaving = page !== null && page.id !== id;
+    const stay = leaving && page.dirty() && !confirm("Leave without saving your changes?");
+    if (!page || (leaving && !stay)) build(id);
+    $("epic").hidden = false;
+    $("chat").hidden = true;
+    onToggle(page.id);
+    $("epic").scrollIntoView();
+    page.title.focus();
+  }
+
+  /** Shows the conversation again. The page keeps what you typed for when it's next opened. */
+  function hide() {
+    $("epic").hidden = true;
+    $("chat").hidden = false;
+  }
+
+  function close() {
+    hide();
+    onToggle(null);
+    $("prompt").focus();
+  }
+
+  $("new-epic").addEventListener("click", () => open(null));
+  return { refresh, open, hide, shown };
+}

@@ -169,7 +169,7 @@
         </button>
       </nav>
 
-      <section class="chat" aria-label="Conversation">
+      <section id="chat" class="chat" aria-label="Conversation">
         <div id="thread" class="thread" aria-live="polite">
           <div id="empty" class="empty">
             <h2>Ask anything</h2>
@@ -216,6 +216,8 @@
         </form>
       </section>
 
+      <section id="epic" class="epic" aria-label="Epic" hidden></section>
+
       <aside class="rail">
         <section class="panel" aria-labelledby="route-title">
           <h2 id="route-title">Routing decision</h2>
@@ -225,10 +227,16 @@
         <section class="panel" aria-labelledby="autopilot-title">
           <h2 id="autopilot-title">Autopilot</h2>
           <div id="autopilot"><p class="muted">Loading…</p></div>
+          <form id="autopilot-cap" class="cap-form">
+            <label for="autopilot-cap-input">Your cap on builds a day</label>
+            <input id="autopilot-cap-input" type="number" min="1" max="100" required />
+            <button type="submit" class="quiet mini">Set</button>
+          </form>
+          <p id="autopilot-cap-status" class="footnote autopilot-error" role="status" hidden></p>
         </section>
         <section class="panel" aria-labelledby="apps-title">
           <h2 id="apps-title">Apps</h2>
-          <div id="apps-new"></div>
+          <button id="new-epic" type="button" class="quiet mini">New epic</button>
           <div id="apps"><p class="muted">Loading…</p></div>
           <p id="apps-status" class="footnote autopilot-error" role="status" hidden></p>
         </section>

@@ -91,13 +91,15 @@ test("the selection bar is not displayed while hidden", async () => {
   assert.ok(hides, "no rule sets display: none on .select-bar[hidden]");
 });
 
-// The New app form is a grid, which would override [hidden] too, showing it before it's opened.
-test("the New app form is not displayed while hidden", async () => {
+// The conversation and a charter's edit box set display too, which would override [hidden].
+test("the epic page and the conversation take turns, and a charter's edit box stays hidden", async () => {
   const all = await rules();
-  const hides = all.find(
-    (rule) => rule.selectors.includes(".app-form[hidden]") && /display:\s*none\s*;/.test(rule.body),
-  );
-  assert.ok(hides, "no rule sets display: none on .app-form[hidden]");
+  for (const selector of [".chat[hidden]", ".epic[hidden]", ".epic-edit[hidden]"]) {
+    const hides = all.find(
+      (rule) => rule.selectors.includes(selector) && /display:\s*none\s*;/.test(rule.body),
+    );
+    assert.ok(hides, `no rule sets display: none on ${selector}`);
+  }
 });
 
 test("the red Delete label in the sidebar is readable in both themes", async () => {

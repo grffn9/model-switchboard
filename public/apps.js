@@ -1,7 +1,10 @@
-/** The Apps panel's wording, kept free of the DOM so it can be tested in Node. */
+/** The wording of the Apps panel and the epic page, kept free of the DOM so Node can test it. */
+
+import { STATE_LABELS, stateTone } from "./autopilot.js";
 
 /** @type {Record<string, string>} */
 export const STEP_LABELS = {
+  draft: "Draft",
   create: "Making repo",
   scaffold: "Setting up",
   check: "Checking",
@@ -40,7 +43,7 @@ export const EXISTING_HINT = [
 ].join("\n");
 
 /**
- * What starting an app does, for the New app form.
+ * What starting an app does, for a draft's page.
  * @param {boolean} existing whether it's built in a repo you already have
  * @returns {string}
  */
@@ -48,8 +51,8 @@ export function startNote(existing) {
   const rest =
     "then builds it goal by goal through autopilot, within autopilot's caps, merging each goal once it is met. It asks you only what the charter can't settle.";
   return existing
-    ? `It adds your charter to the repo's main branch, has an agent set the repo up with acceptance tests from it, ${rest} Nothing waits for your review, and your own checkout isn't touched.`
-    : `It makes a GitHub repo beside this one with your gh sign-in, has an agent set it up with acceptance tests from your charter, ${rest}`;
+    ? `Starting adds your charter to the repo's main branch, has an agent set the repo up with acceptance tests from it, ${rest} Nothing waits for your review, and your own checkout isn't touched.`
+    : `Starting makes a GitHub repo beside this one with your gh sign-in, has an agent set it up with acceptance tests from your charter, ${rest}`;
 }
 
 /**
@@ -67,6 +70,9 @@ export function startNote(existing) {
  * @property {string} step
  * @property {boolean} paused
  * @property {boolean} [existing]
+ * @property {boolean} [writing] whether a model is writing a draft's charter
+ * @property {boolean} [charterWaiting] whether an edit of the charter waits to go into the repo
+ * @property {string | null} [repo]
  * @property {{ issue: number, state: string }[]} goals
  * @property {AppQuestion[]} questions
  */
@@ -95,6 +101,7 @@ export function waitsForYou(app) {
  * @returns {string}
  */
 export function appStatus(app) {
+  if (app.step === "draft") return app.writing ? "Writing charter" : STEP_LABELS.draft;
   if (app.step === "done") return STEP_LABELS.done;
   if (app.paused) return "Paused";
   if (waitsForYou(app)) return "Needs you";
@@ -104,12 +111,13 @@ export function appStatus(app) {
 
 /**
  * The app's status light: pulsing while it works, filled once done, a warning while it waits for
- * you, and a hollow ring while paused.
+ * you, and a hollow ring while paused or not started.
  * @param {App} app
  * @returns {"running" | "good" | "warning" | "off"}
  */
 export function appTone(app) {
   if (app.step === "done") return "good";
+  if (app.step === "draft") return app.writing ? "running" : "off";
   if (app.paused) return "off";
   if (waitsForYou(app)) return "warning";
   return "running";
@@ -140,9 +148,77 @@ export function answerControl(kind) {
 /**
  * What the panel would draw, so it redraws only when this changes and leaves what you type alone.
  * @param {{ apps: App[] }} view
- * @param {string[]} sessionIds
  * @returns {string}
  */
-export function renderKey(view, sessionIds) {
-  return JSON.stringify([view, sessionIds]);
+export function renderKey(view) {
+  return JSON.stringify(view);
+}
+
+/** The stages an app goes through, and the step each one starts at. */
+const STAGES = ["Charter", "Repo", "Setup", "Goals", "Done"];
+const STAGE_STEPS = [["draft"], ["create"], ["scaffold"], ["check", "plan", "build", "answer"]];
+
+/**
+ * How far an app has got, as stages that are done, current or still to come.
+ * @param {App} app
+ * @returns {{ label: string, state: "done" | "current" | "next" }[]}
+ */
+export function stages(app) {
+  const finished = app.step === "done";
+  const at = STAGE_STEPS.findIndex((steps) => steps.includes(app.step));
+  return STAGES.map((label, index) => ({
+    label,
+    state: finished || index < at ? "done" : index === at ? "current" : "next",
+  }));
+}
+
+/**
+ * The autopilot build of a goal, if there has been one.
+ * @template {{ id: string }} T
+ * @param {App} app
+ * @param {{ issue: number }} goal
+ * @param {T[]} builds
+ * @returns {T | undefined}
+ */
+export function buildOf(app, goal, builds) {
+  return builds.find((build) => build.id === `${app.repo}#${goal.issue}`);
+}
+
+/** Builds the orchestrator goes on with by itself, so they don't wait for you as others do. */
+const HANDED_BACK = new Set(["needs-you", "refine-goal", "skipped"]);
+
+/**
+ * A goal's status word and light: its build's while there is one.
+ * @param {{ state: string }} goal
+ * @param {{ state: string }} [build]
+ * @returns {{ tone: string, text: string }}
+ */
+export function goalStatus(goal, build) {
+  if (goal.state === "merged") return { tone: "good", text: "Merged" };
+  if (goal.state === "closed") return { tone: "off", text: "Closed" };
+  if (!build) return { tone: "off", text: "Waiting" };
+  if (HANDED_BACK.has(build.state)) return { tone: "off", text: "Came back" };
+  return { tone: stateTone(build.state), text: STATE_LABELS[build.state] ?? build.state };
+}
+
+/**
+ * A repo in the menu of where to build, with the app that has to be finished with first.
+ * @param {{ name: string, usedBy?: string | null }} repo
+ * @returns {string}
+ */
+export function repoLabel(repo) {
+  return repo.usedBy ? `${repo.name} (${repo.usedBy} is built here)` : repo.name;
+}
+
+/**
+ * When your edit of the charter goes into the repo, or nothing when no edit waits.
+ * @param {App} app
+ * @returns {string}
+ */
+export function waitingEdit(app) {
+  if (!app.charterWaiting) return "";
+  if (app.paused) return "Your edit goes into the repo once you resume the app.";
+  if (waitsForYou(app))
+    return "Your edit goes into the repo once you answer what the app waits for.";
+  return "Your edit goes into the repo before the app's next step.";
 }

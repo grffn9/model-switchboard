@@ -7,18 +7,8 @@ import {
   STATE_LABELS,
   stateTone,
 } from "./autopilot.js";
-import {
-  answerControl,
-  appStatus,
-  appTone,
-  CHARTER_HINT,
-  EXISTING_HINT,
-  goalsText,
-  openQuestions,
-  renderKey as appsRenderKey,
-  startNote,
-} from "./apps.js";
 import { ARTIFICIAL_ANALYSIS_SITE, benchmarkNote, benchmarkSummary } from "./benchmarks.js";
+import { createEpics } from "./epics.js";
 import { isSetUp, limitModelName, readyGroups, usageGroups } from "./limits.js";
 import { parseMarkdown } from "./markdown.js";
 import { menuPosition, sessionMenuItems } from "./menu.js";
@@ -57,6 +47,8 @@ const state = {
   /** The models the Model menu lists, so it is rebuilt only when linking changes them. */
   modelOptions: null,
   backends: [],
+  /** Autopilot's builds as last loaded, which an epic's goals link to. */
+  builds: [],
   /** Accounts in config order, for grouping models. */
   accounts: [],
   /** Summaries of every session, newest first. */
@@ -795,7 +787,7 @@ function buildItem(build) {
     open.type = "button";
     open.setAttribute("aria-label", `Open the session building issue ${build.issue}`);
     open.dataset.focus = `session:${build.id}`;
-    open.addEventListener("click", () => openSession(build.sessionId));
+    open.addEventListener("click", () => showSessionPage(build.sessionId));
     actions.append(open);
   }
   if (build.state === "refine-goal") {
@@ -828,6 +820,10 @@ let autopilotDrawn = "";
  * across a redraw: the one that had it, or `focus`, the key of a button that was just pressed.
  */
 function renderAutopilot(view, focus = null) {
+  state.builds = view.builds;
+  // Left alone while you're typing in it.
+  const cap = $("autopilot-cap-input");
+  if (document.activeElement !== cap) cap.value = view.maxPerDay;
   const container = $("autopilot");
   const key = renderKey(
     view,
@@ -862,9 +858,9 @@ function renderAutopilot(view, focus = null) {
     head.append(actions);
   }
   const nodes = [head, el("p", "footnote", autopilotSummary(view))];
-  if (view.enabled) {
-    nodes.push(el("p", "footnote", `${lastChecked(view, Date.now())} ${capsText(view)}`));
-  }
+  // Apps are built within the caps with autopilot off too.
+  const checked = view.enabled ? `${lastChecked(view, Date.now())} ` : "";
+  nodes.push(el("p", "footnote", `${checked}${capsText(view)}`));
   if (view.error) {
     const error = el("p", "footnote autopilot-error", `Last check failed: ${view.error}`);
     error.setAttribute("role", "status");
@@ -893,298 +889,9 @@ async function refreshAutopilot() {
   }
 }
 
-function externalLink(text, href, label, focus) {
-  const link = el("a", "", text);
-  link.href = href;
-  link.target = "_blank";
-  link.rel = "noopener noreferrer";
-  if (label) link.setAttribute("aria-label", label);
-  if (focus) link.dataset.focus = focus;
-  return link;
-}
-
-/**
- * The New app form: where it's built, a name and a charter. It sits apart from the list, so a
- * redraw keeps it.
- */
-function renderNewApp() {
-  const container = $("apps-new");
-  const open = el("button", "quiet mini", "New app");
-  open.type = "button";
-  open.setAttribute("aria-expanded", "false");
-  const form = el("form", "app-form");
-  form.hidden = true;
-  const repo = el("select");
-  repo.id = "app-repo";
-  const choice = (text, value) => {
-    const option = el("option", "", text);
-    option.value = value;
-    return option;
-  };
-  repo.append(choice("A new repo", ""));
-  const repoLabel = el("label", "field-label", "Repo");
-  repoLabel.htmlFor = repo.id;
-  const name = el("input");
-  name.type = "text";
-  name.id = "app-name";
-  name.maxLength = 60;
-  name.required = true;
-  name.autocomplete = "off";
-  const nameLabel = el("label", "field-label", "Name");
-  nameLabel.htmlFor = name.id;
-  const charter = el("textarea", "app-charter");
-  charter.id = "app-charter";
-  charter.rows = 10;
-  charter.required = true;
-  const charterLabel = el("label", "field-label", "Charter");
-  charterLabel.htmlFor = charter.id;
-  const start = el("button", "", "Start");
-  start.type = "submit";
-  const cancel = el("button", "quiet", "Cancel");
-  cancel.type = "button";
-  const actions = el("div", "field-row");
-  actions.append(start, cancel);
-  const note = el("p", "footnote");
-  const status = el("p", "footnote autopilot-error");
-  status.setAttribute("role", "status");
-  form.append(repoLabel, repo, nameLabel, name, charterLabel, charter, actions, note, status);
-  const describe = () => {
-    charter.placeholder = repo.value ? EXISTING_HINT : CHARTER_HINT;
-    note.textContent = startNote(Boolean(repo.value));
-  };
-  describe();
-  repo.addEventListener("change", describe);
-  const loadRepos = async () => {
-    try {
-      const { repos } = await api("/api/apps/repos");
-      const chosen = repo.value;
-      repo.replaceChildren(
-        choice("A new repo", ""),
-        ...repos.map((entry) => choice(entry.name, entry.path)),
-      );
-      // A repo picked before stays picked while it can still be.
-      if (repos.some((entry) => entry.path === chosen)) repo.value = chosen;
-      describe();
-    } catch (error) {
-      status.textContent = `Couldn't list your repos: ${error.message}`;
-    }
-  };
-  const toggle = (show) => {
-    form.hidden = !show;
-    open.hidden = show;
-    open.setAttribute("aria-expanded", String(show));
-    if (!show) return;
-    status.textContent = "";
-    loadRepos();
-    name.focus();
-  };
-  open.addEventListener("click", () => toggle(true));
-  cancel.addEventListener("click", () => {
-    toggle(false);
-    open.focus();
-  });
-  form.addEventListener("submit", async (event) => {
-    event.preventDefault();
-    start.disabled = true;
-    status.textContent = "";
-    try {
-      renderApps(
-        await api("/api/apps", {
-          name: name.value,
-          charter: charter.value,
-          folder: repo.value || null,
-        }),
-      );
-      repo.value = "";
-      describe();
-      name.value = "";
-      charter.value = "";
-      toggle(false);
-      open.focus();
-    } catch (error) {
-      status.textContent = error.message;
-    } finally {
-      start.disabled = false;
-    }
-  });
-  container.replaceChildren(open, form);
-}
-
-function appButton(text, label, focus, onClick) {
-  const button = el("button", "quiet mini", text);
-  button.type = "button";
-  button.dataset.focus = focus;
-  button.setAttribute("aria-label", label);
-  button.addEventListener("click", async () => {
-    button.disabled = true;
-    try {
-      renderApps(await onClick(), focus);
-    } catch (error) {
-      showStatusError(error);
-      button.disabled = false;
-    }
-  });
-  return button;
-}
-
-function questionItem(app, question) {
-  const item = el("li", "app-question");
-  item.append(el("p", "", question.text));
-  const control = answerControl(question.kind);
-  const answer = async (text) =>
-    api(`/api/apps/${app.id}/answer`, { question: question.id, answer: text });
-  if (!control.text) {
-    const label = `${control.label}: ${question.text}`;
-    item.append(appButton(control.label, label, `q:${question.id}`, () => answer("")));
-    return item;
-  }
-  const form = el("form", "field-row");
-  const box = el("textarea", "app-answer");
-  box.rows = 2;
-  box.required = true;
-  box.setAttribute("aria-label", `Your answer: ${question.text}`);
-  box.dataset.focus = `a:${question.id}`;
-  box.dataset.keep = `a:${question.id}`;
-  const send = el("button", "quiet mini", control.label);
-  send.type = "submit";
-  form.append(box, send);
-  form.addEventListener("submit", async (event) => {
-    event.preventDefault();
-    send.disabled = true;
-    try {
-      renderApps(await answer(box.value));
-    } catch (error) {
-      showStatusError(error);
-      send.disabled = false;
-    }
-  });
-  item.append(form);
-  return item;
-}
-
-function appItem(app) {
-  const item = el("li", "autopilot-build");
-  const head = el("div", "build-head");
-  head.append(
-    el("span", "build-title app-name", app.name),
-    el("span", `status ${appTone(app)}`, appStatus(app)),
-  );
-  item.append(head);
-  if (app.note) item.append(el("p", "footnote build-note", app.note.replaceAll("`", "")));
-  item.append(el("p", "footnote", goalsText(app)));
-  const questions = openQuestions(app);
-  if (questions.length) {
-    const list = el("ul", "app-questions");
-    list.append(...questions.map((question) => questionItem(app, question)));
-    item.append(list);
-  }
-  const actions = el("div", "account-actions");
-  if (app.url)
-    actions.append(externalLink("Repo", app.url, `${app.name} on GitHub`, `repo:${app.id}`));
-  const current = app.goals.findLast((goal) => goal.state === "building");
-  if (current && app.step !== "done") {
-    actions.append(
-      externalLink(
-        `#${current.issue}`,
-        current.url,
-        `Goal ${current.issue} on GitHub`,
-        `goal:${app.id}`,
-      ),
-    );
-  }
-  // Forgetting an app keeps its folder and repo; it's offered once the app has stopped.
-  if (app.paused || app.step === "done") {
-    actions.append(
-      appButton("Remove", `Remove ${app.name} from this list`, `remove:${app.id}`, () =>
-        api(`/api/apps/${app.id}/remove`, {}),
-      ),
-    );
-  }
-  if (app.step === "done") {
-    actions.append(
-      appButton(
-        "Check again",
-        `Check ${app.name} against its charter again`,
-        `recheck:${app.id}`,
-        () => api(`/api/apps/${app.id}/recheck`, {}),
-      ),
-    );
-  } else {
-    actions.append(
-      appButton(
-        app.paused ? "Resume" : "Pause",
-        `${app.paused ? "Resume" : "Pause"} ${app.name}`,
-        `pause:${app.id}`,
-        () => api(`/api/apps/${app.id}/pause`, { paused: !app.paused }),
-      ),
-    );
-  }
-  item.append(actions);
-  return item;
-}
-
-/** What the Apps panel last drew, so a refresh that changes nothing leaves it alone. */
-let appsDrawn = "";
-
-/**
- * Draws the Apps panel when what it shows has changed. Focus stays on the same control, and
- * answers you were typing are kept across the redraw.
- */
-function renderApps(view, focus = null) {
-  const container = $("apps");
-  const key = appsRenderKey(
-    view,
-    state.sessions.map((session) => session.id),
-  );
-  if (key === appsDrawn && !focus) return;
-  appsDrawn = key;
-  const active = document.activeElement;
-  const focused = focus ?? (container.contains(active) ? active?.dataset?.focus : null);
-  const typed = new Map(
-    [...container.querySelectorAll("[data-keep]")].map((node) => [node.dataset.keep, node.value]),
-  );
-  if (!view.apps.length) {
-    container.replaceChildren(
-      el("p", "muted autopilot-empty", "No apps yet. Write a charter with New app to start one."),
-    );
-    return;
-  }
-  const list = el("ul", "autopilot-builds");
-  list.append(...view.apps.map(appItem));
-  container.replaceChildren(list);
-  for (const node of container.querySelectorAll("[data-keep]")) {
-    if (typed.has(node.dataset.keep)) node.value = typed.get(node.dataset.keep);
-  }
-  if (!focused) return;
-  for (const node of container.querySelectorAll("[data-focus]")) {
-    if (node.dataset.focus === focused) node.focus();
-  }
-}
-
-/** Says a refresh of the Apps panel failed, or clears that once one works. */
-function showAppsError(text) {
-  const status = $("apps-status");
-  status.textContent = text;
-  status.hidden = !text;
-}
-
-async function refreshApps() {
-  try {
-    renderApps(await api("/api/apps"));
-    showAppsError("");
-  } catch (error) {
-    // A panel already drawn stays, so answers you're typing aren't lost to one failed refresh.
-    if (appsDrawn) {
-      showAppsError(`Couldn't refresh apps: ${error.message}`);
-      return;
-    }
-    $("apps").replaceChildren(el("p", "muted", `Couldn't load apps: ${error.message}`));
-  }
-}
-
 async function refresh() {
   refreshAutopilot();
-  refreshApps();
+  epics.refresh();
   try {
     const status = await api("/api/status");
     renderUsage(status);
@@ -1538,10 +1245,22 @@ function showSession(session) {
   renderSessions();
 }
 
+/** Keeps what's open in the address, so a reload lands where you were. */
+function setAddress(hash) {
+  history.replaceState(null, "", hash ? `#${hash}` : location.pathname);
+}
+
+/** Opens a session you picked, in place of the epic page if that's open. */
+function showSessionPage(id) {
+  epics.hide();
+  return openSession(id);
+}
+
 async function openSession(id) {
   stopFollowing();
   state.activeId = id;
-  history.replaceState(null, "", `#${id}`);
+  // A session reloading by itself stays behind an open epic.
+  if (!epics.shown()) setAddress(id);
   renderSessions();
   try {
     const session = await api(`/api/sessions/${id}`);
@@ -1559,7 +1278,7 @@ function newSession(folder = null) {
   state.activeStatus = "idle";
   state.session = null;
   state.activeFolder = folder;
-  history.replaceState(null, "", location.pathname);
+  if (!epics.shown()) setAddress(null);
   $("thread").replaceChildren(EMPTY.cloneNode(true));
   renderRoute(null);
   renderFolder();
@@ -1579,7 +1298,7 @@ async function send() {
     if (!state.activeId) {
       const session = await api("/api/sessions", { folder: state.activeFolder });
       state.activeId = session.id;
-      history.replaceState(null, "", `#${session.id}`);
+      setAddress(session.id);
     }
     // Sent only while the library prompt is still in the composer unchanged.
     const library = state.library?.text && text.includes(state.library.text) ? state.library : null;
@@ -1676,7 +1395,7 @@ function sessionItem(session) {
     item.append(row);
     return item;
   }
-  row.addEventListener("click", () => openSession(session.id));
+  row.addEventListener("click", () => showSessionPage(session.id));
   row.addEventListener("keydown", (event) => {
     if (event.key !== "F2") return;
     event.preventDefault();
@@ -1965,6 +1684,7 @@ function drawSessionList(container, query, archivedView) {
     add.setAttribute("aria-label", newSessionLabel(group));
     focusStop(add, "group", group.key, "add");
     add.addEventListener("click", () => {
+      epics.hide();
       newSession(group.folder);
       $("prompt").focus();
     });
@@ -2237,6 +1957,7 @@ guardFileDrops(window, () => {
   $("composer-status").textContent = "Drop files on the message box to attach them";
 });
 $("new-session").addEventListener("click", () => {
+  epics.hide();
   newSession();
   $("prompt").focus();
 });
@@ -2313,7 +2034,31 @@ $("prompt-form").addEventListener("submit", async (event) => {
 const setup = createSetup({ api, el, onChange: refresh });
 $("open-setup").addEventListener("click", () => setup.open(1));
 
-renderNewApp();
+const epics = createEpics({
+  api,
+  el,
+  renderMarkdown,
+  sessions: () => state.sessions,
+  builds: () => state.builds,
+  openSession: showSessionPage,
+  // The session behind the page goes back in the address once the page closes.
+  onToggle: (id) => setAddress(id ? `epic/${id}` : epics.shown() ? null : state.activeId),
+});
+
+$("autopilot-cap").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const status = $("autopilot-cap-status");
+  status.hidden = true;
+  const input = $("autopilot-cap-input");
+  input.blur();
+  try {
+    renderAutopilot(await api("/api/autopilot/cap", { maxPerDay: Number(input.value) }));
+  } catch (error) {
+    status.textContent = error.message;
+    status.hidden = false;
+  }
+});
+
 refresh();
 setInterval(refresh, 10_000);
 // The first run opens on setup, to link accounts before anything is routed.
@@ -2322,11 +2067,14 @@ api("/api/setup")
     if (!view.complete) setup.open(1);
   })
   .catch(showStatusError);
-// Reopen the session in the address, so a reload lands where you were.
-refreshSessions().then(() => {
+// Reopen the session or epic in the address, so a reload lands where you were.
+refreshSessions().then(async () => {
   const id = location.hash.slice(1);
-  if (id && state.sessions.some((session) => session.id === id)) openSession(id);
-  else newSession();
+  if (id && state.sessions.some((session) => session.id === id)) return openSession(id);
+  newSession();
+  if (!id.startsWith("epic/")) return;
+  await epics.refresh();
+  epics.open(id.slice("epic/".length));
 });
 // Keeps every session's status dot current, including runs started in another tab.
 setInterval(() => refreshSessions({ onlyIfChanged: true }), 3_000);

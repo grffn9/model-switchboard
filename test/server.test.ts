@@ -635,6 +635,10 @@ test("the autopilot routes show its view, pause it and check now", async () => {
       view.paused = paused;
       return structuredClone(view);
     },
+    setMaxPerDay: (maxPerDay: number) => {
+      if (maxPerDay > 100) throw new RangeError("Give a whole number from 1 to 100");
+      return { ...view, maxPerDay };
+    },
     poll: async () => {
       polls += 1;
     },
@@ -664,6 +668,11 @@ test("the autopilot routes show its view, pause it and check now", async () => {
     const paused = await call("POST", "/api/autopilot/pause", { paused: true });
     assert.equal(paused.body.paused, true);
     assert.equal((await call("POST", "/api/autopilot/pause", { paused: "yes" })).status, 400);
+    const capped = await call("POST", "/api/autopilot/cap", { maxPerDay: 40 });
+    assert.equal(capped.body.maxPerDay, 40);
+    const over = await call("POST", "/api/autopilot/cap", { maxPerDay: 400 });
+    assert.equal(over.status, 400);
+    assert.match(String(over.body.error), /from 1 to 100/);
     const polled = await call("POST", "/api/autopilot/poll", {});
     assert.equal(polled.status, 200);
     assert.equal(polls, 1);
@@ -692,6 +701,14 @@ test("the apps routes list, start, answer, pause and recheck apps", async () => 
       calls.push(["create", input]);
       throw new AppError(409, "There is already a folder or app called trip");
     },
+    saveDraft: (...args: unknown[]) => record("save", ...args),
+    writeCharter: (...args: unknown[]) => record("write", ...args),
+    startDraft: (...args: unknown[]) => record("start", ...args),
+    charter: async (id: string) => {
+      if (id === "gone") throw new AppError(404, "No app with that id");
+      return { charter: `The charter of ${id}`, waiting: false };
+    },
+    editCharter: async (...args: unknown[]) => record("edit", ...args),
     answer: (...args: unknown[]) => record("answer", ...args),
     setPaused: (...args: unknown[]) => record("pause", ...args),
     recheck: (...args: unknown[]) => record("recheck", ...args),
@@ -727,6 +744,23 @@ test("the apps routes list, start, answer, pause and recheck apps", async () => 
     const taken = await call("POST", "/api/apps", { ...input, extra: 1 });
     assert.equal(taken.status, 409, "an AppError keeps its status");
     assert.match(String(taken.body.error), /already a folder or app called trip/);
+    const { status: drafted } = await call("POST", "/api/apps", { ...input, draft: true });
+    assert.equal(drafted, 409);
+    const fields = { name: "Trip", charter: "D", folder: null };
+    for (const [url, body] of [
+      ["save", { ...fields, extra: 1 }],
+      ["write", { idea: "Plan trips" }],
+      ["start", {}],
+      ["charter", { charter: "New", was: "Old", extra: 1 }],
+    ] as const) {
+      assert.equal((await call("POST", `/api/apps/trip/${url}`, body)).status, 200, url);
+    }
+    assert.deepEqual((await call("GET", "/api/apps/trip/charter")).body, {
+      charter: "The charter of trip",
+      waiting: false,
+    });
+    assert.equal((await call("GET", "/api/apps/gone/charter")).status, 404);
+    assert.equal((await call("GET", "/api/apps/trip/start")).status, 404);
     const answered = await call("POST", "/api/apps/trip/answer", {
       question: "q1",
       answer: "Yes.",
@@ -740,14 +774,21 @@ test("the apps routes list, start, answer, pause and recheck apps", async () => 
     assert.equal((await call("POST", "/api/apps/trip/delete", {})).status, 404);
     assert.deepEqual(calls, [
       ["repos", ["/dev"]],
-      ["create", input],
+      ["create", { ...input, draft: false }],
+      ["create", { ...input, draft: true }],
+      ["save", "trip", fields],
+      ["write", "trip", "Plan trips"],
+      ["start", "trip"],
+      ["edit", "trip", { charter: "New", was: "Old" }],
       ["answer", "trip", "q1", "Yes."],
       ["pause", "trip", true],
       ["recheck", "trip"],
       ["remove", "trip"],
     ]);
-    const script = await fetch(`${base}/apps.js`);
-    assert.equal(script.headers.get("content-type"), "text/javascript; charset=utf-8");
+    for (const name of ["apps.js", "epics.js"]) {
+      const script = await fetch(`${base}/${name}`);
+      assert.equal(script.headers.get("content-type"), "text/javascript; charset=utf-8");
+    }
   } finally {
     await new Promise((resolve) => app.close(resolve));
   }
