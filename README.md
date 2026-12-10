@@ -123,7 +123,7 @@ It creates its five labels in each repo the first time. If GitHub refuses a labe
 
 ### Apps
 
-The orchestrator builds a whole app from a charter you write, and keeps you out of the loop. In the right panel, **Apps** → **New app**, give it a name and a charter: what the app is and who it's for, its non-goals, its constraints, and what done means. Then:
+The orchestrator builds a whole app, or an epic in a repo you already have, from a charter you write, and keeps you out of the loop. In the right panel, **Apps** → **New app**, give it a name and a charter: what the app is and who it's for, its non-goals, its constraints, and what done means. Then:
 
 1. **Repo.** It makes a folder named after the app under `apps.folder` (by default beside this repo), commits your charter as `CHARTER.md`, and makes a GitHub repo for it with your `gh` sign-in, private unless `apps.private` is false. If you already have a repo by that name, it takes the next free one (`-2`, `-3`).
 2. **Setup.** An agent session in the new repo picks the stack, adds `AGENTS.md`, writes acceptance tests under `acceptance/` from what your charter says done means, and names the build checks and the acceptance command in `.switchboard/app.json`. The acceptance command must name the `acceptance/` folder itself, not a package script a later build could change. Its work goes straight to the main branch, and only while the app's checkout has the main branch checked out.
@@ -134,9 +134,16 @@ The orchestrator builds a whole app from a charter you write, and keeps you out 
 
 It repeats until the acceptance tests pass and the judge finds the charter met. Then the app is **Done**; **Check again** goes round once more, such as after you edit the charter on GitHub, which the orchestrator pulls before each step. Answering a question a finished app left open checks it again by itself, since your answer changed its charter.
 
+To build an epic in a repo you already have, pick it under **Repo** in the New app form, which lists the git repos in your `workspaces.roots` folders. The charter then says what to add or change. The first two steps differ:
+
+- **Repo.** It pushes your charter to the repo's main branch as `CHARTER.md`, over one from an earlier epic. It makes no repo.
+- **Setup.** The agent works in a throwaway worktree, so your own checkout is never touched. It keeps the code and instructions that are there, adds the acceptance tests, and names the repo's own checks in `.switchboard/app.json`. Once those checks pass, it opens that as a pull request and merges it.
+
+From then on it goes like any other app, so **each goal merges into your repo's main branch without your review**, and without waiting for the repo's own CI. It doesn't change how issues you label `autopilot: ready` there are built. Model Switchboard's own repo can't be picked, and a repo can hold one app at a time: remove a finished one from the list to start the next.
+
 You hear from it only when the charter can't settle something: a decision the planner, the setup or a goal rewrite needs, a goal that has failed `apps.goalTries` times, a step that has failed three times in a row (after waiting two, then four minutes), or an app that has filed `apps.maxGoals` goals. Each shows in the panel with a box to answer it. Your answers to charter questions are added to the charter under **Decisions** and pushed from a throwaway checkout of the main branch, so later steps and agents see them, and nothing else in the app's checkout goes with them. The orchestrator always reads the charter from GitHub's main branch, so it doesn't matter what you have checked out in the app's folder. The app keeps going on other work while a question that doesn't block it waits. It never plans anything that needs money spent, an account or key made, anything deployed or published, or a legal decision; those come to you as questions.
 
-Builds go through autopilot, so its pause and caps apply, `maxPerDay` included: raise it for an app to move faster. Autopilot doesn't need `enabled` for this, since the orchestrator hands it issues directly. **Pause** on an app lets its current step finish and starts no other. **Remove**, offered once an app is paused or done, takes it off the list and keeps its folder and repo. Its state, without the charter, is in `data/apps.json`, and a restart carries on from the step it was on.
+Builds go through autopilot, so its pause and caps apply, `maxPerDay` included: raise it for an app to move faster. Autopilot doesn't need `enabled` for this, since the orchestrator hands it issues directly. **Pause** on an app lets its current step finish and starts no other. **Remove**, offered once an app is paused or done, takes it off the list and keeps its folder and repo. Its state is in `data/apps.json`, without the charter once that is pushed, and a restart carries on from the step it was on.
 
 ## Configure
 
