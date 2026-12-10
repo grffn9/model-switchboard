@@ -1543,6 +1543,11 @@ h1::before {
   margin-bottom: 0;
 }
 
+.app-form select {
+  width: 100%;
+  max-width: none;
+}
+
 .app-form input[type="text"],
 .app-charter,
 .app-answer {
