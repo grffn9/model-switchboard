@@ -228,8 +228,8 @@ export function createServer(
     if (!match || req.method !== "POST") throw new HttpError(404, "Not found");
     const body = await readJson(req);
     if (action === "save") {
-      const { name, charter, folder } = body;
-      return sendJson(res, 200, apps.saveDraft(id, { name, charter, folder }));
+      const { name, charter, folder, was } = body;
+      return sendJson(res, 200, apps.saveDraft(id, { name, charter, folder, was }));
     }
     if (action === "write") return sendJson(res, 200, apps.writeCharter(id, body.idea));
     if (action === "start") return sendJson(res, 200, apps.startDraft(id));

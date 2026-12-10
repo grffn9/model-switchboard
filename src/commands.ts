@@ -1,5 +1,6 @@
 import { execFile, spawn } from "node:child_process";
 import type { ChildProcess } from "node:child_process";
+import { readdirSync, readFileSync } from "node:fs";
 import { withoutSecrets } from "model-backends";
 
 type Env = Record<string, string | undefined>;
@@ -86,6 +87,44 @@ function killTree(child: ChildProcess, signal: NodeJS.Signals): void {
 }
 
 /**
+ * A process's group and whether it still runs, from Linux's `/proc/<pid>/stat`. One that has
+ * ended but that its parent hasn't collected is listed there too, as Z or X.
+ */
+export function processStat(stat: string): { group: number; running: boolean } | null {
+  // The second field is the program's name in brackets, which may hold spaces and brackets.
+  const [state, , group] = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+  if (!state || !group || !Number.isInteger(Number(group))) return null;
+  return { group: Number(group), running: !"ZX".includes(state) };
+}
+
+/**
+ * Whether every process left in a group has ended and only waits to be collected, which no signal
+ * hurries. Linux says; elsewhere such processes are collected at once, so the answer is no.
+ */
+function onlyEnded(group: number): boolean {
+  if (process.platform !== "linux") return false;
+  let found = false;
+  try {
+    for (const entry of readdirSync("/proc")) {
+      if (!/^\d+$/.test(entry)) continue;
+      let stat: ReturnType<typeof processStat>;
+      try {
+        stat = processStat(readFileSync(`/proc/${entry}/stat`, "utf8"));
+      } catch {
+        // It has gone since it was listed.
+        continue;
+      }
+      if (stat?.group !== group) continue;
+      if (stat.running) return false;
+      found = true;
+    }
+  } catch {
+    return false;
+  }
+  return found;
+}
+
+/**
  * Whether any process of the check's group is still running. On Windows there is no group to
  * ask, and `taskkill /T` has already ended the tree by the time the shell closes.
  */
@@ -93,7 +132,7 @@ function groupAlive(child: ChildProcess): boolean {
   if (process.platform === "win32" || child.pid === undefined) return false;
   try {
     process.kill(-child.pid, 0);
-    return true;
+    return !onlyEnded(child.pid);
   } catch (error) {
     // EPERM: it exists but belongs to someone else, which still counts as running.
     return (error as NodeJS.ErrnoException).code === "EPERM";

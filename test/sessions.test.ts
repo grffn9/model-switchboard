@@ -700,8 +700,33 @@ test("a hold is saved, so a session held when the server stopped stays shut", ()
   first.store.hold(session.id, "Autopilot is building here.");
   const second = setup({ cli: replies("Done.") }, dir);
   assert.throws(() => second.store.send(session.id, { text: "x" }), /building here/);
-  // Nothing holds its key any more, so it can be cleaned up.
+  // Deleting it would free its folder while the build's work may still be in it.
+  assert.throws(() => second.store.remove(session.id), /still building in this session/);
+  second.store.seal(session.id, "The build is over.");
   second.store.remove(session.id);
+  assert.equal(second.store.list().length, 0);
+});
+
+test("at startup, a hold no build will seal is sealed, and one a build still owes is kept", () => {
+  const dir = tempDir("switchboard-sessions-");
+  const [finished, interrupted] = [tempDir("switchboard-a-"), tempDir("switchboard-b-")];
+  const first = setup({ cli: replies("Done.") }, dir);
+  // Saved as holds were before sealing was: held, with nothing to say whether it's over.
+  const over = first.store.create(finished);
+  first.store.hold(over.id, "The build is over, so this session is read-only.");
+  const cut = first.store.create(interrupted);
+  first.store.hold(cut.id, "Autopilot is building here.");
+
+  const second = setup({ cli: replies("Done.") }, dir);
+  assert.match(second.store.reserved(finished) ?? "", /holds this folder/);
+  second.store.sealOrphans((id) => id === cut.id);
+  assert.equal(second.store.reserved(finished), null);
+  assert.match(second.store.reserved(interrupted) ?? "", /holds this folder/);
+  // It stays read-only, says why as before, and lasts another restart.
+  const third = setup({ cli: replies("Done.") }, dir);
+  assert.equal(third.store.reserved(finished), null);
+  assert.throws(() => third.store.send(over.id, { text: "x" }), /read-only/);
+  third.store.remove(over.id);
 });
 
 test("a held session's folder is reserved: no other session can start or run in it until it's sealed", async () => {

@@ -95,9 +95,10 @@ export interface Build {
   models: string[];
   /**
    * The makers of every model that worked on its branch, earlier builds included, none of which
-   * may judge it.
+   * may judge it. Null when they can't all be known, since an earlier build was saved without
+   * them: then no model may.
    */
-  makers: string[];
+  makers: string[] | null;
   /**
    * An issue update still to make, kept until GitHub takes it: the label to set ("" clears every
    * autopilot label), then the comment. Each is null once done.
@@ -167,6 +168,8 @@ interface Saved {
   /** When each build started, for the daily cap. */
   started: number[];
   builds: Build[];
+  /** Whether makers were recorded as each model started. Files from before that lack this. */
+  tracksMakers: true;
 }
 
 export interface AutopilotView {
@@ -716,6 +719,23 @@ export function testFileChanges(nameStatus: string): string[] {
 
 /** Characters that end a path written in text or a Markdown link. */
 const PATH_END = "\\s)\\]>\"'`<";
+/** Characters a path may follow: any other makes it part of something longer, such as a URL. */
+const PATH_START = "\\s(\\[{<>\"'`*|,;";
+/** A line number after a path, or a range of them. */
+const PATH_LINE = /(?::|#L)(\d+)(?:-L?(\d+))?(?::\d+)?$/;
+
+/** The place in a file that a link names: letters, digits, _ and - in any script, or escapes. */
+const FRAGMENT = /#(?:[\p{L}\p{M}\p{N}_-]|%[\da-f]{2})+$/iu;
+
+/** One folder or file name with its escapes, such as %20, undone. */
+function unescaped(name: string): string {
+  try {
+    return decodeURIComponent(name);
+  } catch {
+    // A stray % stays as written.
+    return name;
+  }
+}
 
 /**
  * The agent's text with every link to, or mention of, a file in the build's worktree made to point
@@ -736,29 +756,39 @@ export function repoLinks(text: string, worktree: string, repo: string, sha: str
         .map((word) => word.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
         .join("(?: |%20)"),
     );
+  // A path that starts at the root starts with its slash, so "home/me" isn't "/home/me".
+  const slash = /^[\\/]/.test(worktree) ? "[\\\\/]{1,2}" : "[\\\\/]?";
   const pattern = new RegExp(
-    // The worktree, then a path inside it or nothing, ending where a path ends: a folder whose
-    // name only starts the same, such as a later attempt's, isn't matched.
-    `(?:file:\\/\\/\\/?)?[\\\\/]?${parts.join("[\\\\/]+")}((?:[\\\\/][^${PATH_END}]*)?)(?![^${PATH_END}])`,
+    // The worktree, then a path inside it or nothing, starting and ending where a path does: one
+    // inside a longer path isn't matched, or a folder whose name only starts the same, such as a
+    // later attempt's.
+    `(?<=^|[${PATH_START}]|\\]:)(?:file:\\/\\/[\\\\/]*|${slash})${parts.join("[\\\\/]+")}((?:[\\\\/][^${PATH_END}]*)?)(?![^${PATH_END}])`,
     "gi",
   );
   return text.replace(pattern, (match, captured: string, offset: number) => {
     // Punctuation that ends a sentence isn't part of the path.
     const trailing = /[.,;:!?]+$/.exec(captured)?.[0] ?? "";
-    const rest = captured.slice(0, captured.length - trailing.length);
-    let inRepo = rest.replace(/^[\\/]+/, "").replaceAll("\\", "/");
-    try {
-      inRepo = decodeURI(inRepo);
-    } catch {
-      // A stray % stays as written.
-    }
-    const line = /(?::|#L)(\d+)(?::\d+)?$/.exec(inRepo);
-    const file = line ? inRepo.slice(0, line.index) : inRepo;
-    const before = text.slice(Math.max(0, offset - 4), offset);
-    const isTarget = /\]\(\s*$|<$|\]:\s*$/.test(before);
-    if (!isTarget) return `${inRepo || "."}${trailing}`;
-    const where = file ? `blob/${sha}/${encodeURI(file)}` : `tree/${sha}`;
-    return `https://github.com/${repo}/${where}${line ? `#L${line[1]}` : ""}${trailing}`;
+    const rest = captured
+      .slice(0, captured.length - trailing.length)
+      .replace(/^[\\/]+/, "")
+      .replaceAll("\\", "/");
+    // Taken off before the file's name is unescaped, so nothing in the name is read as one.
+    const line = PATH_LINE.exec(rest);
+    const suffix = line?.[0] ?? FRAGMENT.exec(rest)?.[0] ?? "";
+    const names = rest
+      .slice(0, rest.length - suffix.length)
+      .split("/")
+      .map(unescaped);
+    const inRepo = names.join("/");
+    // A link's target follows `](`, `]:` or `<`, with any space between, or one line's end.
+    const before = text.slice(0, offset);
+    const isTarget =
+      before.endsWith("<") ||
+      /^\][(:][^\S\n]*\n?[^\S\n]*$/.test(before.slice(Math.max(0, before.lastIndexOf("]"))));
+    if (!isTarget) return `${inRepo || "."}${suffix}${trailing}`;
+    const where = inRepo ? `blob/${sha}/${names.map(encodeURIComponent).join("/")}` : `tree/${sha}`;
+    const anchor = line ? `#L${line[1]}${line[2] ? `-L${line[2]}` : ""}` : suffix;
+    return `https://github.com/${repo}/${where}${anchor}${trailing}`;
   });
 }
 
@@ -877,24 +907,37 @@ export class Autopilot {
   }
 
   private load(): Saved {
-    const empty: Saved = { paused: false, maxPerDay: null, started: [], builds: [] };
+    const empty: Saved = {
+      paused: false,
+      maxPerDay: null,
+      started: [],
+      builds: [],
+      tracksMakers: true,
+    };
     if (!this.deps.file) return empty;
     try {
       const data = JSON.parse(readFileSync(this.deps.file, "utf8")) as Partial<Saved>;
+      // Worked out once, as the file is first read: a model that starts later says nothing about
+      // the ones before it, so makers that can't be known now stay unknown.
+      const makers = (build: Build): string[] | null => {
+        if (data.tracksMakers || build.makers?.length) return build.makers ?? null;
+        return build.makers === null ? null : this.makersOf(build.models);
+      };
       return {
         paused: data.paused === true,
         maxPerDay: validCap(data.maxPerDay) ? data.maxPerDay : null,
         started: Array.isArray(data.started) ? data.started.filter(Number.isFinite) : [],
-        // Builds saved before handoffs were retried, or before goals, lack those fields.
+        // Builds saved before handoffs were retried, goals or makers lack those fields.
         builds: Array.isArray(data.builds)
           ? data.builds.map((build) => ({
               ...build,
               pending: build.pending ?? null,
               handback: build.handback ?? null,
               cleanup: build.cleanup ?? false,
-              makers: build.makers ?? [],
+              makers: makers(build),
             }))
           : [],
+        tracksMakers: true,
       };
     } catch {
       return empty;
@@ -961,6 +1004,13 @@ export class Autopilot {
   /** Ends a build partway when the dashboard shuts down, before it does anything else. */
   private live(): void {
     if (this.stopping) throw new Error("The dashboard is shutting down");
+  }
+
+  /** Whether a build still has this session to seal, such as after a restart cut it short. */
+  holds(sessionId: string): boolean {
+    return this.saved.builds.some(
+      (build) => build.sessionId === sessionId && (ACTIVE.includes(build.state) || build.cleanup),
+    );
   }
 
   /** Resolves once no build is in progress. */
@@ -1214,7 +1264,7 @@ export class Autopilot {
         branch: earlier.branch,
         handback: earlier.handback,
         models: [...earlier.models],
-        makers: [...(earlier.makers ?? [])],
+        makers: earlier.makers && [...earlier.makers],
       });
     }
     return build;
@@ -1463,8 +1513,21 @@ export class Autopilot {
         "Autopilot hit an error",
       );
     } finally {
-      if (!this.stopping) await this.close(build, worktree);
+      // The folder as saved, not as made: git may have failed partway through making it.
+      if (!this.stopping) await this.close(build, build.worktree || null);
     }
+  }
+
+  /** The makers of models known only by their labels, or null unless every one is known. */
+  private makersOf(labels: string[]): string[] | null {
+    const known = [...backendModels(this.deps.engine).values()];
+    const makers = new Set<string>();
+    for (const label of labels) {
+      const backend = known.find((entry) => entry.label === label);
+      if (!backend) return null;
+      makers.add(modelMaker(backend.model));
+    }
+    return makers.size ? [...makers] : null;
   }
 
   /**
@@ -1478,7 +1541,7 @@ export class Autopilot {
     if (removed === "stopped" || this.stopping) return;
     let kept = "";
     if (removed === "kept") {
-      kept = ` Its worktree is kept at ${there}, since it has changes that aren't on the branch.`;
+      kept = ` Its worktree is kept at ${there}, since git wouldn't remove it: it may have changes that aren't on the branch.`;
       this.update(build, { note: `${build.note}${kept}` });
     }
     if (build.sessionId) {
@@ -1508,8 +1571,16 @@ export class Autopilot {
   ): Promise<Outcome> {
     const { sessionId, key, worktree, behind } = run;
     const { fixRounds } = this.config;
-    // Every maker that worked on the branch, earlier builds included, so none judges its own work.
-    const makers = new Set<string>(build.makers);
+    // Saved as each model starts, so a shutdown or crash partway never loses who worked on it.
+    const joined = (id: string) => {
+      const backend = backendModels(this.deps.engine).get(id);
+      const add = (list: string[], entry: string) =>
+        list.includes(entry) ? list : [...list, entry];
+      this.update(build, {
+        models: add(build.models, backend?.label ?? id),
+        makers: build.makers && add(build.makers, modelMaker(backend?.model ?? id)),
+      });
+    };
     let prompt = buildPrompt({
       repo: info.name,
       issue,
@@ -1529,16 +1600,8 @@ export class Autopilot {
         note: round ? `Fix round ${round} of ${fixRounds}` : "The agent is working",
       });
       this.live();
-      const agent = await runAgentTurn(this.deps.sessions, sessionId, key, prompt);
+      const agent = await runAgentTurn(this.deps.sessions, sessionId, key, prompt, joined);
       this.live();
-      const models = backendModels(this.deps.engine);
-      for (const id of agent.backends) {
-        const backend = models.get(id);
-        makers.add(modelMaker(backend?.model ?? id));
-        const label = backend?.label ?? id;
-        if (!build.models.includes(label)) build.models.push(label);
-      }
-      if (agent.backends.length) this.update(build, { makers: [...makers] });
       const outcome = (fields: Partial<Outcome>): Outcome => ({
         stopped: false,
         failure: null,
@@ -1607,7 +1670,7 @@ export class Autopilot {
         state: "reviewing",
         note: "A model from another maker is checking the goal",
       });
-      const review = await this.review(info, issue, goal, repo.checks, worktree, sha, makers);
+      const review = await this.review(build, info, issue, goal, repo.checks, worktree, sha);
       this.live();
       if (review.verdict === "unmet" && round < fixRounds) {
         prompt = fixGoalPrompt(review);
@@ -2030,15 +2093,20 @@ export class Autopilot {
 
   /** A tool-free judgement of commit `sha` against the goal, by a maker that built none of it. */
   private async review(
+    build: Build,
     info: RepoInfo,
     issue: Issue,
     goal: string,
     checks: string[],
     worktree: string,
     sha: string,
-    makers: Set<string>,
   ): Promise<Review> {
     const none = (findings: string): Review => ({ verdict: "none", reviewer: null, findings });
+    if (!build.makers) {
+      return none(
+        "an earlier build of this branch didn't record every model that worked on it, so none can be sure it isn't judging its own work",
+      );
+    }
     const diff = await this.git(["diff", `origin/${info.base}...${sha}`], worktree);
     if (diff.length > MAX_REVIEW_DIFF) {
       return none(
@@ -2048,7 +2116,7 @@ export class Autopilot {
     const answer = await this.ask(goalCheckPrompt({ repo: info.name, issue, goal, checks, diff }), {
       accept: parseVerdict,
       noAnswer: "no model from another maker gave a verdict",
-      avoid: makers,
+      avoid: new Set(build.makers),
     });
     if ("why" in answer) return none(answer.why);
     return { ...answer.result, reviewer: answer.label };

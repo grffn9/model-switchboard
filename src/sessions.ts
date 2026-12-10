@@ -173,7 +173,7 @@ export class SessionStore {
   private readonly now: () => number;
   private readonly sessions = new Map<string, Session>();
   private readonly runs = new Map<string, ActiveRun>();
-  /** The keys of sessions held for a build in progress. A held session with no key is sealed. */
+  /** The keys of sessions held for a build in progress. A restart forgets them. */
   private readonly keys = new Map<string, string>();
 
   /** With no folder, sessions live only in memory. */
@@ -317,6 +317,18 @@ export class SessionStore {
     session.held = reason;
     session.sealed = true;
     this.save(session);
+  }
+
+  /**
+   * At startup, seals every hold that no build will: its build is over or gone. Holds sealed
+   * before sealing was saved look like this, and would otherwise reserve their folders for good.
+   * `owned` says whether a build still has a session to seal.
+   */
+  sealOrphans(owned: (id: string) => boolean): void {
+    for (const session of this.sessions.values()) {
+      if (!session.held || session.sealed || owned(session.id)) continue;
+      this.seal(session.id, session.held);
+    }
   }
 
   private checkHold(session: Session, key?: string): void {
@@ -579,10 +591,11 @@ export class SessionStore {
     this.removeMany([id]);
   }
 
-  /** Deletes every session asked for, or none if any is unknown or still running. */
+  /** Deletes every session asked for, or none if any is unknown, held or still running. */
   removeMany(ids: string[]): void {
-    for (const id of ids) this.find(id);
-    if (ids.some((id) => this.keys.has(id))) {
+    const asked = ids.map((id) => this.find(id));
+    // Deleting one would also free its folder, which a build may still be saving work from.
+    if (asked.some((session) => session.held && !session.sealed)) {
       throw new SessionError(409, "Autopilot is still building in this session");
     }
     if (ids.some((id) => this.runs.has(id))) {

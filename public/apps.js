@@ -184,6 +184,18 @@ export function buildOf(app, goal, builds) {
   return builds.find((build) => build.id === `${app.repo}#${goal.issue}`);
 }
 
+/**
+ * The session and pull request a goal links to: its build's, or the ones kept with the goal once
+ * autopilot's list has dropped that build.
+ * @param {{ sessionId?: string | null, prUrl?: string | null }} goal
+ * @param {{ sessionId?: string | null, prUrl?: string | null }} [build]
+ * @returns {{ sessionId: string | null, prUrl: string | null }}
+ */
+export function goalLinks(goal, build) {
+  const { sessionId = null, prUrl = null } = build ?? goal;
+  return { sessionId, prUrl };
+}
+
 /** Builds the orchestrator goes on with by itself, so they don't wait for you as others do. */
 const HANDED_BACK = new Set(["needs-you", "refine-goal", "skipped"]);
 

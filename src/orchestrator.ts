@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   existsSync,
   mkdirSync,
@@ -61,6 +61,9 @@ export interface AppGoal {
   tries: number;
   /** "closed" when its issue was closed without the orchestrator seeing it merge. */
   state: "building" | "merged" | "closed";
+  /** Its last build's session and pull request: autopilot's own list forgets old builds. */
+  sessionId?: string | null;
+  prUrl?: string | null;
 }
 
 /**
@@ -79,6 +82,12 @@ export interface AppQuestion {
   askedAt: number;
 }
 
+interface SetupPr {
+  url: string;
+  sha: string;
+  revise?: boolean;
+}
+
 export interface App {
   id: string;
   name: string;
@@ -95,12 +104,17 @@ export interface App {
    * Kept here only until it's pushed, like answers.
    */
   charter?: string | null;
+  /** A fingerprint of the charter in the repo that your waiting edit was made from. */
+  editedFrom?: string | null;
   /** Whether a model is writing a draft's charter. */
   writing?: boolean;
   /** Whether you edited the charter after the acceptance tests were written from it. */
   revise?: boolean;
-  /** The pull request that sets up a repo of yours, once it's open, and the commit it was made at. */
-  setupPr?: { url: string; sha: string } | null;
+  /**
+   * The pull request that sets up a repo of yours, once it's open, the commit it was made at, and
+   * whether it brings the tests in line with a charter you edited.
+   */
+  setupPr?: SetupPr | null;
   step: AppStep;
   paused: boolean;
   /** What is happening now, or why the app waits. */
@@ -148,6 +162,10 @@ export interface AppInput {
   charter: unknown;
   /** A repo of yours to build in; none makes a new one. */
   folder?: unknown;
+}
+
+function fingerprint(charter: string): string {
+  return createHash("sha256").update(charter).digest("hex");
 }
 
 export class AppError extends Error {
@@ -203,6 +221,8 @@ const REPO_NOTES = ["README.md", "AGENTS.md", "CLAUDE.md"];
 const MAX_NOTE = 12_000;
 const MAX_FINDINGS = 6_000;
 const MAX_FILES = 400;
+/** The title of the pull request that brings a repo's tests in line with an edited charter. */
+const reviseTitle = (name: string) => `Bring ${name}'s tests in line`;
 /** Where an app goes once its repo is set up. */
 const SET_UP = { step: "check", failures: 0, note: "Set up. Checking the app" } as const;
 /** How long an app waits for a free build slot before trying again. */
@@ -588,6 +608,8 @@ export class Orchestrator {
   private readonly deps: OrchestratorDeps;
   private apps: App[];
   private readonly running = new Map<string, Promise<void>>();
+  /** Apps whose charter is being changed in their repo now. */
+  private readonly pushing = new Set<string>();
   private timer: ReturnType<typeof setInterval> | null = null;
   private readonly controller = new AbortController();
 
@@ -825,14 +847,31 @@ export class Orchestrator {
 
   /**
    * Saves a draft's name, charter and repo. Its id follows its name, so the view comes with the
-   * id it has now.
+   * id it has now. `was` is the draft you changed, so what another tab saved since isn't lost.
    */
-  saveDraft(id: string, input: AppInput): AppsView & { id: string } {
+  saveDraft(id: string, input: AppInput & { was?: unknown }): AppsView & { id: string } {
     const app = this.findDraft(id);
     const { name, charter } = this.readInput(input);
     const place = this.place(name, input.folder, app);
+    if (!this.unchanged(app, input.was)) {
+      throw new AppError(
+        409,
+        "This draft changed since you opened it, such as in another tab. Your text is still here: copy what you need, then reload the page.",
+      );
+    }
     this.update(app, { ...place, name, charter, note: "" });
     return { ...this.view(), id: app.id };
+  }
+
+  /** Whether a draft is still as it was when you opened it. */
+  private unchanged(app: App, was: unknown): boolean {
+    const { name, charter, folder } = (was ?? {}) as Partial<AppInput>;
+    const samePlace = app.existing
+      ? typeof folder === "string" && sameFolder(folder, app.folder)
+      : !folder;
+    return (
+      samePlace && name === app.name && this.readCharter(charter) === (app.charter ?? "").trim()
+    );
   }
 
   /** Starts a draft. */
@@ -947,6 +986,10 @@ export class Orchestrator {
     if (this.find(id).step === "draft") throw new AppError(409, "Save the draft instead");
     const { charter } = await this.charter(id);
     const app = this.find(id);
+    // What's being pushed isn't in the charter just read, so an edit of that one would undo it.
+    if (this.pushing.has(app.id)) {
+      throw new AppError(409, "The charter is being changed in the repo. Save again in a moment.");
+    }
     if (charter !== input.was) {
       throw new AppError(
         409,
@@ -956,7 +999,9 @@ export class Orchestrator {
     const edited = `${text}\n`;
     if (edited.trim() === charter.trim()) return this.view();
     if (app.step !== "create") {
-      this.update(app, { charter: edited });
+      // A second edit while the first waits is still of the charter the first was made from.
+      const editedFrom = typeof app.charter === "string" ? app.editedFrom : fingerprint(charter);
+      this.update(app, { charter: edited, editedFrom });
     } else if (this.running.has(app.id)) {
       throw new AppError(409, "The charter is being added to the repo. Save again in a moment.");
     } else if (app.existing) {
@@ -1003,7 +1048,19 @@ export class Orchestrator {
     }
     this.apps = this.apps.filter((entry) => entry !== app);
     this.save();
+    // A setup a restart cut short would otherwise hold the app's folder for good.
+    if (app.sessionId) {
+      this.deps.sessions.seal(
+        app.sessionId,
+        `${app.name} is off the list, so its setup session is read-only.`,
+      );
+    }
     return this.view();
+  }
+
+  /** Whether an app still has this session to seal: its setup's, such as one a restart cut short. */
+  holds(sessionId: string): boolean {
+    return this.apps.some((app) => app.sessionId === sessionId && app.step === "scaffold");
   }
 
   /** Pausing lets the step in progress finish, and starts no other. */
@@ -1053,6 +1110,8 @@ export class Orchestrator {
     try {
       const changed = app.step !== "create" && (await this.syncCharter(app));
       this.live();
+      // Your edit may need you to look at the charter first.
+      if (this.blocked(app)) return;
       if (app.revise && ["check", "plan", "done"].includes(app.step)) {
         // Builds can't change the acceptance tests, so ones for the old charter would never pass.
         this.update(app, {
@@ -1130,17 +1189,38 @@ export class Orchestrator {
    * Fetches from GitHub, then writes your edit of the charter and your answers into it and pushes
    * them, from a throwaway checkout of the main branch, so nothing else in the app's checkout goes
    * with them. An answer already in the charter, such as after a restart mid-push, isn't added
-   * twice. Says whether the charter changed.
+   * twice. An edit of a charter that has changed since waits until you've seen that. Says whether
+   * the charter changed.
    */
   private async syncCharter(app: App): Promise<boolean> {
     await this.git(["fetch", "origin", "--prune"], app.folder);
     const edit = app.charter ?? null;
     if (edit === null && !app.decisions.length) return false;
+    this.pushing.add(app.id);
+    try {
+      return await this.pushCharter(app, edit);
+    } finally {
+      this.pushing.delete(app.id);
+    }
+  }
+
+  private async pushCharter(app: App, edit: string | null): Promise<boolean> {
     const decisions = [...app.decisions];
     const before = await this.charterText(app);
     let after = edit ?? before;
     const fresh = decisions.filter((decision) => !after.includes(decisionLine(decision)));
     if (fresh.length) after = withDecisions(after, fresh);
+    const current = fingerprint(before);
+    if (edit !== null && after !== before && app.editedFrom && app.editedFrom !== current) {
+      // You're told what it would replace, so once you go on the edit is of that one.
+      this.update(app, { editedFrom: current });
+      this.ask(
+        app,
+        `The charter in the repo changed after you started editing it, so your edit hasn't gone in. Read ${CHARTER} on GitHub and put what you want to keep of it into your edit, then try again. Your edit will replace it.`,
+        { kind: "retry", blocking: true },
+      );
+      return false;
+    }
     if (after !== before) {
       const tree = await this.scratchTree(app, "charter");
       try {
@@ -1158,7 +1238,7 @@ export class Orchestrator {
       decisions: app.decisions.slice(decisions.length),
       ...(edit === null ? {} : { revise: true }),
       // You may have edited it again meanwhile: that goes in before the next step.
-      ...(edit !== null && app.charter === edit ? { charter: null } : {}),
+      ...(edit !== null && app.charter === edit ? { charter: null, editedFrom: null } : {}),
     });
     return after !== before;
   }
@@ -1255,16 +1335,37 @@ export class Orchestrator {
     };
   }
 
+  private async ownRepoOnGitHub(folder: string): Promise<{ repo: string }> {
+    try {
+      return await this.githubRepo(folder);
+    } catch (error) {
+      throw new Error(
+        `couldn't tell which GitHub repo Model Switchboard's own is: ${message(error)}`,
+        { cause: error },
+      );
+    }
+  }
+
   /**
    * Pushes your charter to the main branch of a repo you already have, from a throwaway checkout,
    * so nothing in yours changes. A charter there from before is replaced, and stays in the history.
    */
   private async adoptRepo(app: App): Promise<void> {
     const github = await this.githubRepo(app.folder);
-    // Another clone of Model Switchboard is the same repo on GitHub.
+    const same = (repo: string | null) => repo?.toLowerCase() === github.repo.toLowerCase();
+    // Another clone of Model Switchboard is the same repo on GitHub. Not knowing which repo that
+    // is doesn't make this one safe, so the step fails and is tried again.
     const { ownFolder } = this.deps;
-    const own = ownFolder && (await this.githubRepo(ownFolder).catch(() => null));
-    if (own && own.repo.toLowerCase() === github.repo.toLowerCase()) throw new Error(OWN);
+    if (ownFolder && same((await this.ownRepoOnGitHub(ownFolder)).repo)) throw new Error(OWN);
+    // So may another app's folder be. This one is saved before anything else can look.
+    const other = this.apps.find(
+      (entry) => entry !== app && entry.step !== "draft" && same(entry.repo),
+    );
+    if (other) {
+      throw new Error(
+        `${other.name} is built in ${github.repo}, which ${app.folder} is another clone of. Remove it from the list first`,
+      );
+    }
     this.update(app, github);
     if (app.charter) {
       await this.git(["fetch", "origin", "--prune"], app.folder);
@@ -1383,7 +1484,7 @@ export class Orchestrator {
     if (app.setupPr) return this.mergeSetup(app, app.setupPr);
     const again = app.revise && app.acceptance !== null;
     const tree = await this.scratchTree(app, "setup");
-    let pr: { url: string; sha: string };
+    let pr: SetupPr;
     try {
       const setup = await this.runSetup(
         app,
@@ -1392,12 +1493,29 @@ export class Orchestrator {
         async (checks) => {
           // Committed first, so files the checks leave behind aren't part of the setup.
           await this.commitLeftovers(tree, "Finish the setup");
+          const head = async () => (await this.git(["rev-parse", "HEAD"], tree)).trim();
+          const sha = await head();
           for (const command of checks) {
             this.live();
             const outcome = await this.deps.runCheck(command, tree, this.controller.signal);
             this.live();
             if (!outcome.ok) {
               return { why: howFailed(command, outcome), detail: outputEnd(outcome) };
+            }
+            // What merges must be what every check passed on.
+            const now = await head();
+            if (now !== sha) {
+              return {
+                why: `\`${command}\` left another commit checked out`,
+                detail: `It was at ${sha} and is now at ${now}. Checks mustn't commit, check out, reset or rebase.`,
+              };
+            }
+            const changed = await this.git(["status", "--porcelain", "--untracked-files=no"], tree);
+            if (changed.trim()) {
+              return {
+                why: `\`${command}\` changed files that are in the repo`,
+                detail: `Running the checks must leave nothing to commit. It changed:\n\n${changed.trimEnd()}`,
+              };
             }
           }
           return null;
@@ -1417,8 +1535,9 @@ export class Orchestrator {
       const branch = `switchboard/${app.id}-setup`;
       // Over an earlier try's, which is given up.
       await this.git(["push", "--force", "origin", `HEAD:refs/heads/${branch}`], tree);
-      const title = again ? `Bring ${app.name}'s tests in line` : `Set up ${app.name}`;
-      pr = { url: await this.openSetupPr(app, tree, branch, title, setup), sha };
+      const title = again ? reviseTitle(app.name) : `Set up ${app.name}`;
+      const url = await this.openSetupPr(app, tree, branch, title, setup);
+      pr = { url, sha, revise: again };
       this.update(app, {
         checks,
         acceptance,
@@ -1470,19 +1589,39 @@ export class Orchestrator {
 
   /**
    * Merges the setup's pull request, at the commit whose checks passed. One you merged yourself
-   * counts, and after one you closed the setup starts over.
+   * counts. After one you closed, or once the main branch has moved on from what was checked, the
+   * setup starts over.
    */
-  private async mergeSetup(app: App, pr: { url: string; sha: string }): Promise<void> {
-    const state = async () => {
-      const view = await this.gh(["pr", "view", pr.url, "--json", "state"], app.folder);
-      return (JSON.parse(view) as { state?: string }).state?.toUpperCase();
+  private async mergeSetup(app: App, pr: SetupPr): Promise<void> {
+    const look = async () => {
+      const view = await this.gh(["pr", "view", pr.url, "--json", "state,title"], app.folder);
+      const { state, title } = JSON.parse(view) as { state?: string; title?: string };
+      return { state: state?.toUpperCase(), title };
     };
-    const before = await state();
-    if (before === "CLOSED") {
-      this.update(app, { setupPr: null });
-      throw new Error(`${pr.url} was closed without merging, so the setup starts over`);
-    }
-    if (before !== "MERGED") {
+    const before = await look();
+    // One saved before it was recorded says what it's for in its title.
+    const revise = pr.revise ?? before.title === reviseTitle(app.name);
+    const startOver = (why: string): never => {
+      this.update(app, {
+        setupPr: null,
+        // Back to what this setup was for: an edited charter's tests, or the repo's first.
+        ...(revise ? { revise: true } : { revise: false, checks: [], acceptance: null }),
+      });
+      throw new Error(`${why}, so the setup starts over`);
+    };
+    if (before.state === "CLOSED") startOver(`${pr.url} was closed without merging`);
+    if (before.state !== "MERGED") {
+      // GitHub can't be told which main branch to merge onto, so one that moves in the moment
+      // between this and the merge isn't caught here. Where the branch's own rules refuse that
+      // merge, the next try gets here and starts over. Where they don't, the app's next step
+      // runs every check on the main branch before any goal is built on it.
+      await this.git(["fetch", "origin", "--prune"], app.folder);
+      try {
+        await this.git(["merge-base", "--is-ancestor", `origin/${app.base}`, pr.sha], app.folder);
+      } catch {
+        this.live();
+        startOver(`${app.base} moved on after the setup was checked`);
+      }
       try {
         await this.gh(
           ["pr", "merge", pr.url, "--squash", "--match-head-commit", pr.sha],
@@ -1492,7 +1631,7 @@ export class Orchestrator {
         throw new Error(`couldn't merge ${pr.url}: ${message(error)}`, { cause: error });
       }
       // A repo with a merge queue takes the merge without doing it yet.
-      if ((await state()) !== "MERGED") {
+      if ((await look()).state !== "MERGED") {
         throw new Error(`GitHub doesn't show ${pr.url} merged yet`);
       }
     }
@@ -1682,6 +1821,7 @@ export class Orchestrator {
       });
       return;
     }
+    Object.assign(goal, { sessionId: build.sessionId ?? null, prUrl: build.prUrl ?? null });
     if (build.state === "merged") {
       goal.state = "merged";
       this.update(app, {

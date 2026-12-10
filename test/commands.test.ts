@@ -10,7 +10,7 @@ import {
 import os from "node:os";
 import path from "node:path";
 import { after, test } from "node:test";
-import { ExecError, execText, shellCheck } from "../src/commands.ts";
+import { ExecError, execText, processStat, shellCheck } from "../src/commands.ts";
 
 // A real path, since macOS reports its temp folder's /private path as the cwd.
 const dir = realpathSync(mkdtempSync(path.join(os.tmpdir(), "switchboard-commands-")));
@@ -96,9 +96,15 @@ async function until(ready: () => boolean, ms: number, what: string): Promise<vo
   }
 }
 
-/** The pids written to `files` by processes that started. */
+/**
+ * The pids written to `files` by processes that started. A file just made may still be empty, and
+ * signalling pid 0 would end this test's own process group.
+ */
 function pidsIn(files: string[]): number[] {
-  return files.filter((file) => existsSync(file)).map((file) => Number(readFileSync(file, "utf8")));
+  return files
+    .filter((file) => existsSync(file))
+    .map((file) => Number(readFileSync(file, "utf8")))
+    .filter((pid) => Number.isInteger(pid) && pid > 0);
 }
 
 /**
@@ -119,7 +125,7 @@ async function killingAfter(files: string[], body: () => Promise<void>): Promise
 /** Asserts that every process that wrote one of `files` started and has ended. */
 async function assertEnded(files: string[], what: string): Promise<void> {
   const pids = pidsIn(files);
-  assert.equal(pids.length, files.length, `${what} started`);
+  assert.equal(pids.length, files.length, `${what} started and wrote a pid`);
   await until(() => pids.every((pid) => !alive(pid)), 5_000, `${what} ended`);
 }
 
@@ -163,7 +169,7 @@ test("stopping a check ends everything it started", async () => {
     const controller = new AbortController();
     const running = shellCheck(baseEnv, 60_000, GRACE_MS)(command, dir, controller.signal);
     // Stopped once the whole tree is up, however long that takes.
-    await until(() => existsSync(grandchild), 30_000, "the grandchild started");
+    await until(() => pidsIn([grandchild]).length > 0, 30_000, "the grandchild started");
     controller.abort();
     const result = await running;
     assert.equal(result.ok, false);
@@ -192,7 +198,7 @@ test(
       const command = `"${process.execPath}" "${script}" > /dev/null 2>&1 & sleep 30`;
       const controller = new AbortController();
       const running = shellCheck(baseEnv, 60_000, GRACE_MS)(command, dir, controller.signal);
-      await until(() => existsSync(pidFile), 30_000, "the stubborn process started");
+      await until(() => pidsIn([pidFile]).length > 0, 30_000, "the stubborn process started");
       controller.abort();
       const result = await running;
       assert.equal(result.ok, false);
@@ -223,5 +229,27 @@ test(
       assert.match(result.output, /It left processes running, which were ended\.$/);
       await assertEnded([pidFile], "the process it left behind");
     });
+  },
+);
+
+test("a process's group and whether it runs are read from Linux's /proc", () => {
+  assert.deepEqual(processStat("41 (node) S 1 40 40 0 -1"), { group: 40, running: true });
+  assert.deepEqual(processStat("42 (sh) Z 1 40 40 0 -1"), { group: 40, running: false });
+  // A program's name may hold spaces and brackets.
+  assert.deepEqual(processStat("43 (a) Z (b) R 1 7 7 0"), { group: 7, running: true });
+  for (const other of ["", "nonsense", "44 (x)"]) assert.equal(processStat(other), null);
+});
+
+test(
+  "on Linux, a check doesn't wait for a process that has ended but that nothing has collected",
+  { skip: process.platform !== "linux" && "reads Linux's /proc" },
+  async () => {
+    // The subshell leaves a child in the check's group, then becomes a program in a group of its
+    // own that never collects it, so it stays a zombie until that program ends.
+    const command = "(sleep 0.1 & exec setsid sleep 5) > /dev/null 2>&1 & sleep 0.5; echo checked";
+    const started = Date.now();
+    const result = await shellCheck(baseEnv, 60_000, 1_000)(command, dir, signal);
+    assert.deepEqual([result.ok, result.output.trim()], [true, "checked"]);
+    assert.ok(Date.now() - started < 2_500, "it didn't wait for the grace periods");
   },
 );

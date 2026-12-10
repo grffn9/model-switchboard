@@ -8,6 +8,7 @@ import {
   CHARTER_HINT,
   EXISTING_HINT,
   goalsText,
+  goalLinks,
   goalStatus,
   openQuestions,
   renderKey,
@@ -119,6 +120,14 @@ test("a goal shows its build's state, and one that came back isn't yours to fix"
   assert.equal(buildOf(trip, { issue: 2 }, builds), undefined, "another repo's build isn't it");
   assert.deepEqual(goalStatus(building, builds[0]), { tone: "running", text: "In review" });
   assert.deepEqual(goalStatus(building), { tone: "off", text: "Waiting" });
+  // Its links come from its build, or from the goal once autopilot's list has dropped the build.
+  const kept = { sessionId: "old", prUrl: "https://x/1" };
+  assert.deepEqual(goalLinks(kept), kept);
+  assert.deepEqual(goalLinks(kept, { sessionId: "new", prUrl: null }), {
+    sessionId: "new",
+    prUrl: null,
+  });
+  assert.deepEqual(goalLinks({}), { sessionId: null, prUrl: null });
   assert.deepEqual(goalStatus(building, { state: "refine-goal" }), {
     tone: "off",
     text: "Came back",
