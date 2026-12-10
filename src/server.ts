@@ -170,7 +170,10 @@ export interface ServerExtras {
   /** Builds issues labelled ready into pull requests. */
   autopilot?: Pick<Autopilot, "view" | "setPaused" | "poll">;
   /** Builds whole apps from a charter you write. */
-  apps?: Pick<Orchestrator, "view" | "create" | "answer" | "setPaused" | "recheck" | "remove">;
+  apps?: Pick<
+    Orchestrator,
+    "view" | "repos" | "create" | "answer" | "setPaused" | "recheck" | "remove"
+  >;
 }
 
 const nativeFolderPicker: FolderPicker = {
@@ -196,9 +199,12 @@ export function createServer(
     if (!apps) throw new HttpError(404, "Not found");
     const key = `${req.method} ${url}`;
     if (key === "GET /api/apps") return sendJson(res, 200, apps.view());
+    if (key === "GET /api/apps/repos") {
+      return sendJson(res, 200, { repos: apps.repos(workspaceRoots) });
+    }
     if (key === "POST /api/apps") {
-      const body = await readJson(req);
-      return sendJson(res, 200, apps.create({ name: body.name, charter: body.charter }));
+      const { name, charter, folder } = await readJson(req);
+      return sendJson(res, 200, apps.create({ name, charter, folder }));
     }
     const match = url.match(/^\/api\/apps\/([a-z0-9-]+)\/(answer|pause|recheck|remove)$/);
     if (!match || req.method !== "POST") throw new HttpError(404, "Not found");

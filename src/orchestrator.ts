@@ -6,6 +6,7 @@ import {
   readFileSync,
   renameSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
 import path from "node:path";
@@ -17,11 +18,16 @@ import {
   goalOf,
   headingLevels,
   replaceGoal,
+  sameFolder,
   slugify,
   taggedReply,
 } from "./autopilot.ts";
-import type { Exec, RunCheck } from "./commands.ts";
+import { mainCheckoutRoot } from "./checkout.ts";
+import { ExecError } from "./commands.ts";
+import type { CheckOutcome, Exec, RunCheck } from "./commands.ts";
 import type { Engine } from "./engine.ts";
+import { firstExistingFolder, listFolders } from "./folders.ts";
+import type { FolderEntry } from "./folders.ts";
 import type { SessionStore } from "./sessions.ts";
 import type { AppsConfig, AutopilotRepo } from "./types.ts";
 
@@ -79,6 +85,12 @@ export interface App {
   repo: string | null;
   url: string | null;
   base: string;
+  /** Whether the repo was yours before: its setup then keeps out of your checkout. */
+  existing?: boolean;
+  /** A charter still to be pushed to a repo of yours. Kept here only until then, like answers. */
+  charter?: string | null;
+  /** The pull request that sets up a repo of yours, once it's open, and the commit it was made at. */
+  setupPr?: { url: string; sha: string } | null;
   step: AppStep;
   paused: boolean;
   /** What is happening now, or why the app waits. */
@@ -142,6 +154,11 @@ export interface OrchestratorDeps {
   tickMs?: number;
   /** How long one model may take over a plan, a goal rewrite or a judgement of the app. */
   askMs?: number;
+  /**
+   * Model Switchboard's own main checkout, which no app is built in: every goal merges, and a
+   * merge there could change the rules autopilot runs by.
+   */
+  ownFolder?: string;
 }
 
 /** The folder builds may never change: the acceptance tests the setup wrote from the charter. */
@@ -150,11 +167,16 @@ export const LOCKED = "acceptance/";
 const LOCKED_SETUP = ".switchboard/";
 const CHARTER = "CHARTER.md";
 const APP_FILE = path.join(".switchboard", "app.json");
+/** Why no app is built in Model Switchboard's own repo. */
+const OWN =
+  "Apps can't be built in Model Switchboard's own repo, since a merge there could change the rules autopilot runs by";
 const MAX_FAILURES = 3;
 const MAX_NAME = 60;
 const MAX_CHARTER = 50_000;
 const MAX_FINDINGS = 6_000;
 const MAX_FILES = 400;
+/** Where an app goes once its repo is set up. */
+const SET_UP = { step: "check", failures: 0, note: "Set up. Checking the app" } as const;
 /** How long an app waits for a free build slot before trying again. */
 const BUSY_WAIT_MS = 2 * 60_000;
 
@@ -176,6 +198,17 @@ function goalLines(goals: AppGoal[]): string {
   return goals.map((goal) => `- #${goal.issue} ${goal.title} (${states[goal.state]})`).join("\n");
 }
 
+/** How a check failed, in a few words. */
+function howFailed(command: string, outcome: CheckOutcome): string {
+  const how = outcome.code === null ? "didn't finish" : `failed with exit code ${outcome.code}`;
+  return `\`${command}\` ${how}`;
+}
+
+/** The end of what a check printed, for a model to work from. */
+function outputEnd(outcome: CheckOutcome): string {
+  return `The end of its output:\n\n${tail(outcome.output.trim(), MAX_FINDINGS)}`;
+}
+
 /** What the setup agent asks, when it can't set the repo up without the charter's author. */
 export function charterQuestion(reply: string): string | null {
   return taggedReply(reply, "CHARTER QUESTION:");
@@ -193,6 +226,21 @@ export function scaffoldPrompt(name: string): string {
     "5. Make sure the checks pass on the skeleton, and commit in small steps. Don't push.",
     "",
     "Never spend money, create accounts or API keys, deploy or publish anything. If the app can't be set up without a decision only the charter's author can make, reply with only a line that starts CHARTER QUESTION: and asks it. Otherwise reply with a short summary of the setup.",
+  ].join("\n");
+}
+
+/** What the agent that sets up a repo you already have, for a charter of new work in it, is asked. */
+export function existingSetupPrompt(name: string): string {
+  return [
+    `Set up this repo for ${name}, the work its ${CHARTER} describes, so that other AI agents can build it one goal at a time with no one watching. The repo already holds a working app, and you're in a worktree of its main branch. Only set it up: don't build anything the charter asks for, and leave the code that's there as it is.`,
+    "",
+    "1. Read the repo's own instructions (such as AGENTS.md or README.md), its code and its tests. Keep its stack and follow its rules.",
+    "2. Add AGENTS.md if there is none: how to install, run, test, lint and typecheck. Add the charter's non-goals and constraints to it as rules for agents, and take nothing out.",
+    `3. Write the acceptance tests under ${LOCKED}: executable end-to-end tests of what the charter says done means, all run by one command. They fail until the work is built, which is expected. Later builds can't change them, so test what a user of the app would see, not internal names. Leave any tests already there as they are. Keep the repo's own test command from running them.`,
+    `4. Write ${APP_FILE.replaceAll("\\", "/")} as {"checks": [...], "acceptance": "..."}. "checks" are the commands every build must pass, in order: the repo's own, for install, tests, lint and typecheck, but not the acceptance tests. "acceptance" is the one command that runs everything under ${LOCKED}, naming the folder itself (such as \`node --test ${LOCKED}\`), not a package script a later build could change.`,
+    "5. Make sure the checks pass, with your new files in place. Commit in small steps on what's checked out. Don't make a branch, push or open a pull request.",
+    "",
+    "Never spend money, create accounts or API keys, deploy or publish anything. If the repo can't be set up without a decision only the charter's author can make, reply with only a line that starts CHARTER QUESTION: and asks it. Otherwise reply with a short summary of the setup.",
   ].join("\n");
 }
 
@@ -236,9 +284,17 @@ export function planPrompt(input: {
   files: string;
   /** Questions already put to the author and not answered yet, so they aren't asked again. */
   waiting?: string[];
+  /** Whether the repo held a working app before the charter. */
+  existing?: boolean;
 }): string {
   return [
     `You are planning the build of ${input.name} from its charter. AI agents build it one goal at a time: each goal becomes a GitHub issue, an agent works on it in its own branch until the repo's checks pass and a model from another company confirms every point of the goal, and then it merges. Pick the next goal.`,
+    ...(input.existing
+      ? [
+          "",
+          "The repo already held a working app before this charter, which says what to add to it or change. What works today must keep working.",
+        ]
+      : []),
     "",
     "The charter, in its author's words, with the decisions they've made since:",
     "",
@@ -422,12 +478,12 @@ export function withDecisions(
 }
 
 /**
- * Builds apps from a charter you write, with you out of the loop. For each app it makes a repo,
- * has an agent set it up with acceptance tests drawn from the charter, then repeats: check the
- * whole app, plan the next goal, file it as an issue and have autopilot build it to a merged pull
- * request, until the acceptance tests pass and a model judges the charter met. A goal that comes
- * back is rewritten from the charter. Only what the charter can't settle, and failures it can't
- * get past, come to you, and the app keeps going on other work where it can.
+ * Builds apps from a charter you write, with you out of the loop. For each app it makes a repo, or
+ * takes one you have, and has an agent set it up with acceptance tests drawn from the charter. Then
+ * it repeats: check the whole app, plan the next goal, file it as an issue and have autopilot build
+ * it to a merged pull request, until the acceptance tests pass and a model judges the charter met.
+ * A goal that comes back is rewritten from the charter. Only what the charter can't settle, and
+ * failures it can't get past, come to you, and the app keeps going on other work where it can.
  *
  * Each step is a deterministic piece of work with a model's judgement at a named point, saved
  * after every change, so a restart picks the app up at the same step.
@@ -514,10 +570,42 @@ export class Orchestrator {
   }
 
   /**
-   * Starts a new app from your charter: a folder for its repo under the apps folder, with the
-   * charter in it, and nothing else until the first step runs.
+   * The git repos directly inside `roots` that an app can be built in: main checkouts, but not
+   * Model Switchboard's own, nor one an app in the list is already built in.
    */
-  create(input: { name: unknown; charter: unknown }): AppsView {
+  repos(roots: string[]): FolderEntry[] {
+    const { ownFolder } = this.deps;
+    return listFolders(roots).filter(
+      ({ path: folder }) =>
+        // A worktree's .git is a file, and it counts as its main checkout.
+        statSync(path.join(folder, ".git"), { throwIfNoEntry: false })?.isDirectory() &&
+        !(ownFolder && sameFolder(folder, ownFolder)) &&
+        !this.apps.some((app) => sameFolder(app.folder, folder)),
+    );
+  }
+
+  /** The main checkout of a repo of yours that an app can be built in. */
+  private ownRepo(folder: unknown): string {
+    const found = firstExistingFolder([folder]);
+    if (!found) throw new AppError(400, "Give the full path of a folder that exists");
+    const root = mainCheckoutRoot(found);
+    if (!existsSync(path.join(root, ".git"))) {
+      throw new AppError(400, `${found} isn't in a git repo`);
+    }
+    if (this.deps.ownFolder && sameFolder(root, this.deps.ownFolder)) throw new AppError(400, OWN);
+    const other = this.apps.find((app) => sameFolder(app.folder, root));
+    if (other) {
+      throw new AppError(409, `${other.name} is built in that repo: remove it from the list first`);
+    }
+    return root;
+  }
+
+  /**
+   * Starts an app from your charter, with nothing made until the first step runs but a new app's
+   * folder: one for its repo under the apps folder, with the charter in it. With `folder`, the
+   * app is built in the repo of yours there instead.
+   */
+  create(input: { name: unknown; charter: unknown; folder?: unknown }): AppsView {
     const name = typeof input.name === "string" ? input.name.replace(/\s+/g, " ").trim() : "";
     const charter = typeof input.charter === "string" ? input.charter.trim() : "";
     if (!name || name.length > MAX_NAME) {
@@ -531,13 +619,18 @@ export class Orchestrator {
       );
     }
     const id = slugify(name);
-    const folder = path.join(this.deps.config.folder, id);
-    if (this.apps.some((app) => app.id === id) || existsSync(folder)) {
+    const existing = input.folder !== undefined && input.folder !== null;
+    const folder = existing ? this.ownRepo(input.folder) : path.join(this.deps.config.folder, id);
+    if (this.apps.some((app) => app.id === id) || (!existing && existsSync(folder))) {
       throw new AppError(409, `There is already a folder or app called ${id}`);
     }
-    mkdirSync(folder, { recursive: true });
-    // The charter lives in the app's repo, not in the dashboard's files.
-    writeFileSync(path.join(folder, CHARTER), `# ${name}\n\n${charter}\n`);
+    // The charter lives in the app's repo, not in the dashboard's files. Your own checkout is left
+    // alone, so a charter for it waits here until it's pushed.
+    const text = `# ${name}\n\n${charter}\n`;
+    if (!existing) {
+      mkdirSync(folder, { recursive: true });
+      writeFileSync(path.join(folder, CHARTER), text);
+    }
     const now = this.now();
     this.apps.unshift({
       id,
@@ -546,9 +639,12 @@ export class Orchestrator {
       repo: null,
       url: null,
       base: "main",
+      existing,
+      charter: existing ? text : null,
+      setupPr: null,
       step: "create",
       paused: false,
-      note: "Making the repo",
+      note: existing ? "Adding the charter to the repo" : "Making the repo",
       checks: [],
       acceptance: null,
       goals: [],
@@ -662,7 +758,7 @@ export class Orchestrator {
         }
         return;
       }
-      if (app.step === "create") await this.createRepo(app);
+      if (app.step === "create") await (app.existing ? this.adoptRepo(app) : this.createRepo(app));
       else if (app.step === "scaffold") await this.scaffold(app);
       else if (app.step === "check") await this.check(app);
       else if (app.step === "plan") await this.plan(app);
@@ -814,31 +910,103 @@ export class Orchestrator {
     } else {
       await this.git(["push", "-u", "origin", "HEAD"], folder);
     }
-    const data = JSON.parse(
-      await this.gh(["repo", "view", "--json", "nameWithOwner,url,defaultBranchRef"], folder),
-    ) as { nameWithOwner?: string; url?: string; defaultBranchRef?: { name?: string } | null };
-    if (!data.nameWithOwner) throw new Error("gh could not tell which GitHub repo was made");
     this.update(app, {
-      repo: data.nameWithOwner,
-      url: data.url ?? null,
-      base: data.defaultBranchRef?.name || "main",
+      ...(await this.githubRepo(folder)),
       step: "scaffold",
       failures: 0,
       note: "An agent is setting up the repo and its acceptance tests",
     });
   }
 
+  /** Which GitHub repo a folder is, with its page and main branch. */
+  private async githubRepo(folder: string): Promise<Pick<App, "url" | "base"> & { repo: string }> {
+    const data = JSON.parse(
+      await this.gh(["repo", "view", "--json", "nameWithOwner,url,defaultBranchRef"], folder),
+    ) as { nameWithOwner?: string; url?: string; defaultBranchRef?: { name?: string } | null };
+    if (!data.nameWithOwner) throw new Error(`gh could not tell which GitHub repo ${folder} is`);
+    return {
+      repo: data.nameWithOwner,
+      url: data.url ?? null,
+      base: data.defaultBranchRef?.name || "main",
+    };
+  }
+
   /**
-   * Has an agent set up the repo from the charter: the stack, AGENTS.md, acceptance tests and the
-   * app file naming the checks. Its work goes straight to the main branch, since nothing else
-   * builds in the repo yet.
+   * Pushes your charter to the main branch of a repo you already have, from a throwaway checkout,
+   * so nothing in yours changes. A charter there from before is replaced, and stays in the history.
+   */
+  private async adoptRepo(app: App): Promise<void> {
+    const github = await this.githubRepo(app.folder);
+    // Another clone of Model Switchboard is the same repo on GitHub.
+    const { ownFolder } = this.deps;
+    const own = ownFolder && (await this.githubRepo(ownFolder).catch(() => null));
+    if (own && own.repo.toLowerCase() === github.repo.toLowerCase()) throw new Error(OWN);
+    this.update(app, github);
+    if (app.charter) {
+      await this.git(["fetch", "origin", "--prune"], app.folder);
+      const tree = await this.scratchTree(app, "charter");
+      try {
+        writeFileSync(path.join(tree, CHARTER), app.charter);
+        await this.git(["add", CHARTER], tree);
+        // Already there when a restart came between pushing it and saving that.
+        if ((await this.git(["status", "--porcelain"], tree)).trim()) {
+          await this.git(["commit", "-m", `Add the charter for ${app.name}`], tree);
+          await this.git(["push", "origin", `HEAD:refs/heads/${app.base}`], tree);
+        }
+      } finally {
+        await this.dropTree(app, tree);
+      }
+    }
+    this.update(app, {
+      charter: null,
+      step: "scaffold",
+      failures: 0,
+      note: "An agent is setting up the repo for the charter, with acceptance tests",
+    });
+  }
+
+  /**
+   * Has an agent set up a new app's repo from the charter: the stack, AGENTS.md, acceptance tests
+   * and the app file naming the checks. Its work goes straight to the main branch, since nothing
+   * else builds in the repo yet. A repo you already have is set up through a pull request instead.
    */
   private async scaffold(app: App): Promise<void> {
     // An earlier try's session, such as one a restart cut short, can't be sent to again.
     if (app.sessionId) {
       this.deps.sessions.seal(app.sessionId, `An earlier setup of ${app.name}, now read-only.`);
     }
-    const session = this.deps.sessions.create(app.folder, {
+    if (app.existing) return this.scaffoldExisting(app);
+    // The setup works in the app's checkout and pushes it, so it must be the main branch, up to
+    // date with any charter edits on GitHub.
+    await this.onBase(app);
+    await this.git(["merge", "--ff-only", `origin/${app.base}`], app.folder);
+    const setup = await this.runSetup(app, app.folder, scaffoldPrompt(app.name));
+    // Pushed even with a question to ask, so nothing waits only in this checkout while you answer.
+    const asks = "question" in setup;
+    await this.onBase(app);
+    await this.commitLeftovers(app.folder, asks ? "Save the setup so far" : "Finish the setup");
+    await this.git(["push", "origin", `HEAD:refs/heads/${app.base}`], app.folder);
+    if (asks) return this.ask(app, setup.question, { kind: "charter", blocking: true });
+    this.update(app, {
+      checks: setup.checks,
+      acceptance: setup.acceptance,
+      ...SET_UP,
+    });
+  }
+
+  /**
+   * Runs the setup agent in `folder` until it leaves a good app file, and returns what's in it, or
+   * the question it asks you instead. `verify` says what else is wrong, if anything, with any
+   * detail for the agent, which gets one chance to put it right.
+   */
+  private async runSetup(
+    app: App,
+    folder: string,
+    prompt: string,
+    verify: (checks: string[]) => Promise<{ why: string; detail: string } | null> = async () =>
+      null,
+  ): Promise<{ checks: string[]; acceptance: string } | { question: string }> {
+    const session = this.deps.sessions.create(folder, {
       group: app.folder,
       title: `${app.name}: setup`,
     });
@@ -848,42 +1016,25 @@ export class Orchestrator {
     );
     this.update(app, { sessionId: session.id });
     try {
-      // The setup works in the app's checkout and pushes it, so it must be the main branch, up to
-      // date with any charter edits on GitHub.
-      await this.onBase(app);
-      await this.git(["merge", "--ff-only", `origin/${app.base}`], app.folder);
-      let prompt = scaffoldPrompt(app.name);
+      let next = prompt;
       for (let round = 0; ; round += 1) {
-        const run = await runAgentTurn(this.deps.sessions, session.id, key, prompt);
+        const run = await runAgentTurn(this.deps.sessions, session.id, key, next);
         this.live();
         if (run.stopped) throw new Error("the setup agent was stopped");
         if (run.error) throw new Error(`the setup agent's run failed: ${run.error}`);
         const question = charterQuestion(run.reply);
-        if (question) {
-          // Pushed now, so nothing waits only in this checkout while you answer.
-          await this.onBase(app);
-          await this.commitLeftovers(app.folder, "Save the setup so far");
-          await this.git(["push", "origin", `HEAD:refs/heads/${app.base}`], app.folder);
-          this.ask(app, question, { kind: "charter", blocking: true });
-          return;
-        }
-        const setup = readAppFile(app.folder);
+        if (question) return { question };
+        const setup = readAppFile(folder);
+        let wrong: { why: string; detail: string };
         if (typeof setup === "string") {
-          if (round >= 1) throw new Error(`${APP_FILE} ${setup}`);
-          prompt = `${APP_FILE.replaceAll("\\", "/")} ${setup}. Fix it and commit, then reply again.`;
-          continue;
+          wrong = { why: `${APP_FILE.replaceAll("\\", "/")} ${setup}`, detail: "" };
+        } else {
+          const found = await verify(setup.checks);
+          if (!found) return setup;
+          wrong = found;
         }
-        await this.onBase(app);
-        await this.commitLeftovers(app.folder, "Finish the setup");
-        await this.git(["push", "origin", `HEAD:refs/heads/${app.base}`], app.folder);
-        this.update(app, {
-          checks: setup.checks,
-          acceptance: setup.acceptance,
-          step: "check",
-          failures: 0,
-          note: "Set up. Checking the app",
-        });
-        return;
+        if (round >= 1) throw new Error(wrong.why);
+        next = `${wrong.why}. Fix it and commit, then reply again. ${wrong.detail}`.trim();
       }
     } finally {
       this.deps.sessions.seal(
@@ -891,6 +1042,126 @@ export class Orchestrator {
         `The app orchestrator's setup of ${app.name} is over, so this session is read-only.`,
       );
     }
+  }
+
+  /**
+   * Has an agent set up a repo you already have, in a throwaway checkout of its main branch, and
+   * merges that as a pull request once the checks pass. A try that stops before the pull request
+   * is open starts over from the main branch, with any answer you gave in its charter.
+   */
+  private async scaffoldExisting(app: App): Promise<void> {
+    if (app.setupPr) return this.mergeSetup(app, app.setupPr);
+    const tree = await this.scratchTree(app, "setup");
+    let pr: { url: string; sha: string };
+    try {
+      const setup = await this.runSetup(
+        app,
+        tree,
+        existingSetupPrompt(app.name),
+        async (checks) => {
+          // Committed first, so files the checks leave behind aren't part of the setup.
+          await this.commitLeftovers(tree, "Finish the setup");
+          for (const command of checks) {
+            this.live();
+            const outcome = await this.deps.runCheck(command, tree, this.controller.signal);
+            this.live();
+            if (!outcome.ok) {
+              return { why: howFailed(command, outcome), detail: outputEnd(outcome) };
+            }
+          }
+          return null;
+        },
+      );
+      if ("question" in setup) {
+        return this.ask(app, setup.question, { kind: "charter", blocking: true });
+      }
+      const { checks, acceptance } = setup;
+      const [sha, main] = (await this.git(["rev-parse", "HEAD", `origin/${app.base}`], tree))
+        .trim()
+        .split(/\s+/);
+      // The main branch may be set up already, such as by an app you took off the list.
+      if (!sha || sha === main) return this.update(app, { checks, acceptance, ...SET_UP });
+      const branch = `switchboard/${app.id}-setup`;
+      // Over an earlier try's, which is given up.
+      await this.git(["push", "--force", "origin", `HEAD:refs/heads/${branch}`], tree);
+      pr = { url: await this.openSetupPr(app, tree, branch, setup), sha };
+      this.update(app, {
+        checks,
+        acceptance,
+        setupPr: pr,
+        note: "Set up. Merging the setup's pull request",
+      });
+    } finally {
+      await this.dropTree(app, tree);
+    }
+    await this.mergeSetup(app, pr);
+  }
+
+  /** Opens the setup's pull request, or finds the one an earlier try opened, and returns its URL. */
+  private async openSetupPr(
+    app: App,
+    tree: string,
+    branch: string,
+    setup: { checks: string[]; acceptance: string },
+  ): Promise<string> {
+    const body = [
+      `Sets this repo up so Model Switchboard can build ${app.name}, the work in \`${CHARTER}\`, one goal at a time. It merges itself, and so does each goal.`,
+      "",
+      `- The acceptance tests, under \`${LOCKED}\`, come from the charter. They fail until the work is done: \`${setup.acceptance}\``,
+      "- Every goal must pass these checks, which pass here too:",
+      ...setup.checks.map((check) => `  - \`${check}\``),
+      "",
+    ].join("\n");
+    const args = ["--base", app.base, "--head", branch, "--title", `Set up ${app.name}`];
+    const url = /https:\/\/\S+\/pull\/\d+/;
+    let said: string;
+    try {
+      said = await this.gh(
+        ["pr", "create", "--repo", app.repo ?? "", ...args, "--body-file", "-"],
+        tree,
+        body,
+      );
+    } catch (error) {
+      // A restart came between opening it and saving that: it now has this try's commits.
+      const output = error instanceof ExecError ? error.output : "";
+      if (!/already exists/i.test(output) || !url.test(output)) throw error;
+      said = output;
+    }
+    const found = said.match(url)?.[0];
+    if (!found) throw new Error(`gh didn't say which pull request it opened: ${said.trim()}`);
+    return found;
+  }
+
+  /**
+   * Merges the setup's pull request, at the commit whose checks passed. One you merged yourself
+   * counts, and after one you closed the setup starts over.
+   */
+  private async mergeSetup(app: App, pr: { url: string; sha: string }): Promise<void> {
+    const state = async () => {
+      const view = await this.gh(["pr", "view", pr.url, "--json", "state"], app.folder);
+      return (JSON.parse(view) as { state?: string }).state?.toUpperCase();
+    };
+    const before = await state();
+    if (before === "CLOSED") {
+      this.update(app, { setupPr: null });
+      throw new Error(`${pr.url} was closed without merging, so the setup starts over`);
+    }
+    if (before !== "MERGED") {
+      try {
+        await this.gh(
+          ["pr", "merge", pr.url, "--squash", "--match-head-commit", pr.sha],
+          app.folder,
+        );
+      } catch (error) {
+        throw new Error(`couldn't merge ${pr.url}: ${message(error)}`, { cause: error });
+      }
+      // A repo with a merge queue takes the merge without doing it yet.
+      if ((await state()) !== "MERGED") {
+        throw new Error(`GitHub doesn't show ${pr.url} merged yet`);
+      }
+    }
+    await this.git(["fetch", "origin", "--prune"], app.folder);
+    this.update(app, SET_UP);
   }
 
   /**
@@ -908,13 +1179,11 @@ export class Orchestrator {
         this.live();
         output = outcome.output;
         if (outcome.ok) continue;
-        const how =
-          outcome.code === null ? "didn't finish" : `failed with exit code ${outcome.code}`;
         const acceptance = command === app.acceptance;
         this.update(app, {
           step: "plan",
           failures: 0,
-          findings: `\`${command}\` ${how}. The end of its output:\n\n${tail(outcome.output.trim(), MAX_FINDINGS)}`,
+          findings: `${howFailed(command, outcome)}. ${outputEnd(outcome)}`,
           note: acceptance
             ? "The acceptance tests don't pass yet. Planning the next goal"
             : `\`${command}\` fails on ${app.base}. Planning a fix`,
@@ -978,6 +1247,7 @@ export class Orchestrator {
         findings: app.findings,
         files,
         waiting: app.questions.filter((question) => !question.answered).map((q) => q.text),
+        existing: app.existing,
       }),
       {
         accept: parsePlan,

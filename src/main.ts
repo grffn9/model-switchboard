@@ -100,7 +100,7 @@ async function main(): Promise<void> {
     ownFolder: checkoutRoot(),
     alerts,
   });
-  // Builds whole apps from a charter, each in a repo of its own beside this one.
+  // Builds whole apps from a charter, each in a repo of its own beside this one or one you have.
   const apps = new Orchestrator({
     config: config.apps,
     engine,
@@ -110,6 +110,7 @@ async function main(): Promise<void> {
     runCheck: shellCheck(process.env),
     file: path.join(REPO_ROOT, "data", "apps.json"),
     worktrees: path.join(REPO_ROOT, "data", "worktrees"),
+    ownFolder: checkoutRoot(),
     askMs: config.autopilot.askMinutes * 60_000,
   });
   // Only with somewhere to send alerts: it reads provider usage on a timer to spot expired sign-ins.

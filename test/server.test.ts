@@ -684,6 +684,10 @@ test("the apps routes list, start, answer, pause and recheck apps", async () => 
   };
   const apps = {
     view: () => structuredClone(view),
+    repos: (roots: string[]) => {
+      calls.push(["repos", roots]);
+      return [{ name: "trip", path: "/dev/trip" }];
+    },
     create: (input: unknown) => {
       calls.push(["create", input]);
       throw new AppError(409, "There is already a folder or app called trip");
@@ -702,6 +706,7 @@ test("the apps routes list, start, answer, pause and recheck apps", async () => 
   });
   const app = createServer(engine, undefined, path.resolve(import.meta.dirname, "..", "public"), {
     apps,
+    workspaceRoots: ["/dev"],
   });
   await new Promise<void>((resolve) => app.listen(0, "127.0.0.1", resolve));
   const base = `http://localhost:${(app.address() as AddressInfo).port}`;
@@ -715,7 +720,11 @@ test("the apps routes list, start, answer, pause and recheck apps", async () => 
   };
   try {
     assert.deepEqual((await call("GET", "/api/apps")).body, view);
-    const taken = await call("POST", "/api/apps", { name: "Trip", charter: "C", extra: 1 });
+    assert.deepEqual((await call("GET", "/api/apps/repos")).body, {
+      repos: [{ name: "trip", path: "/dev/trip" }],
+    });
+    const input = { name: "Trip", charter: "C", folder: "/dev/trip" };
+    const taken = await call("POST", "/api/apps", { ...input, extra: 1 });
     assert.equal(taken.status, 409, "an AppError keeps its status");
     assert.match(String(taken.body.error), /already a folder or app called trip/);
     const answered = await call("POST", "/api/apps/trip/answer", {
@@ -730,7 +739,8 @@ test("the apps routes list, start, answer, pause and recheck apps", async () => 
     assert.equal((await call("POST", "/api/apps/Trip/pause", { paused: true })).status, 404);
     assert.equal((await call("POST", "/api/apps/trip/delete", {})).status, 404);
     assert.deepEqual(calls, [
-      ["create", { name: "Trip", charter: "C" }],
+      ["repos", ["/dev"]],
+      ["create", input],
       ["answer", "trip", "q1", "Yes."],
       ["pause", "trip", true],
       ["recheck", "trip"],

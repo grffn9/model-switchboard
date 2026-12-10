@@ -273,3 +273,114 @@ test("shutting down mid-check leaves no checkout behind", async () => {
   assert.equal(git(folder, "worktree", "list").trim().split("\n").length, 1);
   assert.equal(orchestrator.view().apps[0]?.step, "check", "the next start runs it again");
 });
+
+test("against real git, an epic in a repo of yours leaves your checkout exactly as it was", async () => {
+  const remote = path.join(base, "remote3.git");
+  mkdirSync(remote);
+  git(remote, "init", "--quiet", "--bare", "-b", "main");
+  const folder = path.join(base, "trip-app");
+  mkdirSync(folder);
+  git(folder, "init", "--quiet", "-b", "main");
+  writeFileSync(path.join(folder, "app.js"), "export {};\n");
+  writeFileSync(path.join(folder, "CHARTER.md"), "# An earlier epic\n");
+  git(folder, "add", "--all");
+  git(folder, "commit", "--quiet", "-m", "The app");
+  git(folder, "remote", "add", "origin", remote);
+  git(folder, "push", "--quiet", "-u", "origin", "main");
+  // You're partway through something of your own.
+  git(folder, "checkout", "--quiet", "-b", "mine");
+  writeFileSync(path.join(folder, "app.js"), "export const mine = true;\n");
+  writeFileSync(path.join(folder, "notes.txt"), "mine\n");
+  const yours = () => [
+    git(folder, "status", "--porcelain", "--branch"),
+    git(folder, "rev-parse", "HEAD", "main"),
+    git(folder, "branch", "--list"),
+    readFileSync(path.join(folder, "app.js"), "utf8"),
+  ];
+  const before = yours();
+
+  let merged = false;
+  const gh: Exec = async (_file, args) => {
+    const [first, second] = args;
+    if (first === "repo") {
+      return JSON.stringify({
+        nameWithOwner: "me/trip-app",
+        url: "https://github.com/me/trip-app",
+        defaultBranchRef: { name: "main" },
+      });
+    }
+    if (first === "pr" && second === "create") return "https://github.com/me/trip-app/pull/1\n";
+    if (first === "pr" && second === "view") {
+      return JSON.stringify({ state: merged ? "MERGED" : "OPEN" });
+    }
+    if (first === "pr" && second === "merge") {
+      const sha = args[args.indexOf("--match-head-commit") + 1] as string;
+      assert.equal(git(remote, "rev-parse", "switchboard/share-setup").trim(), sha);
+      git(remote, "update-ref", "refs/heads/main", sha);
+      merged = true;
+    }
+    return "";
+  };
+  const script: Script = async function* (input) {
+    const text = input.messages.at(-1)?.content ?? "";
+    let reply = "VERDICT: DONE";
+    if (text.startsWith("Set up this repo") && input.folder) {
+      mkdirSync(path.join(input.folder, "acceptance"));
+      writeFileSync(path.join(input.folder, "acceptance", "share.test.js"), "// share\n");
+      mkdirSync(path.join(input.folder, ".switchboard"));
+      writeFileSync(
+        path.join(input.folder, ".switchboard", "app.json"),
+        JSON.stringify({ checks: ["npm test"], acceptance: ACCEPTANCE }),
+      );
+      reply = "Set up.";
+    }
+    yield { type: "text", text: reply };
+  };
+  const { adapters } = scriptedAdapters({ builder: script });
+  const ledger = new UsageLedger(":memory:");
+  ledgers.push(ledger);
+  const engine = new Engine({
+    config: makeConfig([makeBackend({ id: "builder", adapter: "claude-cli", model: "claude-x" })]),
+    ledger,
+    adapters,
+    env: {},
+    hasCommand: () => true,
+  });
+  const worktrees = path.join(base, "worktrees3");
+  const orchestrator = new Orchestrator({
+    config: { folder: path.join(base, "apps"), private: true, maxGoals: 40, goalTries: 3 },
+    engine,
+    sessions: new SessionStore(engine, null),
+    autopilot: { buildIssue: async () => null },
+    exec: (file, args, options) =>
+      file === "git" ? execText(file, args, { ...options, env }) : gh(file, args, options),
+    // A check that leaves a file behind, which isn't part of the setup.
+    runCheck: async (_command, cwd) => {
+      writeFileSync(path.join(cwd, "left-behind.log"), "x");
+      return { ok: true, code: 0, output: "passing" };
+    },
+    file: null,
+    worktrees,
+    env,
+  });
+  orchestrator.create({ name: "Share", charter: "Share a trip.", folder });
+  await orchestrator.idle();
+  const app = orchestrator.view().apps[0] as App;
+  assert.equal(app.step, "done", app.note);
+
+  assert.deepEqual(git(remote, "log", "--format=%s", "main").trim().split("\n"), [
+    "Finish the setup",
+    "Add the charter for Share",
+    "The app",
+  ]);
+  assert.deepEqual(git(remote, "ls-tree", "-r", "--name-only", "main").trim().split("\n").sort(), [
+    ".switchboard/app.json",
+    "CHARTER.md",
+    "acceptance/share.test.js",
+    "app.js",
+  ]);
+  assert.equal(git(remote, "show", "main:CHARTER.md"), "# Share\n\nShare a trip.\n");
+  assert.deepEqual(yours(), before);
+  assert.deepEqual(readdirSync(worktrees), []);
+  assert.equal(git(folder, "worktree", "list").trim().split("\n").length, 1);
+});
