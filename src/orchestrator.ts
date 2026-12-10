@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   existsSync,
   mkdirSync,
@@ -61,6 +61,9 @@ export interface AppGoal {
   tries: number;
   /** "closed" when its issue was closed without the orchestrator seeing it merge. */
   state: "building" | "merged" | "closed";
+  /** Its last build's session and pull request: autopilot's own list forgets old builds. */
+  sessionId?: string | null;
+  prUrl?: string | null;
 }
 
 /**
@@ -101,6 +104,8 @@ export interface App {
    * Kept here only until it's pushed, like answers.
    */
   charter?: string | null;
+  /** A fingerprint of the charter in the repo that your waiting edit was made from. */
+  editedFrom?: string | null;
   /** Whether a model is writing a draft's charter. */
   writing?: boolean;
   /** Whether you edited the charter after the acceptance tests were written from it. */
@@ -157,6 +162,10 @@ export interface AppInput {
   charter: unknown;
   /** A repo of yours to build in; none makes a new one. */
   folder?: unknown;
+}
+
+function fingerprint(charter: string): string {
+  return createHash("sha256").update(charter).digest("hex");
 }
 
 export class AppError extends Error {
@@ -597,6 +606,8 @@ export class Orchestrator {
   private readonly deps: OrchestratorDeps;
   private apps: App[];
   private readonly running = new Map<string, Promise<void>>();
+  /** Apps whose charter is being changed in their repo now. */
+  private readonly pushing = new Set<string>();
   private timer: ReturnType<typeof setInterval> | null = null;
   private readonly controller = new AbortController();
 
@@ -834,14 +845,31 @@ export class Orchestrator {
 
   /**
    * Saves a draft's name, charter and repo. Its id follows its name, so the view comes with the
-   * id it has now.
+   * id it has now. `was` is the draft you changed, so what another tab saved since isn't lost.
    */
-  saveDraft(id: string, input: AppInput): AppsView & { id: string } {
+  saveDraft(id: string, input: AppInput & { was?: unknown }): AppsView & { id: string } {
     const app = this.findDraft(id);
     const { name, charter } = this.readInput(input);
     const place = this.place(name, input.folder, app);
+    if (!this.unchanged(app, input.was)) {
+      throw new AppError(
+        409,
+        "This draft changed since you opened it, such as in another tab. Your text is still here: copy what you need, then reload the page.",
+      );
+    }
     this.update(app, { ...place, name, charter, note: "" });
     return { ...this.view(), id: app.id };
+  }
+
+  /** Whether a draft is still as it was when you opened it. */
+  private unchanged(app: App, was: unknown): boolean {
+    const { name, charter, folder } = (was ?? {}) as Partial<AppInput>;
+    const samePlace = app.existing
+      ? typeof folder === "string" && sameFolder(folder, app.folder)
+      : !folder;
+    return (
+      samePlace && name === app.name && this.readCharter(charter) === (app.charter ?? "").trim()
+    );
   }
 
   /** Starts a draft. */
@@ -956,6 +984,10 @@ export class Orchestrator {
     if (this.find(id).step === "draft") throw new AppError(409, "Save the draft instead");
     const { charter } = await this.charter(id);
     const app = this.find(id);
+    // What's being pushed isn't in the charter just read, so an edit of that one would undo it.
+    if (this.pushing.has(app.id)) {
+      throw new AppError(409, "The charter is being changed in the repo. Save again in a moment.");
+    }
     if (charter !== input.was) {
       throw new AppError(
         409,
@@ -965,7 +997,9 @@ export class Orchestrator {
     const edited = `${text}\n`;
     if (edited.trim() === charter.trim()) return this.view();
     if (app.step !== "create") {
-      this.update(app, { charter: edited });
+      // A second edit while the first waits is still of the charter the first was made from.
+      const editedFrom = typeof app.charter === "string" ? app.editedFrom : fingerprint(charter);
+      this.update(app, { charter: edited, editedFrom });
     } else if (this.running.has(app.id)) {
       throw new AppError(409, "The charter is being added to the repo. Save again in a moment.");
     } else if (app.existing) {
@@ -1074,6 +1108,8 @@ export class Orchestrator {
     try {
       const changed = app.step !== "create" && (await this.syncCharter(app));
       this.live();
+      // Your edit may need you to look at the charter first.
+      if (this.blocked(app)) return;
       if (app.revise && ["check", "plan", "done"].includes(app.step)) {
         // Builds can't change the acceptance tests, so ones for the old charter would never pass.
         this.update(app, {
@@ -1151,17 +1187,38 @@ export class Orchestrator {
    * Fetches from GitHub, then writes your edit of the charter and your answers into it and pushes
    * them, from a throwaway checkout of the main branch, so nothing else in the app's checkout goes
    * with them. An answer already in the charter, such as after a restart mid-push, isn't added
-   * twice. Says whether the charter changed.
+   * twice. An edit of a charter that has changed since waits until you've seen that. Says whether
+   * the charter changed.
    */
   private async syncCharter(app: App): Promise<boolean> {
     await this.git(["fetch", "origin", "--prune"], app.folder);
     const edit = app.charter ?? null;
     if (edit === null && !app.decisions.length) return false;
+    this.pushing.add(app.id);
+    try {
+      return await this.pushCharter(app, edit);
+    } finally {
+      this.pushing.delete(app.id);
+    }
+  }
+
+  private async pushCharter(app: App, edit: string | null): Promise<boolean> {
     const decisions = [...app.decisions];
     const before = await this.charterText(app);
     let after = edit ?? before;
     const fresh = decisions.filter((decision) => !after.includes(decisionLine(decision)));
     if (fresh.length) after = withDecisions(after, fresh);
+    const current = fingerprint(before);
+    if (edit !== null && after !== before && app.editedFrom && app.editedFrom !== current) {
+      // You're told what it would replace, so once you go on the edit is of that one.
+      this.update(app, { editedFrom: current });
+      this.ask(
+        app,
+        `The charter in the repo changed after you started editing it, so your edit hasn't gone in. Read ${CHARTER} on GitHub and put what you want to keep of it into your edit, then try again. Your edit will replace it.`,
+        { kind: "retry", blocking: true },
+      );
+      return false;
+    }
     if (after !== before) {
       const tree = await this.scratchTree(app, "charter");
       try {
@@ -1179,7 +1236,7 @@ export class Orchestrator {
       decisions: app.decisions.slice(decisions.length),
       ...(edit === null ? {} : { revise: true }),
       // You may have edited it again meanwhile: that goes in before the next step.
-      ...(edit !== null && app.charter === edit ? { charter: null } : {}),
+      ...(edit !== null && app.charter === edit ? { charter: null, editedFrom: null } : {}),
     });
     return after !== before;
   }
@@ -1755,6 +1812,7 @@ export class Orchestrator {
       });
       return;
     }
+    Object.assign(goal, { sessionId: build.sessionId ?? null, prUrl: build.prUrl ?? null });
     if (build.state === "merged") {
       goal.state = "merged";
       this.update(app, {

@@ -746,7 +746,12 @@ test("the apps routes list, start, answer, pause and recheck apps", async () => 
     assert.match(String(taken.body.error), /already a folder or app called trip/);
     const { status: drafted } = await call("POST", "/api/apps", { ...input, draft: true });
     assert.equal(drafted, 409);
-    const fields = { name: "Trip", charter: "D", folder: null };
+    const fields = {
+      name: "Trip",
+      charter: "D",
+      folder: null,
+      was: { name: "Trip", charter: "C", folder: null },
+    };
     for (const [url, body] of [
       ["save", { ...fields, extra: 1 }],
       ["write", { idea: "Plan trips" }],

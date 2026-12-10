@@ -8,6 +8,7 @@ import {
   buildOf,
   CHARTER_HINT,
   EXISTING_HINT,
+  goalLinks,
   goalsText,
   goalStatus,
   openQuestions,
@@ -253,7 +254,12 @@ export function createEpics({ api, el, renderMarkdown, sessions, builds, openSes
     if (!app) {
       // Saving a draft under a new name changes its id, which the page hears of in a moment.
       if (page.busy) return;
-      // It was removed, or its draft deleted.
+      // It was removed, or its draft deleted or renamed in another tab.
+      if (page.dirty()) {
+        page.status.textContent =
+          "This epic was renamed or removed. Your text is still here: copy what you need, then close this.";
+        return;
+      }
       const wasShown = shown();
       page = null;
       if (wasShown) close();
@@ -359,10 +365,14 @@ export function createEpics({ api, el, renderMarkdown, sessions, builds, openSes
     const read = () => ({ name: name.value, charter: charter.value, folder: repo.value || null });
     /** The fields as last saved, to tell whether there's anything to lose. */
     let saved = JSON.stringify(read());
+    /** The draft as it was then, sent with a save so one in another tab isn't overwritten. */
+    let was = { name: app?.name, charter: "", folder: app?.existing ? app.folder : null };
     let wasWriting = false;
 
+    const changed = () => JSON.stringify(read()) !== saved;
+
     function dirty() {
-      return JSON.stringify(read()) !== saved || Boolean(idea.value.trim());
+      return changed() || Boolean(idea.value.trim());
     }
 
     function describe() {
@@ -404,7 +414,7 @@ export function createEpics({ api, el, renderMarkdown, sessions, builds, openSes
       if (!name.value.trim()) throw new Error("Give the epic a name first");
       const input = read();
       const next = self.id
-        ? await api(`/api/apps/${self.id}/save`, input)
+        ? await api(`/api/apps/${self.id}/save`, { ...input, was })
         : await api("/api/apps", { ...input, draft: true });
       // A new one is first in the list; a renamed one has a new id.
       self.id = next.id ?? next.apps[0].id;
@@ -412,6 +422,9 @@ export function createEpics({ api, el, renderMarkdown, sessions, builds, openSes
       describe();
       onToggle(self.id);
       render(next);
+      const now = find(self.id);
+      const folder = now.existing ? now.folder : null;
+      was = { name: now.name, charter: input.charter, folder };
     }
 
     async function saveDraft() {
@@ -424,6 +437,9 @@ export function createEpics({ api, el, renderMarkdown, sessions, builds, openSes
         return;
       }
       const next = await api(`/api/apps/${self.id}/remove`, {});
+      // Nothing in it is worth keeping now.
+      saved = JSON.stringify(read());
+      idea.value = "";
       self.busy = false;
       render(next);
     }
@@ -432,6 +448,7 @@ export function createEpics({ api, el, renderMarkdown, sessions, builds, openSes
       const { charter: text } = await api(`/api/apps/${self.id}/charter`);
       charter.value = text;
       saved = JSON.stringify(read());
+      was = { ...was, charter: text };
       describe();
     }
 
@@ -441,7 +458,8 @@ export function createEpics({ api, el, renderMarkdown, sessions, builds, openSes
       if (busy === wasWriting) return;
       wasWriting = busy;
       lock(busy);
-      if (!busy) {
+      // A charter asked for in another tab doesn't replace what you've typed in this one.
+      if (!busy && !changed()) {
         const before = charter.value;
         load()
           .then(() => {
@@ -524,11 +542,12 @@ export function createEpics({ api, el, renderMarkdown, sessions, builds, openSes
     }
     const actions = el("div", "account-actions");
     const label = `the session that built goal ${goal.issue}`;
-    const session = sessionButton(build?.sessionId, "Open session", label, goal.issue);
+    const { sessionId, prUrl } = goalLinks(goal, build);
+    const session = sessionButton(sessionId, "Open session", label, goal.issue);
     if (session) actions.append(session);
-    if (build?.prUrl) {
+    if (prUrl) {
       const name = `Pull request for goal ${goal.issue}`;
-      actions.append(link("Pull request", build.prUrl, name, `page:pr:${goal.issue}`));
+      actions.append(link("Pull request", prUrl, name, `page:pr:${goal.issue}`));
     }
     if (actions.childElementCount) item.append(actions);
     return item;

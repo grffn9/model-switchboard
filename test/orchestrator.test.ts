@@ -396,6 +396,8 @@ test("an app goes from a charter to a repo, a setup, a merged goal and done", as
       url: "https://github.com/me/trip-planner/issues/1",
       tries: 0,
       state: "merged",
+      sessionId: null,
+      prUrl: null,
     },
   ]);
   // Each check runs the build checks, then the acceptance tests, in a throwaway checkout.
@@ -1268,7 +1270,11 @@ test("a draft is saved and renamed with nothing made, then starts as any app", a
 
   assert.throws(() => orchestrator.startDraft("trips"), /Write the app's charter/);
   assert.throws(() => orchestrator.saveDraft("trips", { name: "", charter: "" }), /a name of 1/);
-  const saved = orchestrator.saveDraft("trips", { name: "Trip planner", charter: CHARTER });
+  const saved = orchestrator.saveDraft("trips", {
+    name: "Trip planner",
+    charter: CHARTER,
+    was: { name: "Trips", charter: "", folder: null },
+  });
   assert.equal(saved.id, "trip-planner");
   assert.deepEqual(await orchestrator.charter("trip-planner"), {
     charter: CHARTER,
@@ -1289,6 +1295,30 @@ test("a draft is saved and renamed with nothing made, then starts as any app", a
     () => restarted.saveDraft("trip-planner", { name: "X", charter: "" }),
     /has already started/,
   );
+});
+
+test("a draft that changed since you opened it isn't saved over", async () => {
+  const { orchestrator, yours } = setup();
+  mkdirSync(path.join(yours, ".git"), { recursive: true });
+  orchestrator.create({ name: "Trips", charter: CHARTER, draft: true });
+  const opened = { name: "Trips", charter: CHARTER, folder: null };
+  const stale = (error: AppError) =>
+    error.status === 409 && /changed since you opened it/.test(error.message);
+  // One tab changes the charter, then the other, which still has the old one, saves.
+  const mine = { ...opened, charter: `${CHARTER}\n- Mine.` };
+  orchestrator.saveDraft("trips", { ...mine, was: opened });
+  const theirs = { ...opened, charter: `${CHARTER}\n- Theirs.` };
+  for (const was of [opened, { ...mine, name: "Trip" }, { ...mine, folder: yours }, undefined, 5]) {
+    assert.throws(() => orchestrator.saveDraft("trips", { ...theirs, was }), stale);
+  }
+  assert.equal((await orchestrator.charter("trips")).charter, mine.charter);
+
+  // Space at the ends isn't a change, and the repo counts as part of the draft.
+  const moved = { ...mine, folder: yours };
+  orchestrator.saveDraft("trips", { ...moved, was: { ...mine, charter: `${mine.charter}\n` } });
+  assert.throws(() => orchestrator.saveDraft("trips", { ...mine, was: mine }), stale);
+  orchestrator.saveDraft("trips", { ...theirs, was: moved });
+  assert.equal((await orchestrator.charter("trips")).charter, theirs.charter);
 });
 
 test("drafts can't share a name, and one can be deleted", () => {
@@ -1444,32 +1474,35 @@ test("editing a finished app's charter sets it going again, in your repo by anot
   assert.match(again, /^Set up this repo again[^]*in a worktree of its main branch/);
 });
 
-test("an edited charter's setup that starts over still brings the tests in line", async () => {
-  const { orchestrator, deps, git, asked, startInYours, settle, retry } = setup();
-  await startInYours();
-  // The main branch moves on while the second setup is checked.
-  let moved = true;
-  deps.exec = async (file, args, options) => {
-    if (moved && file === "gh" && args[0] === "pr" && args[1] === "view") {
-      return JSON.stringify({ state: "OPEN" });
-    }
-    if (moved && file === "git" && args[0] === "merge-base") {
-      moved = false;
-      throw new ExecError("git merge-base failed", "");
-    }
-    return git.exec(file, args, options);
-  };
-  const { charter } = await orchestrator.charter("trip-sharing");
-  await orchestrator.editCharter("trip-sharing", { charter: EDITED, was: charter });
-  const waiting = await settle();
-  assert.equal(waiting.step, "scaffold");
-  assert.equal(waiting.revise, true);
-  assert.equal(waiting.acceptance, ACCEPTANCE, "the first setup's tests are still there");
-  assert.equal((await retry()).step, "done");
-  const setups = asked.filter((entry) => entry.kind === "setup").map((entry) => entry.text);
-  assert.equal(setups.length, 3);
-  assert.ok(setups.slice(1).every((text) => text.startsWith("Set up this repo again")));
-});
+for (const what of ["whose pull request you close", "once the main branch has moved on"]) {
+  test(`an edited charter's setup ${what} starts over, and still brings the tests in line`, async () => {
+    const { orchestrator, deps, git, asked, startInYours, settle, retry } = setup();
+    await startInYours();
+    const closed = /close/.test(what);
+    let first = true;
+    deps.exec = async (file, args, options) => {
+      if (first && file === "gh" && args[0] === "pr" && args[1] === "view") {
+        if (closed) first = false;
+        return JSON.stringify({ state: closed ? "CLOSED" : "OPEN" });
+      }
+      if (first && file === "git" && args[0] === "merge-base") {
+        first = false;
+        throw new ExecError("git merge-base failed", "");
+      }
+      return git.exec(file, args, options);
+    };
+    const { charter } = await orchestrator.charter("trip-sharing");
+    await orchestrator.editCharter("trip-sharing", { charter: EDITED, was: charter });
+    const waiting = await settle();
+    assert.equal(waiting.step, "scaffold");
+    assert.equal(waiting.revise, true);
+    assert.equal(waiting.acceptance, ACCEPTANCE, "the first setup's tests are still there");
+    assert.equal((await retry()).step, "done");
+    const setups = asked.filter((entry) => entry.kind === "setup").map((entry) => entry.text);
+    assert.equal(setups.length, 3);
+    assert.ok(setups.slice(1).every((text) => text.startsWith("Set up this repo again")));
+  });
+}
 
 test("an edit of a charter that has changed since is refused, and one that changes nothing does nothing", async () => {
   const { orchestrator, git, start } = setup();
@@ -1521,6 +1554,98 @@ test("an edit waits while an app is paused, and answers go in with it", async ()
     git.charter(),
     `${EDITED.trimEnd()}\n\n## Decisions\n\n- **Which currency?** Euros.\n`,
   );
+});
+
+test("an edit whose charter changed on GitHub meanwhile asks you before it replaces that", async () => {
+  const { orchestrator, deps, git, start, settle } = setup();
+  await start();
+  orchestrator.setPaused("trip-planner", true);
+  const { charter } = await orchestrator.charter("trip-planner");
+  await orchestrator.editCharter("trip-planner", { charter: "First try.\n", was: charter });
+  // Edited again while it waits, which is still an edit of the same one.
+  await orchestrator.editCharter("trip-planner", { charter: EDITED, was: "First try.\n" });
+  const pushes = git.ran(/^git push/).length;
+  let remote: string | null = `${charter}- Changed on GitHub.\n`;
+  deps.exec = async (file, args, options) =>
+    remote !== null && args.join(" ") === "show origin/main:CHARTER.md"
+      ? remote
+      : git.exec(file, args, options);
+  orchestrator.setPaused("trip-planner", false);
+  const waiting = await settle();
+  const [question] = waiting.questions;
+  assert.match(
+    question?.text ?? "",
+    /The charter in the repo changed after you started editing it/,
+  );
+  assert.equal(question?.blocking, true);
+  assert.equal(waiting.step, "done", "nothing else happens until you've looked");
+  assert.equal(git.ran(/^git push/).length, pushes);
+  assert.deepEqual(await orchestrator.charter("trip-planner"), { charter: EDITED, waiting: true });
+
+  // It changes once more before you go on, so you're asked again.
+  remote = `${charter}- And again.\n`;
+  orchestrator.answer("trip-planner", question?.id, "");
+  const again = (await settle()).questions[1];
+  assert.equal(again?.answered, false);
+  assert.equal(git.ran(/^git push/).length, pushes);
+
+  orchestrator.answer("trip-planner", again?.id, "");
+  await settle();
+  remote = null;
+  assert.equal(git.charter(), EDITED);
+  const commits = git.ran(/^git commit -m Update the charter$/);
+  assert.ok(commits.length >= 1);
+});
+
+test("an edit isn't taken while an answer is being added to the charter", async () => {
+  const { orchestrator, deps, git, start, settle } = setup({
+    models: {
+      plans: [
+        JSON.stringify({ title: "Add stops", goal: "Stops.", questions: ["Which currency?"] }),
+      ],
+    },
+    checks: { [ACCEPTANCE]: failing("not yet") },
+  });
+  const app = await start();
+  const { charter } = await orchestrator.charter("trip-planner");
+  let refused: unknown = null;
+  deps.exec = async (file, args, options) => {
+    if (file === "git" && args[0] === "push" && options.cwd.includes("-charter-")) {
+      // The charter read now doesn't have the answer yet.
+      await orchestrator
+        .editCharter("trip-planner", { charter: EDITED, was: charter })
+        .catch((error: unknown) => (refused = error));
+    }
+    return git.exec(file, args, options);
+  };
+  orchestrator.answer("trip-planner", app.questions[0]?.id, "Euros.");
+  await settle();
+  assert.ok(refused instanceof AppError);
+  assert.equal(refused.status, 409);
+  assert.match(refused.message, /being changed in the repo\. Save again in a moment/);
+  assert.match(git.charter() ?? "", /- \*\*Which currency\?\*\* Euros\.\n$/);
+  assert.equal(orchestrator.view().apps[0]?.charterWaiting, false);
+});
+
+test("a goal keeps the session and pull request of its last build", async () => {
+  const prUrl = "https://github.com/me/trip-planner/pull/9";
+  const { orchestrator, start, settle } = setup({
+    models: { plans: [plan("Add stops")] },
+    checks: { [ACCEPTANCE]: failing("not yet") },
+    builds: [
+      { state: "needs-you", sessionId: "first", prUrl: null },
+      { state: "merged", sessionId: "second", prUrl },
+    ],
+  });
+  const first = await start();
+  assert.equal(first.goals[0]?.sessionId, "first");
+  assert.equal(first.goals[0]?.prUrl, null);
+  clock.now += 10 * 60_000;
+  orchestrator.wake();
+  const [goal] = (await settle()).goals;
+  assert.equal(goal?.state, "merged");
+  assert.equal(goal?.sessionId, "second");
+  assert.equal(goal?.prUrl, prUrl);
 });
 
 test("a new app's charter can be edited before its repo is made", async () => {
