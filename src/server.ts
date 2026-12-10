@@ -21,6 +21,7 @@ const STATIC_FILES: Record<string, [string, string]> = {
   "/app.js": ["app.js", "text/javascript; charset=utf-8"],
   "/autopilot.js": ["autopilot.js", "text/javascript; charset=utf-8"],
   "/apps.js": ["apps.js", "text/javascript; charset=utf-8"],
+  "/epics.js": ["epics.js", "text/javascript; charset=utf-8"],
   "/benchmarks.js": ["benchmarks.js", "text/javascript; charset=utf-8"],
   "/limits.js": ["limits.js", "text/javascript; charset=utf-8"],
   "/markdown.js": ["markdown.js", "text/javascript; charset=utf-8"],
@@ -168,11 +169,22 @@ export interface ServerExtras {
   /** First-run setup: linking accounts, instructions and MCP servers. */
   setup?: SetupService;
   /** Builds issues labelled ready into pull requests. */
-  autopilot?: Pick<Autopilot, "view" | "setPaused" | "poll">;
+  autopilot?: Pick<Autopilot, "view" | "setPaused" | "setMaxPerDay" | "poll">;
   /** Builds whole apps from a charter you write. */
   apps?: Pick<
     Orchestrator,
-    "view" | "repos" | "create" | "answer" | "setPaused" | "recheck" | "remove"
+    | "view"
+    | "repos"
+    | "create"
+    | "saveDraft"
+    | "writeCharter"
+    | "startDraft"
+    | "charter"
+    | "editCharter"
+    | "answer"
+    | "setPaused"
+    | "recheck"
+    | "remove"
   >;
 }
 
@@ -203,13 +215,28 @@ export function createServer(
       return sendJson(res, 200, { repos: apps.repos(workspaceRoots) });
     }
     if (key === "POST /api/apps") {
-      const { name, charter, folder } = await readJson(req);
-      return sendJson(res, 200, apps.create({ name, charter, folder }));
+      const { name, charter, folder, draft } = await readJson(req);
+      return sendJson(res, 200, apps.create({ name, charter, folder, draft: draft === true }));
     }
-    const match = url.match(/^\/api\/apps\/([a-z0-9-]+)\/(answer|pause|recheck|remove)$/);
+    const match = url.match(
+      /^\/api\/apps\/([a-z0-9-]+)\/(answer|charter|pause|recheck|remove|save|start|write)$/,
+    );
+    const [, id = "", action] = match ?? [];
+    if (action === "charter" && req.method === "GET") {
+      return sendJson(res, 200, await apps.charter(id));
+    }
     if (!match || req.method !== "POST") throw new HttpError(404, "Not found");
-    const [, id = "", action] = match;
     const body = await readJson(req);
+    if (action === "save") {
+      const { name, charter, folder } = body;
+      return sendJson(res, 200, apps.saveDraft(id, { name, charter, folder }));
+    }
+    if (action === "write") return sendJson(res, 200, apps.writeCharter(id, body.idea));
+    if (action === "start") return sendJson(res, 200, apps.startDraft(id));
+    if (action === "charter") {
+      const { charter, was } = body;
+      return sendJson(res, 200, await apps.editCharter(id, { charter, was }));
+    }
     if (action === "answer") return sendJson(res, 200, apps.answer(id, body.question, body.answer));
     if (action === "pause") {
       if (typeof body.paused !== "boolean")
@@ -227,6 +254,15 @@ export function createServer(
       const { paused } = await readJson(req);
       if (typeof paused !== "boolean") throw new HttpError(400, "paused must be true or false");
       return sendJson(res, 200, autopilot.setPaused(paused));
+    }
+    if (key === "POST /api/autopilot/cap") {
+      const { maxPerDay } = await readJson(req);
+      try {
+        return sendJson(res, 200, autopilot.setMaxPerDay(Number(maxPerDay)));
+      } catch (error) {
+        if (error instanceof RangeError) throw new HttpError(400, error.message);
+        throw error;
+      }
     }
     if (key === "POST /api/autopilot/poll") {
       await autopilot.poll();

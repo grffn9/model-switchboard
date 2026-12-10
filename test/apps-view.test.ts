@@ -4,13 +4,18 @@ import {
   answerControl,
   appStatus,
   appTone,
+  buildOf,
   CHARTER_HINT,
   EXISTING_HINT,
   goalsText,
+  goalStatus,
   openQuestions,
   renderKey,
+  repoLabel,
+  stages,
   startNote,
   STEP_LABELS,
+  waitingEdit,
   waitsForYou,
 } from "../public/apps.js";
 
@@ -47,7 +52,7 @@ test("an app's light pulses while it works, warns while it waits for you, and fi
 });
 
 test("every step has a label", () => {
-  for (const step of ["create", "scaffold", "check", "plan", "build", "answer", "done"]) {
+  for (const step of ["draft", "create", "scaffold", "check", "plan", "build", "answer", "done"]) {
     assert.ok(STEP_LABELS[step], step);
   }
 });
@@ -82,8 +87,61 @@ test("the charter hints name the parts the orchestrator plans from", () => {
   }
 });
 
+test("a draft says whether a model is writing its charter", () => {
+  const draft = { ...app, step: "draft", goals: [] };
+  assert.equal(appStatus(draft), "Draft");
+  assert.equal(appTone(draft), "off");
+  assert.equal(appStatus({ ...draft, writing: true }), "Writing charter");
+  assert.equal(appTone({ ...draft, writing: true }), "running");
+});
+
+test("the stages show how far an app has got", () => {
+  const at = (step: string) =>
+    stages({ ...app, step })
+      .map(({ label, state }) => `${label}:${state}`)
+      .join(" ");
+  assert.equal(at("draft"), "Charter:current Repo:next Setup:next Goals:next Done:next");
+  assert.equal(at("scaffold"), "Charter:done Repo:done Setup:current Goals:next Done:next");
+  for (const step of ["check", "plan", "build", "answer"]) {
+    assert.equal(at(step), "Charter:done Repo:done Setup:done Goals:current Done:next");
+  }
+  assert.equal(at("done"), "Charter:done Repo:done Setup:done Goals:done Done:done");
+});
+
+test("a goal shows its build's state, and one that came back isn't yours to fix", () => {
+  const builds = [
+    { id: "me/trip#3", state: "reviewing" },
+    { id: "me/other#2", state: "merged" },
+  ];
+  const trip = { ...app, repo: "me/trip" };
+  const building = { issue: 3, state: "building" };
+  assert.equal(buildOf(trip, building, builds), builds[0]);
+  assert.equal(buildOf(trip, { issue: 2 }, builds), undefined, "another repo's build isn't it");
+  assert.deepEqual(goalStatus(building, builds[0]), { tone: "running", text: "In review" });
+  assert.deepEqual(goalStatus(building), { tone: "off", text: "Waiting" });
+  assert.deepEqual(goalStatus(building, { state: "refine-goal" }), {
+    tone: "off",
+    text: "Came back",
+  });
+  assert.equal(goalStatus({ state: "merged" }, builds[0]).text, "Merged");
+  assert.equal(goalStatus({ state: "closed" }).text, "Closed");
+});
+
+test("a repo another app is built in says so", () => {
+  assert.equal(repoLabel({ name: "trip", usedBy: null }), "trip");
+  assert.equal(repoLabel({ name: "trip", usedBy: "Sharing" }), "trip (Sharing is built here)");
+});
+
+test("an edit of the charter says what it waits for", () => {
+  const edited = { ...app, charterWaiting: true };
+  assert.equal(waitingEdit(app), "");
+  assert.match(waitingEdit(edited), /before the app's next step/);
+  assert.match(waitingEdit({ ...edited, paused: true }), /once you resume/);
+  assert.match(waitingEdit({ ...edited, questions: [question("a", true)] }), /once you answer/);
+});
+
 test("the form says what starting does, and that your own repo merges without your review", () => {
-  assert.match(startNote(false), /^It makes a GitHub repo beside this one/);
+  assert.match(startNote(false), /^Starting makes a GitHub repo beside this one/);
   assert.doesNotMatch(startNote(true), /makes a GitHub repo/);
   assert.match(startNote(true), /your charter to the repo's main branch/);
   assert.match(startNote(true), /Nothing waits for your review/);
@@ -96,8 +154,7 @@ test("an app in a repo you have doesn't say it's making one", () => {
 });
 
 test("the panel redraws only when what it shows changes", () => {
-  const key = renderKey({ apps: [app] }, ["s1"]);
-  assert.equal(renderKey({ apps: [{ ...app }] }, ["s1"]), key);
-  assert.notEqual(renderKey({ apps: [{ ...app, step: "check" }] }, ["s1"]), key);
-  assert.notEqual(renderKey({ apps: [app] }, ["s1", "s2"]), key);
+  const key = renderKey({ apps: [app] });
+  assert.equal(renderKey({ apps: [{ ...app }] }), key);
+  assert.notEqual(renderKey({ apps: [{ ...app, step: "check" }] }), key);
 });

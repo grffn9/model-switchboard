@@ -57,7 +57,7 @@ autopilot:
   pollMinutes: 5
   # Builds in progress at once, across every repo.
   maxRunning: 1
-  # Your cap on builds started in any 24 hours.
+  # Your cap on builds started in any 24 hours. You can change it in the Autopilot panel too.
   maxPerDay: 5
   # Times a build goes back to the agent with failed checks or unmet goal points before the goal
   # comes back to you.

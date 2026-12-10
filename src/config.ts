@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { ConfigError, parseConnections } from "model-backends";
 import { APP_ADAPTERS } from "./adapters/index.ts";
-import { lockedEntry, sameFolder } from "./autopilot.ts";
+import { lockedEntry, MAX_PER_DAY, sameFolder } from "./autopilot.ts";
 import { mainCheckoutRoot } from "./checkout.ts";
 import { TASKS } from "./types.ts";
 import type { Backend } from "model-backends";
@@ -210,7 +210,7 @@ function parseAutopilot(value: unknown, base: string): AutopilotConfig {
     repos,
     pollMs: count(raw.pollMinutes, "autopilot.pollMinutes", 5, 1, 1440) * 60_000,
     maxRunning: count(raw.maxRunning, "autopilot.maxRunning", 1, 1, 10),
-    maxPerDay: count(raw.maxPerDay, "autopilot.maxPerDay", 5, 1, 100),
+    maxPerDay: count(raw.maxPerDay, "autopilot.maxPerDay", 5, 1, MAX_PER_DAY),
     fixRounds: count(raw.fixRounds, "autopilot.fixRounds", 2, 0, 5),
     labelers: asList(raw.labelers, "autopilot.labelers").map((login) =>
       text(login, "autopilot.labelers[]").trim(),

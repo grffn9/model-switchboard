@@ -300,6 +300,7 @@ button[hidden],
 select,
 input[type="search"],
 input[type="text"],
+input[type="number"],
 input[type="password"],
 textarea {
   border: 1px solid var(--line-strong);
@@ -311,6 +312,7 @@ textarea {
 select:hover:not(:disabled),
 input[type="search"]:hover,
 input[type="text"]:hover,
+input[type="number"]:hover,
 input[type="password"]:hover,
 textarea:hover {
   border-color: var(--ink-secondary);
@@ -431,7 +433,8 @@ h1::before {
 
 .sidebar,
 .rail,
-.thread {
+.thread,
+.epic {
   scrollbar-color: var(--line-strong) transparent;
   scrollbar-width: thin;
 }
@@ -1527,44 +1530,33 @@ h1::before {
   overflow-wrap: anywhere;
 }
 
-/* Apps: a New app form, then one entry per app, with its open questions to answer. */
-.app-form {
-  display: grid;
+/* Your cap on builds a day. */
+.cap-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
   gap: var(--space-2);
-  margin-top: var(--space-2);
+  margin-top: var(--space-3);
+  color: var(--ink-secondary);
+  font-size: var(--text-small);
 }
 
-/* The grid above overrides the browser's own [hidden] rule, as for buttons. */
-.app-form[hidden] {
-  display: none;
+.cap-form input {
+  width: 64px;
+  min-height: var(--control-mini);
+  padding: 0 var(--space-2);
+  font-family: var(--font-mono);
 }
 
-.app-form .field-label {
-  margin-bottom: 0;
-}
-
-.app-form select {
-  width: 100%;
-  max-width: none;
-}
-
-.app-form input[type="text"],
-.app-charter,
+/* Apps: one entry per app, with its open questions to answer. */
 .app-answer {
+  flex: 1 1 200px;
   width: 100%;
   min-height: var(--control);
   padding: var(--space-1) var(--space-2);
-}
-
-.app-charter,
-.app-answer {
   resize: vertical;
   font-size: var(--text-small);
   line-height: 1.45;
-}
-
-.app-answer {
-  flex: 1 1 200px;
 }
 
 .app-name {
@@ -1737,6 +1729,174 @@ td {
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
   text-align: right;
+}
+
+/* Epic: the page an app opens on, in place of the conversation. */
+
+.epic {
+  min-width: 0;
+  min-height: 0;
+  overflow-y: auto;
+  padding: var(--space-5) max(var(--space-5), calc((100% - var(--column)) / 2)) 0;
+}
+
+.chat[hidden],
+.epic[hidden],
+.epic-edit[hidden] {
+  display: none;
+}
+
+/* Read out, but not shown. */
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+.epic-head,
+.epic-state,
+.epic-section-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2) var(--space-4);
+}
+
+.epic-head {
+  margin-bottom: var(--space-4);
+}
+
+.epic-head .setup-title {
+  min-width: 0;
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.epic-state .account-actions {
+  margin: 0;
+}
+
+.epic .setup-steps {
+  margin-bottom: var(--space-4);
+}
+
+.setup-steps .passed .step-number {
+  border-color: var(--good);
+  color: var(--good);
+}
+
+.epic-note {
+  max-width: 62ch;
+  margin-top: var(--space-3);
+  color: var(--ink-secondary);
+  overflow-wrap: anywhere;
+}
+
+.epic-status {
+  color: var(--critical);
+  font-size: var(--text-small);
+  overflow-wrap: anywhere;
+}
+
+.epic-section,
+.epic-fold {
+  margin-top: var(--space-5);
+  padding-top: var(--space-4);
+  border-top: 1px solid var(--line);
+}
+
+.epic > div > .epic-section:last-child {
+  padding-bottom: var(--space-6);
+}
+
+.epic-section .app-question:first-child {
+  border-top: 0;
+}
+
+.epic-fold summary {
+  width: fit-content;
+  color: var(--ink-secondary);
+  font-size: var(--text-small);
+  cursor: pointer;
+}
+
+.epic-fold pre {
+  max-height: 360px;
+  margin: var(--space-2) 0 0;
+  padding: var(--space-3) var(--space-4);
+  overflow: auto;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-panel);
+  background: var(--surface-sunken);
+  font-size: var(--text-meta);
+  line-height: 1.55;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.epic-charter-text {
+  margin-top: var(--space-3);
+}
+
+.epic-form {
+  display: grid;
+  gap: var(--space-4);
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.epic-fields {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-4);
+}
+
+.epic-field :is(input, select, textarea),
+.epic-charter {
+  width: 100%;
+  max-width: none;
+}
+
+.epic-field input {
+  min-height: var(--control);
+}
+
+.epic-field :is(input, textarea),
+.epic-charter {
+  padding: var(--space-1) var(--space-2);
+}
+
+.epic-field textarea,
+.epic-charter {
+  padding: var(--space-2) var(--space-3);
+  resize: vertical;
+  font-size: var(--text-small);
+  line-height: 1.5;
+}
+
+.epic-edit {
+  display: grid;
+  gap: var(--space-3);
+  margin-top: var(--space-3);
+}
+
+.epic-ask {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2) var(--space-3);
+  margin-top: var(--space-2);
+}
+
+.epic-writing {
+  flex: 1 1 240px;
+  margin: 0;
 }
 
 /* Setup: link accounts, then instructions and MCP servers. It replaces the dashboard while open. */
@@ -2225,6 +2385,14 @@ dialog input[type="text"] {
     padding: var(--space-5) var(--space-4) 0;
   }
 
+  .epic {
+    padding: var(--space-4) var(--space-4) 0;
+  }
+
+  .epic-fields {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
   .mcp-fields {
     grid-template-columns: minmax(0, 1fr);
   }
@@ -2237,6 +2405,7 @@ dialog input[type="text"] {
   select,
   input[type="search"],
   input[type="text"],
+  input[type="number"],
   input[type="password"] {
     min-height: 44px;
   }
