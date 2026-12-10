@@ -168,6 +168,8 @@ interface Saved {
   /** When each build started, for the daily cap. */
   started: number[];
   builds: Build[];
+  /** Whether makers were recorded as each model started. Files from before that lack this. */
+  tracksMakers: true;
 }
 
 export interface AutopilotView {
@@ -722,6 +724,9 @@ const PATH_START = "\\s(\\[{<>\"'`*|,;";
 /** A line number after a path, or a range of them. */
 const PATH_LINE = /(?::|#L)(\d+)(?:-L?(\d+))?(?::\d+)?$/;
 
+/** The place in a file that a link names: letters, digits, _ and - in any script, or escapes. */
+const FRAGMENT = /#(?:[\p{L}\p{M}\p{N}_-]|%[\da-f]{2})+$/iu;
+
 /** One folder or file name with its escapes, such as %20, undone. */
 function unescaped(name: string): string {
   try {
@@ -769,7 +774,7 @@ export function repoLinks(text: string, worktree: string, repo: string, sha: str
       .replaceAll("\\", "/");
     // Taken off before the file's name is unescaped, so nothing in the name is read as one.
     const line = PATH_LINE.exec(rest);
-    const suffix = line?.[0] ?? /#[\w-]+$/.exec(rest)?.[0] ?? "";
+    const suffix = line?.[0] ?? FRAGMENT.exec(rest)?.[0] ?? "";
     const names = rest
       .slice(0, rest.length - suffix.length)
       .split("/")
@@ -902,10 +907,22 @@ export class Autopilot {
   }
 
   private load(): Saved {
-    const empty: Saved = { paused: false, maxPerDay: null, started: [], builds: [] };
+    const empty: Saved = {
+      paused: false,
+      maxPerDay: null,
+      started: [],
+      builds: [],
+      tracksMakers: true,
+    };
     if (!this.deps.file) return empty;
     try {
       const data = JSON.parse(readFileSync(this.deps.file, "utf8")) as Partial<Saved>;
+      // Worked out once, as the file is first read: a model that starts later says nothing about
+      // the ones before it, so makers that can't be known now stay unknown.
+      const makers = (build: Build): string[] | null => {
+        if (data.tracksMakers || build.makers?.length) return build.makers ?? null;
+        return build.makers === null ? null : this.makersOf(build.models);
+      };
       return {
         paused: data.paused === true,
         maxPerDay: validCap(data.maxPerDay) ? data.maxPerDay : null,
@@ -917,9 +934,10 @@ export class Autopilot {
               pending: build.pending ?? null,
               handback: build.handback ?? null,
               cleanup: build.cleanup ?? false,
-              makers: build.makers ?? null,
+              makers: makers(build),
             }))
           : [],
+        tracksMakers: true,
       };
     } catch {
       return empty;
@@ -1440,7 +1458,6 @@ export class Autopilot {
       const carryOn = earlier !== null;
       // Starting over from the base, nothing an earlier build did is in this one.
       if (!carryOn) Object.assign(build, { models: [], makers: [] });
-      else build.makers ??= this.makersOf(build.models);
       const target = this.freeWorktree(info, issue.number);
       let branch: string;
       let add: string[];

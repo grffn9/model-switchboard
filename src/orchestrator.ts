@@ -221,6 +221,8 @@ const REPO_NOTES = ["README.md", "AGENTS.md", "CLAUDE.md"];
 const MAX_NOTE = 12_000;
 const MAX_FINDINGS = 6_000;
 const MAX_FILES = 400;
+/** The title of the pull request that brings a repo's tests in line with an edited charter. */
+const reviseTitle = (name: string) => `Bring ${name}'s tests in line`;
 /** Where an app goes once its repo is set up. */
 const SET_UP = { step: "check", failures: 0, note: "Set up. Checking the app" } as const;
 /** How long an app waits for a free build slot before trying again. */
@@ -1533,7 +1535,7 @@ export class Orchestrator {
       const branch = `switchboard/${app.id}-setup`;
       // Over an earlier try's, which is given up.
       await this.git(["push", "--force", "origin", `HEAD:refs/heads/${branch}`], tree);
-      const title = again ? `Bring ${app.name}'s tests in line` : `Set up ${app.name}`;
+      const title = again ? reviseTitle(app.name) : `Set up ${app.name}`;
       const url = await this.openSetupPr(app, tree, branch, title, setup);
       pr = { url, sha, revise: again };
       this.update(app, {
@@ -1591,21 +1593,28 @@ export class Orchestrator {
    * setup starts over.
    */
   private async mergeSetup(app: App, pr: SetupPr): Promise<void> {
+    const look = async () => {
+      const view = await this.gh(["pr", "view", pr.url, "--json", "state,title"], app.folder);
+      const { state, title } = JSON.parse(view) as { state?: string; title?: string };
+      return { state: state?.toUpperCase(), title };
+    };
+    const before = await look();
+    // One saved before it was recorded says what it's for in its title.
+    const revise = pr.revise ?? before.title === reviseTitle(app.name);
     const startOver = (why: string): never => {
       this.update(app, {
         setupPr: null,
         // Back to what this setup was for: an edited charter's tests, or the repo's first.
-        ...(pr.revise ? { revise: true } : { revise: false, checks: [], acceptance: null }),
+        ...(revise ? { revise: true } : { revise: false, checks: [], acceptance: null }),
       });
       throw new Error(`${why}, so the setup starts over`);
     };
-    const state = async () => {
-      const view = await this.gh(["pr", "view", pr.url, "--json", "state"], app.folder);
-      return (JSON.parse(view) as { state?: string }).state?.toUpperCase();
-    };
-    const before = await state();
-    if (before === "CLOSED") startOver(`${pr.url} was closed without merging`);
-    if (before !== "MERGED") {
+    if (before.state === "CLOSED") startOver(`${pr.url} was closed without merging`);
+    if (before.state !== "MERGED") {
+      // GitHub can't be told which main branch to merge onto, so one that moves in the moment
+      // between this and the merge isn't caught here. Where the branch's own rules refuse that
+      // merge, the next try gets here and starts over. Where they don't, the app's next step
+      // runs every check on the main branch before any goal is built on it.
       await this.git(["fetch", "origin", "--prune"], app.folder);
       try {
         await this.git(["merge-base", "--is-ancestor", `origin/${app.base}`, pr.sha], app.folder);
@@ -1622,7 +1631,7 @@ export class Orchestrator {
         throw new Error(`couldn't merge ${pr.url}: ${message(error)}`, { cause: error });
       }
       // A repo with a merge queue takes the merge without doing it yet.
-      if ((await state()) !== "MERGED") {
+      if ((await look()).state !== "MERGED") {
         throw new Error(`GitHub doesn't show ${pr.url} merged yet`);
       }
     }

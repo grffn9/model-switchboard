@@ -1762,6 +1762,32 @@ test("a build saved before makers were recorded has them worked out from its mod
   }
 });
 
+test("makers that can't be worked out when a build is loaded stay unknown, whoever works on it next", async () => {
+  // What's saved about who worked on a branch, and who may then have, as the next build has it.
+  const carryOn = async (fields: Partial<Build>, tracksMakers?: boolean) => {
+    const file = path.join(tempDir("autopilot-state-"), "autopilot.json");
+    const { deps, github, repo } = setup({ file });
+    const state = { paused: false, started: [], builds: [savedBuild(repo, fields)], tracksMakers };
+    writeFileSync(file, JSON.stringify(state));
+    const autopilot = new Autopilot({ ...deps, file, exec: withBranch(github) });
+    await autopilot.poll();
+    await autopilot.idle();
+    const saved = JSON.parse(readFileSync(file, "utf8")) as { tracksMakers?: boolean };
+    assert.equal(saved.tracksMakers, true);
+    return autopilot.view().builds[0]?.makers;
+  };
+  // Older files hold an empty list for makers nothing recorded.
+  assert.deepEqual(await carryOn({ models: ["same-maker"], makers: [] }), ["Anthropic"]);
+  assert.equal(await carryOn({ models: ["A model since removed"], makers: [] }), null);
+  assert.equal(await carryOn({ models: [], makers: [] }), null);
+  // Newer ones hold it when no model has started.
+  assert.deepEqual(await carryOn({ models: [], makers: [] }, true), ["Anthropic"]);
+  // One already found to be unknown isn't guessed at from the models that worked on it since.
+  for (const tracked of [true, undefined]) {
+    assert.equal(await carryOn({ models: ["same-maker"], makers: null }, tracked), null);
+  }
+});
+
 test("a model that was working when the dashboard stopped is still known after it restarts", async () => {
   const file = path.join(tempDir("autopilot-state-"), "autopilot.json");
   const { autopilot, deps, sessions } = setup({ file, builder: untilStopped });
@@ -2123,6 +2149,9 @@ test("links into the build's worktree point at the pushed commit on GitHub inste
     [posix, `[x](${posix}/src/a%23b.ts:7)`, `[x](${blob}/src/a%23b.ts#L7)`],
     [posix, `[x](${posix}/src/100%.ts)`, `[x](${blob}/src/100%25.ts)`],
     [posix, `[x](${posix}/README.md#setup)`, `[x](${blob}/README.md#setup)`],
+    [posix, `[x](${posix}/README.md#café-设置)`, `[x](${blob}/README.md#café-设置)`],
+    [posix, `[x](${posix}/a%23b.md#caf%C3%A9)`, `[x](${blob}/a%23b.md#caf%C3%A9)`],
+    [posix, `[x](${posix}/docs/c#.md)`, `[x](${blob}/docs/c%23.md)`],
     [posix, `[x](${posix}/src/a.ts#L3-L9)`, `[x](${blob}/src/a.ts#L3-L9)`],
     [posix, `See ${posix}/src/My%20File.ts:3-9.`, "See src/My File.ts:3-9."],
   ];

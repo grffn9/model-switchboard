@@ -1242,6 +1242,60 @@ test("a setup checked against an older main branch starts over instead of mergin
   assert.equal(git.ran(/^gh pr merge/).length, 1);
 });
 
+test("a setup GitHub won't merge, since the main branch moved just then, starts over", async () => {
+  const { deps, git, asked, startInYours, retry } = setup({
+    git: { failures: [{ pattern: /^gh pr merge/, times: 1, output: "not up to date" }] },
+  });
+  let looks = 0;
+  deps.exec = async (file, args, options) => {
+    if (file === "git" && args[0] === "merge-base") {
+      looks += 1;
+      if (looks === 2) throw new ExecError("git merge-base failed", "");
+    }
+    return git.exec(file, args, options);
+  };
+  let app = await startInYours();
+  assert.match(app.note, /couldn't merge .*not up to date/);
+  app = await retry();
+  assert.match(app.note, /main moved on after the setup was checked, so the setup starts over/);
+  // A second failure in a row waits longer.
+  clock.now += 5 * 60_000;
+  app = await retry();
+  assert.equal(app.step, "done", app.note);
+  assert.equal(asked.filter((entry) => entry.kind === "setup").length, 2);
+});
+
+test("a setup's pull request saved before its purpose was has it in its title", async () => {
+  for (const [title, revised] of [
+    ["Bring Trip sharing's tests in line", true],
+    ["Set up Trip sharing", false],
+  ] as const) {
+    const file = path.join(tempDir("apps-state-"), "apps.json");
+    const { deps, git, startInYours } = setup({
+      file,
+      git: { failures: [{ pattern: /^gh pr merge/, times: 1 }] },
+    });
+    await startInYours();
+    const saved = JSON.parse(readFileSync(file, "utf8")) as { apps: App[] };
+    const pr = saved.apps[0]?.setupPr;
+    assert.ok(pr);
+    delete pr.revise;
+    Object.assign(saved.apps[0] as App, { retryAt: 0 });
+    writeFileSync(file, JSON.stringify(saved));
+    deps.exec = async (command, args, options) =>
+      command === "gh" && args[0] === "pr" && args[1] === "view"
+        ? JSON.stringify({ state: "CLOSED", title })
+        : git.exec(command, args, options);
+    const restarted = new Orchestrator(deps);
+    restarted.wake();
+    await restarted.idle();
+    const [app] = restarted.view().apps;
+    assert.match(app?.note ?? "", /was closed without merging, so the setup starts over/);
+    assert.equal(app?.revise, revised);
+    assert.equal(app?.acceptance, revised ? ACCEPTANCE : null);
+  }
+});
+
 test("an app taken off the list lets go of a setup session a restart cut short", async () => {
   const run = setup({
     models: { setup: [{ reply: "CHARTER QUESTION: Public links?", writeAppFile: false }] },
