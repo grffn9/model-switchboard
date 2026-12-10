@@ -23,6 +23,7 @@ import {
   LOCKED,
   Orchestrator,
   parseAppVerdict,
+  parseCharter,
   parsePlan,
   parseRewrite,
   readAppFile,
@@ -58,6 +59,8 @@ interface Models {
   plans?: string[];
   rewrites?: string[];
   verdicts?: string[];
+  /** The charters models write for a draft, in turn. */
+  charters?: string[];
 }
 
 /** One script for every backend, answering by what it is asked. */
@@ -66,6 +69,7 @@ function models(options: Models) {
   const plans = [...(options.plans ?? [])];
   const rewrites = [...(options.rewrites ?? [])];
   const verdicts = [...(options.verdicts ?? ["VERDICT: DONE"])];
+  const charters = [...(options.charters ?? [])];
   const asked: { kind: string; text: string }[] = [];
   const script: Script = async function* (input) {
     const text = prompt(input);
@@ -90,6 +94,9 @@ function models(options: Models) {
     } else if (text.startsWith("An AI agent was building a goal")) {
       asked.push({ kind: "rewrite", text });
       reply = rewrites.shift() ?? "";
+    } else if (/^(Write|Revise) the charter/.test(text)) {
+      asked.push({ kind: "charter", text });
+      reply = charters.shift() ?? "";
     } else if (text.startsWith("Judge whether an app")) {
       asked.push({ kind: "judge", text });
       reply = verdicts.shift() ?? "VERDICT: DONE";
@@ -113,6 +120,8 @@ interface GitOptions {
   revs?: string;
   /** The pull request's state on GitHub before anything merges it. */
   prState?: string;
+  /** The files on the main branch, one per line. */
+  files?: string;
 }
 
 /** A pretend git and gh that records calls and keeps the issues it was asked to make. */
@@ -138,6 +147,7 @@ function fakeGit(options: GitOptions = {}) {
     }
     const [first, second] = args;
     if (file === "git") {
+      if (first === "show" && !second?.endsWith(":CHARTER.md")) return `This is ${second}\n`;
       if (first === "show") {
         charter ??= readFileSync(path.join(cwd, "CHARTER.md"), "utf8");
         return charter;
@@ -154,7 +164,9 @@ function fakeGit(options: GitOptions = {}) {
       if (first === "worktree" && second === "remove") {
         rmSync(args.at(-1) as string, { recursive: true, force: true });
       }
-      if (first === "ls-files" || first === "ls-tree") return "CHARTER.md\npackage.json\n";
+      if (first === "ls-files" || first === "ls-tree") {
+        return options.files ?? "CHARTER.md\npackage.json\n";
+      }
       if (first === "status") return dirty ? "?? CHARTER.md\n" : "";
       if (first === "commit") dirty = false;
       if (first === "rev-parse") return options.revs ?? "c0ffee\nba5e\n";
@@ -896,7 +908,7 @@ test("the app file must name the checks and the acceptance command", () => {
 
 test("an epic in a repo you have is set up by a merged pull request, then built like any app", async () => {
   const file = path.join(tempDir("apps-state-"), "apps.json");
-  const { deps, git, asked, built, checked, sessions, yours, startInYours } = setup({
+  const { orchestrator, deps, git, asked, built, checked, sessions, yours, startInYours } = setup({
     file,
     models: { plans: [plan("Share a trip")] },
     checks: { [ACCEPTANCE]: failing("1 failing: share a trip") },
@@ -910,7 +922,7 @@ test("an epic in a repo you have is set up by a merged pull request, then built 
   // The charter went to main from a throwaway checkout, and the dashboard didn't keep it.
   assert.equal(git.charter(), `# Trip sharing\n\n${CHARTER}\n`);
   assert.ok(git.ran(/^git commit -m Add the charter for Trip sharing$/).length);
-  assert.equal(app.charter, null);
+  assert.equal(orchestrator.view().apps[0]?.charterWaiting, false);
   assert.doesNotMatch(readFileSync(file, "utf8"), /A trip planner for two/);
 
   // The agent worked in a throwaway checkout, listed under your repo, and nothing ran in yours.
@@ -1079,7 +1091,8 @@ test("only a git repo of yours, not in use and not Model Switchboard's own, can 
   writeFileSync(path.join(folder, "worktree", ".git"), "gitdir: elsewhere\n");
   mkdirSync(path.join(yours, ".git"), { recursive: true });
   deps.ownFolder = own;
-  assert.deepEqual(orchestrator.repos([folder]), [{ name: "trip-app", path: yours }]);
+  const trip = { name: "trip-app", path: yours };
+  assert.deepEqual(orchestrator.repos([folder]), [{ ...trip, usedBy: null }]);
 
   const refused = (input: unknown, status: number, why: RegExp) =>
     assert.throws(
@@ -1095,7 +1108,19 @@ test("only a git repo of yours, not in use and not Model Switchboard's own, can 
   deps.ownFolder = undefined;
   await startInYours();
   refused(yours, 409, /Trip sharing is built in that repo/);
-  assert.deepEqual(orchestrator.repos([folder]), [{ name: "model-switchboard", path: own }]);
+  assert.deepEqual(orchestrator.repos([folder]), [
+    { name: "model-switchboard", path: own, usedBy: null },
+    { ...trip, usedBy: "Trip sharing" },
+  ]);
+  // The next one can be drafted there meanwhile, but not started.
+  const next = { name: "Trip export", charter: CHARTER, folder: yours };
+  refused(yours, 409, /Trip sharing is built in that repo/);
+  orchestrator.create({ ...next, draft: true });
+  assert.throws(() => orchestrator.startDraft("trip-export"), /Trip sharing is built in that repo/);
+  assert.equal(orchestrator.view().apps[0]?.step, "draft");
+  orchestrator.remove("trip-sharing");
+  assert.equal(orchestrator.startDraft("trip-export").apps[0]?.step, "create");
+  await orchestrator.idle();
 });
 
 test("another clone of Model Switchboard is refused before anything is pushed to it", async () => {
@@ -1106,4 +1131,259 @@ test("another clone of Model Switchboard is refused before anything is pushed to
   assert.equal(app.step, "create");
   assert.match(app.note, /can't be built in Model Switchboard's own repo/);
   assert.equal(git.ran(/^git push/).length, 0);
+});
+
+test("a draft is saved and renamed with nothing made, then starts as any app", async () => {
+  const file = path.join(tempDir("apps-state-"), "apps.json");
+  const { orchestrator, deps, git, folder, settle } = setup({ file });
+  const drafted = orchestrator.create({ name: "Trips", charter: "", draft: true });
+  assert.equal(drafted.apps[0]?.step, "draft");
+  await settle();
+  orchestrator.wake();
+  await settle();
+  assert.equal(git.calls.length, 0);
+  assert.equal(existsSync(path.join(folder, "trips")), false);
+
+  assert.throws(() => orchestrator.startDraft("trips"), /Write the app's charter/);
+  assert.throws(() => orchestrator.saveDraft("trips", { name: "", charter: "" }), /a name of 1/);
+  const saved = orchestrator.saveDraft("trips", { name: "Trip planner", charter: CHARTER });
+  assert.equal(saved.id, "trip-planner");
+  assert.deepEqual(await orchestrator.charter("trip-planner"), {
+    charter: CHARTER,
+    waiting: false,
+  });
+  assert.equal(saved.apps[0]?.charterWaiting, false, "a draft's charter waits for nothing");
+
+  // It's there after a restart, and can be started then.
+  const restarted = new Orchestrator(deps);
+  assert.equal(restarted.view().apps[0]?.name, "Trip planner");
+  restarted.startDraft("trip-planner");
+  await restarted.idle();
+  assert.equal(restarted.view().apps[0]?.step, "done");
+  const written = readFileSync(path.join(folder, "trip-planner", "CHARTER.md"), "utf8");
+  assert.equal(written, `# Trip planner\n\n${CHARTER}\n`);
+  assert.throws(() => restarted.startDraft("trip-planner"), /has already started/);
+  assert.throws(
+    () => restarted.saveDraft("trip-planner", { name: "X", charter: "" }),
+    /has already started/,
+  );
+});
+
+test("drafts can't share a name, and one can be deleted", () => {
+  const { orchestrator } = setup();
+  orchestrator.create({ name: "Trips", charter: "", draft: true });
+  orchestrator.create({ name: "Maps", charter: "", draft: true });
+  assert.throws(
+    () => orchestrator.saveDraft("maps", { name: "Trips", charter: "" }),
+    /called trips/,
+  );
+  assert.deepEqual(
+    orchestrator.remove("maps").apps.map((app) => app.id),
+    ["trips"],
+  );
+});
+
+const WRITTEN = "A planner.\n\n## Done when\n- You can add a stop.";
+
+test("a model writes a draft's charter, then changes it as asked", async () => {
+  const { orchestrator, asked, settle } = setup({
+    models: {
+      charters: [`# Trips\n\n${WRITTEN}`, `${WRITTEN}\n- You can share it.`],
+    },
+  });
+  orchestrator.create({ name: "Trips", charter: "", draft: true });
+  assert.throws(() => orchestrator.writeCharter("trips", "  "), /Say what you want built/);
+  const writing = orchestrator.writeCharter("trips", "Plan a trip for two.");
+  assert.equal(writing.apps[0]?.writing, true);
+  // Nothing else changes it meanwhile.
+  for (const change of [
+    () => orchestrator.saveDraft("trips", { name: "Trips", charter: "Mine" }),
+    () => orchestrator.startDraft("trips"),
+    () => orchestrator.writeCharter("trips", "Again"),
+    () => orchestrator.remove("trips"),
+  ]) {
+    assert.throws(change, /still writing the charter/);
+  }
+  const app = await settle();
+  assert.equal(app.writing, false);
+  assert.equal(app.step, "draft", "it waits for you to start it");
+  assert.match(app.note, /wrote the charter\. Read it through/);
+  assert.equal((await orchestrator.charter("trips")).charter, WRITTEN, "with no title");
+  assert.match(asked[0]?.text ?? "", /an app to be built from scratch/);
+  assert.match(asked[0]?.text ?? "", /Plan a trip for two\./);
+
+  orchestrator.writeCharter("trips", "Let them share it.");
+  await settle();
+  assert.match(asked[1]?.text ?? "", /^Revise the charter of Trips/);
+  assert.match(asked[1]?.text ?? "", /Let them share it\.[^]*You can add a stop\./);
+  assert.match((await orchestrator.charter("trips")).charter, /You can share it\.$/);
+});
+
+test("a charter for a repo you have is written from what the repo says about itself", async () => {
+  const { orchestrator, git, asked, yours, settle } = setup({
+    models: { charters: [WRITTEN] },
+    git: { files: "README.md\nsrc/app.ts\n" },
+  });
+  mkdirSync(path.join(yours, ".git"), { recursive: true });
+  orchestrator.create({ name: "Sharing", charter: "", folder: yours, draft: true });
+  orchestrator.writeCharter("sharing", "Let people share a trip.");
+  await settle();
+  const text = asked[0]?.text ?? "";
+  assert.match(text, /a repo that already holds a working app/);
+  assert.match(text, /README\.md:\n\nThis is origin\/main:README\.md/);
+  assert.match(text, /Its files:\n\nREADME\.md\nsrc\/app\.ts/);
+  assert.doesNotMatch(text, /AGENTS\.md:/, "only files that are there are read");
+  assert.equal(git.ran(/^git (push|commit|worktree)/).length, 0);
+});
+
+test("a charter that isn't written leaves the draft as it was, and says why", async () => {
+  // Neither reply says what done means.
+  const { orchestrator, deps, settle } = setup({
+    file: path.join(tempDir("apps-state-"), "apps.json"),
+    models: { charters: ["A planner.", "## Goals\nPlan."] },
+  });
+  orchestrator.create({ name: "Trips", charter: "Mine", draft: true });
+  orchestrator.writeCharter("trips", "Plan a trip.");
+  const app = await settle();
+  assert.equal(app.writing, false);
+  assert.match(app.note, /The charter wasn't written: no model wrote a charter/);
+  assert.equal((await orchestrator.charter("trips")).charter, "Mine");
+
+  // A restart partway lets you try again.
+  const saved = JSON.parse(readFileSync(deps.file as string, "utf8")) as { apps: App[] };
+  (saved.apps[0] as App).writing = true;
+  writeFileSync(deps.file as string, JSON.stringify(saved));
+  const restarted = new Orchestrator(deps).view().apps[0];
+  assert.equal(restarted?.writing, false);
+  assert.match(restarted?.note ?? "", /stopped before the charter was written/);
+});
+
+test("a model's charter is taken without a fence or title, and only if it says what done means", () => {
+  assert.equal(parseCharter(WRITTEN), WRITTEN);
+  assert.equal(parseCharter(`# Trips\n\n${WRITTEN}\n`), WRITTEN);
+  assert.equal(parseCharter(`\`\`\`markdown\n${WRITTEN}\n\`\`\``), WRITTEN);
+  assert.equal(parseCharter("A planner."), null);
+  assert.equal(parseCharter("```\n## Done when\n``` is how it starts"), null);
+  assert.equal(parseCharter(`${WRITTEN}${"x".repeat(50_000)}`), null);
+});
+
+const EDITED = "# Trip planner\n\nFor three.\n\n## Done when\n- You can share a trip.\n";
+
+test("an edit during a build goes in after it, and the acceptance tests follow before the next goal", async () => {
+  const { orchestrator, deps, git, asked, start } = setup({
+    models: { plans: [plan("Add stops")] },
+    checks: { [ACCEPTANCE]: failing("not yet") },
+  });
+  let during: { pushed: string | null; waiting: boolean | undefined } | null = null;
+  deps.autopilot = {
+    buildIssue: async () => {
+      const { charter } = await orchestrator.charter("trip-planner");
+      const view = await orchestrator.editCharter("trip-planner", {
+        charter: EDITED,
+        was: charter,
+      });
+      during = { pushed: git.charter(), waiting: view.apps[0]?.charterWaiting };
+      assert.deepEqual(await orchestrator.charter("trip-planner"), {
+        charter: EDITED,
+        waiting: true,
+      });
+      return { state: "merged", note: "", handback: null } as unknown as Build;
+    },
+  };
+  const app = await start();
+  assert.deepEqual(during, { pushed: `# Trip planner\n\n${CHARTER}\n`, waiting: true });
+  assert.equal(app.step, "done");
+  assert.equal(git.charter(), EDITED);
+  assert.equal(git.ran(/^git commit -m Update the charter$/).length, 1);
+  assert.deepEqual(
+    asked.map((entry) => entry.kind),
+    ["setup", "plan", "setup", "judge"],
+  );
+  assert.match(asked[2]?.text ?? "", /^Set up this repo again for Trip planner/);
+  assert.match(asked[2]?.text ?? "", /in the repo's main checkout/);
+  assert.match(asked[3]?.text ?? "", /For three\./);
+  assert.equal(app.revise, false);
+  assert.equal(orchestrator.view().apps[0]?.charterWaiting, false);
+});
+
+test("editing a finished app's charter sets it going again, in your repo by another pull request", async () => {
+  const { orchestrator, git, asked, startInYours, settle } = setup();
+  assert.equal((await startInYours()).step, "done");
+  const { charter } = await orchestrator.charter("trip-sharing");
+  await orchestrator.editCharter("trip-sharing", { charter: EDITED, was: charter });
+  const app = await settle();
+  assert.equal(app.step, "done");
+  assert.equal(git.charter(), EDITED);
+  const titles = git
+    .ran(/^gh pr create/)
+    .map(({ args }) => args[args.indexOf("--title") + 1] ?? "");
+  assert.deepEqual(titles, ["Set up Trip sharing", "Bring Trip sharing's tests in line"]);
+  const again = asked.filter((entry) => entry.kind === "setup")[1]?.text ?? "";
+  assert.match(again, /^Set up this repo again[^]*in a worktree of its main branch/);
+});
+
+test("an edit of a charter that has changed since is refused, and one that changes nothing does nothing", async () => {
+  const { orchestrator, git, start } = setup();
+  await start();
+  const { charter } = await orchestrator.charter("trip-planner");
+  const before = git.ran(/^git push/).length;
+  const conflict = (error: AppError) =>
+    error.status === 409 && /changed while you were editing/.test(error.message);
+  for (const was of ["Something older", undefined]) {
+    await assert.rejects(
+      orchestrator.editCharter("trip-planner", { charter: EDITED, was }),
+      conflict,
+    );
+  }
+  await assert.rejects(
+    orchestrator.editCharter("trip-planner", { charter: "  ", was: charter }),
+    /Write the app's charter/,
+  );
+  const same = await orchestrator.editCharter("trip-planner", { charter, was: charter });
+  assert.equal(same.apps[0]?.charterWaiting, false);
+  await orchestrator.idle();
+  assert.equal(git.ran(/^git push/).length, before);
+  await assert.rejects(orchestrator.charter("gone"), (error: AppError) => error.status === 404);
+});
+
+test("an edit waits while an app is paused, and answers go in with it", async () => {
+  const { orchestrator, git, settle, start } = setup({
+    models: {
+      plans: [
+        JSON.stringify({ title: "Add stops", goal: "Stops.", questions: ["Which currency?"] }),
+      ],
+    },
+    checks: { [ACCEPTANCE]: failing("not yet") },
+    builds: [null],
+  });
+  await start();
+  orchestrator.setPaused("trip-planner", true);
+  const { charter } = await orchestrator.charter("trip-planner");
+  await orchestrator.editCharter("trip-planner", { charter: EDITED, was: charter });
+  const question = orchestrator.view().apps[0]?.questions[0];
+  orchestrator.answer("trip-planner", question?.id, "Euros.");
+  await settle();
+  assert.equal(git.charter(), charter, "nothing is pushed while it's paused");
+
+  clock.now += 5 * 60_000;
+  orchestrator.setPaused("trip-planner", false);
+  assert.equal((await settle()).step, "done");
+  assert.equal(
+    git.charter(),
+    `${EDITED.trimEnd()}\n\n## Decisions\n\n- **Which currency?** Euros.\n`,
+  );
+});
+
+test("a new app's charter can be edited before its repo is made", async () => {
+  const { orchestrator, git, folder, start, retry } = setup({
+    git: { failures: [{ pattern: /^gh repo create/, times: 1 }] },
+  });
+  assert.equal((await start()).step, "create");
+  const { charter } = await orchestrator.charter("trip-planner");
+  assert.equal(charter, `# Trip planner\n\n${CHARTER}\n`);
+  await orchestrator.editCharter("trip-planner", { charter: EDITED, was: charter });
+  assert.equal(readFileSync(path.join(folder, "trip-planner", "CHARTER.md"), "utf8"), EDITED);
+  const app = await retry();
+  assert.equal(app.step, "done");
+  assert.equal(git.ran(/^git commit -m Update the charter$/).length, 0);
 });

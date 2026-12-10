@@ -34,12 +34,15 @@ import type { AppsConfig, AutopilotRepo } from "./types.ts";
 type Env = Record<string, string | undefined>;
 
 /**
- * Where an app is in its build: making its repo, setting it up, checking the whole app, picking
- * the next goal, building it, or deciding how a goal that came back goes on.
+ * Where an app is in its build: a draft you haven't started, making its repo, setting it up,
+ * checking the whole app, picking the next goal, building it, or deciding how a goal that came
+ * back goes on.
  */
-export type AppStep = "create" | "scaffold" | "check" | "plan" | "build" | "answer" | "done";
+export type AppStep =
+  "draft" | "create" | "scaffold" | "check" | "plan" | "build" | "answer" | "done";
 
 const STEP_NAMES: Record<AppStep, string> = {
+  draft: "draft",
   create: "repo",
   scaffold: "setup",
   check: "app check",
@@ -87,8 +90,15 @@ export interface App {
   base: string;
   /** Whether the repo was yours before: its setup then keeps out of your checkout. */
   existing?: boolean;
-  /** A charter still to be pushed to a repo of yours. Kept here only until then, like answers. */
+  /**
+   * A charter that isn't in the repo yet: a draft's, one for a repo of yours, or your edit of one.
+   * Kept here only until it's pushed, like answers.
+   */
   charter?: string | null;
+  /** Whether a model is writing a draft's charter. */
+  writing?: boolean;
+  /** Whether you edited the charter after the acceptance tests were written from it. */
+  revise?: boolean;
   /** The pull request that sets up a repo of yours, once it's open, and the commit it was made at. */
   setupPr?: { url: string; sha: string } | null;
   step: AppStep;
@@ -121,15 +131,29 @@ export interface App {
   updatedAt: number;
 }
 
+/** An app as the dashboard lists it: its charter is asked for on its own. */
+export interface AppEntry extends Omit<App, "charter"> {
+  /** Whether an edit of the charter waits to be pushed to the repo. */
+  charterWaiting: boolean;
+}
+
 export interface AppsView {
   folder: string;
-  apps: App[];
+  apps: AppEntry[];
+}
+
+/** What you type for an app: as it comes from the dashboard, so nothing is sure of its type. */
+export interface AppInput {
+  name: unknown;
+  charter: unknown;
+  /** A repo of yours to build in; none makes a new one. */
+  folder?: unknown;
 }
 
 export class AppError extends Error {
-  readonly status: 400 | 404 | 409;
+  readonly status: 400 | 404 | 409 | 502;
 
-  constructor(status: 400 | 404 | 409, text: string) {
+  constructor(status: 400 | 404 | 409 | 502, text: string) {
     super(text);
     this.name = "AppError";
     this.status = status;
@@ -173,6 +197,10 @@ const OWN =
 const MAX_FAILURES = 3;
 const MAX_NAME = 60;
 const MAX_CHARTER = 50_000;
+const MAX_IDEA = 10_000;
+/** The files that say what a repo is, for a charter of work in it, and how much of each is read. */
+const REPO_NOTES = ["README.md", "AGENTS.md", "CLAUDE.md"];
+const MAX_NOTE = 12_000;
 const MAX_FINDINGS = 6_000;
 const MAX_FILES = 400;
 /** Where an app goes once its repo is set up. */
@@ -242,6 +270,75 @@ export function existingSetupPrompt(name: string): string {
     "",
     "Never spend money, create accounts or API keys, deploy or publish anything. If the repo can't be set up without a decision only the charter's author can make, reply with only a line that starts CHARTER QUESTION: and asks it. Otherwise reply with a short summary of the setup.",
   ].join("\n");
+}
+
+/** What the agent is asked when you've edited the charter of an app that is already set up. */
+export function reviseSetupPrompt(name: string, existing: boolean): string {
+  return [
+    `Set up this repo again for ${name}: its author has edited ${CHARTER} since the acceptance tests were written from it, and other AI agents build toward those tests one goal at a time with no one watching. ${existing ? "You're in a worktree of its main branch." : "You're in the repo's main checkout."} Only bring the setup in line: don't build anything the charter asks for, and leave the app's code as it is.`,
+    "",
+    `1. Read ${CHARTER}, and how it changed: \`git log -p -- ${CHARTER}\`.`,
+    `2. Bring the acceptance tests under ${LOCKED} in line with what the charter says done means now: add tests for what it newly asks, change the ones that test something it changed, and remove only those for what it no longer asks. Leave the rest as they are. New tests fail until the work is built, which is expected. Test what a user of the app would see, not internal names.`,
+    `3. If its non-goals or constraints changed, bring the rules AGENTS.md took from them in line.`,
+    `4. Keep ${APP_FILE.replaceAll("\\", "/")} as {"checks": [...], "acceptance": "..."}, changing it only if it's wrong now. "acceptance" must name the ${LOCKED} folder itself.`,
+    existing
+      ? "5. Make sure the checks pass, with your changes in place. Commit in small steps on what's checked out. Don't make a branch, push or open a pull request."
+      : "5. Make sure the checks pass, and commit in small steps. Don't push.",
+    "",
+    "Never spend money, create accounts or API keys, deploy or publish anything. If the change needs a decision only the charter's author can make, reply with only a line that starts CHARTER QUESTION: and asks it. Otherwise reply with a short summary of what you changed.",
+  ].join("\n");
+}
+
+/** What a model is asked to write a charter from what you say you want. */
+export function charterPrompt(input: {
+  name: string;
+  /** What you asked for: what to build, or what to change in the charter there is. */
+  idea: string;
+  /** The charter so far, which the idea then changes. */
+  charter?: string | null;
+  /** What the repo says about itself, for work in one you already have. */
+  repo?: string | null;
+}): string {
+  const { name, idea, charter, repo } = input;
+  return [
+    `${charter ? "Revise" : "Write"} the charter of ${name}${repo ? ", work to be done in a repo that already holds a working app" : ", an app to be built from scratch"}. AI agents will build it from this charter alone, with no one watching: one writes end-to-end acceptance tests from its "Done when" points, a planner picks the goals to build one at a time, and a model judges the result against it. The author reads and edits your ${charter ? "revision" : "draft"} before anything starts.`,
+    "",
+    "Write it in Markdown, in these parts:",
+    repo
+      ? "- First, with no heading: what to add or change, who it's for and what they can do with it once it's done. Don't describe what the app already does."
+      : "- First, with no heading: what the app is, who it's for and what they can do with it.",
+    '- "## Non-goals": what it must not do or include.',
+    `- "## Constraints": the stack, platforms, data and privacy, and anything else that's fixed.${repo ? " Say what works today and must keep working." : ""}`,
+    '- "## Done when": what a user can do once it\'s finished, one point each. Make each one something an automated test can show, and cover everything the author asked for.',
+    '- "## Open questions": only decisions that change what done means, for the author to settle before starting. Leave it out when there are none.',
+    "",
+    `Stay with what the author asked for. Where they left something open, choose the plainest option that fits and mark it "(assumed)", so they can see it. Nothing in it may need money spent, an account or API key created, anything deployed or published, or a legal decision. Keep it under 6,000 characters. Reply with only the charter, with no title.`,
+    "",
+    charter
+      ? "What the author wants changed, in their words:"
+      : "What the author asked for, in their words:",
+    "",
+    idea.trim(),
+    ...(charter
+      ? ["", "The charter so far. Keep what they didn't ask to change:", "", charter.trim()]
+      : []),
+    ...(repo ? ["", "The repo it's for:", "", repo.trim()] : []),
+  ].join("\n");
+}
+
+/**
+ * The charter in a model's reply, without a code fence around it or a title, or null when it
+ * doesn't say what done means.
+ */
+export function parseCharter(text: string): string | null {
+  const fenced = /^```(?:markdown|md)?[ \t]*\r?\n([\s\S]*)\r?\n```$/i.exec(text.trim())?.[1];
+  const charter = (fenced ?? text)
+    .trim()
+    .replace(/^#[ \t]+[^\n]*\n+/, "")
+    .trim();
+  const headings = headingLevels(charter.split(/\r?\n/));
+  const done = headings.some(({ level, title }) => level > 0 && /^done when:?$/i.test(title));
+  return done && charter.length <= MAX_CHARTER ? charter : null;
 }
 
 /** Reads the setup's app file: the checks and the acceptance command, or what's wrong with it. */
@@ -435,7 +532,6 @@ export function parseAppVerdict(text: string): { done: boolean; findings: string
   };
 }
 
-/** The charter with your answers added under a Decisions heading. */
 /** One answer as the charter records it. */
 export function decisionLine({ question, answer }: { question: string; answer: string }): string {
   return `- **${question.replace(/\s+/g, " ").trim()}** ${answer.replace(/\s+/g, " ").trim()}`;
@@ -508,7 +604,16 @@ export class Orchestrator {
     if (!this.deps.file) return [];
     try {
       const data = JSON.parse(readFileSync(this.deps.file, "utf8")) as { apps?: App[] };
-      return Array.isArray(data.apps) ? data.apps : [];
+      const apps = Array.isArray(data.apps) ? data.apps : [];
+      return apps.map((app) =>
+        app.writing
+          ? {
+              ...app,
+              writing: false,
+              note: "The dashboard stopped before the charter was written.",
+            }
+          : app,
+      );
     } catch {
       return [];
     }
@@ -560,7 +665,12 @@ export class Orchestrator {
   }
 
   view(): AppsView {
-    return { folder: this.deps.config.folder, apps: structuredClone(this.apps) };
+    const apps = this.apps.map(({ charter, ...app }) => ({
+      ...app,
+      // Until the repo has a charter, the one kept here isn't an edit of it.
+      charterWaiting: !["draft", "create"].includes(app.step) && typeof charter === "string",
+    }));
+    return { folder: this.deps.config.folder, apps: structuredClone(apps) };
   }
 
   private find(id: string): App {
@@ -571,17 +681,24 @@ export class Orchestrator {
 
   /**
    * The git repos directly inside `roots` that an app can be built in: main checkouts, but not
-   * Model Switchboard's own, nor one an app in the list is already built in.
+   * Model Switchboard's own. One an app in the list is built in says so, since another can be
+   * drafted for it but not started.
    */
-  repos(roots: string[]): FolderEntry[] {
+  repos(roots: string[]): (FolderEntry & { usedBy: string | null })[] {
     const { ownFolder } = this.deps;
-    return listFolders(roots).filter(
-      ({ path: folder }) =>
-        // A worktree's .git is a file, and it counts as its main checkout.
-        statSync(path.join(folder, ".git"), { throwIfNoEntry: false })?.isDirectory() &&
-        !(ownFolder && sameFolder(folder, ownFolder)) &&
-        !this.apps.some((app) => sameFolder(app.folder, folder)),
-    );
+    return listFolders(roots)
+      .filter(
+        ({ path: folder }) =>
+          // A worktree's .git is a file, and it counts as its main checkout.
+          statSync(path.join(folder, ".git"), { throwIfNoEntry: false })?.isDirectory() &&
+          !(ownFolder && sameFolder(folder, ownFolder)),
+      )
+      .map((entry) => ({ ...entry, usedBy: this.builtIn(entry.path)?.name ?? null }));
+  }
+
+  /** The app being built in a folder, if any. A draft isn't built anywhere yet. */
+  private builtIn(folder: string): App | undefined {
+    return this.apps.find((app) => app.step !== "draft" && sameFolder(app.folder, folder));
   }
 
   /** The main checkout of a repo of yours that an app can be built in. */
@@ -593,58 +710,64 @@ export class Orchestrator {
       throw new AppError(400, `${found} isn't in a git repo`);
     }
     if (this.deps.ownFolder && sameFolder(root, this.deps.ownFolder)) throw new AppError(400, OWN);
-    const other = this.apps.find((app) => sameFolder(app.folder, root));
-    if (other) {
-      throw new AppError(409, `${other.name} is built in that repo: remove it from the list first`);
-    }
     return root;
   }
 
-  /**
-   * Starts an app from your charter, with nothing made until the first step runs but a new app's
-   * folder: one for its repo under the apps folder, with the charter in it. With `folder`, the
-   * app is built in the repo of yours there instead.
-   */
-  create(input: { name: unknown; charter: unknown; folder?: unknown }): AppsView {
+  /** An app's name and charter from what you typed, or what's wrong with them. */
+  private readInput(input: { name: unknown; charter: unknown }): { name: string; charter: string } {
     const name = typeof input.name === "string" ? input.name.replace(/\s+/g, " ").trim() : "";
-    const charter = typeof input.charter === "string" ? input.charter.trim() : "";
     if (!name || name.length > MAX_NAME) {
       throw new AppError(400, `Give the app a name of 1 to ${MAX_NAME} characters`);
     }
-    if (!charter) throw new AppError(400, "Write the app's charter");
+    return { name, charter: this.readCharter(input.charter) };
+  }
+
+  private readCharter(input: unknown): string {
+    const charter = typeof input === "string" ? input.trim() : "";
     if (charter.length > MAX_CHARTER) {
       throw new AppError(
         400,
         `Keep the charter under ${MAX_CHARTER.toLocaleString("en")} characters`,
       );
     }
+    return charter;
+  }
+
+  /** The id and folder of an app with this name, taken by neither another app nor a folder. */
+  private place(
+    name: string,
+    folder: unknown,
+    self?: App,
+  ): Pick<App, "id" | "folder"> & { existing: boolean } {
     const id = slugify(name);
-    const existing = input.folder !== undefined && input.folder !== null;
-    const folder = existing ? this.ownRepo(input.folder) : path.join(this.deps.config.folder, id);
-    if (this.apps.some((app) => app.id === id) || (!existing && existsSync(folder))) {
+    const existing = folder !== undefined && folder !== null;
+    const where = existing ? this.ownRepo(folder) : path.join(this.deps.config.folder, id);
+    const taken = this.apps.some((app) => app !== self && app.id === id);
+    if (taken || (!existing && existsSync(where))) {
       throw new AppError(409, `There is already a folder or app called ${id}`);
     }
-    // The charter lives in the app's repo, not in the dashboard's files. Your own checkout is left
-    // alone, so a charter for it waits here until it's pushed.
-    const text = `# ${name}\n\n${charter}\n`;
-    if (!existing) {
-      mkdirSync(folder, { recursive: true });
-      writeFileSync(path.join(folder, CHARTER), text);
-    }
+    return { id, folder: where, existing };
+  }
+
+  /**
+   * Starts an app from your charter, or with `draft` only saves it for you to go on with. With
+   * `folder`, the app is built in the repo of yours there instead of a new one.
+   */
+  create(input: AppInput & { draft?: unknown }): AppsView {
+    const { name, charter } = this.readInput(input);
+    if (!charter && !input.draft) throw new AppError(400, "Write the app's charter");
     const now = this.now();
-    this.apps.unshift({
-      id,
+    const app: App = {
+      ...this.place(name, input.folder),
       name,
-      folder,
       repo: null,
       url: null,
       base: "main",
-      existing,
-      charter: existing ? text : null,
+      charter,
       setupPr: null,
-      step: "create",
+      step: "draft",
       paused: false,
-      note: existing ? "Adding the charter to the repo" : "Making the repo",
+      note: "",
       checks: [],
       acceptance: null,
       goals: [],
@@ -658,8 +781,189 @@ export class Orchestrator {
       sessionId: null,
       createdAt: now,
       updatedAt: now,
-    });
+    };
+    if (!input.draft) this.begin(app);
+    this.apps.unshift(app);
     this.save();
+    this.tick();
+    return this.view();
+  }
+
+  /**
+   * Takes a draft to its first step, with nothing made until that runs but a new app's folder:
+   * one for its repo under the apps folder, with the charter in it.
+   */
+  private begin(app: App): void {
+    const { charter } = app;
+    if (!charter) throw new AppError(400, "Write the app's charter");
+    // Looked at again, since a draft may have waited a while.
+    Object.assign(app, this.place(app.name, app.existing ? app.folder : null, app));
+    const other = this.builtIn(app.folder);
+    if (other) {
+      throw new AppError(409, `${other.name} is built in that repo: remove it from the list first`);
+    }
+    // The charter lives in the app's repo, not in the dashboard's files. Your own checkout is left
+    // alone, so a charter for it waits here until it's pushed.
+    const text = `# ${app.name}\n\n${charter}\n`;
+    if (!app.existing) {
+      mkdirSync(app.folder, { recursive: true });
+      writeFileSync(path.join(app.folder, CHARTER), text);
+    }
+    Object.assign(app, {
+      charter: app.existing ? text : null,
+      step: "create",
+      note: app.existing ? "Adding the charter to the repo" : "Making the repo",
+    });
+  }
+
+  private findDraft(id: string): App {
+    const app = this.find(id);
+    if (app.step !== "draft") throw new AppError(409, `${app.name} has already started`);
+    if (app.writing) throw new AppError(409, "A model is still writing the charter");
+    return app;
+  }
+
+  /**
+   * Saves a draft's name, charter and repo. Its id follows its name, so the view comes with the
+   * id it has now.
+   */
+  saveDraft(id: string, input: AppInput): AppsView & { id: string } {
+    const app = this.findDraft(id);
+    const { name, charter } = this.readInput(input);
+    const place = this.place(name, input.folder, app);
+    this.update(app, { ...place, name, charter, note: "" });
+    return { ...this.view(), id: app.id };
+  }
+
+  /** Starts a draft. */
+  startDraft(id: string): AppsView {
+    const app = this.findDraft(id);
+    this.begin(app);
+    this.update(app, {});
+    this.tick();
+    return this.view();
+  }
+
+  /**
+   * Has a model write a draft's charter from what you say you want, or change the one it has. The
+   * draft can't be edited until it's done.
+   */
+  writeCharter(id: string, idea: unknown): AppsView {
+    const app = this.findDraft(id);
+    const asked = typeof idea === "string" ? idea.trim() : "";
+    if (!asked) throw new AppError(400, "Say what you want built");
+    if (asked.length > MAX_IDEA) {
+      throw new AppError(400, `Keep it under ${MAX_IDEA.toLocaleString("en")} characters`);
+    }
+    this.update(app, { writing: true, note: "A model is writing the charter" });
+    const work = this.draftCharter(app, asked).finally(() => {
+      this.running.delete(app.id);
+    });
+    this.running.set(app.id, work);
+    return this.view();
+  }
+
+  private async draftCharter(app: App, idea: string): Promise<void> {
+    try {
+      const repo = app.existing ? await this.repoNotes(app) : null;
+      const answer = await askModels(
+        this.deps.engine,
+        charterPrompt({ name: app.name, idea, charter: app.charter, repo }),
+        {
+          accept: parseCharter,
+          noAnswer: "no model wrote a charter that says what done means",
+          signal: this.controller.signal,
+          live: () => this.live(),
+          timeoutMs: this.deps.askMs,
+        },
+      );
+      this.live();
+      if ("why" in answer) throw new Error(answer.why);
+      this.update(app, {
+        writing: false,
+        charter: answer.result,
+        note: `${answer.label} wrote the charter. Read it through and change what you like before you start.`,
+      });
+    } catch (error) {
+      if (this.stopping) return;
+      this.update(app, {
+        writing: false,
+        note: `The charter wasn't written: ${message(error)}`,
+      });
+    }
+  }
+
+  /** What a repo of yours says about itself on GitHub: its readme, its rules and its files. */
+  private async repoNotes(app: App): Promise<string> {
+    const { base } = await this.githubRepo(app.folder);
+    if (!this.busyIn(app.folder)) await this.git(["fetch", "origin", "--prune"], app.folder);
+    const names = await this.git(["ls-tree", "-r", "--name-only", `origin/${base}`], app.folder);
+    const listed = new Set(names.split(/\r?\n/));
+    const parts: string[] = [];
+    for (const name of REPO_NOTES.filter((entry) => listed.has(entry))) {
+      const text = await this.git(["show", `origin/${base}:${name}`], app.folder);
+      const cut = text.length > MAX_NOTE ? `${text.slice(0, MAX_NOTE)}…` : text;
+      parts.push(`${name}:`, "", cut.trim(), "");
+    }
+    return [...parts, "Its files:", "", fileList(names)].join("\n");
+  }
+
+  /** Whether a step that fetches is running in a folder: two fetches at once can fail. */
+  private busyIn(folder: string): boolean {
+    return this.apps.some(
+      (app) => app.step !== "draft" && this.running.has(app.id) && sameFolder(app.folder, folder),
+    );
+  }
+
+  /** An app's charter as it will be: your edit of it while that waits, or what's in its repo. */
+  async charter(id: string): Promise<{ charter: string; waiting: boolean }> {
+    const app = this.find(id);
+    if (typeof app.charter === "string") {
+      return { charter: app.charter, waiting: app.step !== "draft" };
+    }
+    try {
+      // A new app's isn't on GitHub yet.
+      if (app.step === "create") {
+        return { charter: readFileSync(path.join(app.folder, CHARTER), "utf8"), waiting: true };
+      }
+      // Offline, or while a step is at work there, what was last fetched will do.
+      if (!this.busyIn(app.folder)) {
+        await this.git(["fetch", "origin", "--prune"], app.folder).catch(() => "");
+      }
+      return { charter: await this.charterText(app), waiting: false };
+    } catch (error) {
+      throw new AppError(502, `Couldn't read the charter: ${message(error)}`);
+    }
+  }
+
+  /**
+   * Takes your edit of a started app's charter. It's pushed before the app's next step, and once
+   * the goal in progress is over an agent brings the acceptance tests in line with it. `was` is
+   * the charter you edited, so an answer or an edit on GitHub since then isn't lost.
+   */
+  async editCharter(id: string, input: { charter: unknown; was: unknown }): Promise<AppsView> {
+    const text = this.readCharter(input.charter);
+    if (!text) throw new AppError(400, "Write the app's charter");
+    if (this.find(id).step === "draft") throw new AppError(409, "Save the draft instead");
+    const { charter } = await this.charter(id);
+    const app = this.find(id);
+    if (charter !== input.was) {
+      throw new AppError(
+        409,
+        "The charter changed while you were editing it, such as from an answer you gave. Your text is still here: copy what you need, then cancel and edit it as it is now.",
+      );
+    }
+    const edited = `${text}\n`;
+    if (edited.trim() === charter.trim()) return this.view();
+    if (app.step !== "create") {
+      this.update(app, { charter: edited });
+    } else if (this.running.has(app.id)) {
+      throw new AppError(409, "The charter is being added to the repo. Save again in a moment.");
+    } else if (app.existing) {
+      this.update(app, { charter: edited });
+    } else {
+      writeFileSync(path.join(app.folder, CHARTER), edited);
+    }
     this.tick();
     return this.view();
   }
@@ -693,6 +997,7 @@ export class Orchestrator {
    */
   remove(id: string): AppsView {
     const app = this.find(id);
+    if (app.writing) throw new AppError(409, "A model is still writing the charter");
     if (this.running.has(app.id)) {
       throw new AppError(409, "A step is running: pause the app and remove it once it stops");
     }
@@ -731,9 +1036,9 @@ export class Orchestrator {
   private tick(): void {
     if (this.stopping) return;
     for (const app of this.apps) {
-      if (this.running.has(app.id) || app.paused) continue;
-      // A finished app still writes in answers you gave after it was done.
-      if (app.step === "done" && !app.decisions.length) continue;
+      if (this.running.has(app.id) || app.paused || app.step === "draft") continue;
+      // A finished app still writes in answers you gave, or an edit you made, after it was done.
+      if (app.step === "done" && !app.decisions.length && typeof app.charter !== "string") continue;
       if (this.blocked(app) || app.retryAt > this.now()) continue;
       const work = this.advance(app).finally(() => {
         this.running.delete(app.id);
@@ -748,6 +1053,15 @@ export class Orchestrator {
     try {
       const changed = app.step !== "create" && (await this.syncCharter(app));
       this.live();
+      if (app.revise && ["check", "plan", "done"].includes(app.step)) {
+        // Builds can't change the acceptance tests, so ones for the old charter would never pass.
+        this.update(app, {
+          step: "scaffold",
+          setupPr: null,
+          failures: 0,
+          note: "The charter changed. An agent is bringing the acceptance tests in line with it",
+        });
+      }
       if (app.step === "done") {
         // Your answer changed the charter, so whether the app meets it is checked again.
         if (changed) {
@@ -813,30 +1127,40 @@ export class Orchestrator {
   }
 
   /**
-   * Fetches from GitHub, then writes your answers into the charter and pushes them, from a
-   * throwaway checkout of the main branch, so nothing else in the app's checkout goes with them.
-   * An answer already in the charter, such as after a restart mid-push, isn't added twice.
+   * Fetches from GitHub, then writes your edit of the charter and your answers into it and pushes
+   * them, from a throwaway checkout of the main branch, so nothing else in the app's checkout goes
+   * with them. An answer already in the charter, such as after a restart mid-push, isn't added
+   * twice. Says whether the charter changed.
    */
   private async syncCharter(app: App): Promise<boolean> {
     await this.git(["fetch", "origin", "--prune"], app.folder);
-    if (!app.decisions.length) return false;
+    const edit = app.charter ?? null;
+    if (edit === null && !app.decisions.length) return false;
     const decisions = [...app.decisions];
-    const charter = await this.charterText(app);
-    const fresh = decisions.filter((decision) => !charter.includes(decisionLine(decision)));
-    if (fresh.length) {
+    const before = await this.charterText(app);
+    let after = edit ?? before;
+    const fresh = decisions.filter((decision) => !after.includes(decisionLine(decision)));
+    if (fresh.length) after = withDecisions(after, fresh);
+    if (after !== before) {
       const tree = await this.scratchTree(app, "charter");
       try {
-        writeFileSync(path.join(tree, CHARTER), withDecisions(charter, fresh));
+        writeFileSync(path.join(tree, CHARTER), after);
         await this.git(["add", CHARTER], tree);
-        await this.git(["commit", "-m", "Add your answers to the charter"], tree);
+        const what = edit === null ? "Add your answers to the charter" : "Update the charter";
+        await this.git(["commit", "-m", what], tree);
         await this.git(["push", "origin", `HEAD:refs/heads/${app.base}`], tree);
       } finally {
         await this.dropTree(app, tree);
       }
       await this.git(["fetch", "origin", "--prune"], app.folder);
     }
-    this.update(app, { decisions: app.decisions.slice(decisions.length) });
-    return fresh.length > 0;
+    this.update(app, {
+      decisions: app.decisions.slice(decisions.length),
+      ...(edit === null ? {} : { revise: true }),
+      // You may have edited it again meanwhile: that goes in before the next step.
+      ...(edit !== null && app.charter === edit ? { charter: null } : {}),
+    });
+    return after !== before;
   }
 
   /** A detached checkout of the main branch, under the worktrees folder, for one job. */
@@ -980,7 +1304,12 @@ export class Orchestrator {
     // date with any charter edits on GitHub.
     await this.onBase(app);
     await this.git(["merge", "--ff-only", `origin/${app.base}`], app.folder);
-    const setup = await this.runSetup(app, app.folder, scaffoldPrompt(app.name));
+    const again = app.revise && app.acceptance !== null;
+    const setup = await this.runSetup(
+      app,
+      app.folder,
+      again ? reviseSetupPrompt(app.name, false) : scaffoldPrompt(app.name),
+    );
     // Pushed even with a question to ask, so nothing waits only in this checkout while you answer.
     const asks = "question" in setup;
     await this.onBase(app);
@@ -990,6 +1319,7 @@ export class Orchestrator {
     this.update(app, {
       checks: setup.checks,
       acceptance: setup.acceptance,
+      revise: false,
       ...SET_UP,
     });
   }
@@ -1051,13 +1381,14 @@ export class Orchestrator {
    */
   private async scaffoldExisting(app: App): Promise<void> {
     if (app.setupPr) return this.mergeSetup(app, app.setupPr);
+    const again = app.revise && app.acceptance !== null;
     const tree = await this.scratchTree(app, "setup");
     let pr: { url: string; sha: string };
     try {
       const setup = await this.runSetup(
         app,
         tree,
-        existingSetupPrompt(app.name),
+        again ? reviseSetupPrompt(app.name, true) : existingSetupPrompt(app.name),
         async (checks) => {
           // Committed first, so files the checks leave behind aren't part of the setup.
           await this.commitLeftovers(tree, "Finish the setup");
@@ -1080,15 +1411,19 @@ export class Orchestrator {
         .trim()
         .split(/\s+/);
       // The main branch may be set up already, such as by an app you took off the list.
-      if (!sha || sha === main) return this.update(app, { checks, acceptance, ...SET_UP });
+      if (!sha || sha === main) {
+        return this.update(app, { checks, acceptance, revise: false, ...SET_UP });
+      }
       const branch = `switchboard/${app.id}-setup`;
       // Over an earlier try's, which is given up.
       await this.git(["push", "--force", "origin", `HEAD:refs/heads/${branch}`], tree);
-      pr = { url: await this.openSetupPr(app, tree, branch, setup), sha };
+      const title = again ? `Bring ${app.name}'s tests in line` : `Set up ${app.name}`;
+      pr = { url: await this.openSetupPr(app, tree, branch, title, setup), sha };
       this.update(app, {
         checks,
         acceptance,
         setupPr: pr,
+        revise: false,
         note: "Set up. Merging the setup's pull request",
       });
     } finally {
@@ -1102,6 +1437,7 @@ export class Orchestrator {
     app: App,
     tree: string,
     branch: string,
+    title: string,
     setup: { checks: string[]; acceptance: string },
   ): Promise<string> {
     const body = [
@@ -1112,7 +1448,7 @@ export class Orchestrator {
       ...setup.checks.map((check) => `  - \`${check}\``),
       "",
     ].join("\n");
-    const args = ["--base", app.base, "--head", branch, "--title", `Set up ${app.name}`];
+    const args = ["--base", app.base, "--head", branch, "--title", title];
     const url = /https:\/\/\S+\/pull\/\d+/;
     let said: string;
     try {
@@ -1161,7 +1497,7 @@ export class Orchestrator {
       }
     }
     await this.git(["fetch", "origin", "--prune"], app.folder);
-    this.update(app, SET_UP);
+    this.update(app, { setupPr: null, ...SET_UP });
   }
 
   /**
@@ -1342,7 +1678,7 @@ export class Orchestrator {
     if (!build) {
       this.update(app, {
         retryAt: this.now() + BUSY_WAIT_MS,
-        note: `#${goal.issue} waits for a free build slot: autopilot is paused or at its caps.`,
+        note: `#${goal.issue} waits for a free build slot: autopilot is paused or at its caps, under Autopilot on the dashboard.`,
       });
       return;
     }
