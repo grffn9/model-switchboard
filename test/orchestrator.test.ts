@@ -1,5 +1,13 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { after, test } from "node:test";
@@ -101,6 +109,10 @@ interface GitOptions {
   closed?: number[];
   /** What `git symbolic-ref --short HEAD` says the app's checkout has checked out. */
   branch?: string;
+  /** What `git rev-parse HEAD origin/main` says in a setup's checkout. */
+  revs?: string;
+  /** The pull request's state on GitHub before anything merges it. */
+  prState?: string;
 }
 
 /** A pretend git and gh that records calls and keeps the issues it was asked to make. */
@@ -113,6 +125,7 @@ function fakeGit(options: GitOptions = {}) {
   /** The charter on GitHub: the one first pushed, then any a charter checkout pushes. */
   let charter: string | null = null;
   let next = 1;
+  let merged = false;
   const failures = (options.failures ?? []).map((failure) => ({ ...failure }));
   const exec: Exec = async (file, args, { cwd, input }) => {
     calls.push({ file, args, cwd, input });
@@ -144,7 +157,15 @@ function fakeGit(options: GitOptions = {}) {
       if (first === "ls-files" || first === "ls-tree") return "CHARTER.md\npackage.json\n";
       if (first === "status") return dirty ? "?? CHARTER.md\n" : "";
       if (first === "commit") dirty = false;
+      if (first === "rev-parse") return options.revs ?? "c0ffee\nba5e\n";
       return "";
+    }
+    if (first === "pr" && second === "create") {
+      return "https://github.com/me/trip-planner/pull/7\n";
+    }
+    if (first === "pr" && second === "merge") merged = true;
+    if (first === "pr" && second === "view") {
+      return JSON.stringify({ state: merged ? "MERGED" : (options.prState ?? "OPEN") });
     }
     if (first === "repo" && second === "create") {
       remote = true;
@@ -257,7 +278,34 @@ function setup(options: Setup = {}) {
     orchestrator.create({ name, charter });
     return settle();
   };
-  return { orchestrator, deps, git, asked, built, checked, sessions, folder, settle, start };
+  /** Starts one in a repo you already have: a folder that git thinks is a main checkout. */
+  const yours = path.join(folder, "trip-app");
+  const startInYours = async () => {
+    mkdirSync(path.join(yours, ".git"), { recursive: true });
+    orchestrator.create({ name: "Trip sharing", charter: CHARTER, folder: yours });
+    return settle();
+  };
+  /** Looks at waiting apps again once the wait after a first failure is over. */
+  const retry = async () => {
+    clock.now += 2 * 60_000;
+    orchestrator.wake();
+    return settle();
+  };
+  return {
+    orchestrator,
+    deps,
+    git,
+    asked,
+    built,
+    checked,
+    sessions,
+    folder,
+    yours,
+    settle,
+    start,
+    startInYours,
+    retry,
+  };
 }
 
 const failing = (output: string): CheckOutcome[] => [{ ok: false, code: 1, output }];
@@ -844,4 +892,218 @@ test("the app file must name the checks and the acceptance command", () => {
     checks: ["npm test"],
     acceptance: "npx playwright test acceptance/",
   });
+});
+
+test("an epic in a repo you have is set up by a merged pull request, then built like any app", async () => {
+  const file = path.join(tempDir("apps-state-"), "apps.json");
+  const { deps, git, asked, built, checked, sessions, yours, startInYours } = setup({
+    file,
+    models: { plans: [plan("Share a trip")] },
+    checks: { [ACCEPTANCE]: failing("1 failing: share a trip") },
+  });
+  const app = await startInYours();
+  assert.equal(app.step, "done", app.note);
+  assert.equal(app.folder, yours);
+  assert.equal(app.repo, "me/trip-planner");
+  assert.equal(git.ran(/^gh repo create/).length, 0);
+
+  // The charter went to main from a throwaway checkout, and the dashboard didn't keep it.
+  assert.equal(git.charter(), `# Trip sharing\n\n${CHARTER}\n`);
+  assert.ok(git.ran(/^git commit -m Add the charter for Trip sharing$/).length);
+  assert.equal(app.charter, null);
+  assert.doesNotMatch(readFileSync(file, "utf8"), /A trip planner for two/);
+
+  // The agent worked in a throwaway checkout, listed under your repo, and nothing ran in yours.
+  const [session] = sessions.list();
+  assert.ok(session?.folder?.startsWith(path.join(deps.worktrees, "trip-sharing-setup-")));
+  assert.equal(session?.group, yours);
+  assert.match(session?.held ?? "", /setup of Trip sharing is over/);
+  assert.match(asked[0]?.text ?? "", /already holds a working app/);
+  assert.deepEqual(readdirSync(yours), [".git"]);
+  const changing = /^git (commit|add|merge|checkout|switch|reset|push)\b/;
+  assert.ok(git.ran(changing).every((call) => call.cwd !== yours));
+  assert.deepEqual(readdirSync(deps.worktrees), []);
+
+  // Its checks passed first, then the pull request merged at the commit they passed on.
+  assert.deepEqual(checked.slice(0, 2), APP_FILE.checks);
+  assert.equal(
+    git.ran(/^git push --force origin HEAD:refs\/heads\/switchboard\/trip-sharing-setup$/).length,
+    1,
+  );
+  const [created] = git.ran(/^gh pr create/);
+  assert.match(created?.args.join(" ") ?? "", /--base main --head switchboard\/trip-sharing-setup/);
+  assert.match(created?.input ?? "", /- `npm test`/);
+  assert.deepEqual(git.ran(/^gh pr merge/)[0]?.args.slice(2), [
+    "https://github.com/me/trip-planner/pull/7",
+    "--squash",
+    "--match-head-commit",
+    "c0ffee",
+  ]);
+
+  // From there it goes as for any app, with the planner told the app was there before.
+  const planned = asked.find((entry) => entry.kind === "plan")?.text ?? "";
+  assert.match(planned, /already held a working app before this charter/);
+  assert.match(planned, /1 failing: share a trip/);
+  assert.deepEqual(built, [
+    {
+      repo: {
+        folder: yours,
+        checks: APP_FILE.checks,
+        locked: [LOCKED, ".switchboard/"],
+        autoMerge: true,
+      },
+      issue: 1,
+    },
+  ]);
+});
+
+test("the planner isn't told a new app was there before", async () => {
+  const { asked, start } = setup({
+    models: { plans: [plan("Add stops")] },
+    checks: { [ACCEPTANCE]: failing("not yet") },
+  });
+  await start();
+  const planned = asked.find((entry) => entry.kind === "plan")?.text ?? "";
+  assert.doesNotMatch(planned, /already held/);
+});
+
+test("a setup of your repo whose checks fail goes back to the agent with their output, once", async () => {
+  const { git, startInYours } = setup({ checks: { "npm test": failing("2 tests broke") } });
+  const app = await startInYours();
+  assert.equal(app.step, "done", app.note);
+  assert.equal(git.ran(/^gh pr merge/).length, 1);
+
+  const failed = setup({
+    checks: { "npm test": [...failing("2 tests broke"), ...failing("still broken")] },
+  });
+  const stuck = await failed.startInYours();
+  assert.equal(stuck.step, "scaffold");
+  assert.equal(stuck.failures, 1);
+  // The note says which check, without what it printed.
+  assert.match(
+    stuck.note,
+    /^The setup step failed: `npm test` failed with exit code 1\. Trying again in 2 minutes\.$/,
+  );
+  assert.equal(failed.git.ran(/^gh pr/).length, 0);
+  assert.deepEqual(readdirSync(failed.deps.worktrees), []);
+  const told = failed.sessions
+    .get(failed.sessions.list()[0]!.id)
+    .messages.filter((entry) => entry.role === "user");
+  assert.match(told[1]?.content ?? "", /^`npm test` failed with exit code 1\. Fix it and commit/);
+  assert.match(told[1]?.content ?? "", /2 tests broke/);
+});
+
+test("a setup's pull request that doesn't merge is tried again without setting up again", async () => {
+  const { git, asked, startInYours, retry } = setup({
+    git: { failures: [{ pattern: /^gh pr merge/, times: 1, output: "not mergeable" }] },
+  });
+  let app = await startInYours();
+  assert.equal(app.step, "scaffold");
+  assert.match(
+    app.note,
+    /couldn't merge https:\/\/github\.com\/me\/trip-planner\/pull\/7: .*not mergeable/,
+  );
+  app = await retry();
+  assert.equal(app.step, "done", app.note);
+  assert.equal(asked.filter((entry) => entry.kind === "setup").length, 1);
+  assert.equal(git.ran(/^gh pr create/).length, 1);
+});
+
+test("a setup you merged yourself counts, and one you closed starts over", async () => {
+  const merged = setup({ git: { prState: "MERGED" } });
+  assert.equal((await merged.startInYours()).step, "done");
+  assert.equal(merged.git.ran(/^gh pr merge/).length, 0);
+
+  const closed = setup({ git: { prState: "CLOSED" } });
+  const app = await closed.startInYours();
+  assert.equal(app.step, "scaffold");
+  assert.equal(app.setupPr, null);
+  assert.match(app.note, /was closed without merging, so the setup starts over/);
+  await closed.retry();
+  assert.equal(closed.asked.filter((entry) => entry.kind === "setup").length, 2);
+});
+
+test("a setup of your repo that needs a decision asks you, and opens no pull request", async () => {
+  const { orchestrator, git, asked, settle, startInYours } = setup({
+    models: {
+      setup: [
+        { reply: "CHARTER QUESTION: Public links?", writeAppFile: false },
+        { reply: "Set up." },
+      ],
+    },
+  });
+  const waiting = await startInYours();
+  assert.equal(waiting.step, "scaffold");
+  assert.equal(waiting.questions[0]?.text, "Public links?");
+  assert.equal(git.ran(/^gh pr/).length, 0);
+  orchestrator.answer(waiting.id, waiting.questions[0]?.id, "Yes.");
+  const app = await settle();
+  assert.equal(app.step, "done", app.note);
+  assert.match(git.charter() ?? "", /- \*\*Public links\?\*\* Yes\.\n$/);
+  assert.equal(asked.filter((entry) => entry.kind === "setup").length, 2);
+});
+
+test("a repo of yours that's set up already needs no pull request", async () => {
+  const { git, startInYours } = setup({ git: { revs: "ba5e\nba5e\n" } });
+  const app = await startInYours();
+  assert.equal(app.step, "done", app.note);
+  assert.deepEqual(app.checks, APP_FILE.checks);
+  assert.equal(git.ran(/^gh pr/).length, 0);
+});
+
+test("a setup's pull request a restart forgot about is found again", async () => {
+  const { git, startInYours } = setup({
+    git: {
+      failures: [
+        {
+          pattern: /^gh pr create/,
+          times: 1,
+          output:
+            'a pull request for branch "x" into branch "main" already exists:\nhttps://github.com/me/trip-planner/pull/4',
+        },
+      ],
+    },
+  });
+  const app = await startInYours();
+  assert.equal(app.step, "done", app.note);
+  assert.equal(git.ran(/^gh pr merge https:\/\/github\.com\/me\/trip-planner\/pull\/4 /).length, 1);
+});
+
+test("only a git repo of yours, not in use and not Model Switchboard's own, can be built in", async () => {
+  const { orchestrator, deps, folder, yours, startInYours } = setup();
+  const own = path.join(folder, "model-switchboard");
+  mkdirSync(path.join(own, ".git"), { recursive: true });
+  mkdirSync(path.join(folder, "notes"));
+  // A worktree's .git is a file: it isn't offered, since its main checkout is.
+  mkdirSync(path.join(folder, "worktree"));
+  writeFileSync(path.join(folder, "worktree", ".git"), "gitdir: elsewhere\n");
+  mkdirSync(path.join(yours, ".git"), { recursive: true });
+  deps.ownFolder = own;
+  assert.deepEqual(orchestrator.repos([folder]), [{ name: "trip-app", path: yours }]);
+
+  const refused = (input: unknown, status: number, why: RegExp) =>
+    assert.throws(
+      () => orchestrator.create({ name: "Sharing", charter: CHARTER, folder: input }),
+      (error: AppError) => error.status === status && why.test(error.message),
+    );
+  refused(own, 400, /Model Switchboard's own repo/);
+  refused(path.join(folder, "notes"), 400, /isn't in a git repo/);
+  refused(path.join(folder, "gone"), 400, /a folder that exists/);
+  for (const input of ["trip-app", "", 5]) refused(input, 400, /full path/);
+  assert.deepEqual(orchestrator.view().apps, []);
+
+  deps.ownFolder = undefined;
+  await startInYours();
+  refused(yours, 409, /Trip sharing is built in that repo/);
+  assert.deepEqual(orchestrator.repos([folder]), [{ name: "model-switchboard", path: own }]);
+});
+
+test("another clone of Model Switchboard is refused before anything is pushed to it", async () => {
+  // Both folders are the same repo on GitHub.
+  const { deps, git, startInYours } = setup();
+  deps.ownFolder = tempDir("own-");
+  const app = await startInYours();
+  assert.equal(app.step, "create");
+  assert.match(app.note, /can't be built in Model Switchboard's own repo/);
+  assert.equal(git.ran(/^git push/).length, 0);
 });

@@ -5,9 +5,11 @@ import {
   appStatus,
   appTone,
   CHARTER_HINT,
+  EXISTING_HINT,
   goalsText,
   openQuestions,
   renderKey,
+  startNote,
   STEP_LABELS,
   waitsForYou,
 } from "../public/apps.js";
@@ -73,10 +75,24 @@ test("a charter question takes text; a retry or more goals take one press", () =
   assert.deepEqual(answerControl("goals"), { label: "Allow more", text: false });
 });
 
-test("the charter hint names the parts the orchestrator plans from", () => {
+test("the charter hints name the parts the orchestrator plans from", () => {
   for (const part of ["## Non-goals", "## Constraints", "## Done when"]) {
     assert.ok(CHARTER_HINT.includes(part), part);
+    assert.ok(EXISTING_HINT.includes(part), part);
   }
+});
+
+test("the form says what starting does, and that your own repo merges without your review", () => {
+  assert.match(startNote(false), /^It makes a GitHub repo beside this one/);
+  assert.doesNotMatch(startNote(true), /makes a GitHub repo/);
+  assert.match(startNote(true), /your charter to the repo's main branch/);
+  assert.match(startNote(true), /Nothing waits for your review/);
+});
+
+test("an app in a repo you have doesn't say it's making one", () => {
+  assert.equal(appStatus({ ...app, step: "create" }), "Making repo");
+  assert.equal(appStatus({ ...app, step: "create", existing: true }), "Adding charter");
+  assert.equal(appStatus({ ...app, step: "scaffold", existing: true }), "Setting up");
 });
 
 test("the panel redraws only when what it shows changes", () => {

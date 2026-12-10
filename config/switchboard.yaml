@@ -70,9 +70,9 @@ autopilot:
 
 apps:
   # The app orchestrator builds a whole app from a charter you write in the Apps panel: it makes
-  # a repo for it in a folder named after the app here, sets it up with acceptance tests from the
-  # charter, and builds it goal by goal through autopilot (its caps apply). A relative folder
-  # resolves from this repo's main checkout.
+  # a repo for it in a folder named after the app here, or takes one you have, sets it up with
+  # acceptance tests from the charter, and builds it goal by goal through autopilot (its caps
+  # apply). A relative folder resolves from this repo's main checkout.
   folder: ".."
   # Whether the GitHub repos it makes are private.
   private: true

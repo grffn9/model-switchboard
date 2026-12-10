@@ -12,9 +12,11 @@ import {
   appStatus,
   appTone,
   CHARTER_HINT,
+  EXISTING_HINT,
   goalsText,
   openQuestions,
   renderKey as appsRenderKey,
+  startNote,
 } from "./apps.js";
 import { ARTIFICIAL_ANALYSIS_SITE, benchmarkNote, benchmarkSummary } from "./benchmarks.js";
 import { isSetUp, limitModelName, readyGroups, usageGroups } from "./limits.js";
@@ -901,7 +903,10 @@ function externalLink(text, href, label, focus) {
   return link;
 }
 
-/** The New app form: a name and a charter. It sits apart from the list, so a redraw keeps it. */
+/**
+ * The New app form: where it's built, a name and a charter. It sits apart from the list, so a
+ * redraw keeps it.
+ */
 function renderNewApp() {
   const container = $("apps-new");
   const open = el("button", "quiet mini", "New app");
@@ -909,6 +914,16 @@ function renderNewApp() {
   open.setAttribute("aria-expanded", "false");
   const form = el("form", "app-form");
   form.hidden = true;
+  const repo = el("select");
+  repo.id = "app-repo";
+  const choice = (text, value) => {
+    const option = el("option", "", text);
+    option.value = value;
+    return option;
+  };
+  repo.append(choice("A new repo", ""));
+  const repoLabel = el("label", "field-label", "Repo");
+  repoLabel.htmlFor = repo.id;
   const name = el("input");
   name.type = "text";
   name.id = "app-name";
@@ -921,7 +936,6 @@ function renderNewApp() {
   charter.id = "app-charter";
   charter.rows = 10;
   charter.required = true;
-  charter.placeholder = CHARTER_HINT;
   const charterLabel = el("label", "field-label", "Charter");
   charterLabel.htmlFor = charter.id;
   const start = el("button", "", "Start");
@@ -930,19 +944,39 @@ function renderNewApp() {
   cancel.type = "button";
   const actions = el("div", "field-row");
   actions.append(start, cancel);
-  const note = el(
-    "p",
-    "footnote",
-    "It makes a GitHub repo beside this one with your gh sign-in, has an agent set it up with acceptance tests from your charter, then builds it goal by goal through autopilot, within autopilot's caps, merging each goal once it is met. It asks you only what the charter can't settle.",
-  );
+  const note = el("p", "footnote");
   const status = el("p", "footnote autopilot-error");
   status.setAttribute("role", "status");
-  form.append(nameLabel, name, charterLabel, charter, actions, note, status);
+  form.append(repoLabel, repo, nameLabel, name, charterLabel, charter, actions, note, status);
+  const describe = () => {
+    charter.placeholder = repo.value ? EXISTING_HINT : CHARTER_HINT;
+    note.textContent = startNote(Boolean(repo.value));
+  };
+  describe();
+  repo.addEventListener("change", describe);
+  const loadRepos = async () => {
+    try {
+      const { repos } = await api("/api/apps/repos");
+      const chosen = repo.value;
+      repo.replaceChildren(
+        choice("A new repo", ""),
+        ...repos.map((entry) => choice(entry.name, entry.path)),
+      );
+      // A repo picked before stays picked while it can still be.
+      if (repos.some((entry) => entry.path === chosen)) repo.value = chosen;
+      describe();
+    } catch (error) {
+      status.textContent = `Couldn't list your repos: ${error.message}`;
+    }
+  };
   const toggle = (show) => {
     form.hidden = !show;
     open.hidden = show;
     open.setAttribute("aria-expanded", String(show));
-    if (show) name.focus();
+    if (!show) return;
+    status.textContent = "";
+    loadRepos();
+    name.focus();
   };
   open.addEventListener("click", () => toggle(true));
   cancel.addEventListener("click", () => {
@@ -954,7 +988,15 @@ function renderNewApp() {
     start.disabled = true;
     status.textContent = "";
     try {
-      renderApps(await api("/api/apps", { name: name.value, charter: charter.value }));
+      renderApps(
+        await api("/api/apps", {
+          name: name.value,
+          charter: charter.value,
+          folder: repo.value || null,
+        }),
+      );
+      repo.value = "";
+      describe();
       name.value = "";
       charter.value = "";
       toggle(false);
