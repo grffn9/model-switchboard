@@ -79,6 +79,12 @@ export interface AppQuestion {
   askedAt: number;
 }
 
+interface SetupPr {
+  url: string;
+  sha: string;
+  revise?: boolean;
+}
+
 export interface App {
   id: string;
   name: string;
@@ -99,8 +105,11 @@ export interface App {
   writing?: boolean;
   /** Whether you edited the charter after the acceptance tests were written from it. */
   revise?: boolean;
-  /** The pull request that sets up a repo of yours, once it's open, and the commit it was made at. */
-  setupPr?: { url: string; sha: string } | null;
+  /**
+   * The pull request that sets up a repo of yours, once it's open, the commit it was made at, and
+   * whether it brings the tests in line with a charter you edited.
+   */
+  setupPr?: SetupPr | null;
   step: AppStep;
   paused: boolean;
   /** What is happening now, or why the app waits. */
@@ -1003,7 +1012,19 @@ export class Orchestrator {
     }
     this.apps = this.apps.filter((entry) => entry !== app);
     this.save();
+    // A setup a restart cut short would otherwise hold the app's folder for good.
+    if (app.sessionId) {
+      this.deps.sessions.seal(
+        app.sessionId,
+        `${app.name} is off the list, so its setup session is read-only.`,
+      );
+    }
     return this.view();
+  }
+
+  /** Whether an app still has this session to seal: its setup's, such as one a restart cut short. */
+  holds(sessionId: string): boolean {
+    return this.apps.some((app) => app.sessionId === sessionId && app.step === "scaffold");
   }
 
   /** Pausing lets the step in progress finish, and starts no other. */
@@ -1255,16 +1276,37 @@ export class Orchestrator {
     };
   }
 
+  private async ownRepoOnGitHub(folder: string): Promise<{ repo: string }> {
+    try {
+      return await this.githubRepo(folder);
+    } catch (error) {
+      throw new Error(
+        `couldn't tell which GitHub repo Model Switchboard's own is: ${message(error)}`,
+        { cause: error },
+      );
+    }
+  }
+
   /**
    * Pushes your charter to the main branch of a repo you already have, from a throwaway checkout,
    * so nothing in yours changes. A charter there from before is replaced, and stays in the history.
    */
   private async adoptRepo(app: App): Promise<void> {
     const github = await this.githubRepo(app.folder);
-    // Another clone of Model Switchboard is the same repo on GitHub.
+    const same = (repo: string | null) => repo?.toLowerCase() === github.repo.toLowerCase();
+    // Another clone of Model Switchboard is the same repo on GitHub. Not knowing which repo that
+    // is doesn't make this one safe, so the step fails and is tried again.
     const { ownFolder } = this.deps;
-    const own = ownFolder && (await this.githubRepo(ownFolder).catch(() => null));
-    if (own && own.repo.toLowerCase() === github.repo.toLowerCase()) throw new Error(OWN);
+    if (ownFolder && same((await this.ownRepoOnGitHub(ownFolder)).repo)) throw new Error(OWN);
+    // So may another app's folder be. This one is saved before anything else can look.
+    const other = this.apps.find(
+      (entry) => entry !== app && entry.step !== "draft" && same(entry.repo),
+    );
+    if (other) {
+      throw new Error(
+        `${other.name} is built in ${github.repo}, which ${app.folder} is another clone of. Remove it from the list first`,
+      );
+    }
     this.update(app, github);
     if (app.charter) {
       await this.git(["fetch", "origin", "--prune"], app.folder);
@@ -1383,7 +1425,7 @@ export class Orchestrator {
     if (app.setupPr) return this.mergeSetup(app, app.setupPr);
     const again = app.revise && app.acceptance !== null;
     const tree = await this.scratchTree(app, "setup");
-    let pr: { url: string; sha: string };
+    let pr: SetupPr;
     try {
       const setup = await this.runSetup(
         app,
@@ -1392,12 +1434,29 @@ export class Orchestrator {
         async (checks) => {
           // Committed first, so files the checks leave behind aren't part of the setup.
           await this.commitLeftovers(tree, "Finish the setup");
+          const head = async () => (await this.git(["rev-parse", "HEAD"], tree)).trim();
+          const sha = await head();
           for (const command of checks) {
             this.live();
             const outcome = await this.deps.runCheck(command, tree, this.controller.signal);
             this.live();
             if (!outcome.ok) {
               return { why: howFailed(command, outcome), detail: outputEnd(outcome) };
+            }
+            // What merges must be what every check passed on.
+            const now = await head();
+            if (now !== sha) {
+              return {
+                why: `\`${command}\` left another commit checked out`,
+                detail: `It was at ${sha} and is now at ${now}. Checks mustn't commit, check out, reset or rebase.`,
+              };
+            }
+            const changed = await this.git(["status", "--porcelain", "--untracked-files=no"], tree);
+            if (changed.trim()) {
+              return {
+                why: `\`${command}\` changed files that are in the repo`,
+                detail: `Running the checks must leave nothing to commit. It changed:\n\n${changed.trimEnd()}`,
+              };
             }
           }
           return null;
@@ -1418,7 +1477,8 @@ export class Orchestrator {
       // Over an earlier try's, which is given up.
       await this.git(["push", "--force", "origin", `HEAD:refs/heads/${branch}`], tree);
       const title = again ? `Bring ${app.name}'s tests in line` : `Set up ${app.name}`;
-      pr = { url: await this.openSetupPr(app, tree, branch, title, setup), sha };
+      const url = await this.openSetupPr(app, tree, branch, title, setup);
+      pr = { url, sha, revise: again };
       this.update(app, {
         checks,
         acceptance,
@@ -1470,19 +1530,32 @@ export class Orchestrator {
 
   /**
    * Merges the setup's pull request, at the commit whose checks passed. One you merged yourself
-   * counts, and after one you closed the setup starts over.
+   * counts. After one you closed, or once the main branch has moved on from what was checked, the
+   * setup starts over.
    */
-  private async mergeSetup(app: App, pr: { url: string; sha: string }): Promise<void> {
+  private async mergeSetup(app: App, pr: SetupPr): Promise<void> {
+    const startOver = (why: string): never => {
+      this.update(app, {
+        setupPr: null,
+        // Back to what this setup was for: an edited charter's tests, or the repo's first.
+        ...(pr.revise ? { revise: true } : { revise: false, checks: [], acceptance: null }),
+      });
+      throw new Error(`${why}, so the setup starts over`);
+    };
     const state = async () => {
       const view = await this.gh(["pr", "view", pr.url, "--json", "state"], app.folder);
       return (JSON.parse(view) as { state?: string }).state?.toUpperCase();
     };
     const before = await state();
-    if (before === "CLOSED") {
-      this.update(app, { setupPr: null });
-      throw new Error(`${pr.url} was closed without merging, so the setup starts over`);
-    }
+    if (before === "CLOSED") startOver(`${pr.url} was closed without merging`);
     if (before !== "MERGED") {
+      await this.git(["fetch", "origin", "--prune"], app.folder);
+      try {
+        await this.git(["merge-base", "--is-ancestor", `origin/${app.base}`, pr.sha], app.folder);
+      } catch {
+        this.live();
+        startOver(`${app.base} moved on after the setup was checked`);
+      }
       try {
         await this.gh(
           ["pr", "merge", pr.url, "--squash", "--match-head-commit", pr.sha],

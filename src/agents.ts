@@ -141,33 +141,31 @@ export interface AgentRun {
   reply: string;
   error: string | null;
   stopped: boolean;
-  /** The backends that took part, by id, in the order they were tried. */
-  backends: string[];
 }
 
-/** Sends one prompt to a held agent-mode session and waits for its reply. */
+/**
+ * Sends one prompt to a held agent-mode session and waits for its reply. `started` is told each
+ * backend that takes part, as it starts.
+ */
 export async function runAgentTurn(
   sessions: Pick<SessionStore, "send" | "follow" | "get">,
   sessionId: string,
   key: string,
   text: string,
+  started: (backend: string) => void = () => {},
 ): Promise<AgentRun> {
   sessions.send(sessionId, { text }, key);
-  const backends: string[] = [];
   for await (const event of sessions.follow(sessionId, 0)) {
-    if (event.type === "attempt" && !backends.includes(event.backend)) {
-      backends.push(event.backend);
-    }
+    if (event.type === "attempt") started(event.backend);
   }
   const last = sessions.get(sessionId).messages.at(-1);
   if (last?.role !== "assistant") {
-    return { reply: "", error: "The run ended early", stopped: true, backends };
+    return { reply: "", error: "The run ended early", stopped: true };
   }
   return {
     reply: last.content,
     error: last.error ?? null,
     stopped: last.stopped === true,
-    backends,
   };
 }
 

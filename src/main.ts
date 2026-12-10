@@ -113,6 +113,8 @@ async function main(): Promise<void> {
     ownFolder: checkoutRoot(),
     askMs: config.autopilot.askMinutes * 60_000,
   });
+  // Sessions held for a build that nothing will finish now are let go before anything starts.
+  sessions.sealOrphans((id) => autopilot.holds(id) || apps.holds(id));
   // Only with somewhere to send alerts: it reads provider usage on a timer to spot expired sign-ins.
   const watch = alerts.enabled ? new AlertWatch({ alerts, engine }) : null;
   const server = createServer(engine, mcp, path.join(REPO_ROOT, "public"), {

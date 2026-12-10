@@ -930,7 +930,7 @@ test("a worktree whose changes can't be committed is kept, never force-removed",
   assert.match(build.note, /Its last changes couldn't be committed: git commit failed: refused/);
   assert.ok(
     build.note.endsWith(
-      `Its worktree is kept at ${kept}, since it has changes that aren't on the branch.`,
+      `Its worktree is kept at ${kept}, since git wouldn't remove it: it may have changes that aren't on the branch.`,
     ),
   );
   assert.deepEqual(
@@ -1717,7 +1717,7 @@ test("a carried-on build is never judged by a maker that worked on the branch be
   await autopilot.idle();
   const build = autopilot.view().builds[0] as Build;
   assert.equal(reviewCalls().length, 0, "neither other-maker (OpenAI) nor same-maker may judge");
-  assert.deepEqual(build.makers.sort(), ["Anthropic", "OpenAI"]);
+  assert.deepEqual(build.makers?.sort(), ["Anthropic", "OpenAI"]);
   assert.deepEqual(build.models, ["Codex", "builder"]);
   assert.match(
     github.prs[0]?.body ?? "",
@@ -1727,6 +1727,65 @@ test("a carried-on build is never judged by a maker that worked on the branch be
     github.prs[0]?.body ?? "",
     /Built by Model Switchboard autopilot with Codex, builder/,
   );
+});
+
+test("a build saved before makers were recorded has them worked out from its models, or isn't judged", async () => {
+  const carryOn = async (models: string[]) => {
+    const file = path.join(tempDir("autopilot-state-"), "autopilot.json");
+    const { deps, github, repo, reviewCalls } = setup({ file });
+    const earlier: Partial<Build> = savedBuild(repo, { models });
+    delete earlier.makers;
+    writeFileSync(file, JSON.stringify({ paused: false, started: [], builds: [earlier] }));
+    const autopilot = new Autopilot({ ...deps, file, exec: withBranch(github) });
+    await autopilot.poll();
+    await autopilot.idle();
+    const build = autopilot.view().builds[0] as Build;
+    return { build, judged: reviewCalls().map((call) => call.backend), pr: github.prs[0] };
+  };
+  // An Anthropic model built it, so an OpenAI one may judge.
+  const known = await carryOn(["same-maker"]);
+  assert.deepEqual(known.build.makers, ["Anthropic"]);
+  assert.deepEqual(known.judged, ["other-maker"]);
+  assert.equal(known.build.state, "pr-open");
+
+  // One that's gone from the config, or none at all, could have been any maker's.
+  for (const models of [["same-maker", "A model since removed"], []]) {
+    const unknown = await carryOn(models);
+    assert.equal(unknown.build.makers, null);
+    assert.deepEqual(unknown.judged, []);
+    assert.equal(unknown.build.state, "needs-you");
+    assert.ok(unknown.pr?.args.includes("--draft"));
+    assert.match(
+      unknown.pr?.body ?? "",
+      /Not checked: an earlier build of this branch didn't record every model that worked on it/,
+    );
+  }
+});
+
+test("a model that was working when the dashboard stopped is still known after it restarts", async () => {
+  const file = path.join(tempDir("autopilot-state-"), "autopilot.json");
+  const { autopilot, deps, sessions } = setup({ file, builder: untilStopped });
+  await autopilot.poll();
+  const session = await runningSession(sessions);
+  // Saved before the model is done, as a crash would leave it.
+  const saved = () => (JSON.parse(readFileSync(file, "utf8")) as { builds: Build[] }).builds[0];
+  assert.deepEqual(saved()?.models, ["builder"]);
+  assert.deepEqual(saved()?.makers, ["Anthropic"]);
+  assert.equal(autopilot.holds(session), true);
+
+  autopilot.stop();
+  sessions.stopAll();
+  await autopilot.idle();
+  const restarted = new Autopilot({ ...deps, file });
+  assert.equal(restarted.holds(session), true, "it still has the session to seal");
+  await restarted.start();
+  restarted.stop();
+  await restarted.idle();
+  const [build] = restarted.view().builds;
+  assert.equal(build?.state, "needs-you");
+  assert.deepEqual(build?.models, ["builder"]);
+  assert.deepEqual(build?.makers, ["Anthropic"]);
+  assert.equal(restarted.holds(session), false);
 });
 
 test("a handed-back build outlives the panel's history, so it's still carried on", async () => {
@@ -1926,6 +1985,34 @@ test("a folder git didn't finish making into a worktree is never committed in", 
   );
 });
 
+test("a worktree git fails partway through making is removed, or said to be kept", async () => {
+  const failPartway = async (removable: boolean) => {
+    const { deps, github, worktrees, run } = setup();
+    deps.exec = async (file, args, options) => {
+      const line = `${file} ${args.slice(0, 2).join(" ")}`;
+      if (line === "git worktree remove" && !removable) {
+        throw new ExecError("git worktree failed: locked", "locked");
+      }
+      const out = await github.exec(file, args, options);
+      if (line === "git worktree add") throw new ExecError("git worktree failed: timed out", "");
+      return out;
+    };
+    const build = await run();
+    return { build, github, folder: path.join(worktrees, WORKTREE) };
+  };
+  const removed = await failPartway(true);
+  assert.equal(removed.build.state, "needs-you");
+  assert.equal(removed.build.cleanup, false);
+  assert.equal(existsSync(removed.folder), false);
+  // Nothing in a folder git never finished is the build's work.
+  assert.equal(removed.github.ran(/^git (add|commit)/).length, 0);
+
+  const kept = await failPartway(false);
+  assert.equal(kept.build.cleanup, false);
+  assert.equal(existsSync(kept.folder), true);
+  assert.ok(kept.build.note.includes(`Its worktree is kept at ${kept.folder}`), kept.build.note);
+});
+
 test("a shutdown while the issue is updated leaves the build's cleanup for the next start", async () => {
   const file = path.join(tempDir("autopilot-state-"), "autopilot.json");
   const { autopilot, deps, github, sessions, worktrees } = setup({ file });
@@ -2012,6 +2099,32 @@ test("links into the build's worktree point at the pushed commit on GitHub inste
     // A folder that only starts the same, and paths elsewhere, are left alone.
     [posix, `${posix}0/x and /home/me/other.ts`, `${posix}0/x and /home/me/other.ts`],
     [windows, "https://example.com/a and `src/b.ts`", "https://example.com/a and `src/b.ts`"],
+    // So is the same path inside a longer one, or inside a URL.
+    ...[
+      `Read /mnt${posix}/src/a.ts`,
+      `https://example.com${posix}/src/a.ts`,
+      `[x](https://example.com${posix}/src/a.ts)`,
+      `${posix.slice(1)}/src/a.ts`,
+    ].map((text): [string, string, string] => [posix, text, text]),
+    [
+      posix,
+      `(${posix}/a.ts), \`${posix}/b.ts\` and **${posix}/c.ts**`,
+      "(a.ts), `b.ts` and **c.ts**",
+    ],
+    // A link's target, however much space comes before it.
+    [posix, `[ref]:    file://${posix}/src/a.ts`, `[ref]:    ${blob}/src/a.ts`],
+    [posix, `[ref]:\n  ${posix}/src/a.ts`, `[ref]:\n  ${blob}/src/a.ts`],
+    [posix, `[ref]:${posix}/src/a.ts`, `[ref]:${blob}/src/a.ts`],
+    [posix, `[x](      ${posix}/src/a.ts)`, `[x](      ${blob}/src/a.ts)`],
+    [posix, `[x]:\n\n${posix}/src/a.ts`, "[x]:\n\nsrc/a.ts"],
+    // Escapes in a name still mean that name, and what comes after it still means a place in it.
+    [posix, `[x](file://${posix}/src/a%23b.ts)`, `[x](${blob}/src/a%23b.ts)`],
+    [posix, `[x](file://${posix}/src/a%3A12)`, `[x](${blob}/src/a%3A12)`],
+    [posix, `[x](${posix}/src/a%23b.ts:7)`, `[x](${blob}/src/a%23b.ts#L7)`],
+    [posix, `[x](${posix}/src/100%.ts)`, `[x](${blob}/src/100%25.ts)`],
+    [posix, `[x](${posix}/README.md#setup)`, `[x](${blob}/README.md#setup)`],
+    [posix, `[x](${posix}/src/a.ts#L3-L9)`, `[x](${blob}/src/a.ts#L3-L9)`],
+    [posix, `See ${posix}/src/My%20File.ts:3-9.`, "See src/My File.ts:3-9."],
   ];
   for (const [worktree, text, expected] of cases) {
     assert.equal(repoLinks(text, worktree, "me/app", "c0ffee"), expected, text);

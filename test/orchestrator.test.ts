@@ -122,6 +122,8 @@ interface GitOptions {
   prState?: string;
   /** The files on the main branch, one per line. */
   files?: string;
+  /** What `git status` says the checks left changed in a setup's checkout, in turn. */
+  changed?: string[];
 }
 
 /** A pretend git and gh that records calls and keeps the issues it was asked to make. */
@@ -166,6 +168,9 @@ function fakeGit(options: GitOptions = {}) {
       }
       if (first === "ls-files" || first === "ls-tree") {
         return options.files ?? "CHARTER.md\npackage.json\n";
+      }
+      if (first === "status" && args.includes("--untracked-files=no")) {
+        return options.changed?.shift() ?? "";
       }
       if (first === "status") return dirty ? "?? CHARTER.md\n" : "";
       if (first === "commit") dirty = false;
@@ -932,7 +937,7 @@ test("an epic in a repo you have is set up by a merged pull request, then built 
   assert.match(session?.held ?? "", /setup of Trip sharing is over/);
   assert.match(asked[0]?.text ?? "", /already holds a working app/);
   assert.deepEqual(readdirSync(yours), [".git"]);
-  const changing = /^git (commit|add|merge|checkout|switch|reset|push)\b/;
+  const changing = /^git (commit|add|merge(?!-base)|checkout|switch|reset|push)\b/;
   assert.ok(git.ran(changing).every((call) => call.cwd !== yours));
   assert.deepEqual(readdirSync(deps.worktrees), []);
 
@@ -1133,6 +1138,123 @@ test("another clone of Model Switchboard is refused before anything is pushed to
   assert.equal(git.ran(/^git push/).length, 0);
 });
 
+test("a repo of yours isn't touched while which repo Model Switchboard's own is can't be told", async () => {
+  const { deps, git, startInYours, retry } = setup();
+  const own = tempDir("own-");
+  deps.ownFolder = own;
+  let down = true;
+  deps.exec = async (file, args, options) => {
+    if (down && file === "gh" && options.cwd === own) {
+      throw new ExecError("gh repo failed: error connecting to api.github.com", "");
+    }
+    return git.exec(file, args, options);
+  };
+  let app = await startInYours();
+  assert.equal(app.step, "create");
+  assert.match(app.note, /couldn't tell which GitHub repo Model Switchboard's own is/);
+  assert.equal(git.ran(/^git push/).length, 0);
+  // Once it can be told, it's the same repo, so this one is refused.
+  down = false;
+  app = await retry();
+  assert.match(app.note, /can't be built in Model Switchboard's own repo/);
+  assert.equal(git.ran(/^git push/).length, 0);
+});
+
+test("two clones of one GitHub repo can't both have an app", async () => {
+  // A question keeps the first at its setup. Every folder here is the same repo on GitHub.
+  const { orchestrator, git, folder, startInYours, retry } = setup({
+    models: { setup: [{ reply: "CHARTER QUESTION: Public links?", writeAppFile: false }] },
+  });
+  const first = await startInYours();
+  assert.equal(first.step, "scaffold");
+  const pushes = git.ran(/^git push/).length;
+
+  const clone = path.join(folder, "trip-app-clone");
+  mkdirSync(path.join(clone, ".git"), { recursive: true });
+  orchestrator.create({ name: "Trip export", charter: CHARTER, folder: clone });
+  await orchestrator.idle();
+  const second = () => orchestrator.view().apps.find((app) => app.id === "trip-export");
+  assert.equal(second()?.step, "create");
+  assert.equal(second()?.repo, null);
+  assert.match(
+    second()?.note ?? "",
+    /Trip sharing is built in me\/trip-planner, which .*trip-app-clone is another clone of/,
+  );
+  assert.equal(git.ran(/^git push/).length, pushes);
+
+  orchestrator.remove(first.id);
+  await retry();
+  assert.equal(second()?.repo, "me/trip-planner");
+});
+
+test("a setup of your repo whose checks change what's checked out goes back to the agent", async () => {
+  const told = (run: ReturnType<typeof setup>) =>
+    run.sessions
+      .get(run.sessions.list()[0]!.id)
+      .messages.filter((entry) => entry.role === "user")
+      .map((entry) => entry.content);
+
+  // Files the repo holds: the first check changes one, until the agent commits it.
+  const files = setup({ git: { changed: [" M package-lock.json\n"] } });
+  assert.equal((await files.startInYours()).step, "done");
+  assert.match(told(files)[1] ?? "", /^`npm ci` changed files that are in the repo\. Fix it/);
+  assert.match(told(files)[1] ?? "", / M package-lock\.json$/m);
+  assert.equal(files.checked.filter((command) => command === "npm ci").length, 3);
+
+  // The commit: a check commits every time it runs, so the setup is never merged.
+  const moving = setup();
+  let head = 0;
+  moving.deps.exec = async (file, args, options) => {
+    if (file === "git" && args.join(" ") === "rev-parse HEAD") return `c0mm1t${head}\n`;
+    return moving.git.exec(file, args, options);
+  };
+  const { runCheck } = moving.deps;
+  moving.deps.runCheck = (command, cwd, signal) => {
+    if (command === "npm test") head += 1;
+    return runCheck(command, cwd, signal);
+  };
+  const app = await moving.startInYours();
+  assert.equal(app.step, "scaffold");
+  assert.match(app.note, /^The setup step failed: `npm test` left another commit checked out\./);
+  assert.match(told(moving)[1] ?? "", /It was at c0mm1t0 and is now at c0mm1t1\./);
+  assert.equal(moving.git.ran(/^gh pr/).length, 0);
+});
+
+test("a setup checked against an older main branch starts over instead of merging", async () => {
+  const { git, asked, startInYours, retry } = setup({
+    git: {
+      failures: [{ pattern: /^git merge-base --is-ancestor origin\/main c0ffee$/, times: 1 }],
+    },
+  });
+  let app = await startInYours();
+  assert.equal(app.step, "scaffold");
+  assert.equal(app.setupPr, null);
+  assert.equal(app.acceptance, null, "its tests never reached the main branch");
+  assert.match(app.note, /main moved on after the setup was checked, so the setup starts over/);
+  assert.equal(git.ran(/^gh pr merge/).length, 0);
+
+  app = await retry();
+  assert.equal(app.step, "done", app.note);
+  assert.equal(asked.filter((entry) => entry.kind === "setup").length, 2);
+  assert.ok(asked.every((entry) => !/^Set up this repo again/.test(entry.text)));
+  assert.equal(git.ran(/^gh pr merge/).length, 1);
+});
+
+test("an app taken off the list lets go of a setup session a restart cut short", async () => {
+  const run = setup({
+    models: { setup: [{ reply: "CHARTER QUESTION: Public links?", writeAppFile: false }] },
+  });
+  const app = await run.startInYours();
+  const session = run.sessions.list()[0]!;
+  assert.equal(run.orchestrator.holds(session.id), true);
+  // As a restart leaves it: held, with nothing having sealed it.
+  run.sessions.hold(session.id, "The app orchestrator is setting up Trip sharing here.");
+  assert.match(run.sessions.reserved(session.folder!) ?? "", /holds this folder/);
+  run.orchestrator.remove(app.id);
+  assert.equal(run.orchestrator.holds(session.id), false);
+  assert.equal(run.sessions.reserved(session.folder!), null);
+});
+
 test("a draft is saved and renamed with nothing made, then starts as any app", async () => {
   const file = path.join(tempDir("apps-state-"), "apps.json");
   const { orchestrator, deps, git, folder, settle } = setup({ file });
@@ -1320,6 +1442,33 @@ test("editing a finished app's charter sets it going again, in your repo by anot
   assert.deepEqual(titles, ["Set up Trip sharing", "Bring Trip sharing's tests in line"]);
   const again = asked.filter((entry) => entry.kind === "setup")[1]?.text ?? "";
   assert.match(again, /^Set up this repo again[^]*in a worktree of its main branch/);
+});
+
+test("an edited charter's setup that starts over still brings the tests in line", async () => {
+  const { orchestrator, deps, git, asked, startInYours, settle, retry } = setup();
+  await startInYours();
+  // The main branch moves on while the second setup is checked.
+  let moved = true;
+  deps.exec = async (file, args, options) => {
+    if (moved && file === "gh" && args[0] === "pr" && args[1] === "view") {
+      return JSON.stringify({ state: "OPEN" });
+    }
+    if (moved && file === "git" && args[0] === "merge-base") {
+      moved = false;
+      throw new ExecError("git merge-base failed", "");
+    }
+    return git.exec(file, args, options);
+  };
+  const { charter } = await orchestrator.charter("trip-sharing");
+  await orchestrator.editCharter("trip-sharing", { charter: EDITED, was: charter });
+  const waiting = await settle();
+  assert.equal(waiting.step, "scaffold");
+  assert.equal(waiting.revise, true);
+  assert.equal(waiting.acceptance, ACCEPTANCE, "the first setup's tests are still there");
+  assert.equal((await retry()).step, "done");
+  const setups = asked.filter((entry) => entry.kind === "setup").map((entry) => entry.text);
+  assert.equal(setups.length, 3);
+  assert.ok(setups.slice(1).every((text) => text.startsWith("Set up this repo again")));
 });
 
 test("an edit of a charter that has changed since is refused, and one that changes nothing does nothing", async () => {
