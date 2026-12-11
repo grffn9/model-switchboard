@@ -4,7 +4,7 @@
  */
 import type { Engine } from "./engine.ts";
 import type { SessionStore } from "./sessions.ts";
-import type { ChatMessage, FailureKind } from "./types.ts";
+import type { ChatMessage, Effort, FailureKind } from "./types.ts";
 
 /** Which company made a model, read from its id, so a judgement can come from somewhere else. */
 const MAKERS: [RegExp, string][] = [
@@ -30,6 +30,15 @@ const MAX_ASKED = 3;
 
 /** How long one model may take over one question, unless the caller says otherwise. */
 export const ASK_TIMEOUT_MS = 3 * 60_000;
+
+/**
+ * The effort a question runs at. Left to the prompt's length it would be the highest there is, at
+ * which Claude models spent the whole limit thinking about a diff and never answered.
+ */
+const ASK_EFFORT: Effort = "high";
+
+/** The effort once a model has run out of time on the question. */
+const ASK_EFFORT_AFTER_TIMEOUT: Effort = "medium";
 
 /**
  * Failures that mean a model couldn't take the question at all, such as one your plan doesn't
@@ -58,7 +67,9 @@ export function backendModels(
  * Asks models for a tool-free answer, best ranked for a quality code task first and none by a
  * maker in `avoid`, until one finishes a reply that `accept` takes. Returns what it took and who
  * gave it, or why none did. `live` runs before each model is asked and may throw to stop. A model
- * gets `timeoutMs` to answer; one that takes longer is stopped, and counts as a try.
+ * gets `timeoutMs` to answer; one that takes longer is stopped, and counts as a try. The models
+ * after it think less, and its maker's other models go to the back of the line, since they tend to
+ * be as slow.
  */
 export async function askModels<T>(
   engine: Pick<Engine, "route" | "run" | "status">,
@@ -93,9 +104,8 @@ export async function askModels<T>(
     return { why: `no model could take it (${message(error)})` };
   }
   const models = backendModels(engine);
-  const others = candidates.filter(
-    (candidate) => !avoid.has(modelMaker(models.get(candidate.id)?.model ?? candidate.id)),
-  );
+  const makerOf = (id: string) => modelMaker(models.get(id)?.model ?? id);
+  const others = candidates.filter((candidate) => !avoid.has(makerOf(candidate.id)));
   if (!others.length) {
     return {
       why: avoid.size
@@ -104,9 +114,13 @@ export async function askModels<T>(
     };
   }
   let asked = 0;
-  for (const candidate of others) {
-    if (asked >= MAX_ASKED) break;
+  /** Makers with a model that ran out of time. */
+  const slow = new Set<string>();
+  while (others.length && asked < MAX_ASKED) {
     live();
+    const quicker = others.findIndex((candidate) => !slow.has(makerOf(candidate.id)));
+    const [candidate] = others.splice(Math.max(quicker, 0), 1) as [(typeof others)[number]];
+    const effort = slow.size ? ASK_EFFORT_AFTER_TIMEOUT : ASK_EFFORT;
     let text = "";
     let finished = false;
     let started = false;
@@ -114,7 +128,7 @@ export async function askModels<T>(
     // The model's own limit, beside the dashboard's: either stops it.
     const limit = AbortSignal.timeout(timeoutMs);
     for await (const event of engine.run(
-      { messages, hints: { ...hints, backend: candidate.id }, alone: true },
+      { messages, hints: { ...hints, backend: candidate.id, effort }, alone: true },
       AbortSignal.any([signal, limit]),
     )) {
       if (event.type === "attempt") started = true;
@@ -133,6 +147,7 @@ export async function askModels<T>(
     asked += 1;
     const result = finished ? accept(text) : null;
     if (result !== null) return { result, label: candidate.label };
+    if (!finished && limit.aborted) slow.add(makerOf(candidate.id));
   }
   return { why: noAnswer };
 }

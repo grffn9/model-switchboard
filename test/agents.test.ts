@@ -111,6 +111,73 @@ test("a model that runs past the limit is stopped, counts as a try, and the next
   assert.deepEqual(askedSlow(), ["a", "b", "c"], "three timeouts are all the tries");
 });
 
+test("after a timeout, another maker's model is asked next, and at a lower effort", async () => {
+  const efforts = ["low", "medium", "high", "xhigh"] as const;
+  const order: [string, string][] = [
+    ["opus", "claude-opus-5-5"],
+    ["fable", "claude-fable-5-2"],
+    ["codex", "gpt-6.2-astra"],
+    ["grok", "grok-5"],
+  ];
+  const { adapters, calls } = scriptedAdapters({
+    opus: hangs,
+    fable: answers("Should never run."),
+    codex: hangs,
+    grok: answers("VERDICT: MET"),
+  });
+  const ledger = new UsageLedger(":memory:");
+  ledgers.push(ledger);
+  const engine = new Engine({
+    config: makeConfig(
+      order.map(([id, model], index) =>
+        makeBackend({ id, model, efforts: [...efforts], skills: { code: 9 - index } }),
+      ),
+    ),
+    ledger,
+    adapters,
+    env: {},
+    hasCommand: () => true,
+  });
+  // Long enough that its length alone would ask for the highest effort.
+  const long = "Judge this. ".repeat(500);
+  const answer = await askModels(engine, long, {
+    accept: (text) => (text.startsWith("VERDICT") ? text : null),
+    noAnswer: "no verdict",
+    signal: new AbortController().signal,
+    timeoutMs: 50,
+  });
+  assert.deepEqual(answer, { result: "VERDICT: MET", label: "grok" });
+  assert.deepEqual(
+    calls.map((call) => [call.backend, call.input.effort]),
+    [
+      ["opus", "high"],
+      ["codex", "medium"],
+      ["grok", "medium"],
+    ],
+  );
+});
+
+test("a slow maker's other models are still asked when there is no one else", async () => {
+  const { adapters, calls } = scriptedAdapters({ opus: hangs, fable: answers("VERDICT: MET") });
+  const ledger = new UsageLedger(":memory:");
+  ledgers.push(ledger);
+  const engine = new Engine({
+    config: makeConfig([
+      makeBackend({ id: "opus", model: "claude-opus-5-5", skills: { code: 9 } }),
+      makeBackend({ id: "fable", model: "claude-fable-5-2", skills: { code: 8 } }),
+    ]),
+    ledger,
+    adapters,
+    env: {},
+    hasCommand: () => true,
+  });
+  assert.deepEqual(await ask(engine, undefined, 50), { result: "VERDICT: MET", label: "fable" });
+  assert.deepEqual(
+    calls.map((call) => call.backend),
+    ["opus", "fable"],
+  );
+});
+
 test("stopping the dashboard stops a question at once, whatever the limit", async () => {
   const { engine, asked } = engineFor([
     ["slow", hangs],

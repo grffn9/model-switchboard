@@ -9,6 +9,7 @@ import {
 import path from "node:path";
 import { withoutSecrets } from "model-backends";
 import { askModels, backendModels, message, modelMaker, runAgentTurn } from "./agents.ts";
+import type { AgentRun } from "./agents.ts";
 import type { Alert, Alerts } from "./alerts.ts";
 import type { Exec, RunCheck } from "./commands.ts";
 import type { Engine } from "./engine.ts";
@@ -67,9 +68,16 @@ const ACTIVE: BuildState[] = ["drafting", "building", "checking", "reviewing", "
 /** States a build can end in with work on its branch for the next build to carry on from. */
 const RESUMABLE: BuildState[] = ["refine-goal", "needs-you", "skipped"];
 
-/** Whether the next build of the issue carries on from this one's branch: it has one, and no PR. */
+/**
+ * Whether the next build of the issue carries on from this one's branch: it has one, and no PR
+ * unless the next build goes on with that too.
+ */
 function resumable(build: Build): boolean {
-  return RESUMABLE.includes(build.state) && build.branch !== "" && !build.prUrl;
+  return RESUMABLE.includes(build.state) && carriesOn(build);
+}
+
+function carriesOn(build: Pick<Build, "branch" | "prUrl" | "reuse">): boolean {
+  return build.branch !== "" && (!build.prUrl || build.reuse !== null);
 }
 
 /** One issue autopilot took up, as the panel shows it. */
@@ -87,6 +95,12 @@ export interface Build {
   worktree: string;
   sessionId: string | null;
   prUrl: string | null;
+  /**
+   * How the next build of the issue goes on with this one's branch and pull request: "judge" when
+   * the checks passed but no model gave a verdict, so only that is done again, or "build" when the
+   * agent has more to do. Null when there is no pull request, or the next build starts over.
+   */
+  reuse: "judge" | "build" | null;
   /** What is happening now, or why the build stopped. */
   note: string;
   /** Fix rounds used so far. */
@@ -138,6 +152,8 @@ export interface Review {
   reviewer: string | null;
   /** The reviewer's findings, or why there was no review. */
   findings: string;
+  /** Whether there was no verdict only because no model gave one in time, so asking again may. */
+  askAgain?: boolean;
 }
 
 export interface Issue {
@@ -278,6 +294,11 @@ function fenced(text: string, language = ""): string {
 
 function tail(text: string, max: number): string {
   return text.length > max ? `…${text.slice(-max)}` : text;
+}
+
+/** A pull request's number, from its URL. */
+function prNumber(prUrl: string): string {
+  return prUrl.match(/\/pull\/(\d+)/)?.[1] ?? prUrl;
 }
 
 /** The start of a model's text on one line, for a note. */
@@ -464,9 +485,11 @@ export function goalQuestion(reply: string): string | null {
 }
 
 /** What labelling a handed-back issue ready again does: carry on from its branch, or start over. */
-function readyAgain(build: Pick<Build, "prUrl" | "branch">): string {
-  // With no pull request, the next build carries on from the branch.
-  return !build.prUrl && build.branch ? "to carry on from its branch" : "to start over";
+function readyAgain(build: Pick<Build, "prUrl" | "branch" | "reuse">): string {
+  if (!carriesOn(build)) return "to start over";
+  return build.reuse === "judge"
+    ? "to have its work judged again, without building it again"
+    : "to carry on from its branch";
 }
 
 /**
@@ -474,7 +497,7 @@ function readyAgain(build: Pick<Build, "prUrl" | "branch">): string {
  * has the full reason, which can quote agent or tool output, so the alert never does.
  */
 export function needsYouAlert(
-  build: Pick<Build, "id" | "repo" | "issue" | "url" | "prUrl" | "branch" | "startedAt">,
+  build: Pick<Build, "id" | "repo" | "issue" | "url" | "prUrl" | "branch" | "reuse" | "startedAt">,
   summary: string,
 ): { key: string; alert: Alert } {
   const pr = build.prUrl ? ` Its pull request is ${build.prUrl}.` : "";
@@ -800,6 +823,16 @@ const VERDICT_LABELS = {
   impossible: "Goal can't be met as written",
 };
 
+/** What a pull request's description has between the agent's part and autopilot's. */
+const AUTOPILOT_PART = "\n---\n\n## Autopilot\n";
+
+/** The agent's part of a pull request's description that `prBody` wrote. */
+export function agentPart(body: string): string {
+  const text = body.replace(/\r\n/g, "\n");
+  const end = text.indexOf(AUTOPILOT_PART);
+  return (end === -1 ? text : text.slice(0, end)).trim();
+}
+
 /** The pull request's description: the agent's, then the goal and what autopilot checked. */
 export function prBody(input: {
   issue: number;
@@ -821,7 +854,7 @@ export function prBody(input: {
     description = `${description.slice(0, MAX_BODY / 2)}\n\n(The rest of the description was cut.)`;
   }
 
-  const lines = [description, "", "---", "", "## Autopilot", ""];
+  const lines = [`${description}\n${AUTOPILOT_PART}`];
   if (failure) lines.push(`**Needs you:** ${failure}`, "");
   lines.push(
     `Built by Model Switchboard autopilot with ${models.join(", ") || "an unknown model"}, using ${rounds} of ${fixRounds} fix rounds.`,
@@ -931,6 +964,7 @@ export class Autopilot {
         builds: Array.isArray(data.builds)
           ? data.builds.map((build) => ({
               ...build,
+              reuse: build.reuse ?? null,
               pending: build.pending ?? null,
               handback: build.handback ?? null,
               cleanup: build.cleanup ?? false,
@@ -1254,7 +1288,7 @@ export class Autopilot {
   /** Turns down an issue whose ready label came from someone not allowed to start builds. */
   /**
    * A new record for the issue that keeps what the next build carries on from: the branch of
-   * the last build that left one with no PR, why that build stopped, and who worked on it.
+   * the last build that left one to carry on from, why that build stopped, and who worked on it.
    */
   private fresh(info: RepoInfo, repo: AutopilotRepo, issue: Issue, now: number): Build {
     const build = this.blank(info, repo, issue, now);
@@ -1262,6 +1296,10 @@ export class Autopilot {
     if (earlier) {
       Object.assign(build, {
         branch: earlier.branch,
+        prUrl: earlier.prUrl,
+        reuse: earlier.reuse,
+        // Judging it again needs no session, so it keeps the one that built it.
+        sessionId: earlier.reuse === "judge" ? earlier.sessionId : null,
         handback: earlier.handback,
         models: [...earlier.models],
         makers: earlier.makers && [...earlier.makers],
@@ -1302,6 +1340,7 @@ export class Autopilot {
       worktree: "",
       sessionId: null,
       prUrl: null,
+      reuse: null,
       note: "Starting",
       round: 0,
       models: [],
@@ -1451,13 +1490,22 @@ export class Autopilot {
       await this.git(["fetch", "origin", "--prune"], folder);
       // Forgets worktrees whose folders were deleted by hand.
       await this.git(["worktree", "prune"], folder);
-      const earlier =
-        build.branch && (await this.refExists(folder, `refs/heads/${build.branch}`))
-          ? build.branch
-          : null;
+      const pr = build.prUrl ? await this.openPr(info, build.prUrl, folder) : null;
+      // One you closed was turned down, so its branch isn't carried on from.
+      const given = !build.prUrl || pr !== null ? build.branch : "";
+      const earlier = given && (await this.refExists(folder, `refs/heads/${given}`)) ? given : null;
       const carryOn = earlier !== null;
       // Starting over from the base, nothing an earlier build did is in this one.
-      if (!carryOn) Object.assign(build, { models: [], makers: [] });
+      if (!carryOn) {
+        Object.assign(build, {
+          models: [],
+          makers: [],
+          prUrl: null,
+          reuse: null,
+          sessionId: null,
+        });
+      }
+      const judgeFirst = build.reuse === "judge";
       const target = this.freeWorktree(info, issue.number);
       let branch: string;
       let add: string[];
@@ -1471,6 +1519,8 @@ export class Autopilot {
           folder,
           `switchboard/${issue.number}-${slugify(issue.title)}`,
         );
+        // The earlier pull request is of the other branch.
+        Object.assign(build, { prUrl: null, reuse: null });
         add = ["worktree", "add", "-b", branch, target, earlier ?? `origin/${info.base}`];
       }
       mkdirSync(this.deps.worktrees, { recursive: true });
@@ -1482,21 +1532,11 @@ export class Autopilot {
       // Carried-on work is brought up to date, so it is checked and judged against the base as
       // it is now, acceptance tests included.
       const behind = carryOn && !(await this.mergeBase(worktree, info.base));
-      const session = this.deps.sessions.create(worktree, {
-        group: folder,
-        title: `#${issue.number} ${issue.title}`,
-      });
-      // Nothing but this build sends to the session, so nothing else edits its worktree.
-      const key = this.deps.sessions.hold(
-        session.id,
-        `Autopilot is building issue #${issue.number} here. You can stop the agent while it works; sending is off until the build is over.`,
-      );
-      this.update(build, { sessionId: session.id });
       const outcome = await this.work(build, info, repo, issue, goal, carryOn ? resumed : null, {
-        sessionId: session.id,
-        key,
         worktree,
         behind,
+        judgeFirst: judgeFirst && !behind,
+        description: pr?.description ?? "",
       });
       await this.finish(build, info, repo, issue, goal, worktree, outcome);
     } catch (error) {
@@ -1516,6 +1556,40 @@ export class Autopilot {
       // The folder as saved, not as made: git may have failed partway through making it.
       if (!this.stopping) await this.close(build, build.worktree || null);
     }
+  }
+
+  /** An open pull request's description from the agent, or null when it isn't open. */
+  private async openPr(
+    info: RepoInfo,
+    prUrl: string,
+    cwd: string,
+  ): Promise<{ description: string } | null> {
+    const data = JSON.parse(
+      await this.gh(
+        ["pr", "view", prNumber(prUrl), "--repo", info.name, "--json", "state,body"],
+        cwd,
+      ),
+    ) as { state?: string; body?: string };
+    if (data.state?.toUpperCase() !== "OPEN") return null;
+    return { description: agentPart(data.body ?? "") };
+  }
+
+  /** The session a build's agent works in, held so nothing else edits its worktree. */
+  private openSession(
+    build: Build,
+    issue: Issue,
+    worktree: string,
+  ): { sessionId: string; key: string } {
+    const session = this.deps.sessions.create(worktree, {
+      group: build.folder,
+      title: `#${issue.number} ${issue.title}`,
+    });
+    const key = this.deps.sessions.hold(
+      session.id,
+      `Autopilot is building issue #${issue.number} here. You can stop the agent while it works; sending is off until the build is over.`,
+    );
+    this.update(build, { sessionId: session.id });
+    return { sessionId: session.id, key };
   }
 
   /** The makers of models known only by their labels, or null unless every one is known. */
@@ -1558,7 +1632,8 @@ export class Autopilot {
    * The agent's rounds of work toward the goal. After each, the dashboard commits what the agent
    * left, runs the checks on that commit and, once they pass without changing any file, has a
    * model from another maker judge it against the goal. What fails or is unmet goes back to the
-   * agent until the rounds run out.
+   * agent until the rounds run out. With `judgeFirst`, the first round has no agent: the branch's
+   * work was finished by an earlier build and only lacks a verdict.
    */
   private async work(
     build: Build,
@@ -1567,9 +1642,16 @@ export class Autopilot {
     issue: Issue,
     goal: string,
     resumed: string | null,
-    run: { sessionId: string; key: string; worktree: string; behind: boolean },
+    run: {
+      worktree: string;
+      behind: boolean;
+      judgeFirst: boolean;
+      /** The pull request description so far, when an earlier build wrote one. */
+      description: string;
+    },
   ): Promise<Outcome> {
-    const { sessionId, key, worktree, behind } = run;
+    const { worktree, behind, judgeFirst } = run;
+    let session: { sessionId: string; key: string } | null = null;
     const { fixRounds } = this.config;
     // Saved as each model starts, so a shutdown or crash partway never loses who worked on it.
     const joined = (id: string) => {
@@ -1581,26 +1663,43 @@ export class Autopilot {
         makers: build.makers && add(build.makers, modelMaker(backend?.model ?? id)),
       });
     };
-    let prompt = buildPrompt({
-      repo: info.name,
-      issue,
-      goal,
-      branch: build.branch,
-      base: info.base,
-      checks: repo.checks,
-      locked: repo.locked,
-      resumed,
-      behind,
-    });
-    let description = "";
-    for (let round = 0; ; round += 1) {
-      this.update(build, {
-        state: round ? "fixing" : "building",
-        round,
-        note: round ? `Fix round ${round} of ${fixRounds}` : "The agent is working",
+    const start = (why: string | null) =>
+      buildPrompt({
+        repo: info.name,
+        issue,
+        goal,
+        branch: build.branch,
+        base: info.base,
+        checks: repo.checks,
+        locked: repo.locked,
+        resumed: why,
+        behind,
       });
-      this.live();
-      const agent = await runAgentTurn(this.deps.sessions, sessionId, key, prompt, joined);
+    /** What the agent is asked next; null when there is nothing to ask before judging. */
+    let prompt = judgeFirst ? null : start(resumed);
+    let { description } = run;
+    for (let round = 0; ; round += 1) {
+      let agent: AgentRun | null = null;
+      if (prompt !== null) {
+        this.update(build, {
+          state: round ? "fixing" : "building",
+          round,
+          note: round ? `Fix round ${round} of ${fixRounds}` : "The agent is working",
+          // From here its work differs from what was waiting for a verdict.
+          reuse: build.prUrl ? "build" : null,
+        });
+        this.live();
+        // An agent new to the work is told all of it, not only what to fix.
+        if (!session && round) prompt = start(prompt);
+        session ??= this.openSession(build, issue, worktree);
+        agent = await runAgentTurn(
+          this.deps.sessions,
+          session.sessionId,
+          session.key,
+          prompt,
+          joined,
+        );
+      }
       this.live();
       const outcome = (fields: Partial<Outcome>): Outcome => ({
         stopped: false,
@@ -1613,16 +1712,18 @@ export class Autopilot {
         sha: null,
         ...fields,
       });
-      if (agent.stopped) return outcome({ stopped: true, failure: "The build was stopped" });
-      // Earlier checks don't describe the agent's latest work, so none are reported.
-      if (agent.error) return outcome({ failure: `The agent's run failed: ${agent.error}` });
-      const question = goalQuestion(agent.reply);
-      if (question) {
-        return outcome({
-          refine: `The agent says the goal can't be met as written: ${brief(question)}`,
-        });
+      if (agent) {
+        if (agent.stopped) return outcome({ stopped: true, failure: "The build was stopped" });
+        // Earlier checks don't describe the agent's latest work, so none are reported.
+        if (agent.error) return outcome({ failure: `The agent's run failed: ${agent.error}` });
+        const question = goalQuestion(agent.reply);
+        if (question) {
+          return outcome({
+            refine: `The agent says the goal can't be met as written: ${brief(question)}`,
+          });
+        }
+        description = agent.reply.trim() || description;
       }
-      description = agent.reply.trim() || description;
       await this.commitLeftovers(worktree, "Commit changes the agent left uncommitted");
       const sha = (await this.git(["rev-parse", "HEAD"], worktree)).trim();
       const after = `after ${round} of ${fixRounds} fix rounds`;
@@ -1772,7 +1873,11 @@ export class Autopilot {
     const testChanges = testFileChanges(
       await this.git(["diff", "--name-status", `origin/${info.base}...${sha}`], worktree),
     );
-    this.update(build, { state: "opening", note: "Opening the pull request" });
+    const earlierPr = build.prUrl;
+    this.update(build, {
+      state: "opening",
+      note: earlierPr ? "Updating the pull request" : "Opening the pull request",
+    });
     await this.git(["push", "origin", `${sha}:refs/heads/${build.branch}`], worktree);
     const draft = outcome.failure !== null;
     const body = prBody({
@@ -1788,25 +1893,36 @@ export class Autopilot {
       fixRounds: this.config.fixRounds,
       failure: outcome.failure,
     });
-    const created = await this.gh(
-      [
-        "pr",
-        "create",
-        "--repo",
-        info.name,
-        "--base",
-        info.base,
-        "--head",
-        build.branch,
-        "--title",
-        issue.title,
-        "--body-file",
-        "-",
-        ...(draft ? ["--draft"] : []),
-      ],
-      worktree,
-      body,
-    );
+    if (earlierPr) {
+      const number = prNumber(earlierPr);
+      await this.gh(
+        ["pr", "edit", number, "--repo", info.name, "--body-file", "-"],
+        worktree,
+        body,
+      );
+      if (!draft) await this.gh(["pr", "ready", number, "--repo", info.name], worktree);
+    }
+    const create = () =>
+      this.gh(
+        [
+          "pr",
+          "create",
+          "--repo",
+          info.name,
+          "--base",
+          info.base,
+          "--head",
+          build.branch,
+          "--title",
+          issue.title,
+          "--body-file",
+          "-",
+          ...(draft ? ["--draft"] : []),
+        ],
+        worktree,
+        body,
+      );
+    const created = earlierPr ?? (await create());
     const prUrl = created.match(/https:\/\/\S+/)?.[0] ?? created.trim();
     // Anything the checks left behind stays on the local branch, not in the pull request.
     await this.saveWork(
@@ -1814,7 +1930,8 @@ export class Autopilot {
       "Keep files left after the last checks (not in the pull request)",
     );
     if (draft) {
-      this.update(build, { prUrl });
+      const unjudged = outcome.review?.askAgain === true;
+      this.update(build, { prUrl, ...(unjudged ? { reuse: "judge" as const } : {}) });
       return this.giveUp(
         build,
         `${outcome.failure}. The draft pull request ${prUrl} has the details.`,
@@ -1841,9 +1958,17 @@ export class Autopilot {
       );
     }
     try {
-      const number = prUrl.match(/\/pull\/(\d+)/)?.[1] ?? prUrl;
       await this.gh(
-        ["pr", "merge", number, "--repo", info.name, "--squash", "--match-head-commit", sha],
+        [
+          "pr",
+          "merge",
+          prNumber(prUrl),
+          "--repo",
+          info.name,
+          "--squash",
+          "--match-head-commit",
+          sha,
+        ],
         worktree,
       );
     } catch (error) {
@@ -1892,9 +2017,8 @@ export class Autopilot {
 
   /** Whether GitHub shows the pull request merged. */
   private async prMerged(info: RepoInfo, prUrl: string, cwd: string): Promise<boolean> {
-    const number = prUrl.match(/\/pull\/(\d+)/)?.[1] ?? prUrl;
     const data = JSON.parse(
-      await this.gh(["pr", "view", number, "--repo", info.name, "--json", "state"], cwd),
+      await this.gh(["pr", "view", prNumber(prUrl), "--repo", info.name, "--json", "state"], cwd),
     ) as { state?: string };
     return data.state?.toUpperCase() === "MERGED";
   }
@@ -2118,7 +2242,7 @@ export class Autopilot {
       noAnswer: "no model from another maker gave a verdict",
       avoid: new Set(build.makers),
     });
-    if ("why" in answer) return none(answer.why);
+    if ("why" in answer) return { ...none(answer.why), askAgain: true };
     return { ...answer.result, reviewer: answer.label };
   }
 
