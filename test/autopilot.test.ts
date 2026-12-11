@@ -464,6 +464,83 @@ test("with no model from another maker, the PR opens as a draft that says it was
   assert.match(pr.body, /Not checked: no model from a maker other than Anthropic is available/);
 });
 
+/** A build no model gave a verdict on, then whatever `reviews` say once it's labelled again. */
+async function judgedAgain(reviews: string[], prState = "OPEN") {
+  const branch = "switchboard/12-add-dark-mode";
+  const all = setup({
+    builder: inTurn(["Closes #12\n\nAdds a dark theme.", "Closes #12\n\nSaves the toggle."]),
+    reviews: ["I can't tell.", ...reviews],
+    repo: { autoMerge: true },
+  });
+  const { deps, github, run } = all;
+  const first = await run();
+  const prBodies = github.prs.map((pr) => pr.body);
+  let merged = false;
+  deps.exec = async (file, args, options) => {
+    const line = `${file} ${args.join(" ")}`;
+    if (line === `git show-ref --verify --quiet refs/heads/${branch}`) return "";
+    if (line.startsWith("gh pr merge")) merged = true;
+    const out = await github.exec(file, args, options);
+    if (!line.startsWith("gh pr view")) return out;
+    return JSON.stringify({ state: merged ? "MERGED" : prState, body: prBodies[0] });
+  };
+  github.labels.get(12)?.add(READY);
+  clock.now += 60_000;
+  const second = await run();
+  return { ...all, first, second };
+}
+
+test("a build that only lacks a verdict is judged again, not built again", async () => {
+  const { first, second, github, sessions, agentCalls, checked } = await judgedAgain([
+    "VERDICT: MET",
+  ]);
+  assert.equal(first.state, "needs-you");
+  assert.match(github.comments[0]?.body ?? "", /judged again, without building it again\.$/);
+  assert.equal(agentCalls().length, 1, "no agent works on it again");
+  assert.equal(sessions.list().length, 1, "and no second session opens");
+  assert.equal(second.sessionId, first.sessionId);
+  assert.deepEqual(checked, ["npm test", "npm test"], "but the checks run again");
+  assert.equal(second.state, "merged");
+  assert.equal(second.prUrl, first.prUrl);
+  // The draft it opened is brought up to date and marked ready, rather than opening another.
+  assert.equal(github.ran(/^gh pr create/).length, 1);
+  const [edit] = github.ran(/^gh pr edit 99 /);
+  assert.match(edit?.input ?? "", /^Closes #12\n\nAdds a dark theme\.\n\n---\n\n## Autopilot\n/);
+  assert.equal(edit?.input?.match(/## Autopilot/g)?.length, 1);
+  assert.match(edit?.input ?? "", /\*\*Goal met\*\*, judged by other-maker/);
+  assert.equal(github.ran(/^gh pr ready 99 /).length, 1);
+});
+
+test("a goal found unmet when it's judged again goes to an agent told the whole of it", async () => {
+  const { second, github, sessions, agentCalls } = await judgedAgain([
+    "VERDICT: NOT MET\n- The toggle isn't saved.",
+    "VERDICT: MET",
+  ]);
+  assert.equal(second.state, "merged");
+  assert.equal(second.round, 1);
+  assert.equal(agentCalls().length, 2);
+  assert.equal(sessions.list().length, 2);
+  const told = lastPrompt(agentCalls()[1]!.input);
+  assert.match(told, /^Work on GitHub issue #12[^]*already has the commits of an earlier build/);
+  assert.match(told, /Why the earlier build stopped:[^]*The toggle isn't saved\./);
+  assert.match(github.ran(/^gh pr edit 99 /)[0]?.input ?? "", /Saves the toggle\./);
+});
+
+test("with no verdict the second time either, it can still be judged again", async () => {
+  const { second, github, agentCalls } = await judgedAgain(["Still can't tell."]);
+  assert.equal(second.state, "needs-you");
+  assert.equal(second.reuse, "judge");
+  assert.equal(agentCalls().length, 1);
+  assert.equal(github.ran(/^gh pr ready/).length, 0, "it stays a draft");
+});
+
+test("a build whose draft you closed starts over", async () => {
+  const { github, agentCalls } = await judgedAgain(["VERDICT: MET"], "CLOSED");
+  assert.equal(agentCalls().length, 2);
+  assert.doesNotMatch(lastPrompt(agentCalls()[1]!.input), /earlier build/);
+  assert.equal(github.ran(/^gh pr create/).length, 2);
+});
+
 test("a build with no commits opens no PR and says why on the issue", async () => {
   const { github, run } = setup({ github: { commits: 0 } });
   const build = await run();
@@ -593,7 +670,7 @@ test("a draft PR's alert links the PR, and a ready PR doesn't alert", async () =
   assert.equal(drafts.length, 1);
   assert.match(
     drafts[0]?.alert.message ?? "",
-    /^Its pull request isn't ready, so it was opened as a draft\. The issue says why\. Its pull request is https:\/\/github\.com\/me\/app\/pull\/99\. Add the `autopilot: ready` label again to start over\.$/,
+    /^Its pull request isn't ready, so it was opened as a draft\. The issue says why\. Its pull request is https:\/\/github\.com\/me\/app\/pull\/99\. Add the `autopilot: ready` label again to have its work judged again, without building it again\.$/,
   );
 
   const ready = setup();
@@ -1682,6 +1759,7 @@ function savedBuild(repo: string, fields: Partial<Build>): Build {
     worktree: "",
     sessionId: null,
     prUrl: null,
+    reuse: null,
     note: "Handed back",
     round: 0,
     models: [],
