@@ -219,6 +219,23 @@ interface Outcome {
   sha: string | null;
 }
 
+/** Where a build's work is at, kept from one stretch of it to the next. */
+interface Run {
+  worktree: string;
+  /** Whether the base has work that merging into the branch conflicts with. */
+  behind: boolean;
+  /** Whether the branch's work only needs checking and judging, with no agent first. */
+  judgeFirst: boolean;
+  /** The pull request description so far. */
+  description: string;
+  /** The agent's session, once one has been needed. */
+  session: { sessionId: string; key: string } | null;
+  /** Fix rounds used so far. */
+  round: number;
+  /** The diff last found to meet the goal, so the same one isn't judged twice. */
+  met: { diff: string; review: Review } | null;
+}
+
 export interface AutopilotDeps {
   config: AutopilotConfig;
   sessions: Pick<SessionStore, "create" | "send" | "follow" | "get" | "hold" | "seal">;
@@ -242,6 +259,8 @@ export interface AutopilotDeps {
 }
 
 const DAY_MS = 24 * 60 * 60_000;
+/** Times a met goal takes in what merged to the base while it built, before it comes to you. */
+const MAX_CATCH_UPS = 5;
 /** Finished builds the panel keeps listing. */
 const MAX_KEPT = 30;
 /** Bigger diffs are left unreviewed rather than cut, since a partial review could approve. */
@@ -660,6 +679,11 @@ export function fixLockedPrompt(paths: string[], base: string): string {
   return `You changed paths that are locked: ${paths.join(", ")}. Builds may not change them, since they hold the acceptance tests that check the work from outside. Put each back as it is on ${base} (\`git checkout origin/${base} -- <path>\`, or delete a file you added), and meet the goal without changing them. Then commit, and reply again with only the full pull request description.`;
 }
 
+/** Has the agent take in what merged to the base while it worked, when git can't. */
+export function catchUpPrompt(base: string): string {
+  return `Other work merged into ${base} while you worked, and merging it into this branch conflicts. Merge origin/${base}, resolve the conflicts so that both that work and yours do what they're for, and commit. Then reply again with only the full pull request description.`;
+}
+
 /** Sends the goal points a reviewer found unmet back to the agent. */
 export function fixGoalPrompt(review: Review): string {
   return [
@@ -915,7 +939,9 @@ export class Autopilot {
   private saved: Saved;
   /** Builds in progress, by id. */
   private readonly running = new Map<string, Promise<void>>();
-  private readonly repos = new Map<string, RepoInfo>();
+  private readonly repos = new Map<string, Promise<RepoInfo>>();
+  /** Each repo's last pull request to be opened or merged, which the next one waits for. */
+  private readonly landing = new Map<string, Promise<unknown>>();
   private viewer: string | null = null;
   /** Model Switchboard's own repo on GitHub, where autopilot never merges; "" when unknown. */
   private ownName: string | null = null;
@@ -1222,9 +1248,17 @@ export class Autopilot {
     return { issue, ready: labelled && open, open };
   }
 
-  private async repoInfo(repo: AutopilotRepo): Promise<RepoInfo> {
+  /** Looked up once per repo, also when two builds ask at the same time. */
+  private repoInfo(repo: AutopilotRepo): Promise<RepoInfo> {
     const known = this.repos.get(repo.folder);
     if (known) return known;
+    const looking = this.lookUpRepo(repo);
+    this.repos.set(repo.folder, looking);
+    looking.catch(() => this.repos.delete(repo.folder));
+    return looking;
+  }
+
+  private async lookUpRepo(repo: AutopilotRepo): Promise<RepoInfo> {
     const data = JSON.parse(
       await this.gh(["repo", "view", "--json", "nameWithOwner,defaultBranchRef"], repo.folder),
     ) as { nameWithOwner?: string; defaultBranchRef?: { name?: string } | null };
@@ -1255,9 +1289,7 @@ export class Autopilot {
         repo.folder,
       );
     }
-    const info = { name, base };
-    this.repos.set(repo.folder, info);
-    return info;
+    return { name, base };
   }
 
   /** Who last added the ready label, from the issue's events. */
@@ -1532,13 +1564,31 @@ export class Autopilot {
       // Carried-on work is brought up to date, so it is checked and judged against the base as
       // it is now, acceptance tests included.
       const behind = carryOn && !(await this.mergeBase(worktree, info.base));
-      const outcome = await this.work(build, info, repo, issue, goal, carryOn ? resumed : null, {
+      const run: Run = {
         worktree,
         behind,
         judgeFirst: judgeFirst && !behind,
         description: pr?.description ?? "",
-      });
-      await this.finish(build, info, repo, issue, goal, worktree, outcome);
+        session: null,
+        round: 0,
+        met: null,
+      };
+      const why = carryOn ? resumed : null;
+      for (let catchUps = 0; ; catchUps += 1) {
+        const outcome = await this.work(build, info, repo, issue, goal, why, run);
+        const landed = await this.inTurn(info.name, () =>
+          this.finish(build, info, repo, issue, goal, target, outcome, catchUps < MAX_CATCH_UPS),
+        );
+        if (landed !== "behind") break;
+        // Its pull request is open by now, so from here on that is what's brought up to date.
+        this.update(build, {
+          state: "building",
+          reuse: "judge",
+          note: `Other work merged into ${info.base}. Taking it in`,
+        });
+        run.behind = !(await this.mergeBase(worktree, info.base));
+        run.judgeFirst = !run.behind;
+      }
     } catch (error) {
       // Shutting down: the build stays in progress, and the next start hands it back.
       if (this.stopping) return;
@@ -1556,6 +1606,19 @@ export class Autopilot {
       // The folder as saved, not as made: git may have failed partway through making it.
       if (!this.stopping) await this.close(build, build.worktree || null);
     }
+  }
+
+  /**
+   * Opens and merges a repo's pull requests one at a time, so that what each was checked against
+   * is still the base as it merges.
+   */
+  private inTurn<T>(repo: string, work: () => Promise<T>): Promise<T> {
+    const mine = (this.landing.get(repo) ?? Promise.resolve()).then(work);
+    this.landing.set(
+      repo,
+      mine.catch(() => {}),
+    );
+    return mine;
   }
 
   /** An open pull request's description from the agent, or null when it isn't open. */
@@ -1632,8 +1695,8 @@ export class Autopilot {
    * The agent's rounds of work toward the goal. After each, the dashboard commits what the agent
    * left, runs the checks on that commit and, once they pass without changing any file, has a
    * model from another maker judge it against the goal. What fails or is unmet goes back to the
-   * agent until the rounds run out. With `judgeFirst`, the first round has no agent: the branch's
-   * work was finished by an earlier build and only lacks a verdict.
+   * agent until the rounds run out. With `judgeFirst`, it starts with no agent: the branch's work
+   * was finished by an earlier build and only lacks a verdict, or took in other work on the base.
    */
   private async work(
     build: Build,
@@ -1642,16 +1705,9 @@ export class Autopilot {
     issue: Issue,
     goal: string,
     resumed: string | null,
-    run: {
-      worktree: string;
-      behind: boolean;
-      judgeFirst: boolean;
-      /** The pull request description so far, when an earlier build wrote one. */
-      description: string;
-    },
+    run: Run,
   ): Promise<Outcome> {
     const { worktree, behind, judgeFirst } = run;
-    let session: { sessionId: string; key: string } | null = null;
     const { fixRounds } = this.config;
     // Saved as each model starts, so a shutdown or crash partway never loses who worked on it.
     const joined = (id: string) => {
@@ -1676,9 +1732,9 @@ export class Autopilot {
         behind,
       });
     /** What the agent is asked next; null when there is nothing to ask before judging. */
-    let prompt = judgeFirst ? null : start(resumed);
-    let { description } = run;
-    for (let round = 0; ; round += 1) {
+    let prompt = judgeFirst ? null : run.session ? catchUpPrompt(info.base) : start(resumed);
+    for (let { round } = run; ; round += 1) {
+      run.round = round;
       let agent: AgentRun | null = null;
       if (prompt !== null) {
         this.update(build, {
@@ -1690,22 +1746,17 @@ export class Autopilot {
         });
         this.live();
         // An agent new to the work is told all of it, not only what to fix.
-        if (!session && round) prompt = start(prompt);
-        session ??= this.openSession(build, issue, worktree);
-        agent = await runAgentTurn(
-          this.deps.sessions,
-          session.sessionId,
-          session.key,
-          prompt,
-          joined,
-        );
+        if (!run.session && round) prompt = start(prompt);
+        run.session ??= this.openSession(build, issue, worktree);
+        const { sessionId, key } = run.session;
+        agent = await runAgentTurn(this.deps.sessions, sessionId, key, prompt, joined);
       }
       this.live();
       const outcome = (fields: Partial<Outcome>): Outcome => ({
         stopped: false,
         failure: null,
         refine: null,
-        description,
+        description: run.description,
         checks: [],
         review: null,
         rounds: round,
@@ -1722,7 +1773,7 @@ export class Autopilot {
             refine: `The agent says the goal can't be met as written: ${brief(question)}`,
           });
         }
-        description = agent.reply.trim() || description;
+        run.description = agent.reply.trim() || run.description;
       }
       await this.commitLeftovers(worktree, "Commit changes the agent left uncommitted");
       const sha = (await this.git(["rev-parse", "HEAD"], worktree)).trim();
@@ -1740,7 +1791,6 @@ export class Autopilot {
           continue;
         }
         return outcome({
-          description,
           sha,
           refine: `The build still changes locked paths ${after}: ${touched.join(", ")}.`,
         });
@@ -1758,7 +1808,6 @@ export class Autopilot {
           continue;
         }
         return outcome({
-          description,
           checks,
           sha,
           refine: failed
@@ -1771,13 +1820,13 @@ export class Autopilot {
         state: "reviewing",
         note: "A model from another maker is checking the goal",
       });
-      const review = await this.review(build, info, issue, goal, repo.checks, worktree, sha);
+      const review = await this.review(build, info, issue, goal, repo.checks, run, sha);
       this.live();
       if (review.verdict === "unmet" && round < fixRounds) {
         prompt = fixGoalPrompt(review);
         continue;
       }
-      const fields = { description, checks, review, sha };
+      const fields = { checks, review, sha };
       if (review.verdict === "met") return outcome(fields);
       if (review.verdict === "none") {
         return outcome({ ...fields, failure: `The goal wasn't checked: ${review.findings}` });
@@ -1795,6 +1844,8 @@ export class Autopilot {
   /**
    * Pushes the commit that was checked and judged, never anything added after, and opens the pull
    * request; or hands the goal back to you to refine, or the issue when there is nothing to open.
+   * With `mayCatchUp`, returns "behind" when the pull request can't merge yet because the base has
+   * moved on from what was checked.
    */
   private async finish(
     build: Build,
@@ -1804,7 +1855,8 @@ export class Autopilot {
     goal: string,
     worktree: string,
     outcome: Outcome,
-  ) {
+    mayCatchUp: boolean,
+  ): Promise<void | "behind"> {
     if (outcome.refine) {
       const unsaved = await this.saveWork(
         worktree,
@@ -1900,7 +1952,8 @@ export class Autopilot {
         worktree,
         body,
       );
-      if (!draft) await this.gh(["pr", "ready", number, "--repo", info.name], worktree);
+      const undo = draft ? ["--undo"] : [];
+      await this.gh(["pr", "ready", number, "--repo", info.name, ...undo], worktree);
     }
     const create = () =>
       this.gh(
@@ -1945,15 +1998,18 @@ export class Autopilot {
         note: "Checks pass and the goal is met",
         pending: { label: LABELS.prOpen.name, comment: null },
       });
-      return this.deliver(build);
+      await this.deliver(build);
+      return;
     }
     this.update(build, { prUrl, note: "Merging the pull request" });
     // Only what was checked and judged against the base as it is now may merge.
     await this.git(["fetch", "origin", "--prune"], worktree);
     if (!(await this.contains(worktree, sha, `origin/${info.base}`))) {
+      if (mayCatchUp) return "behind";
+      this.update(build, { reuse: "judge" });
       return this.giveUp(
         build,
-        `${info.base} moved on while this built, so ${prUrl} wasn't merged: it was never checked against the new ${info.base}.`,
+        `${info.base} kept moving on while this built, so ${prUrl} wasn't merged: it was never checked against the new ${info.base}.`,
         "The base branch moved on while it built, so its pull request wasn't merged",
       );
     }
@@ -2222,7 +2278,7 @@ export class Autopilot {
     issue: Issue,
     goal: string,
     checks: string[],
-    worktree: string,
+    run: Run,
     sha: string,
   ): Promise<Review> {
     const none = (findings: string): Review => ({ verdict: "none", reviewer: null, findings });
@@ -2231,7 +2287,9 @@ export class Autopilot {
         "an earlier build of this branch didn't record every model that worked on it, so none can be sure it isn't judging its own work",
       );
     }
-    const diff = await this.git(["diff", `origin/${info.base}...${sha}`], worktree);
+    const diff = await this.git(["diff", `origin/${info.base}...${sha}`], run.worktree);
+    // Taking in other work left this build's own change as it was, and the checks pass on both.
+    if (run.met?.diff === diff) return run.met.review;
     if (diff.length > MAX_REVIEW_DIFF) {
       return none(
         `the diff is ${diff.length.toLocaleString("en")} characters, too large to review`,
@@ -2243,7 +2301,9 @@ export class Autopilot {
       avoid: new Set(build.makers),
     });
     if ("why" in answer) return { ...none(answer.why), askAgain: true };
-    return { ...answer.result, reviewer: answer.label };
+    const review: Review = { ...answer.result, reviewer: answer.label };
+    if (review.verdict === "met") run.met = { diff, review };
+    return review;
   }
 
   /** A tool-free question to the best models, stopped with the dashboard. */

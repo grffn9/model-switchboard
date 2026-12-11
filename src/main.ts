@@ -10,7 +10,7 @@ import {
 import { appAdapters } from "./adapters/index.ts";
 import { Alerts, AlertWatch, takeAlertChannel } from "./alerts.ts";
 import { Autopilot } from "./autopilot.ts";
-import { execText, shellCheck } from "./commands.ts";
+import { execText, gitInTurn, shellCheck } from "./commands.ts";
 import { checkoutRoot, ConfigError, loadConfig, REPO_ROOT } from "./config.ts";
 import { Engine } from "./engine.ts";
 import { EnvFile } from "./env-file.ts";
@@ -88,12 +88,14 @@ async function main(): Promise<void> {
     engine,
     path.resolve(REPO_ROOT, process.env.SWITCHBOARD_SESSIONS || "data/sessions"),
   );
+  // Shared, since builds and apps work on the same repos at the same time.
+  const exec = gitInTurn(execText);
   // Kept per checkout under data/, like sessions, so worktrees of this repo don't share builds.
   const autopilot = new Autopilot({
     config: config.autopilot,
     sessions,
     engine,
-    exec: execText,
+    exec,
     runCheck: shellCheck(process.env),
     file: path.join(REPO_ROOT, "data", "autopilot.json"),
     worktrees: path.join(REPO_ROOT, "data", "worktrees"),
@@ -106,12 +108,13 @@ async function main(): Promise<void> {
     engine,
     sessions,
     autopilot,
-    exec: execText,
+    exec,
     runCheck: shellCheck(process.env),
     file: path.join(REPO_ROOT, "data", "apps.json"),
     worktrees: path.join(REPO_ROOT, "data", "worktrees"),
     ownFolder: checkoutRoot(),
     askMs: config.autopilot.askMinutes * 60_000,
+    atOnce: config.autopilot.maxRunning,
   });
   // Sessions held for a build that nothing will finish now are let go before anything starts.
   sessions.sealOrphans((id) => autopilot.holds(id) || apps.holds(id));

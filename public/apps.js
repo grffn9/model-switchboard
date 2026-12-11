@@ -10,7 +10,6 @@ export const STEP_LABELS = {
   check: "Checking",
   plan: "Planning",
   build: "Building",
-  answer: "Rewriting goal",
   done: "Done",
 };
 
@@ -62,6 +61,7 @@ export function startNote(existing) {
  * @property {"charter" | "retry" | "goals"} kind
  * @property {boolean} blocking
  * @property {boolean} answered
+ * @property {number | null} [issue] the goal it's about, which is all that waits for the answer
  */
 
 /**
@@ -88,11 +88,26 @@ export function openQuestions(app) {
 }
 
 /**
- * Whether the app has stopped until you answer.
+ * Whether the app itself can't go on until you answer, whatever its goals are at.
+ * @param {App} app
+ */
+function heldUp(app) {
+  return app.questions.some(
+    (question) => question.blocking && !question.answered && (question.issue ?? null) === null,
+  );
+}
+
+/**
+ * Whether the app has stopped until you answer: the app itself, or every goal it's building. A
+ * question about one goal doesn't stop the others.
  * @param {App} app
  */
 export function waitsForYou(app) {
-  return app.questions.some((question) => question.blocking && !question.answered);
+  if (heldUp(app)) return true;
+  const asked = app.questions.filter((question) => question.blocking && !question.answered);
+  const stuck = new Set(asked.map((question) => question.issue));
+  const building = app.goals.filter((goal) => goal.state === "building");
+  return app.step === "build" && stuck.size > 0 && building.every((goal) => stuck.has(goal.issue));
 }
 
 /**
@@ -156,7 +171,7 @@ export function renderKey(view) {
 
 /** The stages an app goes through, and the step each one starts at. */
 const STAGES = ["Charter", "Repo", "Setup", "Goals", "Done"];
-const STAGE_STEPS = [["draft"], ["create"], ["scaffold"], ["check", "plan", "build", "answer"]];
+const STAGE_STEPS = [["draft"], ["create"], ["scaffold"], ["check", "plan", "build"]];
 
 /**
  * How far an app has got, as stages that are done, current or still to come.
@@ -230,7 +245,6 @@ export function repoLabel(repo) {
 export function waitingEdit(app) {
   if (!app.charterWaiting) return "";
   if (app.paused) return "Your edit goes into the repo once you resume the app.";
-  if (waitsForYou(app))
-    return "Your edit goes into the repo once you answer what the app waits for.";
+  if (heldUp(app)) return "Your edit goes into the repo once you answer what the app waits for.";
   return "Your edit goes into the repo before the app's next step.";
 }

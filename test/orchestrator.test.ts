@@ -228,6 +228,8 @@ interface Setup {
   git?: GitOptions;
   config?: Partial<AppsConfig>;
   file?: string | null;
+  /** Goals that may be in progress at once. */
+  atOnce?: number;
 }
 
 const clock = { now: 1_800_000_000_000 };
@@ -285,6 +287,7 @@ function setup(options: Setup = {}) {
     env: {},
     now: () => clock.now,
     tickMs: 60 * 60_000,
+    atOnce: options.atOnce,
   };
   const orchestrator = new Orchestrator(deps);
   const settle = async () => {
@@ -452,7 +455,7 @@ test("what the charter can't settle comes to you, and your answer goes into the 
     checks: { [ACCEPTANCE]: failing("not yet") },
   });
   const waiting = await start();
-  assert.equal(waiting.step, "answer");
+  assert.equal(waiting.step, "build");
   assert.match(waiting.note, /^Waiting for you: Should stops have times\?/);
   const [question] = waiting.questions;
   assert.equal(question?.kind, "charter");
@@ -792,13 +795,14 @@ test("answering a question the app isn't waiting on leaves its back-off alone", 
   });
   let app = await start();
   assert.equal(app.step, "build");
-  assert.equal(app.failures, 1);
-  const retryAt = app.retryAt;
+  assert.equal(app.goals[0]?.failures, 1);
+  const retryAt = app.goals[0]?.retryAt;
   const question = app.questions.find((entry) => !entry.blocking);
   orchestrator.answer(app.id, question?.id, "Euros.");
   app = await settle();
-  assert.equal(app.retryAt, retryAt);
-  assert.equal(app.failures, 1);
+  assert.ok(retryAt);
+  assert.equal(app.goals[0]?.retryAt, retryAt);
+  assert.equal(app.goals[0]?.failures, 1);
 });
 
 test("an answer given after an app is done goes into its charter, and the app is checked again", async () => {
@@ -836,12 +840,26 @@ test("the planner's, rewriter's and judge's replies are read strictly", () => {
   assert.deepEqual(
     parsePlan('```json\n{"title": " Add  stops ", "goal": "G", "questions": []}\n```'),
     {
-      goal: { title: "Add stops", text: "G" },
+      goals: [{ title: "Add stops", text: "G" }],
       questions: [],
     },
   );
+  assert.deepEqual(
+    parsePlan(
+      '{"goals": [{"title": "A", "goal": "a"}, {"title": "No goal"}, null, {"title": "B", "goal": "b"}]}',
+    ),
+    {
+      goals: [
+        { title: "A", text: "a" },
+        { title: "B", text: "b" },
+      ],
+      questions: [],
+    },
+  );
+  assert.deepEqual(parsePlan('{"goals": []}'), { goals: [], questions: [] });
+  assert.equal(parsePlan('{"goals": [{"title": "T"}]}'), null);
   assert.deepEqual(parsePlan('{"questions": ["Web?", "", 3]}'), {
-    goal: null,
+    goals: [],
     questions: ["Web?"],
   });
   assert.equal(parsePlan('{"title": "T"}'), null, "a title with no goal is no plan");
@@ -1679,6 +1697,214 @@ test("an edit isn't taken while an answer is being added to the charter", async 
   assert.match(refused.message, /being changed in the repo\. Save again in a moment/);
   assert.match(git.charter() ?? "", /- \*\*Which currency\?\*\* Euros\.\n$/);
   assert.equal(orchestrator.view().apps[0]?.charterWaiting, false);
+});
+
+const plans = (...titles: string[]) =>
+  JSON.stringify({ goals: titles.map((title) => ({ title, goal: `${title}.` })) });
+
+/** Builds that each wait for the test to end them, and what they were asked for. */
+function heldBuilds(deps: OrchestratorDeps) {
+  const ends = new Map<number, (outcome: Partial<Build>) => void>();
+  const started: number[] = [];
+  deps.autopilot = {
+    buildIssue: (_repo, issue) =>
+      new Promise((resolve) => {
+        started.push(issue);
+        ends.set(issue, (outcome) => {
+          ends.delete(issue);
+          resolve({ note: "", handback: null, ...outcome } as Build);
+        });
+      }),
+  };
+  const going = () => [...ends.keys()].sort((a, b) => a - b);
+  const end = (issue: number, outcome: Partial<Build> = { state: "merged" }) =>
+    ends.get(issue)?.(outcome);
+  return { started, going, end };
+}
+
+/** Waits until something is so, for work that goes on while other work is held. */
+async function until(done: () => boolean, what: string): Promise<void> {
+  for (let tries = 0; tries < 400; tries += 1) {
+    if (done()) return;
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  assert.fail(`never happened: ${what}`);
+}
+
+test("goals that don't need each other are built at once, and more are planned as each merges", async () => {
+  const { orchestrator, deps, asked, git, settle } = setup({
+    atOnce: 3,
+    models: { plans: [plans("Add stops", "Add costs"), plans("Share trips"), plans()] },
+    checks: { [ACCEPTANCE]: [...failing("a"), ...failing("b"), ...failing("c")] },
+  });
+  const { started, going, end } = heldBuilds(deps);
+  const now = () => orchestrator.view().apps[0] as App;
+  orchestrator.create({ name: "Trip planner", charter: CHARTER });
+
+  await until(() => going().length === 2, "both goals are built");
+  assert.deepEqual(going(), [1, 2], "both, with neither over");
+  assert.equal(now().step, "build");
+  assert.equal(now().note, "Building #1 Add stops and #2 Add costs");
+  const planned = () => asked.filter((entry) => entry.kind === "plan").map((entry) => entry.text);
+  assert.match(
+    planned()[0] ?? "",
+    /Pick the next goals: up to 3, all to be built at the same time/,
+  );
+  assert.match(planned()[0] ?? "", /built side by side with every other goal you pick, by agents/);
+
+  // One merges: the app is checked and another goal planned while the other is still built.
+  end(1);
+  await until(() => going().includes(3), "a third goal is built beside the second");
+  assert.deepEqual(going(), [2, 3]);
+  assert.match(planned()[1] ?? "", /Pick the next goals: up to 2/);
+  assert.match(planned()[1] ?? "", /#1 Add stops \(merged\)\n- #2 Add costs \(in progress\)/);
+  assert.match(
+    planned()[1] ?? "",
+    /side by side with every other goal you pick and every goal in progress/,
+  );
+  assert.throws(() => orchestrator.remove("trip-planner"), /A step is running/);
+
+  // Nothing more can start beside the last one, so it's waited for.
+  end(2);
+  await until(() => planned().length === 3 && now().step === "build", "the third plan");
+  assert.deepEqual(going(), [3]);
+  assert.equal(now().note, "Building #3 Share trips");
+
+  end(3);
+  const app = await settle();
+  assert.equal(app.step, "done");
+  assert.deepEqual(started, [1, 2, 3]);
+  assert.equal(git.issues.size, 3);
+  assert.ok(app.goals.every((goal) => goal.state === "merged"));
+});
+
+test("with room for one build, one goal is planned at a time however many are picked", async () => {
+  const { asked, git, start } = setup({
+    models: { plans: [plans("Add stops", "Add costs")] },
+    checks: { [ACCEPTANCE]: failing("a") },
+  });
+  const app = await start();
+  assert.equal(app.step, "done");
+  assert.equal(git.issues.size, 1);
+  const text = asked.find((entry) => entry.kind === "plan")?.text ?? "";
+  assert.match(text, /Pick the next goal\./);
+  assert.doesNotMatch(text, /side by side/);
+});
+
+test("a goal that needs you doesn't hold the others, and an answer sends only it on", async () => {
+  const { orchestrator, deps, settle } = setup({
+    atOnce: 2,
+    models: { plans: [plans("Add stops", "Add costs"), plans()] },
+    checks: { [ACCEPTANCE]: [...failing("a"), ...failing("b")] },
+    config: { goalTries: 1 },
+  });
+  const { started, going, end } = heldBuilds(deps);
+  const now = () => orchestrator.view().apps[0] as App;
+  orchestrator.create({ name: "Trip planner", charter: CHARTER });
+  await until(() => going().length === 2, "both goals are built");
+
+  end(1, { state: "needs-you", note: "The agent's run failed." });
+  await until(() => now().questions.length === 1, "it asks you");
+  assert.equal(now().questions[0]?.issue, 1);
+  assert.deepEqual(going(), [2], "the other is still being built");
+  end(2);
+  await settle();
+  assert.equal(now().goals[1]?.state, "merged", "and merges");
+  assert.equal(now().step, "build");
+  assert.equal(now().note, "Waiting for you on #1 Add stops");
+
+  orchestrator.answer("trip-planner", now().questions[0]?.id, "");
+  await until(() => going().includes(1), "it's built again");
+  assert.deepEqual(started, [1, 2, 1]);
+  end(1);
+  assert.equal((await settle()).step, "done");
+});
+
+test("an app isn't done while a goal is still being built, whatever the judge says", async () => {
+  const { orchestrator, deps, asked, settle } = setup({
+    atOnce: 2,
+    models: { plans: [plans("Add stops", "Add costs")] },
+    checks: { [ACCEPTANCE]: failing("a") },
+  });
+  const { going, end } = heldBuilds(deps);
+  const now = () => orchestrator.view().apps[0] as App;
+  const judged = () => asked.filter((entry) => entry.kind === "judge").length;
+  orchestrator.create({ name: "Trip planner", charter: CHARTER });
+  await until(() => going().length === 2, "both goals are built");
+  end(1);
+  await until(() => judged() === 1 && now().step === "build", "the app is judged");
+  assert.match(now().note, /^The app meets its charter so far\. Building #2 Add costs$/);
+  end(2);
+  assert.equal((await settle()).step, "done");
+  assert.equal(judged(), 2, "judged again with the last goal in");
+});
+
+test("a goal that merges while the app is checked has it checked again", async () => {
+  const { orchestrator, deps, checked, settle } = setup({
+    atOnce: 2,
+    models: { plans: [plans("Add stops", "Add costs")] },
+    checks: { [ACCEPTANCE]: failing("a") },
+  });
+  const { going, end } = heldBuilds(deps);
+  const runCheck = deps.runCheck;
+  deps.runCheck = async (...args) => {
+    // The second goal merges partway through the check the first one's merge started.
+    if (args[0] === ACCEPTANCE && going().length === 1) end(2);
+    return runCheck(...args);
+  };
+  orchestrator.create({ name: "Trip planner", charter: CHARTER });
+  await until(() => going().length === 2, "both goals are built");
+  end(1);
+  assert.equal((await settle()).step, "done");
+  assert.equal(checked.filter((command) => command === ACCEPTANCE).length, 3);
+});
+
+test("an edit of the charter waits for every goal being built, and no new one starts first", async () => {
+  const { orchestrator, deps, git, asked, settle } = setup({
+    atOnce: 2,
+    models: { plans: [plans("Add stops", "Add costs")] },
+    checks: { [ACCEPTANCE]: failing("a") },
+  });
+  const { going, end } = heldBuilds(deps);
+  orchestrator.create({ name: "Trip planner", charter: CHARTER });
+  await until(() => going().length === 2, "both goals are built");
+  const { charter } = await orchestrator.charter("trip-planner");
+  await orchestrator.editCharter("trip-planner", { charter: EDITED, was: charter });
+  end(1);
+  await until(() => orchestrator.view().apps[0]?.step === "check", "the first merges");
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.equal(git.charter(), charter, "not while the second is built against the old tests");
+  end(2);
+  assert.equal((await settle()).step, "done");
+  assert.equal(git.charter(), EDITED);
+  assert.deepEqual(
+    asked.map((entry) => entry.kind),
+    ["setup", "plan", "setup", "judge"],
+  );
+});
+
+test("an app saved while one goal was being rewritten carries on from that", async () => {
+  const file = path.join(tempDir("apps-state-"), "apps.json");
+  const { deps, asked, start } = setup({
+    file,
+    models: {
+      plans: [plan("Add stops")],
+      rewrites: [JSON.stringify({ goal: "Fewer stops.\n\nDone when:\n- One." })],
+    },
+    checks: { [ACCEPTANCE]: failing("a") },
+    builds: [null],
+  });
+  await start();
+  const saved = JSON.parse(readFileSync(file, "utf8")) as { apps: Record<string, unknown>[] };
+  Object.assign(saved.apps[0]!, { step: "answer", handback: "It can't be met.", retryAt: 0 });
+  writeFileSync(file, JSON.stringify(saved));
+  clock.now += 10 * 60_000;
+  const restarted = new Orchestrator(deps);
+  restarted.start();
+  await restarted.idle();
+  restarted.stop();
+  assert.match(asked.find((entry) => entry.kind === "rewrite")?.text ?? "", /It can't be met\./);
+  assert.equal(restarted.view().apps[0]?.step, "done");
 });
 
 test("a goal keeps the session and pull request of its last build", async () => {
