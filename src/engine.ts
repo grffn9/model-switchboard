@@ -8,8 +8,11 @@ import {
   lookupOnce,
   modelHeadroom,
   providerHeadroom,
+  windowStart,
 } from "model-backends";
-import type { LiveUsage, ModelLists, UsageLedger } from "model-backends";
+import type { CallRecord, LiveUsage, ModelLists, UsageLedger } from "model-backends";
+import { callsSince, costGap, isBilled } from "./costs.ts";
+import type { CostGaps } from "./costs.ts";
 import { chooseEffort } from "./effort.ts";
 import type { McpHub } from "./mcp.ts";
 import { applyModelLists } from "./model-lists.ts";
@@ -48,6 +51,7 @@ import type {
   FailureKind,
   InputMode,
   LimitUsage,
+  LimitWindow,
   OutputEvent,
   Priority,
   RoutedAdapter,
@@ -332,6 +336,7 @@ export class Engine {
       kind: account.kind,
       liveSource: account.liveUsage?.source ?? null,
       ...(usage.get(account.id) as AccountUsage),
+      costGaps: this.costGaps(account, usage.get(account.id) as AccountUsage, now),
     }));
     const backends = this.all.map((backend) => {
       const availability = this.availability(backend, has);
@@ -365,8 +370,42 @@ export class Engine {
       backends,
       benchmarks: this.deps.benchmarks?.status() ?? null,
       mcp: this.deps.mcp?.status() ?? [],
-      recent: this.deps.ledger.recent(12),
+      recent: this.deps.ledger.recent(12).map((call) => ({
+        ...call,
+        /** The provider may have billed it, but never said for how much. */
+        usageUnknown: this.unreported(call) === "unknown",
+      })),
     };
+  }
+
+  /** What the ledger lacks for a billed call; see costGap. Null for calls that cost nothing. */
+  private unreported(call: CallRecord): keyof CostGaps | null {
+    const backend = this.byId.get(call.backend);
+    // A backend no longer in the config can't show its price, so it counts as billed.
+    if (backend && !isBilled(backend, this.account(backend))) return null;
+    return costGap(call);
+  }
+
+  /**
+   * For each of an account's budgets, how many calls in its window have a cost the ledger can't
+   * give in full, so the panel can say the amount used may be too low.
+   */
+  private costGaps(account: Account, usage: AccountUsage, now: number) {
+    const gaps: Partial<Record<LimitWindow, CostGaps>> = {};
+    const budgets = account.limits.filter((rule) => rule.usd !== undefined);
+    if (!budgets.length || usage.source !== "config") return gaps;
+    const starts = budgets.map((rule) => windowStart(rule.window, now));
+    const cut = callsSince(this.deps.ledger, Math.min(...starts))
+      .filter((call) => call.account === account.id)
+      .map((call) => ({ ts: call.ts, gap: this.unreported(call) }));
+    budgets.forEach((rule, index) => {
+      const inWindow = cut.filter((call) => call.ts >= (starts[index] as number));
+      gaps[rule.window] = {
+        unknown: inWindow.filter((call) => call.gap === "unknown").length,
+        partial: inWindow.filter((call) => call.gap === "partial").length,
+      };
+    });
+    return gaps;
   }
 
   private async prepare(request: RunRequest): Promise<Prepared> {
@@ -734,12 +773,22 @@ export class Engine {
     return result;
   }
 
+  /**
+   * Runs one call and records it. A call that failed is priced only from usage its provider
+   * reported: where a billed one was cut off with nothing reported, the cost is left unknown.
+   */
   private async callOnce(backend: RoutedBackend, input: RoutedInput, emit: Emit) {
     const started = this.now();
     let outputText = "";
     let hasOutput = false;
     let reported: { inputTokens: number; outputTokens: number } | null = null;
     let failure: BackendError | null = null;
+    // Stopped before it was sent: it cost nothing, so it must not count as a cost unknown.
+    if (input.signal.aborted) {
+      const usage = { inputTokens: 0, outputTokens: 0 };
+      failure = new BackendError("cancelled", "Request cancelled");
+      return { failure, hasOutput, usage, usd: 0, latencyMs: 0, estimated: false };
+    }
     try {
       const adapter = this.deps.adapters[backend.adapter];
       if (!adapter) throw new BackendError("unavailable", `No adapter named ${backend.adapter}`);
@@ -764,11 +813,16 @@ export class Engine {
           : new BackendError("unavailable", error instanceof Error ? error.message : "Failed");
     }
 
+    // A stopped call has used quota once it has output or its provider reported any usage.
+    const counts = !failure || hasOutput || reported !== null;
+    const billed = isBilled(backend, this.account(backend));
+    const noUsage = !counts || (failure !== null && billed && reported === null);
     const inputChars = input.messages.reduce((sum, message) => sum + message.content.length, 0);
-    const usage = reported ?? {
-      inputTokens: Math.ceil(inputChars / 4),
-      outputTokens: estimateTokens(outputText),
-    };
+    const usage =
+      reported ??
+      (noUsage
+        ? { inputTokens: 0, outputTokens: 0 }
+        : { inputTokens: Math.ceil(inputChars / 4), outputTokens: estimateTokens(outputText) });
     const usd =
       (usage.inputTokens * backend.price.input + usage.outputTokens * backend.price.output) /
       1_000_000;
@@ -778,10 +832,10 @@ export class Engine {
       account: backend.account,
       backend: backend.id,
       task: input.task,
-      status: failure ? (hasOutput ? "partial" : failure.kind) : "ok",
-      inputTokens: failure && !hasOutput ? 0 : usage.inputTokens,
-      outputTokens: failure && !hasOutput ? 0 : usage.outputTokens,
-      usd: failure && !hasOutput ? 0 : usd,
+      status: failure ? (counts ? "partial" : failure.kind) : "ok",
+      inputTokens: usage.inputTokens,
+      outputTokens: usage.outputTokens,
+      usd,
       weight: backend.requestWeight,
       latencyMs,
       estimated: reported === null,

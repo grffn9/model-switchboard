@@ -1611,6 +1611,10 @@ h1::before {
   text-align: right;
 }
 
+.limit-note {
+  margin-top: var(--space-1);
+}
+
 .cooldown {
   margin-top: var(--space-1);
   color: var(--ink-secondary);
