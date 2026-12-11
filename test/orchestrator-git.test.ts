@@ -299,6 +299,7 @@ test("against real git, an epic in a repo of yours leaves your checkout exactly 
   const before = yours();
 
   let merged = false;
+  const prs: string[] = [];
   const gh: Exec = async (_file, args) => {
     const [first, second] = args;
     if (first === "repo") {
@@ -308,14 +309,18 @@ test("against real git, an epic in a repo of yours leaves your checkout exactly 
         defaultBranchRef: { name: "main" },
       });
     }
-    if (first === "pr" && second === "create") return "https://github.com/me/trip-app/pull/1\n";
+    if (first === "pr" && second === "create") {
+      const to = args[args.indexOf("--base") + 1] ?? "";
+      prs.push(`${args[args.indexOf("--head") + 1]} into ${to}`);
+      return `https://github.com/me/trip-app/pull/${prs.length}\n`;
+    }
     if (first === "pr" && second === "view") {
       return JSON.stringify({ state: merged ? "MERGED" : "OPEN" });
     }
     if (first === "pr" && second === "merge") {
       const sha = args[args.indexOf("--match-head-commit") + 1] as string;
       assert.equal(git(remote, "rev-parse", "switchboard/share-setup").trim(), sha);
-      git(remote, "update-ref", "refs/heads/main", sha);
+      git(remote, "update-ref", "refs/heads/autopilot-develop", sha);
       merged = true;
     }
     return "";
@@ -367,18 +372,27 @@ test("against real git, an epic in a repo of yours leaves your checkout exactly 
   const app = orchestrator.view().apps[0] as App;
   assert.equal(app.step, "done", app.note);
 
-  assert.deepEqual(git(remote, "log", "--format=%s", "main").trim().split("\n"), [
+  // Your main branch is as it was, and a pull request into it is left for you.
+  assert.equal(git(remote, "rev-parse", "main").trim(), git(folder, "rev-parse", "main").trim());
+  assert.deepEqual(prs, [
+    "switchboard/share-setup into autopilot-develop",
+    "autopilot-develop into main",
+  ]);
+  assert.equal(app.finalPr, "https://github.com/me/trip-app/pull/2");
+
+  assert.deepEqual(git(remote, "log", "--format=%s", "autopilot-develop").trim().split("\n"), [
     "Finish the setup",
     "Add the charter for Share",
     "The app",
   ]);
-  assert.deepEqual(git(remote, "ls-tree", "-r", "--name-only", "main").trim().split("\n").sort(), [
+  const develop = "autopilot-develop";
+  assert.deepEqual(git(remote, "ls-tree", "-r", "--name-only", develop).trim().split("\n").sort(), [
     ".switchboard/app.json",
     "CHARTER.md",
     "acceptance/share.test.js",
     "app.js",
   ]);
-  assert.equal(git(remote, "show", "main:CHARTER.md"), "# Share\n\nShare a trip.\n");
+  assert.equal(git(remote, "show", `${develop}:CHARTER.md`), "# Share\n\nShare a trip.\n");
   assert.deepEqual(yours(), before);
   assert.deepEqual(readdirSync(worktrees), []);
   assert.equal(git(folder, "worktree", "list").trim().split("\n").length, 1);

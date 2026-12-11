@@ -166,7 +166,7 @@ export interface Issue {
 interface RepoInfo {
   /** `owner/name`. */
   name: string;
-  /** The default branch, which builds start from and PRs target. */
+  /** The branch builds start from and PRs target: the default one, unless the repo names another. */
   base: string;
 }
 
@@ -545,7 +545,7 @@ export function buildPrompt(input: {
    * back, or "" when that isn't known.
    */
   resumed?: string | null;
-  /** Whether the branch is behind the default branch, which merging in would conflict with. */
+  /** Whether the branch is behind the base, which merging in would conflict with. */
   behind?: boolean;
 }): string {
   const { repo, issue, goal, branch, base, checks, locked = [], resumed, behind } = input;
@@ -1250,11 +1250,12 @@ export class Autopilot {
 
   /** Looked up once per repo, also when two builds ask at the same time. */
   private repoInfo(repo: AutopilotRepo): Promise<RepoInfo> {
-    const known = this.repos.get(repo.folder);
+    const key = `${repo.folder}\n${repo.base ?? ""}`;
+    const known = this.repos.get(key);
     if (known) return known;
     const looking = this.lookUpRepo(repo);
-    this.repos.set(repo.folder, looking);
-    looking.catch(() => this.repos.delete(repo.folder));
+    this.repos.set(key, looking);
+    looking.catch(() => this.repos.delete(key));
     return looking;
   }
 
@@ -1263,7 +1264,7 @@ export class Autopilot {
       await this.gh(["repo", "view", "--json", "nameWithOwner,defaultBranchRef"], repo.folder),
     ) as { nameWithOwner?: string; defaultBranchRef?: { name?: string } | null };
     const name = data.nameWithOwner;
-    const base = data.defaultBranchRef?.name;
+    const base = repo.base ?? data.defaultBranchRef?.name;
     if (!name || !base) throw new Error("gh could not tell which GitHub repo this folder is");
     const listed = JSON.parse(
       await this.gh(
@@ -1948,7 +1949,8 @@ export class Autopilot {
     if (earlierPr) {
       const number = prNumber(earlierPr);
       await this.gh(
-        ["pr", "edit", number, "--repo", info.name, "--body-file", "-"],
+        // Into the base as it is now: an earlier build's may have been into another.
+        ["pr", "edit", number, "--repo", info.name, "--base", info.base, "--body-file", "-"],
         worktree,
         body,
       );
@@ -2044,7 +2046,8 @@ export class Autopilot {
         "The goal is met, but its pull request isn't merged yet",
       );
     }
-    // Merging closes the issue, through the pull request's "Closes" line.
+    // Merging into the default branch closes the issue, through the pull request's "Closes" line.
+    // One that merged into another branch stays open until that branch does.
     this.update(build, {
       state: "merged",
       note: "Checks pass, the goal is met, and the pull request is merged",
@@ -2090,7 +2093,7 @@ export class Autopilot {
   }
 
   /**
-   * Merges the default branch into a carried-on branch. Returns whether it went in; on a conflict
+   * Merges the base into a carried-on branch. Returns whether it went in; on a conflict
    * the merge is undone, and the agent is asked to do it.
    */
   private async mergeBase(worktree: string, base: string): Promise<boolean> {

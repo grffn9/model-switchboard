@@ -112,6 +112,11 @@ export interface AutopilotRepo {
   locked?: string[];
   /** Whether a build merges its own pull request once the checks pass and the goal is met. */
   autoMerge?: boolean;
+  /**
+   * The branch builds start from and merge into: the repo's default one, unless the app
+   * orchestrator keeps its work in a repo of yours on another.
+   */
+  base?: string;
 }
 
 /**

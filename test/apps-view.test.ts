@@ -164,8 +164,13 @@ test("an edit of the charter says what it waits for", () => {
 test("the form says what starting does, and that your own repo merges without your review", () => {
   assert.match(startNote(false), /^Starting makes a GitHub repo beside this one/);
   assert.doesNotMatch(startNote(true), /makes a GitHub repo/);
-  assert.match(startNote(true), /your charter to the repo's main branch/);
-  assert.match(startNote(true), /Nothing waits for your review/);
+  assert.match(
+    startNote(true),
+    /makes a branch named autopilot-develop from the repo's main branch/,
+  );
+  assert.match(startNote(true), /merging each goal into that branch once it is met/);
+  assert.match(startNote(true), /opens a pull request into main for you to merge/);
+  assert.doesNotMatch(startNote(false), /into that branch|pull request/);
 });
 
 test("an app in a repo you have doesn't say it's making one", () => {

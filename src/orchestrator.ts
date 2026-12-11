@@ -40,6 +40,9 @@ type Env = Record<string, string | undefined>;
  */
 export type AppStep = "draft" | "create" | "scaffold" | "check" | "plan" | "build" | "done";
 
+/** The branch an app in a repo of yours is built on, until you merge it. */
+const DEVELOP = "autopilot-develop";
+
 const STEP_NAMES: Record<AppStep, string> = {
   draft: "draft",
   create: "repo",
@@ -100,7 +103,15 @@ export interface App {
   /** `owner/name` on GitHub once the repo exists. */
   repo: string | null;
   url: string | null;
+  /** The branch builds start from and merge into. */
   base: string;
+  /**
+   * The main branch of a repo of yours, which only you merge `base` into. Not set until `base` is
+   * a branch of the app's own.
+   */
+  mergeInto?: string | null;
+  /** The pull request for you to merge `base` into that with, once the app has been done. */
+  finalPr?: string | null;
   /** Whether the repo was yours before: its setup then keeps out of your checkout. */
   existing?: boolean;
   /**
@@ -290,7 +301,7 @@ export function scaffoldPrompt(name: string): string {
 /** What the agent that sets up a repo you already have, for a charter of new work in it, is asked. */
 export function existingSetupPrompt(name: string): string {
   return [
-    `Set up this repo for ${name}, the work its ${CHARTER} describes, so that other AI agents can build it one goal at a time with no one watching. The repo already holds a working app, and you're in a worktree of its main branch. Only set it up: don't build anything the charter asks for, and leave the code that's there as it is.`,
+    `Set up this repo for ${name}, the work its ${CHARTER} describes, so that other AI agents can build it one goal at a time with no one watching. The repo already holds a working app, and you're in a worktree of the branch this work is built on. Only set it up: don't build anything the charter asks for, and leave the code that's there as it is.`,
     "",
     "1. Read the repo's own instructions (such as AGENTS.md or README.md), its code and its tests. Keep its stack and follow its rules.",
     "2. Add AGENTS.md if there is none: how to install, run, test, lint and typecheck. Add the charter's non-goals and constraints to it as rules for agents, and take nothing out.",
@@ -305,7 +316,7 @@ export function existingSetupPrompt(name: string): string {
 /** What the agent is asked when you've edited the charter of an app that is already set up. */
 export function reviseSetupPrompt(name: string, existing: boolean): string {
   return [
-    `Set up this repo again for ${name}: its author has edited ${CHARTER} since the acceptance tests were written from it, and other AI agents build toward those tests one goal at a time with no one watching. ${existing ? "You're in a worktree of its main branch." : "You're in the repo's main checkout."} Only bring the setup in line: don't build anything the charter asks for, and leave the app's code as it is.`,
+    `Set up this repo again for ${name}: its author has edited ${CHARTER} since the acceptance tests were written from it, and other AI agents build toward those tests one goal at a time with no one watching. ${existing ? "You're in a worktree of the branch this work is built on." : "You're in the repo's main checkout."} Only bring the setup in line: don't build anything the charter asks for, and leave the app's code as it is.`,
     "",
     `1. Read ${CHARTER}, and how it changed: \`git log -p -- ${CHARTER}\`.`,
     `2. Bring the acceptance tests under ${LOCKED} in line with what the charter says done means now: add tests for what it newly asks, change the ones that test something it changed, and remove only those for what it no longer asks. Leave the rest as they are. New tests fail until the work is built, which is expected. Test what a user of the app would see, not internal names.`,
@@ -451,7 +462,7 @@ export function planPrompt(input: {
           "",
         ]
       : []),
-    "The files on the main branch:",
+    "The files in the repo:",
     "",
     fileList(input.files),
     "",
@@ -459,7 +470,7 @@ export function planPrompt(input: {
     "",
     ...(beside
       ? [
-          `Each goal you pick is built side by side with ${beside}, by agents that can't see each other's work. So it must be possible on the main branch as it is now, needing nothing those goals add, and it shouldn't change the same files as they do. Leave out work that builds on one of them: you'll be asked again once it merges. ${building ? 'If nothing can be built side by side with them, reply with an empty "goals" list.' : "Pick one goal alone while everything else still depends on it, such as the app's foundations."}`,
+          `Each goal you pick is built side by side with ${beside}, by agents that can't see each other's work. So it must be possible in the repo as it is now, needing nothing those goals add, and it shouldn't change the same files as they do. Leave out work that builds on one of them: you'll be asked again once it merges. ${building ? 'If nothing can be built side by side with them, reply with an empty "goals" list.' : "Pick one goal alone while everything else still depends on it, such as the app's foundations."}`,
           "",
         ]
       : []),
@@ -561,7 +572,7 @@ export function appCheckPrompt(input: {
     "",
     tail(input.output.trim(), 3_000) || "(no output)",
     "",
-    "The files on the main branch:",
+    "The files in the repo:",
     "",
     fileList(input.files),
   ].join("\n");
@@ -646,6 +657,14 @@ function restored(app: App): App {
       note: "The dashboard stopped before the charter was written.",
     }),
   };
+}
+
+/**
+ * Whether a repo of yours is still built in on its main branch, as before the orchestrator kept to
+ * one of its own.
+ */
+function onMain(app: App): boolean {
+  return Boolean(app.existing) && !app.mergeInto && !["draft", "create"].includes(app.step);
 }
 
 function isBuilding(goal: AppGoal): boolean {
@@ -1169,12 +1188,14 @@ export class Orchestrator {
     if (app.step === "done") return edited || app.decisions.length > 0;
     // An edit, and the acceptance tests that follow it, wait for the goals at work to be over.
     if (this.atWork(app) && (edited || app.revise)) return false;
-    return app.step !== "build" || edited || app.decisions.length > 0;
+    return app.step !== "build" || edited || app.decisions.length > 0 || onMain(app);
   }
 
   /** The goals that may be worked on now, beside the ones that are. */
   private startable(app: App): AppGoal[] {
     if (app.paused || this.blocked(app)) return [];
+    // Its own branch comes first, so that none of it goes into yours.
+    if (onMain(app)) return [];
     // What you've written goes into the charter first.
     if (typeof app.charter === "string" || app.decisions.length) return [];
     const open = app.step === "build" || (["check", "plan"].includes(app.step) && !app.revise);
@@ -1215,6 +1236,7 @@ export class Orchestrator {
 
   private async advance(app: App): Promise<void> {
     try {
+      await this.ownBranch(app);
       const changed = app.step !== "create" && (await this.syncCharter(app));
       this.live();
       // Your edit may need you to look at the charter first.
@@ -1307,16 +1329,99 @@ export class Orchestrator {
   }
 
   /**
-   * The charter as it is on GitHub's main branch, where builds merge and where you may edit it,
+   * The charter as it is on GitHub, on the branch where builds merge and where you may edit it,
    * whatever the app's own checkout has checked out.
    */
-  private charterText(app: App): Promise<string> {
-    return this.git(["show", `origin/${app.base}:${CHARTER}`], app.folder);
+  private async charterText(app: App): Promise<string> {
+    const on = (branch: string) => this.git(["show", `origin/${branch}:${CHARTER}`], app.folder);
+    try {
+      return await on(app.base);
+    } catch (error) {
+      // Merging an app's branch may have deleted it.
+      if (!app.finalPr || !app.mergeInto) throw error;
+      return on(app.mergeInto);
+    }
+  }
+
+  /**
+   * Keeps what's built in a repo of yours on a branch of its own, so your main branch changes only
+   * when you merge the pull request the app ends with. Once you have, what comes next starts over
+   * from the main branch as that left it.
+   */
+  private async ownBranch(app: App): Promise<void> {
+    if (onMain(app)) return this.startBranch(app);
+    if (!app.finalPr || !app.mergeInto || this.atWork(app)) return;
+    if ((await this.prState(app, app.finalPr)) !== "MERGED") return;
+    this.update(app, { base: app.mergeInto, mergeInto: null, finalPr: null });
+    await this.startBranch(app);
+  }
+
+  /** Starts an app's own branch from the main branch as it is on GitHub now. */
+  private async startBranch(app: App): Promise<void> {
+    await this.git(["fetch", "origin", "--prune"], app.folder);
+    const listed = await this.git(
+      ["for-each-ref", "--format=%(refname:lstrip=3) %(objectname)", "refs/remotes/origin"],
+      app.folder,
+    );
+    const heads = new Map(
+      listed
+        .split("\n")
+        .filter(Boolean)
+        .map((line) => line.trim().split(" ") as [string, string]),
+    );
+    const main = app.base;
+    let branch = DEVELOP;
+    // An earlier app's work is left alone. One the same as the main branch has none on it, such
+    // as when a restart came between pushing it and saving that.
+    for (let n = 2; heads.has(branch) && heads.get(branch) !== heads.get(main); n += 1) {
+      branch = `${DEVELOP}-${n}`;
+    }
+    await this.git(
+      ["push", "origin", `refs/remotes/origin/${main}:refs/heads/${branch}`],
+      app.folder,
+    );
+    await this.git(["fetch", "origin", "--prune"], app.folder);
+    this.update(app, { base: branch, mergeInto: main, finalPr: null });
+  }
+
+  /** What GitHub says a pull request is: OPEN, MERGED or CLOSED. */
+  private async prState(app: App, url: string): Promise<string | undefined> {
+    const view = await this.gh(["pr", "view", url, "--json", "state"], app.folder);
+    return (JSON.parse(view) as { state?: string }).state?.toUpperCase();
+  }
+
+  /**
+   * Opens the pull request that merges a finished app's branch into your main branch, or updates
+   * the open one. Merging it is left to you. Null when there is nothing to merge.
+   */
+  private async openFinalPr(app: App, verdict: string): Promise<string | null> {
+    if (!app.mergeInto) return null;
+    const { base, mergeInto: main, repo } = app;
+    const ahead = await this.git(
+      ["rev-list", "--count", `origin/${main}..origin/${base}`],
+      app.folder,
+    );
+    if (Number(ahead) === 0) return null;
+    const merged = app.goals.filter((goal) => goal.state === "merged");
+    const body = [
+      `${app.name}, built by Model Switchboard from \`${CHARTER}\`. Merging this into \`${main}\` is up to you: none of it goes in until you do.`,
+      "",
+      `The acceptance tests pass on \`${base}\`, and ${verdict} judged that the app meets its charter. To try it first: \`git fetch\`, then \`git switch ${base}\`.`,
+      ...(merged.length ? ["", "What was built:", ""] : []),
+      ...merged.map((goal) => `- Closes #${goal.issue}: ${goal.title}`),
+      "",
+    ].join("\n");
+    if (app.finalPr && (await this.prState(app, app.finalPr)) === "OPEN") {
+      await this.gh(["pr", "edit", app.finalPr, "--body-file", "-"], app.folder, body);
+      return app.finalPr;
+    }
+    const args = ["--repo", repo ?? "", "--base", main, "--head", base, "--title", app.name];
+    return this.createPr(args, app.folder, body);
   }
 
   /**
    * Fetches from GitHub, then writes your edit of the charter and your answers into it and pushes
-   * them, from a throwaway checkout of the main branch, so nothing else in the app's checkout goes
+   * them, from a throwaway checkout of the branch it's built on, so nothing else in the app's checkout goes
    * with them. An answer already in the charter, such as after a restart mid-push, isn't added
    * twice. An edit of a charter that has changed since waits until you've seen that. Says whether
    * the charter changed.
@@ -1347,7 +1452,7 @@ export class Orchestrator {
       this.update(app, { editedFrom: current });
       this.ask(
         app,
-        `The charter in the repo changed after you started editing it, so your edit hasn't gone in. Read ${CHARTER} on GitHub and put what you want to keep of it into your edit, then try again. Your edit will replace it.`,
+        `The charter in the repo changed after you started editing it, so your edit hasn't gone in. Read ${CHARTER} on GitHub${app.mergeInto ? `, on the ${app.base} branch,` : ""} and put what you want to keep of it into your edit, then try again. Your edit will replace it.`,
         { kind: "retry", blocking: true },
       );
       return false;
@@ -1374,7 +1479,7 @@ export class Orchestrator {
     return after !== before;
   }
 
-  /** A detached checkout of the main branch, under the worktrees folder, for one job. */
+  /** A detached checkout of the branch the app is built on, under the worktrees folder, for one job. */
   private async scratchTree(app: App, job: string): Promise<string> {
     mkdirSync(this.deps.worktrees, { recursive: true });
     // Ones a shutdown left behind go first, node_modules and all.
@@ -1391,7 +1496,7 @@ export class Orchestrator {
 
   /**
    * Removes a scratch checkout, also while shutting down, so none is left on disk. Nothing in it
-   * is kept: it was made from the main branch, and anything worth keeping was pushed.
+   * is kept: it was made from the branch on GitHub, and anything worth keeping was pushed.
    */
   private async dropTree(app: App, tree: string): Promise<void> {
     try {
@@ -1478,8 +1583,9 @@ export class Orchestrator {
   }
 
   /**
-   * Pushes your charter to the main branch of a repo you already have, from a throwaway checkout,
-   * so nothing in yours changes. A charter there from before is replaced, and stays in the history.
+   * Starts a branch for the app in a repo you already have and pushes your charter to it, from a
+   * throwaway checkout, so nothing in yours changes, and nor does your main branch. A charter there
+   * from before is replaced, and stays in the history.
    */
   private async adoptRepo(app: App): Promise<void> {
     const github = await this.githubRepo(app.folder);
@@ -1497,7 +1603,12 @@ export class Orchestrator {
         `${other.name} is built in ${github.repo}, which ${app.folder} is another clone of. Remove it from the list first`,
       );
     }
-    this.update(app, github);
+    const { base, ...known } = github;
+    this.update(app, known);
+    if (!app.mergeInto) {
+      this.update(app, { base });
+      await this.startBranch(app);
+    }
     if (app.charter) {
       await this.git(["fetch", "origin", "--prune"], app.folder);
       const tree = await this.scratchTree(app, "charter");
@@ -1607,9 +1718,9 @@ export class Orchestrator {
   }
 
   /**
-   * Has an agent set up a repo you already have, in a throwaway checkout of its main branch, and
-   * merges that as a pull request once the checks pass. A try that stops before the pull request
-   * is open starts over from the main branch, with any answer you gave in its charter.
+   * Has an agent set up a repo you already have, in a throwaway checkout of the app's branch, and
+   * merges that into it as a pull request once the checks pass. A try that stops before the pull
+   * request is open starts over from the branch, with any answer you gave in its charter.
    */
   private async scaffoldExisting(app: App): Promise<void> {
     if (app.setupPr) return this.mergeSetup(app, app.setupPr);
@@ -1659,7 +1770,7 @@ export class Orchestrator {
       const [sha, main] = (await this.git(["rev-parse", "HEAD", `origin/${app.base}`], tree))
         .trim()
         .split(/\s+/);
-      // The main branch may be set up already, such as by an app you took off the list.
+      // It may be set up already, such as by an app you took off the list.
       if (!sha || sha === main) {
         return this.update(app, { checks, acceptance, revise: false, ...SET_UP });
       }
@@ -1691,22 +1802,23 @@ export class Orchestrator {
     setup: { checks: string[]; acceptance: string },
   ): Promise<string> {
     const body = [
-      `Sets this repo up so Model Switchboard can build ${app.name}, the work in \`${CHARTER}\`, one goal at a time. It merges itself, and so does each goal.`,
+      `Sets this repo up so Model Switchboard can build ${app.name}, the work in \`${CHARTER}\`, goal by goal. It merges itself into \`${app.base}\`, and so does each goal.`,
       "",
       `- The acceptance tests, under \`${LOCKED}\`, come from the charter. They fail until the work is done: \`${setup.acceptance}\``,
       "- Every goal must pass these checks, which pass here too:",
       ...setup.checks.map((check) => `  - \`${check}\``),
       "",
     ].join("\n");
-    const args = ["--base", app.base, "--head", branch, "--title", title];
+    const args = ["--repo", app.repo ?? "", "--base", app.base, "--head", branch];
+    return this.createPr([...args, "--title", title], tree, body);
+  }
+
+  /** Opens a pull request, or finds the open one between the same branches, and returns its URL. */
+  private async createPr(args: string[], cwd: string, body: string): Promise<string> {
     const url = /https:\/\/\S+\/pull\/\d+/;
     let said: string;
     try {
-      said = await this.gh(
-        ["pr", "create", "--repo", app.repo ?? "", ...args, "--body-file", "-"],
-        tree,
-        body,
-      );
+      said = await this.gh(["pr", "create", ...args, "--body-file", "-"], cwd, body);
     } catch (error) {
       // A restart came between opening it and saving that: it now has this try's commits.
       const output = error instanceof ExecError ? error.output : "";
@@ -1720,14 +1832,15 @@ export class Orchestrator {
 
   /**
    * Merges the setup's pull request, at the commit whose checks passed. One you merged yourself
-   * counts. After one you closed, or once the main branch has moved on from what was checked, the
+   * counts. After one you closed, or once the branch it merges into has moved on from what was checked, the
    * setup starts over.
    */
   private async mergeSetup(app: App, pr: SetupPr): Promise<void> {
     const look = async () => {
-      const view = await this.gh(["pr", "view", pr.url, "--json", "state,title"], app.folder);
-      const { state, title } = JSON.parse(view) as { state?: string; title?: string };
-      return { state: state?.toUpperCase(), title };
+      const fields = "state,title,baseRefName";
+      const view = await this.gh(["pr", "view", pr.url, "--json", fields], app.folder);
+      const { state, title, baseRefName } = JSON.parse(view) as Record<string, string | undefined>;
+      return { state: state?.toUpperCase(), title, into: baseRefName };
     };
     const before = await look();
     // One saved before it was recorded says what it's for in its title.
@@ -1742,10 +1855,14 @@ export class Orchestrator {
     };
     if (before.state === "CLOSED") startOver(`${pr.url} was closed without merging`);
     if (before.state !== "MERGED") {
-      // GitHub can't be told which main branch to merge onto, so one that moves in the moment
+      // Opened into your main branch, before the app had one of its own.
+      if (before.into && before.into !== app.base) {
+        await this.gh(["pr", "edit", pr.url, "--base", app.base], app.folder);
+      }
+      // GitHub can't be told which commit to merge onto, so a base that moves in the moment
       // between this and the merge isn't caught here. Where the branch's own rules refuse that
       // merge, the next try gets here and starts over. Where they don't, the app's next step
-      // runs every check on the main branch before any goal is built on it.
+      // runs every check on it before any goal is built on it.
       await this.git(["fetch", "origin", "--prune"], app.folder);
       try {
         await this.git(["merge-base", "--is-ancestor", `origin/${app.base}`, pr.sha], app.folder);
@@ -1771,7 +1888,7 @@ export class Orchestrator {
   }
 
   /**
-   * Checks the whole app on its main branch in a throwaway checkout: the build checks, then the
+   * Checks the whole app, with all that has merged, in a throwaway checkout: the build checks, then the
    * acceptance tests, then, once they pass, a model's judgement against the charter.
    */
   private async check(app: App): Promise<void> {
@@ -1822,11 +1939,16 @@ export class Orchestrator {
         return;
       }
       if (answer.result.done) {
+        const finalPr = await this.openFinalPr(app, answer.label);
+        const merge = finalPr
+          ? ` It's on ${app.base}, and its pull request into ${app.mergeInto} is yours to merge.`
+          : "";
         this.update(app, {
           step: "done",
           failures: 0,
           findings: null,
-          note: `Done: the acceptance tests pass, and ${answer.label} judged that the app meets its charter.`,
+          finalPr,
+          note: `Done: the acceptance tests pass, and ${answer.label} judged that the app meets its charter.${merge}`,
         });
         return;
       }
@@ -1979,14 +2101,20 @@ export class Orchestrator {
     ) as { state?: string };
     if (issue.state?.toUpperCase() === "CLOSED") {
       // Closed without the orchestrator seeing it merge, such as by hand or across a restart: the
-      // next check shows what is on the main branch, and the plan goes on from there.
+      // next check shows what is in the repo, and the plan goes on from there.
       return this.over(app, goal, "closed");
+    }
+    // Only merging into your main branch closes an issue, so one that merged into the app's own,
+    // by hand or just before a restart, is still open.
+    if (app.mergeInto && (await this.mergedGoal(app, goal))) {
+      return this.over(app, goal, "merged");
     }
     const repo: AutopilotRepo = {
       folder: app.folder,
       checks: app.checks,
       locked: [LOCKED, LOCKED_SETUP],
       autoMerge: true,
+      ...(app.mergeInto && { base: app.base }),
     };
     const build = await this.deps.autopilot.buildIssue(repo, goal.issue);
     this.live();
@@ -2015,6 +2143,34 @@ export class Orchestrator {
       app,
       `#${goal.issue} ${goal.title} didn't build after ${goal.tries} tries. The last one stopped: ${build.note} Answer to try again.`,
       { kind: "retry", blocking: true, issue: goal.issue },
+    );
+  }
+
+  /** Whether a pull request for a goal has merged into the app's own branch. */
+  private async mergedGoal(app: App, goal: AppGoal): Promise<boolean> {
+    const merged = JSON.parse(
+      await this.gh(
+        [
+          "pr",
+          "list",
+          "--repo",
+          app.repo ?? "",
+          "--base",
+          app.base,
+          "--state",
+          "merged",
+          "--limit",
+          "500",
+          "--json",
+          "headRefName",
+        ],
+        app.folder,
+      ),
+    ) as { headRefName: string }[];
+    return merged.some(
+      ({ headRefName }) =>
+        headRefName.startsWith(`switchboard/${goal.issue}-`) &&
+        headRefName !== `switchboard/${app.id}-setup`,
     );
   }
 
