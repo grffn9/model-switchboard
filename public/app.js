@@ -9,7 +9,7 @@ import {
 } from "./autopilot.js";
 import { ARTIFICIAL_ANALYSIS_SITE, benchmarkNote, benchmarkSummary } from "./benchmarks.js";
 import { createEpics } from "./epics.js";
-import { isSetUp, limitModelName, readyGroups, usageGroups } from "./limits.js";
+import { costGapNote, isSetUp, limitModelName, readyGroups, usageGroups } from "./limits.js";
 import { parseMarkdown } from "./markdown.js";
 import { menuPosition, sessionMenuItems } from "./menu.js";
 import { rerunDefaults, rerunGroups, rerunState } from "./override.js";
@@ -406,6 +406,8 @@ function accountRow(account, status) {
     const barTone = limit.remaining <= 0 ? "critical" : limit.remaining < 0.2 ? "warning" : "";
     setBar(bar, 1 - limit.remaining, barTone);
     line.append(textRow, bar);
+    const note = limit.metric === "usd" ? costGapNote(account.costGaps?.[limit.window]) : null;
+    if (note) line.append(el("div", "limit-note", note));
     row.append(line);
   }
   if (account.cooldownUntil) {
@@ -610,7 +612,11 @@ function renderRecent(status) {
       el("td", "", call.backend),
       el("td", "", call.task),
       el("td", "", call.status),
-      el("td", "num", (call.inputTokens + call.outputTokens).toLocaleString()),
+      el(
+        "td",
+        "num",
+        call.usageUnknown ? "unknown" : (call.inputTokens + call.outputTokens).toLocaleString(),
+      ),
     );
     body.append(row);
   }

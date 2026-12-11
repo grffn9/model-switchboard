@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { limitModelName, readyGroups, usageGroups } from "../public/limits.js";
+import { costGapNote, limitModelName, readyGroups, usageGroups } from "../public/limits.js";
 
 const backends = [
   { account: "codex", model: "gpt-5.3-codex-spark", label: "Codex · GPT-5.3-Codex-Spark" },
@@ -77,5 +77,18 @@ test("backend groups with nothing ready are left out", () => {
   assert.deepEqual(
     readyGroups(groups).map((group) => group.account.id),
     ["a"],
+  );
+});
+
+test("a budget says how many calls it can't give the full cost of", () => {
+  assert.equal(costGapNote({ unknown: 0, partial: 0 }), null);
+  assert.equal(costGapNote(undefined), null);
+  assert.equal(
+    costGapNote({ unknown: 10, partial: 0 }),
+    "10 calls with unknown cost, cut off before the provider reported it. You may have spent more than shown.",
+  );
+  assert.match(
+    costGapNote({ unknown: 1, partial: 2 }) ?? "",
+    /^1 call with unknown cost.* 2 calls counted in part/,
   );
 });

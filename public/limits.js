@@ -12,6 +12,29 @@ export function limitModelName(limit, backends, accountId) {
   return backend ? backend.label.split(" · ").at(-1) : limit.model;
 }
 
+const calls = (count) => `${count} call${count === 1 ? "" : "s"}`;
+
+/**
+ * Says how many calls a budget's amount leaves out or counts only in part, since they were cut
+ * off before the provider reported their full cost. Null when the amount is complete.
+ */
+export function costGapNote(gaps) {
+  if (!gaps) return null;
+  const parts = [];
+  if (gaps.unknown) {
+    parts.push(
+      `${calls(gaps.unknown)} with unknown cost, cut off before the provider reported it.`,
+    );
+  }
+  if (gaps.partial) {
+    parts.push(
+      `${calls(gaps.partial)} counted in part, cut off before the provider reported the rest.`,
+    );
+  }
+  if (!parts.length) return null;
+  return `${parts.join(" ")} You may have spent more than shown.`;
+}
+
 /** True when the account has a backend set up here. */
 export function isSetUp(account, backends) {
   return backends.some((backend) => backend.account === account.id && backend.available);
