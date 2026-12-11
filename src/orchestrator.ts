@@ -35,11 +35,10 @@ type Env = Record<string, string | undefined>;
 
 /**
  * Where an app is in its build: a draft you haven't started, making its repo, setting it up,
- * checking the whole app, picking the next goal, building it, or deciding how a goal that came
- * back goes on.
+ * checking the whole app, picking the next goals, or waiting on the ones it's building. Goals go
+ * on being built while the app is checked and more are planned.
  */
-export type AppStep =
-  "draft" | "create" | "scaffold" | "check" | "plan" | "build" | "answer" | "done";
+export type AppStep = "draft" | "create" | "scaffold" | "check" | "plan" | "build" | "done";
 
 const STEP_NAMES: Record<AppStep, string> = {
   draft: "draft",
@@ -48,7 +47,6 @@ const STEP_NAMES: Record<AppStep, string> = {
   check: "app check",
   plan: "planning",
   build: "build",
-  answer: "goal rewrite",
   done: "done",
 };
 
@@ -64,6 +62,12 @@ export interface AppGoal {
   /** Its last build's session and pull request: autopilot's own list forgets old builds. */
   sessionId?: string | null;
   prUrl?: string | null;
+  /** Why it came back, until it's rewritten from the charter. */
+  handback?: string | null;
+  /** Failures in a row to start its build or rewrite it: retried with a wait, then asked about. */
+  failures?: number;
+  /** When it may next be worked on, after a failure or while builds are full. */
+  retryAt?: number;
 }
 
 /**
@@ -74,9 +78,9 @@ export interface AppQuestion {
   id: string;
   text: string;
   kind: "charter" | "retry" | "goals";
-  /** Whether the app waits for the answer, or goes on with other work meanwhile. */
+  /** Whether the app, or the goal it's about, waits for the answer. */
   blocking: boolean;
-  /** The goal it's about, whose tries start over once you answer. */
+  /** The goal it's about, whose tries start over once you answer. Other goals go on meanwhile. */
   issue: number | null;
   answered: boolean;
   askedAt: number;
@@ -134,8 +138,8 @@ export interface App {
   decisions: { question: string; answer: string }[];
   /** What the last check of the whole app found, for the next plan. */
   findings: string | null;
-  /** Why the current goal came back, for its rewrite. */
-  handback: string | null;
+  /** Whether a goal merged since the check in progress began, so the app is checked again. */
+  again?: boolean;
   /** Failures of the current step in a row: retried with a wait, then asked about. */
   failures: number;
   /** When the step may next run, after a failure or while builds are full. */
@@ -196,6 +200,8 @@ export interface OrchestratorDeps {
   tickMs?: number;
   /** How long one model may take over a plan, a goal rewrite or a judgement of the app. */
   askMs?: number;
+  /** Goals one app may have in progress at once: as many builds as autopilot runs. One if unset. */
+  atOnce?: number;
   /**
    * Model Switchboard's own main checkout, which no app is built in: every goal merges, and a
    * merge there could change the rules autopilot runs by.
@@ -262,6 +268,10 @@ export function charterQuestion(reply: string): string | null {
   return taggedReply(reply, "CHARTER QUESTION:");
 }
 
+/** What tests need for goals to be built at the same time. */
+const SIDE_BY_SIDE =
+  "Several builds test their own copies of the repo on this machine at the same time, so a test that needs a port takes a free one, and none shares files or a database outside its copy.";
+
 /** What the agent that sets up a new app's repo is asked to do. */
 export function scaffoldPrompt(name: string): string {
   return [
@@ -269,7 +279,7 @@ export function scaffoldPrompt(name: string): string {
     "",
     "1. Choose the stack the charter asks for, or a plain, widely used one that fits it. Add the project skeleton and a unit test runner.",
     "2. Add AGENTS.md: how to install, run, test, lint and typecheck, with the charter's non-goals and constraints as rules for agents.",
-    `3. Write the acceptance tests under ${LOCKED}: executable end-to-end tests of what the charter says done means, all run by one command. They fail until the app is built, which is expected. Later builds can't change them, so test what a user of the app would see, not internal names.`,
+    `3. Write the acceptance tests under ${LOCKED}: executable end-to-end tests of what the charter says done means, all run by one command. They fail until the app is built, which is expected. Later builds can't change them, so test what a user of the app would see, not internal names. ${SIDE_BY_SIDE}`,
     `4. Write ${APP_FILE.replaceAll("\\", "/")} as {"checks": [...], "acceptance": "..."}. "checks" are the commands every build must pass, in order, such as install, unit tests, lint and typecheck, but not the acceptance tests. "acceptance" is the one command that runs the acceptance tests, naming the ${LOCKED} folder itself (such as \`node --test ${LOCKED}\`), not a package script a later build could change.`,
     "5. Make sure the checks pass on the skeleton, and commit in small steps. Don't push.",
     "",
@@ -284,7 +294,7 @@ export function existingSetupPrompt(name: string): string {
     "",
     "1. Read the repo's own instructions (such as AGENTS.md or README.md), its code and its tests. Keep its stack and follow its rules.",
     "2. Add AGENTS.md if there is none: how to install, run, test, lint and typecheck. Add the charter's non-goals and constraints to it as rules for agents, and take nothing out.",
-    `3. Write the acceptance tests under ${LOCKED}: executable end-to-end tests of what the charter says done means, all run by one command. They fail until the work is built, which is expected. Later builds can't change them, so test what a user of the app would see, not internal names. Leave any tests already there as they are. Keep the repo's own test command from running them.`,
+    `3. Write the acceptance tests under ${LOCKED}: executable end-to-end tests of what the charter says done means, all run by one command. They fail until the work is built, which is expected. Later builds can't change them, so test what a user of the app would see, not internal names. Leave any tests already there as they are. Keep the repo's own test command from running them. ${SIDE_BY_SIDE}`,
     `4. Write ${APP_FILE.replaceAll("\\", "/")} as {"checks": [...], "acceptance": "..."}. "checks" are the commands every build must pass, in order: the repo's own, for install, tests, lint and typecheck, but not the acceptance tests. "acceptance" is the one command that runs everything under ${LOCKED}, naming the folder itself (such as \`node --test ${LOCKED}\`), not a package script a later build could change.`,
     "5. Make sure the checks pass, with your new files in place. Commit in small steps on what's checked out. Don't make a branch, push or open a pull request.",
     "",
@@ -392,7 +402,7 @@ export function readAppFile(folder: string): { checks: string[]; acceptance: str
 const NO_HARM =
   "Never plan anything that needs money spent, an account or API key created, anything deployed or published, or a legal decision: ask the author instead.";
 
-/** What the planner is asked: the next goal toward the charter, and any questions for you. */
+/** What the planner is asked: the next goals toward the charter, and any questions for you. */
 export function planPrompt(input: {
   name: string;
   charter: string;
@@ -403,9 +413,17 @@ export function planPrompt(input: {
   waiting?: string[];
   /** Whether the repo held a working app before the charter. */
   existing?: boolean;
+  /** How many goals it may pick. */
+  room?: number;
 }): string {
+  const { room = 1 } = input;
+  const building = input.goals.some(isBuilding);
+  const beside = [
+    ...(room > 1 ? ["every other goal you pick"] : []),
+    ...(building ? ["every goal in progress"] : []),
+  ].join(" and ");
   return [
-    `You are planning the build of ${input.name} from its charter. AI agents build it one goal at a time: each goal becomes a GitHub issue, an agent works on it in its own branch until the repo's checks pass and a model from another company confirms every point of the goal, and then it merges. Pick the next goal.`,
+    `You are planning the build of ${input.name} from its charter. AI agents build it goal by goal: each goal becomes a GitHub issue, an agent works on it in its own branch until the repo's checks pass and a model from another company confirms every point of the goal, and then it merges. Pick the next goal${room > 1 ? `s: up to ${room}, all to be built at the same time` : ""}.`,
     ...(input.existing
       ? [
           "",
@@ -437,35 +455,49 @@ export function planPrompt(input: {
     "",
     fileList(input.files),
     "",
-    `Pick the one goal that moves the app furthest toward passing its acceptance tests and meeting its charter, sized for one pull request a single agent can finish: one feature or fix, never the whole app. Don't repeat a merged goal; build on it. The acceptance tests under ${LOCKED} are locked, so no goal may change them. ${NO_HARM}`,
+    `Pick ${room > 1 ? "the goals that move" : "the one goal that moves"} the app furthest toward passing its acceptance tests and meeting its charter, ${room > 1 ? "each " : ""}sized for one pull request a single agent can finish: one feature or fix, never the whole app. Don't repeat a merged goal; build on it. The acceptance tests under ${LOCKED} are locked, so no goal may change them. ${NO_HARM}`,
     "",
-    'Reply with only a JSON object: {"title": "...", "goal": "...", "questions": ["..."]}',
+    ...(beside
+      ? [
+          `Each goal you pick is built side by side with ${beside}, by agents that can't see each other's work. So it must be possible on the main branch as it is now, needing nothing those goals add, and it shouldn't change the same files as they do. Leave out work that builds on one of them: you'll be asked again once it merges. ${building ? 'If nothing can be built side by side with them, reply with an empty "goals" list.' : "Pick one goal alone while everything else still depends on it, such as the app's foundations."}`,
+          "",
+        ]
+      : []),
+    `Reply with only a JSON object: {"goals": [{"title": "...", "goal": "..."}], "questions": ["..."]}, with ${room > 1 ? "the most useful goal first" : "one goal in the list"}.`,
     '- "title": the issue title, in the imperative, under 80 characters.',
     '- "goal": Markdown with one sentence on the end state, then "Done when:" and 2 to 7 points a reviewer can confirm from the diff and the check results, then "Out of scope:".',
     '- "questions": decisions only the author can make that the charter leaves open, one question each. Leave it empty when there are none.',
-    'Leave out "title" and "goal" only when no useful goal can start until the author answers.',
+    ...(building
+      ? []
+      : ['Leave "goals" empty only when no useful goal can start until the author answers.']),
   ].join("\n");
 }
 
 export interface Plan {
-  goal: { title: string; text: string } | null;
+  goals: { title: string; text: string }[];
   questions: string[];
 }
 
-/** The planner's reply, or null when it gives neither a goal nor a question. */
+/**
+ * The planner's reply, or null when it gives neither goals nor a question, unless it says with
+ * an empty list that nothing can start yet. A goal on its own, outside a list, counts too.
+ */
 export function parsePlan(text: string): Plan | null {
   const data = jsonIn(text);
   if (!data) return null;
   const questions = Array.isArray(data.questions)
     ? data.questions.filter((entry): entry is string => typeof entry === "string" && !!entry.trim())
     : [];
-  const title = typeof data.title === "string" ? data.title.replace(/\s+/g, " ").trim() : "";
-  const goal = typeof data.goal === "string" ? data.goal.trim() : "";
-  const plan: Plan = {
-    goal: title && goal ? { title: title.slice(0, 120), text: goal } : null,
-    questions: questions.map((entry) => entry.trim()),
-  };
-  return plan.goal || plan.questions.length ? plan : null;
+  const listed: unknown[] = Array.isArray(data.goals) ? data.goals : [data];
+  const goals = listed.flatMap((entry) => {
+    const { title, goal } = (entry ?? {}) as Record<string, unknown>;
+    if (typeof title !== "string" || typeof goal !== "string") return [];
+    const picked = { title: title.replace(/\s+/g, " ").trim().slice(0, 120), text: goal.trim() };
+    return picked.title && picked.text ? [picked] : [];
+  });
+  const none = Array.isArray(data.goals) && !data.goals.length;
+  if (!goals.length && !questions.length && !none) return null;
+  return { goals, questions: questions.map((entry) => entry.trim()) };
 }
 
 /** What a model is asked when a goal came back: rewrite it from the charter, or ask you. */
@@ -593,11 +625,46 @@ export function withDecisions(
     .concat("\n");
 }
 
+/** An app as it was saved, brought up to what this version keeps. */
+function restored(app: App): App {
+  const { handback, step, ...rest } = app as Omit<App, "step"> & {
+    step: AppStep | "answer";
+    handback?: string | null;
+  };
+  // Saved when one goal was built at a time, and the app itself waited for its rewrite.
+  const goals = rest.goals.map((goal) =>
+    step === "answer" && isBuilding(goal)
+      ? { ...goal, handback: handback || "The build didn't say why." }
+      : goal,
+  );
+  return {
+    ...rest,
+    goals,
+    step: step === "answer" ? "build" : step,
+    ...(rest.writing && {
+      writing: false,
+      note: "The dashboard stopped before the charter was written.",
+    }),
+  };
+}
+
+function isBuilding(goal: AppGoal): boolean {
+  return goal.state === "building";
+}
+
+/** Goals by issue and title, for a note. */
+function named(goals: AppGoal[]): string {
+  const names = goals.map((goal) => `#${goal.issue} ${goal.title}`);
+  return new Intl.ListFormat("en-GB").format(names);
+}
+
 /**
  * Builds apps from a charter you write, with you out of the loop. For each app it makes a repo, or
  * takes one you have, and has an agent set it up with acceptance tests drawn from the charter. Then
- * it repeats: check the whole app, plan the next goal, file it as an issue and have autopilot build
- * it to a merged pull request, until the acceptance tests pass and a model judges the charter met.
+ * it repeats: check the whole app, plan the next goals, file them as issues and have autopilot
+ * build each to a merged pull request, until the acceptance tests pass and a model judges the
+ * charter met. Goals that don't need each other are built at the same time, as far as autopilot's
+ * cap allows, and whenever one merges the app is checked and more are planned beside the rest.
  * A goal that comes back is rewritten from the charter. Only what the charter can't settle, and
  * failures it can't get past, come to you, and the app keeps going on other work where it can.
  *
@@ -607,6 +674,7 @@ export function withDecisions(
 export class Orchestrator {
   private readonly deps: OrchestratorDeps;
   private apps: App[];
+  /** Work in progress: each app's step by the app's id, and each goal's by `id#issue`. */
   private readonly running = new Map<string, Promise<void>>();
   /** Apps whose charter is being changed in their repo now. */
   private readonly pushing = new Set<string>();
@@ -627,15 +695,7 @@ export class Orchestrator {
     try {
       const data = JSON.parse(readFileSync(this.deps.file, "utf8")) as { apps?: App[] };
       const apps = Array.isArray(data.apps) ? data.apps : [];
-      return apps.map((app) =>
-        app.writing
-          ? {
-              ...app,
-              writing: false,
-              note: "The dashboard stopped before the charter was written.",
-            }
-          : app,
-      );
+      return apps.map(restored);
     } catch {
       return [];
     }
@@ -797,7 +857,6 @@ export class Orchestrator {
       questions: [],
       decisions: [],
       findings: null,
-      handback: null,
       failures: 0,
       retryAt: 0,
       sessionId: null,
@@ -1028,7 +1087,7 @@ export class Orchestrator {
     if (question.kind === "charter") app.decisions.push({ question: question.text, answer });
     if (question.kind === "goals") app.maxGoals += this.deps.config.maxGoals;
     const goal = app.goals.find((entry) => entry.issue === question.issue);
-    if (goal) goal.tries = 0;
+    if (goal) Object.assign(goal, { tries: 0, failures: 0, retryAt: 0 });
     // An answer the app was waiting on lets it go on now; any other leaves its waits as they are.
     if (question.blocking) this.update(app, { failures: 0, retryAt: 0 });
     else this.save();
@@ -1043,7 +1102,7 @@ export class Orchestrator {
   remove(id: string): AppsView {
     const app = this.find(id);
     if (app.writing) throw new AppError(409, "A model is still writing the charter");
-    if (this.running.has(app.id)) {
+    if (this.running.has(app.id) || this.atWork(app)) {
       throw new AppError(409, "A step is running: pause the app and remove it once it stops");
     }
     this.apps = this.apps.filter((entry) => entry !== app);
@@ -1079,9 +1138,54 @@ export class Orchestrator {
     return this.view();
   }
 
-  /** Whether a question the app can't go on without is still open. */
+  /** Whether a question the app can't go on without is still open. One goal's holds only that goal. */
   private blocked(app: App): boolean {
-    return app.questions.some((question) => question.blocking && !question.answered);
+    return this.waitsFor(app, null);
+  }
+
+  /** Whether a goal, or the app itself, waits for your answer to a question. */
+  private waitsFor(app: App, goal: AppGoal | null): boolean {
+    return app.questions.some(
+      (question) =>
+        question.blocking && !question.answered && question.issue === (goal?.issue ?? null),
+    );
+  }
+
+  private goalKey(app: App, goal: AppGoal): string {
+    return `${app.id}#${goal.issue}`;
+  }
+
+  /** Whether any of an app's goals is being worked on now. */
+  private atWork(app: App): boolean {
+    return app.goals.some((goal) => this.running.has(this.goalKey(app, goal)));
+  }
+
+  /** Whether an app's next step may run now. Its goals may be at work at the same time. */
+  private due(app: App): boolean {
+    if (app.paused || app.step === "draft" || this.running.has(app.id)) return false;
+    if (this.blocked(app) || app.retryAt > this.now()) return false;
+    const edited = typeof app.charter === "string";
+    // A finished app still writes in answers you gave, or an edit you made, after it was done.
+    if (app.step === "done") return edited || app.decisions.length > 0;
+    // An edit, and the acceptance tests that follow it, wait for the goals at work to be over.
+    if (this.atWork(app) && (edited || app.revise)) return false;
+    return app.step !== "build" || edited || app.decisions.length > 0;
+  }
+
+  /** The goals that may be worked on now, beside the ones that are. */
+  private startable(app: App): AppGoal[] {
+    if (app.paused || this.blocked(app)) return [];
+    // What you've written goes into the charter first.
+    if (typeof app.charter === "string" || app.decisions.length) return [];
+    const open = app.step === "build" || (["check", "plan"].includes(app.step) && !app.revise);
+    if (!open) return [];
+    return app.goals.filter(
+      (goal) =>
+        isBuilding(goal) &&
+        !this.running.has(this.goalKey(app, goal)) &&
+        !this.waitsFor(app, goal) &&
+        (goal.retryAt ?? 0) <= this.now(),
+    );
   }
 
   /** Looks at every app now rather than on the next interval, such as once a wait is over. */
@@ -1089,21 +1193,24 @@ export class Orchestrator {
     this.tick();
   }
 
-  /** Runs the next step of every app that can go on now. */
+  /** Runs the next step of every app that can go on now, and every goal that can. */
   private tick(): void {
     if (this.stopping) return;
     for (const app of this.apps) {
-      if (this.running.has(app.id) || app.paused || app.step === "draft") continue;
-      // A finished app still writes in answers you gave, or an edit you made, after it was done.
-      if (app.step === "done" && !app.decisions.length && typeof app.charter !== "string") continue;
-      if (this.blocked(app) || app.retryAt > this.now()) continue;
-      const work = this.advance(app).finally(() => {
-        this.running.delete(app.id);
-        // Straight on to the next step, unless this one is waiting.
-        if (!this.stopping && app.retryAt <= this.now()) this.tick();
-      });
-      this.running.set(app.id, work);
+      if (this.due(app)) this.track(app.id, this.advance(app));
+      for (const goal of this.startable(app)) {
+        this.track(this.goalKey(app, goal), this.advanceGoal(app, goal));
+      }
     }
+  }
+
+  /** Keeps work in progress until it's over, then goes straight on to what it lets start. */
+  private track(key: string, work: Promise<void>): void {
+    const tracked = work.finally(() => {
+      this.running.delete(key);
+      this.tick();
+    });
+    this.running.set(key, tracked);
   }
 
   private async advance(app: App): Promise<void> {
@@ -1113,6 +1220,8 @@ export class Orchestrator {
       // Your edit may need you to look at the charter first.
       if (this.blocked(app)) return;
       if (app.revise && ["check", "plan", "done"].includes(app.step)) {
+        // It's taken up once the goals at work are over.
+        if (this.atWork(app)) return;
         // Builds can't change the acceptance tests, so ones for the old charter would never pass.
         this.update(app, {
           step: "scaffold",
@@ -1135,27 +1244,47 @@ export class Orchestrator {
       else if (app.step === "scaffold") await this.scaffold(app);
       else if (app.step === "check") await this.check(app);
       else if (app.step === "plan") await this.plan(app);
-      else if (app.step === "build") await this.build(app);
-      else if (app.step === "answer") await this.rewrite(app);
     } catch (error) {
-      if (this.stopping) return;
-      const failures = app.failures + 1;
-      const why = `The ${STEP_NAMES[app.step]} step failed: ${message(error)}`;
-      if (failures < MAX_FAILURES) {
-        const wait = 2 ** failures;
-        this.update(app, {
-          failures,
-          retryAt: this.now() + wait * 60_000,
-          note: `${why}. Trying again in ${wait} minutes.`,
-        });
-        return;
-      }
-      this.update(app, { failures: 0 });
-      this.ask(app, `${why}, ${failures} times in a row. Answer to try again.`, {
-        kind: "retry",
-        blocking: true,
-      });
+      this.failed(app, `The ${STEP_NAMES[app.step]} step failed: ${message(error)}`);
     }
+  }
+
+  /** Builds a goal, or rewrites one that came back. */
+  private async advanceGoal(app: App, goal: AppGoal): Promise<void> {
+    try {
+      if (goal.handback) await this.rewrite(app, goal);
+      else await this.build(app, goal);
+      if (goal.failures) goal.failures = 0;
+      this.save();
+    } catch (error) {
+      const step = goal.handback ? "goal rewrite" : "build";
+      this.failed(app, `The ${step} step of #${goal.issue} failed: ${message(error)}`, goal);
+    }
+  }
+
+  /** Has an app's step, or one goal's, tried again after a wait, or asks you once it keeps failing. */
+  private failed(app: App, why: string, goal: AppGoal | null = null): void {
+    if (this.stopping) return;
+    const failing: { failures?: number; retryAt?: number } = goal ?? app;
+    const failures = (failing.failures ?? 0) + 1;
+    if (failures < MAX_FAILURES) {
+      const wait = 2 ** failures;
+      failing.failures = failures;
+      failing.retryAt = this.now() + wait * 60_000;
+      this.update(app, { note: `${why}. Trying again in ${wait} minutes.` });
+      return;
+    }
+    failing.failures = 0;
+    this.ask(app, `${why}, ${failures} times in a row. Answer to try again.`, {
+      kind: "retry",
+      blocking: true,
+      ...(goal && { issue: goal.issue }),
+    });
+  }
+
+  /** Notes what a goal is at, unless the app is also being checked or planned, and says that. */
+  private say(app: App, note: string): void {
+    this.update(app, app.step === "build" ? { note } : {});
   }
 
   private ask(
@@ -1196,6 +1325,8 @@ export class Orchestrator {
     await this.git(["fetch", "origin", "--prune"], app.folder);
     const edit = app.charter ?? null;
     if (edit === null && !app.decisions.length) return false;
+    // Edited since this step began: it waits until the goals at work are over.
+    if (edit !== null && this.atWork(app)) return false;
     this.pushing.add(app.id);
     try {
       return await this.pushCharter(app, edit);
@@ -1644,6 +1775,7 @@ export class Orchestrator {
    * acceptance tests, then, once they pass, a model's judgement against the charter.
    */
   private async check(app: App): Promise<void> {
+    this.update(app, { again: false });
     const tree = await this.scratchTree(app, "check");
     try {
       let output = "";
@@ -1660,7 +1792,7 @@ export class Orchestrator {
           failures: 0,
           findings: `${howFailed(command, outcome)}. ${outputEnd(outcome)}`,
           note: acceptance
-            ? "The acceptance tests don't pass yet. Planning the next goal"
+            ? "The acceptance tests don't pass yet. Planning what's next"
             : `\`${command}\` fails on ${app.base}. Planning a fix`,
         });
         return;
@@ -1679,6 +1811,16 @@ export class Orchestrator {
       );
       this.live();
       if ("why" in answer) throw new Error(`the acceptance tests pass, but ${answer.why}`);
+      if (answer.result.done && (app.again || app.goals.some(isBuilding))) {
+        // It's done once the goals still being built are over and it's still found so.
+        this.update(app, {
+          step: app.again ? "check" : "build",
+          failures: 0,
+          findings: null,
+          note: `The app meets its charter so far. ${app.again ? "Checking it again" : this.buildingNote(app)}`,
+        });
+        return;
+      }
       if (answer.result.done) {
         this.update(app, {
           step: "done",
@@ -1692,16 +1834,39 @@ export class Orchestrator {
         step: "plan",
         failures: 0,
         findings: `The acceptance tests pass, but ${answer.label} judged that the app doesn't meet its charter yet:\n\n${tail(answer.result.findings, MAX_FINDINGS)}`,
-        note: "The acceptance tests pass, but the charter isn't met yet. Planning the next goal",
+        note: "The acceptance tests pass, but the charter isn't met yet. Planning what's next",
       });
     } finally {
       await this.dropTree(app, tree);
     }
   }
 
-  /** Has a model pick the next goal from the charter, and files it as an issue in the repo. */
+  /** What an app's goals are at, for its note. */
+  private buildingNote(app: App): string {
+    const going = app.goals.filter((goal) => isBuilding(goal) && !this.waitsFor(app, goal));
+    if (going.length) return `Building ${named(going)}`;
+    return `Waiting for you on ${named(app.goals.filter(isBuilding))}`;
+  }
+
+  /** Leaves an app to its goals, or has it checked again if one merged while it was planning. */
+  private planned(app: App): void {
+    this.update(app, {
+      step: app.again ? "check" : "build",
+      failures: 0,
+      note: app.again ? "A goal merged. Checking the app" : this.buildingNote(app),
+    });
+  }
+
+  /**
+   * Has a model pick the next goals from the charter, as many as there is room for beside the ones
+   * in progress, and files them as issues in the repo.
+   */
   private async plan(app: App): Promise<void> {
-    if (app.goals.length >= app.maxGoals) {
+    const left = app.maxGoals - app.goals.length;
+    const building = app.goals.filter(isBuilding).length;
+    const room = Math.min((this.deps.atOnce ?? 1) - building, left);
+    if (room <= 0 && building) return this.planned(app);
+    if (left <= 0) {
       this.ask(
         app,
         `${app.name} has filed ${app.goals.length} goals, all the config allows, without meeting its charter. Answer to allow ${this.deps.config.maxGoals} more.`,
@@ -1723,6 +1888,7 @@ export class Orchestrator {
         files,
         waiting: app.questions.filter((question) => !question.answered).map((q) => q.text),
         existing: app.existing,
+        room,
       }),
       {
         accept: parsePlan,
@@ -1734,19 +1900,34 @@ export class Orchestrator {
     );
     this.live();
     if ("why" in answer) throw new Error(answer.why);
-    const { goal: planned, questions } = answer.result;
-    const goal =
-      planned && cleanDraft(planned.text) ? { ...planned, text: cleanDraft(planned.text) } : null;
+    const { questions } = answer.result;
+    const goals = answer.result.goals
+      .map((goal) => ({ ...goal, text: cleanDraft(goal.text) }))
+      .filter((goal) => goal.text)
+      .slice(0, room);
+    // Goals that were in progress may have merged meanwhile, which leaves something to check.
+    const idle = !goals.length && !app.again && !app.goals.some(isBuilding);
     // A question you've been asked before isn't asked again.
     const asked = new Set(app.questions.map((question) => question.text.toLowerCase()));
     const fresh = questions.filter((question) => !asked.has(question.toLowerCase()));
-    for (const question of fresh) this.ask(app, question, { kind: "charter", blocking: !goal });
-    if (!goal) {
-      // Nothing to build and nothing new to ask: whatever it would ask is already waiting on you.
-      if (!this.blocked(app))
-        throw new Error("the plan has no goal, and only questions already asked");
+    for (const question of fresh) this.ask(app, question, { kind: "charter", blocking: idle });
+    if (idle) {
+      // Nothing to build, so it can't go on without what it has asked you already either.
+      const open = app.questions.filter(
+        ({ answered, kind, issue }) => !answered && kind === "charter" && issue === null,
+      );
+      const [first] = open;
+      if (!first) throw new Error("the plan has no goal, and only questions already asked");
+      for (const question of open) question.blocking = true;
+      this.update(app, { note: `Waiting for you: ${first.text}` });
       return;
     }
+    for (const goal of goals) await this.file(app, goal);
+    this.planned(app);
+  }
+
+  /** Files a planned goal as an issue in the app's repo. */
+  private async file(app: App, goal: { title: string; text: string }): Promise<void> {
     const body = [
       `Planned by Model Switchboard toward the charter of ${app.name}, as one goal a single build can meet.`,
       "",
@@ -1769,26 +1950,27 @@ export class Orchestrator {
       tries: 0,
       state: "building",
     });
-    this.update(app, {
-      step: "build",
-      failures: 0,
-      handback: null,
-      note: `Building #${url[1]} ${goal.title}`,
-    });
+    this.save();
   }
 
-  private current(app: App): AppGoal {
-    const goal = app.goals.findLast((entry) => entry.state === "building");
-    if (!goal) throw new Error("there is no goal in progress");
-    return goal;
+  /** Records that a goal is over, and has the app checked: now, or after what it's doing. */
+  private over(app: App, goal: AppGoal, state: "merged" | "closed"): void {
+    goal.state = state;
+    const what =
+      state === "merged" ? `Merged #${goal.issue} ${goal.title}` : `#${goal.issue} was closed`;
+    this.update(
+      app,
+      app.step === "build"
+        ? { step: "check", failures: 0, retryAt: 0, note: `${what}. Checking the app` }
+        : { again: true },
+    );
   }
 
   /**
-   * Has autopilot build the current goal to a merged pull request. A goal that comes back goes
-   * to a rewrite; a build that fails for another reason is tried again, then asked about.
+   * Has autopilot build a goal to a merged pull request. A goal that comes back goes to a rewrite;
+   * a build that fails for another reason is tried again, then asked about.
    */
-  private async build(app: App): Promise<void> {
-    const goal = this.current(app);
+  private async build(app: App, goal: AppGoal): Promise<void> {
     const issue = JSON.parse(
       await this.gh(
         ["issue", "view", String(goal.issue), "--repo", app.repo ?? "", "--json", "state"],
@@ -1798,13 +1980,7 @@ export class Orchestrator {
     if (issue.state?.toUpperCase() === "CLOSED") {
       // Closed without the orchestrator seeing it merge, such as by hand or across a restart: the
       // next check shows what is on the main branch, and the plan goes on from there.
-      goal.state = "closed";
-      this.update(app, {
-        step: "check",
-        failures: 0,
-        note: `#${goal.issue} was closed. Checking the app`,
-      });
-      return;
+      return this.over(app, goal, "closed");
     }
     const repo: AutopilotRepo = {
       folder: app.folder,
@@ -1815,37 +1991,24 @@ export class Orchestrator {
     const build = await this.deps.autopilot.buildIssue(repo, goal.issue);
     this.live();
     if (!build) {
-      this.update(app, {
-        retryAt: this.now() + BUSY_WAIT_MS,
-        note: `#${goal.issue} waits for a free build slot: autopilot is paused or at its caps, under Autopilot on the dashboard.`,
-      });
+      goal.retryAt = this.now() + BUSY_WAIT_MS;
+      this.say(
+        app,
+        `#${goal.issue} waits for a free build slot: autopilot is paused or at its caps, under Autopilot on the dashboard.`,
+      );
       return;
     }
     Object.assign(goal, { sessionId: build.sessionId ?? null, prUrl: build.prUrl ?? null });
-    if (build.state === "merged") {
-      goal.state = "merged";
-      this.update(app, {
-        step: "check",
-        failures: 0,
-        note: `Merged #${goal.issue} ${goal.title}. Checking the app`,
-      });
-      return;
-    }
+    if (build.state === "merged") return this.over(app, goal, "merged");
     if (build.state === "refine-goal") {
-      this.update(app, {
-        step: "answer",
-        failures: 0,
-        handback: build.handback ?? build.note,
-        note: `#${goal.issue}'s goal came back. Rewriting it from the charter`,
-      });
+      goal.handback = build.handback || build.note || "The build didn't say why.";
+      this.say(app, `#${goal.issue}'s goal came back. Rewriting it from the charter`);
       return;
     }
     goal.tries += 1;
     if (goal.tries < this.deps.config.goalTries) {
-      this.update(app, {
-        retryAt: this.now() + BUSY_WAIT_MS,
-        note: `#${goal.issue}'s build stopped: ${build.note} Trying again.`,
-      });
+      goal.retryAt = this.now() + BUSY_WAIT_MS;
+      this.say(app, `#${goal.issue}'s build stopped: ${build.note} Trying again.`);
       return;
     }
     this.ask(
@@ -1856,9 +2019,8 @@ export class Orchestrator {
   }
 
   /** Rewrites a goal that came back, from the charter, or asks you what the charter can't say. */
-  private async rewrite(app: App): Promise<void> {
-    const goal = this.current(app);
-    const reason = app.handback ?? "The build didn't say why.";
+  private async rewrite(app: App, goal: AppGoal): Promise<void> {
+    const reason = goal.handback ?? "The build didn't say why.";
     if (goal.tries >= this.deps.config.goalTries) {
       // The question goes into the charter with your answer, so it holds no build output; the
       // reason is in the note and on the issue.
@@ -1908,11 +2070,8 @@ export class Orchestrator {
       replaceGoal(body, cleanDraft(answer.result.goal)),
     );
     goal.tries += 1;
-    this.update(app, {
-      step: "build",
-      failures: 0,
-      note: `${answer.label} rewrote #${goal.issue}'s goal. Building it again`,
-    });
+    goal.handback = null;
+    this.say(app, `${answer.label} rewrote #${goal.issue}'s goal. Building it again`);
   }
 
   private async commitLeftovers(folder: string, text: string): Promise<void> {

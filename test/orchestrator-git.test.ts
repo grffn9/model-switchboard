@@ -238,7 +238,6 @@ test("shutting down mid-check leaves no checkout behind", async () => {
     questions: [],
     decisions: [],
     findings: null,
-    handback: null,
     failures: 0,
     retryAt: 0,
     sessionId: null,

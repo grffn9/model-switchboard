@@ -10,7 +10,7 @@ import {
 import os from "node:os";
 import path from "node:path";
 import { after, test } from "node:test";
-import { ExecError, execText, processStat, shellCheck } from "../src/commands.ts";
+import { ExecError, execText, gitInTurn, processStat, shellCheck } from "../src/commands.ts";
 
 // A real path, since macOS reports its temp folder's /private path as the cwd.
 const dir = realpathSync(mkdtempSync(path.join(os.tmpdir(), "switchboard-commands-")));
@@ -253,3 +253,26 @@ test(
     assert.ok(Date.now() - started < 2_500, "it didn't wait for the grace periods");
   },
 );
+
+test("git commands that lock what worktrees share run in turn, and others as they come", async () => {
+  const log: string[] = [];
+  const exec = gitInTurn(async (file, args) => {
+    const what = `${file} ${args[0]}`;
+    log.push(`start ${what}`);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    log.push(`end ${what}`);
+    if (args[1] === "fails") throw new ExecError("git fetch failed", "");
+    return what;
+  });
+  const options = { cwd: dir };
+  const fetching = exec("git", ["fetch", "fails"], options);
+  const pushing = exec("git", ["push"], options);
+  const diffing = exec("git", ["diff"], options);
+  const viewing = exec("gh", ["fetch"], options);
+  await assert.rejects(fetching, ExecError);
+  assert.equal(await pushing, "git push", "one that fails doesn't stop the next");
+  await Promise.all([diffing, viewing]);
+  assert.ok(log.indexOf("start git push") > log.indexOf("end git fetch"));
+  assert.ok(log.indexOf("start git diff") < log.indexOf("end git fetch"));
+  assert.ok(log.indexOf("start gh fetch") < log.indexOf("end git fetch"));
+});

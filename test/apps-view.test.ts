@@ -52,8 +52,20 @@ test("an app's light pulses while it works, warns while it waits for you, and fi
   assert.equal(appStatus({ ...app, step: "done", paused: true }), "Done");
 });
 
+test("a question about one goal stops the app only once no other goal is going", () => {
+  const two = { ...app, goals: [3, 4].map((issue) => ({ issue, state: "building" })) };
+  const about = (issue: number) => ({ ...question(`q${issue}`, true), issue });
+  const one = { ...two, questions: [about(3)] };
+  assert.equal(waitsForYou(one), false);
+  assert.equal(appStatus(one), "Building");
+  assert.equal(appTone(one), "running");
+  assert.equal(waitsForYou({ ...two, questions: [about(3), about(4)] }), true);
+  assert.equal(waitsForYou({ ...one, step: "plan" }), false, "more may be planned beside it");
+  assert.equal(waitsForYou({ ...two, questions: [question("a", true)] }), true);
+});
+
 test("every step has a label", () => {
-  for (const step of ["draft", "create", "scaffold", "check", "plan", "build", "answer", "done"]) {
+  for (const step of ["draft", "create", "scaffold", "check", "plan", "build", "done"]) {
     assert.ok(STEP_LABELS[step], step);
   }
 });
@@ -103,7 +115,7 @@ test("the stages show how far an app has got", () => {
       .join(" ");
   assert.equal(at("draft"), "Charter:current Repo:next Setup:next Goals:next Done:next");
   assert.equal(at("scaffold"), "Charter:done Repo:done Setup:current Goals:next Done:next");
-  for (const step of ["check", "plan", "build", "answer"]) {
+  for (const step of ["check", "plan", "build"]) {
     assert.equal(at(step), "Charter:done Repo:done Setup:done Goals:current Done:next");
   }
   assert.equal(at("done"), "Charter:done Repo:done Setup:done Goals:done Done:done");

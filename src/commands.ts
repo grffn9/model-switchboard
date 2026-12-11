@@ -57,6 +57,23 @@ export const execText: Exec = (file, args, { cwd, input, env, timeoutMs = 5 * 60
     child.stdin?.end(input ?? "");
   });
 
+/** The git commands that lock what every worktree of a repo shares: its refs or worktree list. */
+const SHARED = new Set(["fetch", "push", "worktree"]);
+
+/**
+ * Runs git commands that would get in each other's way one after another, and everything else as
+ * it comes: two fetches at once in one repo, such as for two builds, can fail.
+ */
+export function gitInTurn(exec: Exec): Exec {
+  let last: Promise<unknown> = Promise.resolve();
+  return (file, args, options) => {
+    if (file !== "git" || !SHARED.has(args[0] ?? "")) return exec(file, args, options);
+    const mine = last.then(() => exec(file, args, options));
+    last = mine.catch(() => {});
+    return mine;
+  };
+}
+
 export interface CheckOutcome {
   ok: boolean;
   /** The exit code, or null when the command could not start or was stopped. */

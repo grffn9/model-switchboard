@@ -531,7 +531,10 @@ test("with no verdict the second time either, it can still be judged again", asy
   assert.equal(second.state, "needs-you");
   assert.equal(second.reuse, "judge");
   assert.equal(agentCalls().length, 1);
-  assert.equal(github.ran(/^gh pr ready/).length, 0, "it stays a draft");
+  assert.ok(
+    github.ran(/^gh pr ready/).every(({ args }) => args.includes("--undo")),
+    "it stays a draft",
+  );
 });
 
 test("a build whose draft you closed starts over", async () => {
@@ -1619,17 +1622,98 @@ test("locked paths match files and folders, renames on either side", () => {
   assert.deepEqual(lockedChanges(diff, []), []);
 });
 
-test("a goal met against an old base isn't merged", async () => {
-  const { github, run } = setup({
-    repo: { autoMerge: true },
-    github: { failures: [{ pattern: /^git merge-base --is-ancestor/, times: 1 }] },
-  });
+/** A repo whose main branch moves on, so many times, while a build's goal is met. */
+const baseMoves = (times: number): Setup => ({
+  repo: { autoMerge: true },
+  github: { failures: [{ pattern: /^git merge-base --is-ancestor/, times }] },
+});
+
+test("a goal met against an old base takes in the new one, and is checked again before it merges", async () => {
+  const { github, sessions, agentCalls, reviewCalls, checked, run } = setup(baseMoves(1));
+  const build = await run();
+  assert.equal(build.state, "merged");
+  assert.equal(github.ran(/^git merge --no-edit origin\/main$/).length, 1);
+  assert.deepEqual(checked, ["npm test", "npm test"], "the checks run on both together");
+  // Its own change came out the same, so the verdict on it stands and no agent is needed.
+  assert.equal(reviewCalls().length, 1);
+  assert.equal(agentCalls().length, 1);
+  assert.equal(sessions.list().length, 1);
+  assert.equal(github.ran(/^gh pr create/).length, 1);
+  assert.equal(github.ran(/^gh pr edit 99 /).length, 1);
+  assert.equal(github.ran(/^gh pr merge/).length, 1);
+});
+
+test("a change that came out different once the base went in is judged again", async () => {
+  const { deps, github, reviewCalls, run } = setup(baseMoves(1));
+  let diffs = 0;
+  deps.exec = async (file, args, options) =>
+    file === "git" && args[0] === "diff" && !args.includes("--name-status")
+      ? `+dark mode ${(diffs += 1)}\n`
+      : github.exec(file, args, options);
+  assert.equal((await run()).state, "merged");
+  assert.equal(reviewCalls().length, 2);
+});
+
+test("an agent resolves what conflicts with the new base, in the session it built in", async () => {
+  const { deps, github, sessions, agentCalls, run } = setup(baseMoves(1));
+  deps.exec = async (file, args, options) => {
+    if (file === "git" && args[0] === "merge" && args[1] === "--no-edit") {
+      throw new ExecError("git merge failed: CONFLICT", "CONFLICT");
+    }
+    return github.exec(file, args, options);
+  };
+  const build = await run();
+  assert.equal(build.state, "merged");
+  assert.equal(build.round, 0, "taking in other work isn't a fix round");
+  assert.equal(sessions.list().length, 1);
+  assert.match(
+    lastPrompt(agentCalls()[1]!.input),
+    /^Other work merged into main while you worked, [^]*Merge origin\/main, resolve the conflicts/,
+  );
+});
+
+test("a base that never stops moving comes to you, and only the judging is done again", async () => {
+  const { github, run } = setup(baseMoves(99));
   const build = await run();
   assert.equal(build.state, "needs-you");
+  assert.equal(build.reuse, "judge");
   assert.equal(github.ran(/^gh pr merge/).length, 0);
   assert.match(
     build.note,
-    /^main moved on while this built, so https:\/\/github\.com\/me\/app\/pull\/99 wasn't merged/,
+    /^main kept moving on while this built, so https:\/\/github\.com\/me\/app\/pull\/99 wasn't merged/,
+  );
+});
+
+test("builds in one repo open and merge their pull requests one at a time", async () => {
+  const issues = [12, 13].map((number) => ({
+    number,
+    title: `Issue ${number}`,
+    body: `## Goal\n\n${GOAL}\n`,
+    url: `https://x/${number}`,
+  }));
+  const { autopilot, deps, github } = setup({
+    github: { issues },
+    config: { maxRunning: 2 },
+    repo: { autoMerge: true },
+  });
+  const order: string[] = [];
+  deps.exec = async (file, args, options) => {
+    const what = file === "gh" && args[0] === "pr" ? args[1] : "";
+    if (what === "create" || what === "merge") order.push(what);
+    await new Promise((resolve) => setTimeout(resolve, 2));
+    return github.exec(file, args, options);
+  };
+  const repo = deps.config.repos[0] as AutopilotRepo;
+  const builds = await Promise.all([12, 13].map((issue) => autopilot.buildIssue(repo, issue)));
+  assert.deepEqual(
+    builds.map((build) => build?.state),
+    ["merged", "merged"],
+  );
+  assert.deepEqual(order, ["create", "merge", "create", "merge"]);
+  assert.equal(
+    github.ran(/^gh label create/).length,
+    Object.keys(LABELS).length,
+    "the repo is set up once, though both looked it up at the same time",
   );
 });
 
