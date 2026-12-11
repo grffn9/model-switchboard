@@ -690,6 +690,130 @@ test("usage is recorded with token cost", async () => {
   assert.equal(ledger.recent(1)[0]?.estimated, false);
 });
 
+const PAID = { input: 1, output: 2 };
+const stopped = () => new BackendError("cancelled", "Request cancelled");
+
+/** A paid backend with a $20 monthly budget, whose one call runs the script. */
+async function paidRun(script: Script, overrides: Partial<RoutedBackend> = {}) {
+  const account = makeAccount("main", { kind: "api", limits: [{ window: "month", usd: 20 }] });
+  const backend = makeBackend({ id: "paid", skills: { chat: 8 }, price: PAID, ...overrides });
+  const made = setup(makeConfig([backend], [account]), { paid: script });
+  await collect(made.engine, ask("hello"));
+  return {
+    ...made,
+    call: made.ledger.recent(1)[0],
+    spent: made.ledger.headroom(account, NOW).limits[0]?.used,
+    gaps: made.engine.status().accounts[0]?.costGaps.month,
+  };
+}
+
+test("a cancelled call is priced from the usage its provider had reported", async () => {
+  const { call, spent, gaps, engine } = await paidRun(async function* () {
+    yield { type: "usage", inputTokens: 1_000_000, outputTokens: 500_000 };
+    throw stopped();
+  });
+  assert.equal(call?.usd, 2);
+  assert.equal(call?.inputTokens, 1_000_000);
+  assert.equal(call?.estimated, false);
+  assert.equal(spent, 2, "it counts against the budget");
+  // What the model did after that report is not in the price, so the amount is a floor.
+  assert.deepEqual(gaps, { unknown: 0, partial: 1 });
+  assert.equal(engine.status().recent[0]?.usageUnknown, false);
+});
+
+test("a cancelled or timed-out call with no usage reported has unknown cost, not $0", async () => {
+  for (const kind of ["cancelled", "timeout"] as const) {
+    const { call, spent, gaps, engine } = await paidRun(fails(new BackendError(kind, "Stopped")));
+    assert.equal(call?.status, kind);
+    assert.equal(spent, 0);
+    assert.deepEqual(gaps, { unknown: 1, partial: 0 }, kind);
+    assert.equal(engine.status().recent[0]?.usageUnknown, true, kind);
+  }
+});
+
+test("a reply cut off with no usage reported has unknown cost, not one guessed from its text", async () => {
+  const { call, spent, gaps } = await paidRun(async function* () {
+    yield { type: "text", text: "Half an ans" };
+    throw stopped();
+  });
+  assert.equal(call?.status, "partial");
+  assert.equal(call?.outputTokens, 0);
+  assert.equal(spent, 0);
+  assert.deepEqual(gaps, { unknown: 1, partial: 0 });
+});
+
+test("a call that costs nothing has no unknown cost when it is cancelled", async () => {
+  const free = await paidRun(fails(stopped()), { price: { input: 0, output: 0 } });
+  assert.deepEqual(free.gaps, { unknown: 0, partial: 0 });
+  assert.equal(free.engine.status().recent[0]?.usageUnknown, false);
+  // An API model its provider lists with no price known may well cost something.
+  const account = makeAccount("main", { kind: "api", limits: [{ window: "month", usd: 20 }] });
+  const unpriced = makeBackend({ id: "new", skills: {}, fromProvider: true });
+  const { engine } = setup(makeConfig([unpriced], [account]), { new: fails(stopped()) });
+  await collect(engine, ask("hello", { backend: "new" }));
+  assert.equal(engine.status().accounts[0]?.costGaps.month?.unknown, 1);
+});
+
+test("a call the provider turned down cost nothing, so its cost is not unknown", async () => {
+  for (const kind of ["rate_limit", "auth", "bad_request"] as const) {
+    const { gaps } = await paidRun(fails(new BackendError(kind, "No")));
+    assert.deepEqual(gaps, { unknown: 0, partial: 0 }, kind);
+  }
+});
+
+test("a decision call stopped before it was sent is not recorded at all", async () => {
+  const backends = [
+    makeBackend({ id: "a", skills: { chat: 8 } }),
+    makeBackend({ id: "b", skills: { chat: 7 } }),
+    makeBackend({ id: "decider", skills: {}, price: PAID }),
+  ];
+  const { engine, ledger, calls } = setup(
+    makeConfig(backends, [makeAccount("main")], ["decider"]),
+    { decider: fails(stopped()) },
+  );
+  await engine.route(ask("hello"), AbortSignal.abort());
+  assert.equal(calls.length, 0);
+  assert.equal(ledger.recent(1).length, 0);
+});
+
+test("unknown costs are counted per account, within each budget's own window", () => {
+  const limits = [
+    { window: "month" as const, usd: 20 },
+    { window: "day" as const, usd: 5 },
+  ];
+  const accounts = [makeAccount("main", { kind: "api", limits }), makeAccount("other")];
+  const { engine, ledger } = setup(
+    makeConfig([makeBackend({ id: "p", price: PAID })], accounts),
+    {},
+  );
+  const add = (ts: number, account: string, status: string, estimated = true) =>
+    ledger.record({
+      ts,
+      account,
+      backend: "p",
+      task: "chat",
+      status,
+      inputTokens: 0,
+      outputTokens: 0,
+      usd: 0,
+      weight: 1,
+      latencyMs: 1,
+      estimated,
+    });
+  add(Date.UTC(2026, 9, 31), "main", "cancelled"); // Last month.
+  add(Date.UTC(2026, 10, 2), "main", "cancelled");
+  add(Date.UTC(2026, 10, 3), "main", "partial", false);
+  add(NOW, "main", "timeout");
+  add(NOW, "other", "cancelled");
+  // Enough calls since to need more than one read of the ledger.
+  for (let i = 0; i < 600; i++) add(NOW, "main", "ok");
+  assert.deepEqual(engine.status().accounts[0]?.costGaps, {
+    month: { unknown: 2, partial: 1 },
+    day: { unknown: 1, partial: 0 },
+  });
+  assert.deepEqual(engine.status().accounts[1]?.costGaps, {}, "no budget, so nothing to qualify");
+});
+
 test("a model the account cannot use is skipped without pausing the account", async () => {
   const { engine, calls } = setup(makeConfig(twoBackends()), {
     best: fails(new BackendError("unavailable", 'Model "x" is not available.')),
