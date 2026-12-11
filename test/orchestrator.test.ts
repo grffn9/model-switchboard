@@ -122,6 +122,16 @@ interface GitOptions {
   prState?: string;
   /** The files on the main branch, one per line. */
   files?: string;
+  /** The branches on GitHub, as `git for-each-ref` lists them. */
+  heads?: string;
+  /** Commits on an app's own branch that aren't on yours. */
+  ahead?: number;
+  /** What an app's final pull request, number 8, is on GitHub. */
+  finalState?: string;
+  /** The branches of pull requests merged into an app's own. */
+  mergedHeads?: string[];
+  /** The branch GitHub says the setup's pull request goes into. */
+  setupInto?: string;
   /** What `git status` says the checks left changed in a setup's checkout, in turn. */
   changed?: string[];
 }
@@ -174,15 +184,26 @@ function fakeGit(options: GitOptions = {}) {
       }
       if (first === "status") return dirty ? "?? CHARTER.md\n" : "";
       if (first === "commit") dirty = false;
+      if (first === "for-each-ref") return options.heads ?? "main ba5e\n";
+      if (first === "rev-list") return `${options.ahead ?? 3}\n`;
       if (first === "rev-parse") return options.revs ?? "c0ffee\nba5e\n";
       return "";
     }
+    const final = "https://github.com/me/trip-planner/pull/8";
     if (first === "pr" && second === "create") {
-      return "https://github.com/me/trip-planner/pull/7\n";
+      const own = args[args.indexOf("--base") + 1] === "main";
+      return own ? `${final}\n` : "https://github.com/me/trip-planner/pull/7\n";
+    }
+    if (first === "pr" && second === "list") {
+      return JSON.stringify((options.mergedHeads ?? []).map((headRefName) => ({ headRefName })));
+    }
+    if (first === "pr" && second === "view" && args[2] === final) {
+      return JSON.stringify({ state: options.finalState ?? "OPEN" });
     }
     if (first === "pr" && second === "merge") merged = true;
     if (first === "pr" && second === "view") {
-      return JSON.stringify({ state: merged ? "MERGED" : (options.prState ?? "OPEN") });
+      const state = merged ? "MERGED" : (options.prState ?? "OPEN");
+      return JSON.stringify({ state, baseRefName: options.setupInto });
     }
     if (first === "repo" && second === "create") {
       remote = true;
@@ -944,7 +965,19 @@ test("an epic in a repo you have is set up by a merged pull request, then built 
   assert.equal(app.repo, "me/trip-planner");
   assert.equal(git.ran(/^gh repo create/).length, 0);
 
-  // The charter went to main from a throwaway checkout, and the dashboard didn't keep it.
+  // It's all on a branch of its own, made from main. Nothing goes to main but what you merge.
+  assert.equal(app.base, "autopilot-develop");
+  assert.deepEqual(git.ran(/^git push/)[0]?.args, [
+    "push",
+    "origin",
+    "refs/remotes/origin/main:refs/heads/autopilot-develop",
+  ]);
+  assert.equal(git.ran(/^git push .*:refs\/heads\/main$/).length, 0);
+  const scratch = git.ran(/^git worktree add --detach/).map(({ args }) => args.at(-1));
+  assert.ok(scratch.length > 2);
+  assert.ok(scratch.every((from) => from === "origin/autopilot-develop"));
+
+  // The charter went to it from a throwaway checkout, and the dashboard didn't keep it.
   assert.equal(git.charter(), `# Trip sharing\n\n${CHARTER}\n`);
   assert.ok(git.ran(/^git commit -m Add the charter for Trip sharing$/).length);
   assert.equal(orchestrator.view().apps[0]?.charterWaiting, false);
@@ -958,7 +991,12 @@ test("an epic in a repo you have is set up by a merged pull request, then built 
   assert.match(asked[0]?.text ?? "", /already holds a working app/);
   assert.deepEqual(readdirSync(yours), [".git"]);
   const changing = /^git (commit|add|merge(?!-base)|checkout|switch|reset|push)\b/;
-  assert.ok(git.ran(changing).every((call) => call.cwd !== yours));
+  // But the push that makes the branch, which touches no files.
+  const inYours = git.ran(changing).filter((call) => call.cwd === yours);
+  assert.deepEqual(
+    inYours.map(({ args }) => args.at(-1)),
+    ["refs/remotes/origin/main:refs/heads/autopilot-develop"],
+  );
   assert.deepEqual(readdirSync(deps.worktrees), []);
 
   // Its checks passed first, then the pull request merged at the commit they passed on.
@@ -968,7 +1006,10 @@ test("an epic in a repo you have is set up by a merged pull request, then built 
     1,
   );
   const [created] = git.ran(/^gh pr create/);
-  assert.match(created?.args.join(" ") ?? "", /--base main --head switchboard\/trip-sharing-setup/);
+  assert.match(
+    created?.args.join(" ") ?? "",
+    /--base autopilot-develop --head switchboard\/trip-sharing-setup/,
+  );
   assert.match(created?.input ?? "", /- `npm test`/);
   assert.deepEqual(git.ran(/^gh pr merge/)[0]?.args.slice(2), [
     "https://github.com/me/trip-planner/pull/7",
@@ -988,10 +1029,136 @@ test("an epic in a repo you have is set up by a merged pull request, then built 
         checks: APP_FILE.checks,
         locked: [LOCKED, ".switchboard/"],
         autoMerge: true,
+        base: "autopilot-develop",
       },
       issue: 1,
     },
   ]);
+
+  // It ends with one pull request into main, which is left for you to merge.
+  const final = "https://github.com/me/trip-planner/pull/8";
+  assert.equal(app.finalPr, final);
+  const opened = git.ran(/^gh pr create/);
+  assert.equal(opened.length, 2);
+  assert.match(
+    opened[1]?.args.join(" ") ?? "",
+    /--base main --head autopilot-develop --title Trip sharing/,
+  );
+  assert.match(opened[1]?.input ?? "", /Merging this into `main` is up to you/);
+  assert.match(opened[1]?.input ?? "", /^- Closes #1: Share a trip$/m);
+  assert.ok(git.ran(/^gh pr merge/).every(({ args }) => args[2] !== final));
+  assert.match(
+    app.note,
+    /It's on autopilot-develop, and its pull request into main is yours to merge\.$/,
+  );
+});
+
+test("a new app has no branch of its own and no final pull request", async () => {
+  const { git, start } = setup();
+  const app = await start();
+  assert.equal(app.step, "done");
+  assert.equal(app.base, "main");
+  assert.equal(app.finalPr ?? null, null);
+  assert.equal(git.ran(/autopilot-develop|^gh pr/).length, 0);
+});
+
+test("a branch an earlier app left is kept, and the next one gets a name of its own", async () => {
+  const heads = "main ba5e\nautopilot-develop 01d\nautopilot-develop-2 01d2\n";
+  const taken = setup({ git: { heads } });
+  assert.equal((await taken.startInYours()).base, "autopilot-develop-3");
+  // One with nothing on it yet was made just before a restart.
+  const same = setup({ git: { heads: "main ba5e\nautopilot-develop ba5e\n" } });
+  assert.equal((await same.startInYours()).base, "autopilot-develop");
+});
+
+test("an app started on your main branch moves to one of its own before it builds any more", async () => {
+  const file = path.join(tempDir("apps-state-"), "apps.json");
+  const { deps, git, built, startInYours } = setup({
+    file,
+    models: { plans: [plan("Share a trip")] },
+    checks: { [ACCEPTANCE]: failing("not yet") },
+    builds: [null],
+  });
+  await startInYours();
+  const saved = JSON.parse(readFileSync(file, "utf8")) as { apps: App[] };
+  Object.assign(saved.apps[0] as App, { base: "main", mergeInto: undefined });
+  Object.assign(saved.apps[0]?.goals[0] as object, { retryAt: 0 });
+  writeFileSync(file, JSON.stringify(saved));
+  built.length = 0;
+  const before = git.calls.length;
+  const restarted = new Orchestrator(deps);
+  restarted.wake();
+  await restarted.idle();
+  const [app] = restarted.view().apps;
+  assert.equal(app?.step, "done");
+  assert.equal(app?.base, "autopilot-develop");
+  assert.deepEqual(
+    built.map(({ repo }) => repo.base),
+    ["autopilot-develop"],
+  );
+  assert.equal(app?.finalPr, "https://github.com/me/trip-planner/pull/8");
+  const pushed = git.calls.slice(before).filter(({ args }) => args[0] === "push");
+  assert.match(pushed[0]?.args.join(" ") ?? "", /origin\/main:refs\/heads\/autopilot-develop$/);
+});
+
+test("a setup opened into your main branch is pointed at the app's own before it merges", async () => {
+  const { git, startInYours } = setup({ git: { setupInto: "main" } });
+  assert.equal((await startInYours()).step, "done");
+  const order = git
+    .ran(/^gh pr (edit|merge)/)
+    .map(({ args }) => [args[1], args[3], args[4]].join(" "));
+  assert.equal(order[0], "edit --base autopilot-develop");
+  assert.match(order[1] ?? "", /^merge/);
+});
+
+test("a goal you merged into the app's branch yourself counts, though its issue is still open", async () => {
+  const { built, startInYours } = setup({
+    models: { plans: [plan("Share a trip")] },
+    checks: { [ACCEPTANCE]: failing("not yet") },
+    git: { mergedHeads: ["switchboard/trip-sharing-setup", "switchboard/1-share-a-trip-2"] },
+  });
+  const app = await startInYours();
+  assert.equal(app.step, "done", app.note);
+  assert.equal(app.goals[0]?.state, "merged");
+  assert.equal(built.length, 0);
+
+  const other = setup({
+    models: { plans: [plan("Share a trip")] },
+    checks: { [ACCEPTANCE]: failing("not yet") },
+    git: { mergedHeads: ["switchboard/trip-sharing-setup", "switchboard/12-something"] },
+  });
+  await other.startInYours();
+  assert.equal(other.built.length, 1);
+});
+
+test("a finished app you go on with updates its pull request, or starts from main once you merged it", async () => {
+  for (const finalState of ["OPEN", "MERGED", "CLOSED"]) {
+    const { orchestrator, git, startInYours, settle } = setup({ git: { finalState } });
+    assert.equal((await startInYours()).step, "done");
+    const { charter } = await orchestrator.charter("trip-sharing");
+    await orchestrator.editCharter("trip-sharing", { charter: EDITED, was: charter });
+    const app = await settle();
+    assert.equal(app.step, "done", app.note);
+    assert.equal(app.base, "autopilot-develop");
+    const started = git.ran(/^git push origin refs\/remotes\/origin\/main:/).length;
+    assert.equal(started, finalState === "MERGED" ? 2 : 1, finalState);
+    const opened = git.ran(/^gh pr create .*--head autopilot-develop/).length;
+    assert.equal(opened, finalState === "OPEN" ? 1 : 2, finalState);
+    const edited = git.ran(/^gh pr edit \S+\/pull\/8 --body-file -$/).length;
+    assert.equal(edited, finalState === "OPEN" ? 1 : 0, finalState);
+  }
+});
+
+test("a finished app's charter can still be read once merging its branch has deleted it", async () => {
+  const { orchestrator, deps, git, startInYours } = setup();
+  assert.equal((await startInYours()).step, "done");
+  deps.exec = async (file, args, options) => {
+    if (args.join(" ") === "show origin/autopilot-develop:CHARTER.md") {
+      throw new ExecError("git show failed: invalid object name", "");
+    }
+    return git.exec(file, args, options);
+  };
+  assert.equal((await orchestrator.charter("trip-sharing")).charter, git.charter());
 });
 
 test("the planner isn't told a new app was there before", async () => {
@@ -1043,7 +1210,7 @@ test("a setup's pull request that doesn't merge is tried again without setting u
   app = await retry();
   assert.equal(app.step, "done", app.note);
   assert.equal(asked.filter((entry) => entry.kind === "setup").length, 1);
-  assert.equal(git.ran(/^gh pr create/).length, 1);
+  assert.equal(git.ran(/^gh pr create .*--base autopilot-develop/).length, 1);
 });
 
 test("a setup you merged yourself counts, and one you closed starts over", async () => {
@@ -1081,7 +1248,7 @@ test("a setup of your repo that needs a decision asks you, and opens no pull req
 });
 
 test("a repo of yours that's set up already needs no pull request", async () => {
-  const { git, startInYours } = setup({ git: { revs: "ba5e\nba5e\n" } });
+  const { git, startInYours } = setup({ git: { revs: "ba5e\nba5e\n", ahead: 0 } });
   const app = await startInYours();
   assert.equal(app.step, "done", app.note);
   assert.deepEqual(app.checks, APP_FILE.checks);
@@ -1243,14 +1410,19 @@ test("a setup of your repo whose checks change what's checked out goes back to t
 test("a setup checked against an older main branch starts over instead of merging", async () => {
   const { git, asked, startInYours, retry } = setup({
     git: {
-      failures: [{ pattern: /^git merge-base --is-ancestor origin\/main c0ffee$/, times: 1 }],
+      failures: [
+        { pattern: /^git merge-base --is-ancestor origin\/autopilot-develop c0ffee$/, times: 1 },
+      ],
     },
   });
   let app = await startInYours();
   assert.equal(app.step, "scaffold");
   assert.equal(app.setupPr, null);
-  assert.equal(app.acceptance, null, "its tests never reached the main branch");
-  assert.match(app.note, /main moved on after the setup was checked, so the setup starts over/);
+  assert.equal(app.acceptance, null, "its tests never reached the app's branch");
+  assert.match(
+    app.note,
+    /autopilot-develop moved on after the setup was checked, so the setup starts over/,
+  );
   assert.equal(git.ran(/^gh pr merge/).length, 0);
 
   app = await retry();
@@ -1275,7 +1447,10 @@ test("a setup GitHub won't merge, since the main branch moved just then, starts 
   let app = await startInYours();
   assert.match(app.note, /couldn't merge .*not up to date/);
   app = await retry();
-  assert.match(app.note, /main moved on after the setup was checked, so the setup starts over/);
+  assert.match(
+    app.note,
+    /autopilot-develop moved on after the setup was checked, so the setup starts over/,
+  );
   // A second failure in a row waits longer.
   clock.now += 5 * 60_000;
   app = await retry();
@@ -1539,11 +1714,14 @@ test("editing a finished app's charter sets it going again, in your repo by anot
   assert.equal(app.step, "done");
   assert.equal(git.charter(), EDITED);
   const titles = git
-    .ran(/^gh pr create/)
+    .ran(/^gh pr create .*--base autopilot-develop/)
     .map(({ args }) => args[args.indexOf("--title") + 1] ?? "");
   assert.deepEqual(titles, ["Set up Trip sharing", "Bring Trip sharing's tests in line"]);
   const again = asked.filter((entry) => entry.kind === "setup")[1]?.text ?? "";
-  assert.match(again, /^Set up this repo again[^]*in a worktree of its main branch/);
+  assert.match(
+    again,
+    /^Set up this repo again[^]*in a worktree of the branch this work is built on/,
+  );
 });
 
 for (const what of ["whose pull request you close", "once the main branch has moved on"]) {
@@ -1553,7 +1731,8 @@ for (const what of ["whose pull request you close", "once the main branch has mo
     const closed = /close/.test(what);
     let first = true;
     deps.exec = async (file, args, options) => {
-      if (first && file === "gh" && args[0] === "pr" && args[1] === "view") {
+      const setupPr = args[0] === "pr" && args[1] === "view" && args[2]?.endsWith("/7");
+      if (first && file === "gh" && setupPr) {
         if (closed) first = false;
         return JSON.stringify({ state: closed ? "CLOSED" : "OPEN" });
       }

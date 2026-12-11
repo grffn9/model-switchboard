@@ -1684,6 +1684,20 @@ test("a base that never stops moving comes to you, and only the judging is done 
   );
 });
 
+test("a build for an app with a branch of its own starts from it and merges into it", async () => {
+  const { autopilot, deps, github } = setup({ repo: { autoMerge: true } });
+  const repo = { ...(deps.config.repos[0] as AutopilotRepo), base: "autopilot-develop" };
+  const build = await autopilot.buildIssue(repo, 12);
+  assert.equal(build?.state, "merged");
+  assert.equal(github.ran(/^git worktree add -b .* origin\/autopilot-develop$/).length, 1);
+  assert.equal(github.ran(/^gh pr create .*--base autopilot-develop /).length, 1);
+  assert.equal(github.ran(/origin\/main/).length, 0);
+  // Issues you label there yourself are built on the main branch as before.
+  const [own] = deps.config.repos;
+  await autopilot.buildIssue(own as AutopilotRepo, 12);
+  assert.equal(github.ran(/^git worktree add .* origin\/main$/).length, 1);
+});
+
 test("builds in one repo open and merge their pull requests one at a time", async () => {
   const issues = [12, 13].map((number) => ({
     number,

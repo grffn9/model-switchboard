@@ -209,6 +209,13 @@ export function createEpics({ api, el, renderMarkdown, sessions, builds, openSes
 
   // The panel.
 
+  /** The pull request a finished app leaves for you to merge, if it has one. */
+  function finalLink(where, app) {
+    if (!app.finalPr) return [];
+    const label = `The pull request that merges ${app.name} into your main branch`;
+    return [link("Final pull request", app.finalPr, label, `${where}:final:${app.id}`)];
+  }
+
   function panelItem(app) {
     const item = el("li", "autopilot-build");
     const head = el("div", "build-head");
@@ -225,7 +232,7 @@ export function createEpics({ api, el, renderMarkdown, sessions, builds, openSes
     if (!draft) {
       item.append(el("p", "footnote", goalsText(app)));
       if (openQuestions(app).length) item.append(questionList("rail", app));
-      actions.append(...appActions("rail", app));
+      actions.append(...finalLink("rail", app), ...appActions("rail", app));
     }
     item.append(actions);
     return item;
@@ -581,6 +588,7 @@ export function createEpics({ api, el, renderMarkdown, sessions, builds, openSes
     });
     const actions = el("div", "account-actions");
     if (app.url) actions.append(link("Repo", app.url, `${app.name} on GitHub`, "page:repo"));
+    actions.append(...finalLink("page", app));
     const setup = sessionButton(
       app.sessionId,
       "Setup session",

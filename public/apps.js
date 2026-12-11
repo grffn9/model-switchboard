@@ -47,10 +47,9 @@ export const EXISTING_HINT = [
  * @returns {string}
  */
 export function startNote(existing) {
-  const rest =
-    "then builds it goal by goal through autopilot, within autopilot's caps, merging each goal once it is met. It asks you only what the charter can't settle.";
+  const rest = `then builds it goal by goal through autopilot, within autopilot's caps, merging each goal${existing ? " into that branch" : ""} once it is met. It asks you only what the charter can't settle.`;
   return existing
-    ? `Starting adds your charter to the repo's main branch, has an agent set the repo up with acceptance tests from it, ${rest} Nothing waits for your review, and your own checkout isn't touched.`
+    ? `Starting makes a branch named autopilot-develop from the repo's main branch and adds your charter to it, has an agent set it up with acceptance tests, ${rest} Your main branch and your own checkout aren't touched: once the charter is met, it opens a pull request into main for you to merge.`
     : `Starting makes a GitHub repo beside this one with your gh sign-in, has an agent set it up with acceptance tests from your charter, ${rest}`;
 }
 
@@ -73,6 +72,7 @@ export function startNote(existing) {
  * @property {boolean} [writing] whether a model is writing a draft's charter
  * @property {boolean} [charterWaiting] whether an edit of the charter waits to go into the repo
  * @property {string | null} [repo]
+ * @property {string | null} [finalPr] the pull request for you to merge a finished app with
  * @property {{ issue: number, state: string }[]} goals
  * @property {AppQuestion[]} questions
  */
