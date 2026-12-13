@@ -144,6 +144,18 @@ test("a goal shows its build's state, and one that came back isn't yours to fix"
     tone: "off",
     text: "Came back",
   });
+  // One that came back to be refined isn't built again until you answer about it.
+  const toRefine = { ...building, handback: "It contradicts itself.", answered: false };
+  assert.deepEqual(goalStatus(toRefine, { state: "refine-goal" }), {
+    tone: "warning",
+    text: "Needs you",
+  });
+  // Also once you've removed its build from autopilot's list.
+  assert.deepEqual(goalStatus(toRefine), { tone: "warning", text: "Needs you" });
+  assert.deepEqual(goalStatus({ ...toRefine, answered: true }, { state: "refine-goal" }), {
+    tone: "off",
+    text: "Came back",
+  });
   assert.equal(goalStatus({ state: "merged" }, builds[0]).text, "Merged");
   assert.equal(goalStatus({ state: "closed" }).text, "Closed");
 });
