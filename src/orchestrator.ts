@@ -67,6 +67,11 @@ export interface AppGoal {
   prUrl?: string | null;
   /** Why it came back, until it's rewritten from the charter. */
   handback?: string | null;
+  /**
+   * Whether you've answered a charter question about it since it came back. It isn't rewritten
+   * or built again until you have, since the same charter would give the same goal.
+   */
+  answered?: boolean;
   /** Failures in a row to start its build or rewrite it: retried with a wait, then asked about. */
   failures?: number;
   /** When it may next be worked on, after a failure or while builds are full. */
@@ -1107,6 +1112,8 @@ export class Orchestrator {
     if (question.kind === "goals") app.maxGoals += this.deps.config.maxGoals;
     const goal = app.goals.find((entry) => entry.issue === question.issue);
     if (goal) Object.assign(goal, { tries: 0, failures: 0, retryAt: 0 });
+    // Only an answer that goes into the charter gives a rewrite something new to go on.
+    if (goal?.handback && question.kind === "charter") goal.answered = true;
     // An answer the app was waiting on lets it go on now; any other leaves its waits as they are.
     if (question.blocking) this.update(app, { failures: 0, retryAt: 0 });
     else this.save();
@@ -2089,8 +2096,9 @@ export class Orchestrator {
   }
 
   /**
-   * Has autopilot build a goal to a merged pull request. A goal that comes back goes to a rewrite;
-   * a build that fails for another reason is tried again, then asked about.
+   * Has autopilot build a goal to a merged pull request. A goal that comes back to be refined
+   * waits for you, and is never built again as it is; a build that fails for another reason is
+   * tried again, then asked about.
    */
   private async build(app: App, goal: AppGoal): Promise<void> {
     const issue = JSON.parse(
@@ -2131,8 +2139,8 @@ export class Orchestrator {
     this.pointToApp(app, build.sessionId);
     if (build.state === "refine-goal") {
       goal.handback = build.handback || build.note || "The build didn't say why.";
-      this.say(app, `#${goal.issue}'s goal came back. Rewriting it from the charter`);
-      return;
+      goal.answered = false;
+      return this.askToRefine(app, goal);
     }
     goal.tries += 1;
     if (goal.tries < this.deps.config.goalTries) {
@@ -2195,22 +2203,32 @@ export class Orchestrator {
     );
   }
 
-  /** Rewrites a goal that came back, from the charter, or asks you what the charter can't say. */
+  /**
+   * Asks you how a goal that came back to be refined should go on. Building it again as it is, or
+   * rewriting it from the charter that gave it, would only spend tokens to come back the same way.
+   */
+  private askToRefine(app: App, goal: AppGoal): void {
+    const reason = goal.handback ?? "The build didn't say why.";
+    // The question goes into the charter with your answer, so it holds no build output; the
+    // reason is in the note and on the issue.
+    this.ask(
+      app,
+      `How should #${goal.issue} ${goal.title} go on? Its build handed the goal back to be refined, and it isn't built again until you answer.`,
+      { kind: "charter", blocking: true, issue: goal.issue },
+    );
+    this.update(app, {
+      note: `Waiting for you on #${goal.issue}. The last build said: ${reason}`,
+    });
+  }
+
+  /**
+   * Rewrites a goal that came back, from the charter with your answer in it, or asks you what the
+   * charter can't say.
+   */
   private async rewrite(app: App, goal: AppGoal): Promise<void> {
     const reason = goal.handback ?? "The build didn't say why.";
-    if (goal.tries >= this.deps.config.goalTries) {
-      // The question goes into the charter with your answer, so it holds no build output; the
-      // reason is in the note and on the issue.
-      this.ask(
-        app,
-        `How should #${goal.issue} ${goal.title} go on? Its goal came back ${goal.tries} times.`,
-        { kind: "charter", blocking: true, issue: goal.issue },
-      );
-      this.update(app, {
-        note: `Waiting for you on #${goal.issue}. The last build said: ${reason}`,
-      });
-      return;
-    }
+    // Such as one saved by a version that rewrote goals by itself.
+    if (!goal.answered) return this.askToRefine(app, goal);
     const issue = JSON.parse(
       await this.gh(
         ["issue", "view", String(goal.issue), "--repo", app.repo ?? "", "--json", "body"],
@@ -2248,6 +2266,7 @@ export class Orchestrator {
     );
     goal.tries += 1;
     goal.handback = null;
+    goal.answered = false;
     this.say(app, `${answer.label} rewrote #${goal.issue}'s goal. Building it again`);
   }
 
