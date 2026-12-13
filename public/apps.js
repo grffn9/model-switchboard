@@ -75,6 +75,8 @@ export function startNote(existing) {
  * @property {string | null} [finalPr] the pull request for you to merge a finished app with
  * @property {{ issue: number, state: string }[]} goals
  * @property {AppQuestion[]} questions
+ * @property {{ issue: number }[]} [repairs] goals whose builds said a locked test is wrong,
+ *   waiting for an agent to check the tests
  */
 
 /**
@@ -221,11 +223,14 @@ const HANDED_BACK = new Set(["needs-you", "refine-goal", "skipped"]);
  * A goal's status word and light: its build's while there is one.
  * @param {{ state: string, handback?: string | null, answered?: boolean }} goal
  * @param {{ state: string }} [build]
+ * @param {boolean} [testsChecked] whether it waits for an agent to check a locked test its build
+ *   said is wrong, which needs nothing from you
  * @returns {{ tone: string, text: string }}
  */
-export function goalStatus(goal, build) {
+export function goalStatus(goal, build, testsChecked = false) {
   if (goal.state === "merged") return { tone: "good", text: "Merged" };
   if (goal.state === "closed") return { tone: "off", text: "Closed" };
+  if (testsChecked) return { tone: "running", text: "Checking tests" };
   // Handed back to be refined, it waits for your answer whether or not its build is still listed.
   if (goal.handback && !goal.answered) return { tone: "warning", text: "Needs you" };
   if (!build) return { tone: "off", text: "Waiting" };

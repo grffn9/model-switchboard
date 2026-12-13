@@ -531,7 +531,8 @@ export function createEpics({ api, el, renderMarkdown, sessions, builds, openSes
   function goalItem(app, goal) {
     const item = el("li", "autopilot-build");
     const build = buildOf(app, goal, builds());
-    const { tone, text } = goalStatus(goal, build);
+    const checked = (app.repairs ?? []).some((entry) => entry.issue === goal.issue);
+    const { tone, text } = goalStatus(goal, build, checked);
     const head = el("div", "build-head");
     const title = el("span", "build-title");
     const issue = link(

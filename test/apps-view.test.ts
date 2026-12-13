@@ -156,6 +156,11 @@ test("a goal shows its build's state, and one that came back isn't yours to fix"
     tone: "off",
     text: "Came back",
   });
+  // One whose build said a locked test is wrong waits for an agent to check it, not for you.
+  assert.deepEqual(goalStatus(toRefine, { state: "refine-goal" }, true), {
+    tone: "running",
+    text: "Checking tests",
+  });
   assert.equal(goalStatus({ state: "merged" }, builds[0]).text, "Merged");
   assert.equal(goalStatus({ state: "closed" }).text, "Closed");
 });
