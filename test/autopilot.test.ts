@@ -13,6 +13,7 @@ import {
   fixChangedFilesPrompt,
   goalOf,
   goalQuestion,
+  lockedTestReport,
   LABELS,
   lockedChanges,
   lockedEntry,
@@ -1440,6 +1441,42 @@ test("an agent that says the goal can't be met hands it back without checks or r
     ["Save the work in progress when the goal went back to you"],
   );
   assert.deepEqual([...(github.labels.get(12) ?? [])], [LABELS.refineGoal.name]);
+});
+
+test("an agent that says a locked test is wrong hands the goal back with its report", async () => {
+  const report =
+    "acceptance/test_keys.py: test_isolation's regex /\\d+\\b matches //127 in the host, not an ID.";
+  const { checked, agentCalls, run } = setup({
+    repo: { locked: ["acceptance/", ".switchboard/"] },
+    builder: inTurn([`LOCKED TEST: ${report}`]),
+  });
+  const build = await run();
+  assert.equal(build.state, "refine-goal");
+  assert.deepEqual(checked, []);
+  assert.equal(build.lockedTest, report);
+  assert.match(
+    build.handback ?? "",
+    /^The agent says a locked test is wrong: acceptance\/test_keys/,
+  );
+  assert.match(
+    lastPrompt(agentCalls()[0]!.input),
+    /reply with only a line that starts LOCKED TEST:/,
+  );
+});
+
+test("a goal question counts as a locked-test report only when it names a locked path", () => {
+  const locked = ["acceptance/", ".switchboard/"];
+  assert.equal(lockedTestReport("LOCKED TEST: the regex is wrong.", locked), "the regex is wrong.");
+  assert.equal(
+    lockedTestReport("GOAL QUESTION: please fix acceptance\\test_keys.py's regex", locked),
+    "please fix acceptance\\test_keys.py's regex",
+  );
+  assert.equal(
+    lockedTestReport("GOAL QUESTION: Should the theme follow the system?", locked),
+    null,
+  );
+  assert.equal(lockedTestReport("GOAL QUESTION: fix acceptance/x.py", []), null);
+  assert.equal(lockedTestReport("Closes #4\n\nLOCKED TEST: none.", locked), null);
 });
 
 test("a goal still unmet when the rounds run out comes back to you, not as a draft PR", async () => {

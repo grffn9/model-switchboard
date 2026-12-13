@@ -132,6 +132,11 @@ export interface Build {
    * output and check results only, never issue text.
    */
   handback: string | null;
+  /**
+   * What the agent said is wrong with a locked path, such as an acceptance test with a bug, when
+   * that's why it handed the goal back. Model output only.
+   */
+  lockedTest?: string | null;
   startedAt: number;
   updatedAt: number;
 }
@@ -212,6 +217,8 @@ interface Outcome {
    * the rounds ran out before it was.
    */
   refine: string | null;
+  /** What the agent says is wrong with a locked path, when that's why the goal went back. */
+  lockedTest: string | null;
   description: string;
   checks: CheckResult[];
   review: Review | null;
@@ -537,6 +544,20 @@ export function goalQuestion(reply: string): string | null {
   return taggedReply(reply, "GOAL QUESTION:");
 }
 
+/**
+ * What the agent says is wrong with a locked path, when it stopped because of that: a LOCKED TEST:
+ * line, or a goal question that names a locked path, as agents told only of goal questions do.
+ */
+export function lockedTestReport(reply: string, locked: string[]): string | null {
+  const report = taggedReply(reply, "LOCKED TEST:");
+  if (report) return report;
+  const question = goalQuestion(reply);
+  if (!question) return null;
+  const text = question.replaceAll("\\", "/");
+  const named = locked.map(lockedEntry).some((entry) => entry !== null && text.includes(entry));
+  return named ? question : null;
+}
+
 /** What labelling a handed-back issue ready again does: carry on from its branch, or start over. */
 function readyAgain(build: Pick<Build, "prUrl" | "branch" | "reuse">): string {
   if (!carriesOn(build)) return "to start over";
@@ -618,6 +639,7 @@ export function buildPrompt(input: {
     ...(locked.length
       ? [
           `- These paths are locked, and a build that changes them doesn't count: ${quoted(locked)}. They hold the acceptance tests that check your work from outside, so make them pass without touching them.`,
+          "- If a locked test is itself wrong, so that it fails on what the goal asks for however the code is written (such as a bug in the test), commit what you have and reply with only a line that starts LOCKED TEST: and names the file, the test and what's wrong with it. Another agent checks it against the charter and fixes it if it's wrong. Never do that because a test is hard to pass.",
         ]
       : []),
     "- Do only what the goal asks. If it can't be met as written, because it contradicts itself or the code or needs a decision only its author can make, commit what you have and reply with only a line that starts GOAL QUESTION: and says what in the goal has to change. Never do that because the work is hard or slow.",
@@ -1934,6 +1956,7 @@ export class Autopilot {
         stopped: false,
         failure: null,
         refine: null,
+        lockedTest: null,
         description: run.description,
         checks: [],
         review: null,
@@ -1945,6 +1968,13 @@ export class Autopilot {
         if (agent.stopped) return outcome({ stopped: true, failure: "The build was stopped" });
         // Earlier checks don't describe the agent's latest work, so none are reported.
         if (agent.error) return outcome({ failure: `The agent's run failed: ${agent.error}` });
+        const lockedTest = lockedTestReport(agent.reply, repo.locked ?? []);
+        if (lockedTest) {
+          return outcome({
+            refine: `The agent says a locked test is wrong: ${brief(lockedTest)}`,
+            lockedTest,
+          });
+        }
         const question = goalQuestion(agent.reply);
         if (question) {
           return outcome({
@@ -2068,6 +2098,7 @@ export class Autopilot {
       return this.handBack(build, {
         note: `${outcome.refine}${kept}`,
         handback,
+        lockedTest: outcome.lockedTest,
         comment: [
           `The goal is back with you. ${outcome.refine}`,
           ...details.filter(Boolean),
@@ -2533,12 +2564,13 @@ export class Autopilot {
    */
   private async handBack(
     build: Build,
-    input: { note: string; comment: string; handback?: string },
+    input: { note: string; comment: string; handback?: string; lockedTest?: string | null },
   ): Promise<void> {
     this.update(build, {
       state: "refine-goal",
       note: input.note,
       handback: input.handback ?? build.handback,
+      lockedTest: input.lockedTest ?? null,
       pending: { label: LABELS.refineGoal.name, comment: input.comment },
     });
     await this.deliver(build);
