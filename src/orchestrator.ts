@@ -2136,6 +2136,7 @@ export class Orchestrator {
     }
     Object.assign(goal, { sessionId: build.sessionId ?? null, prUrl: build.prUrl ?? null });
     if (build.state === "merged") return this.over(app, goal, "merged");
+    this.pointToApp(app, build.sessionId);
     if (build.state === "refine-goal") {
       goal.handback = build.handback || build.note || "The build didn't say why.";
       goal.answered = false;
@@ -2151,6 +2152,26 @@ export class Orchestrator {
       app,
       `#${goal.issue} ${goal.title} didn't build after ${goal.tries} tries. The last one stopped: ${build.note} Answer to try again.`,
       { kind: "retry", blocking: true, issue: goal.issue },
+    );
+  }
+
+  /**
+   * A goal's build session is read-only once the build is over, and says so. It also says where
+   * to answer, since a message there would reach neither the app nor its charter. Only a session
+   * autopilot sealed is touched: one held still, as a shutdown leaves it, isn't over.
+   */
+  private pointToApp(app: App, sessionId: string | null | undefined): void {
+    if (!sessionId) return;
+    let session: ReturnType<OrchestratorDeps["sessions"]["get"]>;
+    try {
+      session = this.deps.sessions.get(sessionId);
+    } catch {
+      return; // You deleted it.
+    }
+    if (!session.sealed || !session.held) return;
+    this.deps.sessions.seal(
+      sessionId,
+      `${session.held} ${app.name} goes on from the Apps panel, where anything it needs from you waits. Answering a charter question there adds your answer to the charter.`,
     );
   }
 

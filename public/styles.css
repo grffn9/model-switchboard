@@ -314,7 +314,7 @@ input[type="search"]:hover,
 input[type="text"]:hover,
 input[type="number"]:hover,
 input[type="password"]:hover,
-textarea:hover {
+textarea:hover:not(:disabled) {
   border-color: var(--ink-secondary);
 }
 
@@ -1255,6 +1255,13 @@ h1::before {
   resize: vertical;
 }
 
+/* A read-only session's box looks shut, so it isn't mistaken for one that ignores your keys. */
+.composer textarea:disabled {
+  border-color: var(--line);
+  background-color: var(--surface-sunken);
+  cursor: not-allowed;
+}
+
 .composer-actions {
   display: flex;
   align-items: center;
@@ -1270,6 +1277,17 @@ h1::before {
   text-overflow: ellipsis;
   font-family: var(--font-mono);
   font-size: var(--text-meta);
+}
+
+/* Why a session is read-only, and where to go instead, is shown whole on a line of its own. */
+.composer-actions:has(#composer-status.held) {
+  flex-wrap: wrap;
+}
+
+#composer-status.held {
+  flex-basis: 100%;
+  order: -1;
+  white-space: normal;
 }
 
 #send {
