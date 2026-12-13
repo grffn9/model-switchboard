@@ -1012,7 +1012,7 @@ export class Autopilot {
   /** Each repo's last pull request to be opened or merged, which the next one waits for. */
   private readonly landing = new Map<string, Promise<unknown>>();
   private viewer: string | null = null;
-  /** Model Switchboard's own repo on GitHub, where autopilot never merges; "" when unknown. */
+  /** Model Switchboard's own repo on GitHub, where autopilot never merges, once it's known. */
   private ownName: string | null = null;
   /** Handing back builds a restart cut short; nothing starts until it's done. */
   private recovering: Promise<void> = Promise.resolve();
@@ -2180,11 +2180,16 @@ export class Autopilot {
         "Its pull request isn't ready, so it was opened as a draft",
       );
     }
-    if (!(await this.merges(repo, info))) {
+    const merges = await this.merges(repo, info);
+    if (merges !== "yes") {
+      const unsure =
+        merges === "unknown"
+          ? `. It wasn't merged, since autopilot couldn't tell whether ${info.name} is Model Switchboard's own repo.`
+          : "";
       this.update(build, {
         state: "pr-open",
         prUrl,
-        note: "Checks pass and the goal is met",
+        note: `Checks pass and the goal is met${unsure}`,
         pending: { label: LABELS.prOpen.name, comment: null },
       });
       await this.deliver(build);
@@ -2259,20 +2264,26 @@ export class Autopilot {
 
   /**
    * Whether autopilot merges the repo's met goals: when it says so, and never in its own repo,
-   * whether reached through the same folder, a link to it, or another clone of it.
+   * whether reached through the same folder, a link to it, or another clone of it. "unknown"
+   * when its own repo on GitHub can't be read, since that doesn't make this one safe; the next
+   * build reads it again.
    */
-  private async merges(repo: AutopilotRepo, info: RepoInfo): Promise<boolean> {
-    if (!repo.autoMerge) return false;
+  private async merges(repo: AutopilotRepo, info: RepoInfo): Promise<"yes" | "no" | "unknown"> {
+    if (!repo.autoMerge) return "no";
     const own = this.deps.ownFolder;
-    if (!own) return true;
-    if (sameFolder(repo.folder, own)) return false;
-    this.ownName ??= await this.gh(
-      ["repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"],
-      own,
-    )
-      .then((name) => name.trim())
-      .catch(() => "");
-    return !this.ownName || this.ownName.toLowerCase() !== info.name.toLowerCase();
+    if (!own) return "yes";
+    if (sameFolder(repo.folder, own)) return "no";
+    if (this.ownName === null) {
+      const name = await this.gh(
+        ["repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"],
+        own,
+      )
+        .then((text) => text.trim())
+        .catch((error: unknown) => this.unlessStopping(error, ""));
+      if (!name) return "unknown";
+      this.ownName = name;
+    }
+    return this.ownName.toLowerCase() === info.name.toLowerCase() ? "no" : "yes";
   }
 
   /**

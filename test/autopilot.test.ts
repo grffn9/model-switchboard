@@ -2065,6 +2065,48 @@ test("autopilot never merges in another clone of its own repo either", async () 
   assert.equal(github.ran(/^gh pr merge/).length, 0);
 });
 
+test("when its own repo can't be told apart, autopilot leaves the PR open, and looks again next build", async () => {
+  const issues = [12, 13, 14].map((number) => ({
+    number,
+    title: `Issue ${number}`,
+    body: `## Goal\n\n${GOAL}\n`,
+    url: `https://x/${number}`,
+  }));
+  const { autopilot, deps, github } = setup({
+    repo: { autoMerge: true },
+    github: { issues, openUntilMerged: true, copilot: { credits: credits({ remaining: 50 }) } },
+  });
+  deps.ownFolder = tempDir("own-clone-");
+  // The lookup fails, then names nothing, then names another repo.
+  const answers = [new ExecError("gh repo failed: offline", "offline"), "\n", "me/switchboard\n"];
+  const lookups = () => github.calls.filter((call) => call.cwd === deps.ownFolder);
+  deps.exec = async (file, args, options) => {
+    if (file === "gh" && args[0] === "repo" && options.cwd === deps.ownFolder) {
+      github.calls.push({ file, args, cwd: options.cwd });
+      const answer = answers.shift();
+      if (answer instanceof Error) throw answer;
+      return answer ?? "";
+    }
+    return github.exec(file, args, options);
+  };
+  const repo = deps.config.repos[0] as AutopilotRepo;
+  for (const issue of [12, 13]) {
+    const build = await autopilot.buildIssue(repo, issue);
+    assert.equal(build?.state, "pr-open");
+    assert.match(
+      build?.note ?? "",
+      /^Checks pass and the goal is met\. It wasn't merged, since autopilot couldn't tell whether .* is Model Switchboard's own repo\.$/,
+    );
+  }
+  assert.equal(github.ran(/^gh pr merge/).length, 0);
+  assert.equal(github.ran(/copilot/).length, 0, "Copilot isn't asked either");
+
+  // Not remembered, so the next build looks again, and merges once it knows.
+  assert.equal((await autopilot.buildIssue(repo, 14))?.state, "merged");
+  assert.equal(lookups().length, 3);
+  assert.equal(github.ran(/^gh pr merge/).length, 1);
+});
+
 test("a carried-on branch takes the base in first, or the agent is told to", async () => {
   const branch = "switchboard/12-add-dark-mode";
   const handedBack = { reviews: ["VERDICT: IMPOSSIBLE\n- Contradiction."] };
