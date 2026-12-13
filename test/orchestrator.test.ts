@@ -463,6 +463,45 @@ test("a goal that comes back is rewritten from the charter and built again", asy
   assert.equal(app.goals[0]?.tries, 1);
 });
 
+test("a goal's build session says where to answer once the build is over", async () => {
+  const { deps, sessions, start } = setup({
+    models: {
+      plans: [plan("Add stops")],
+      rewrites: [JSON.stringify({ goal: "Stops exist, without maps.\n\nDone when:\n- A stop." })],
+    },
+    checks: { [ACCEPTANCE]: failing("not yet") },
+  });
+  const over = "Autopilot's build of issue #1 is over, so this session is read-only.";
+  const sealed = () => {
+    const { id } = sessions.create(null);
+    sessions.hold(id, "Autopilot is building issue #1 here.");
+    sessions.seal(id, over);
+    return id;
+  };
+  const cameBack = sealed();
+  const merged = sealed();
+  const outcomes: Partial<Build>[] = [
+    {
+      state: "refine-goal",
+      handback: "The agent says the goal needs a decision.",
+      sessionId: cameBack,
+    },
+    { state: "merged", sessionId: merged },
+  ];
+  deps.autopilot.buildIssue = async () =>
+    ({ note: "", handback: null, ...outcomes.shift() }) as Build;
+
+  assert.equal((await start()).step, "done");
+  assert.equal(
+    sessions.get(cameBack).held,
+    `${over} Trip planner goes on from the Apps panel, where anything it needs from you waits. Answering a charter question there adds your answer to the charter.`,
+  );
+  assert.equal(sessions.get(cameBack).sealed, true);
+  assert.throws(() => sessions.send(cameBack, { text: "Use Python" }), /read-only/);
+  // A merged goal needs nothing from you.
+  assert.equal(sessions.get(merged).held, over);
+});
+
 test("what the charter can't settle comes to you, and your answer goes into the charter", async () => {
   const { orchestrator, git, asked, built, settle, start } = setup({
     models: {
