@@ -226,10 +226,9 @@ const HANDED_BACK = new Set(["needs-you", "refine-goal", "skipped"]);
 export function goalStatus(goal, build) {
   if (goal.state === "merged") return { tone: "good", text: "Merged" };
   if (goal.state === "closed") return { tone: "off", text: "Closed" };
+  // Handed back to be refined, it waits for your answer whether or not its build is still listed.
+  if (goal.handback && !goal.answered) return { tone: "warning", text: "Needs you" };
   if (!build) return { tone: "off", text: "Waiting" };
-  if (build.state === "refine-goal" && goal.handback && !goal.answered) {
-    return { tone: "warning", text: "Needs you" };
-  }
   if (HANDED_BACK.has(build.state)) return { tone: "off", text: "Came back" };
   return { tone: stateTone(build.state), text: STATE_LABELS[build.state] ?? build.state };
 }
