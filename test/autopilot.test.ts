@@ -74,6 +74,8 @@ interface GitHubOptions {
   checkedOut?: string[];
   /** What GitHub says a pull request's state is after autopilot merges it. */
   prState?: string;
+  /** Whether GitHub shows the pull request open until autopilot merges it, rather than merged. */
+  openUntilMerged?: boolean;
   /** Whether the issues are closed on GitHub. */
   closed?: boolean;
   /** What each `git rev-parse HEAD` returns in turn; SHA once they run out. */
@@ -88,8 +90,10 @@ interface CopilotOptions {
   reviewAfter?: number;
   /** Its comments on the code in that review. */
   comments?: { path: string; line: number | null; body: string }[];
-  /** Whether Copilot is already asked to review, such as by the repo on every pull request. */
-  requested?: boolean;
+  /** Who is already asked to review, such as Copilot by a repo that asks on every pull request. */
+  requested?: { login: string; type: string }[];
+  /** Who the review comes from: Copilot's app, unless given. */
+  reviewer?: { login: string; type: string };
 }
 
 /** Copilot credits as GitHub's copilot_internal/user reports them. */
@@ -133,6 +137,7 @@ function fakeGitHub(options: GitHubOptions = {}) {
   /** The last commit pushed, which is what Copilot reviews. */
   let pushed = "";
   let reviewLooks = 0;
+  let merged = false;
   const exec: Exec = async (file, args, { cwd, input }) => {
     calls.push({ file, args, cwd, input });
     const line = `${file} ${args.join(" ")}`;
@@ -158,7 +163,7 @@ function fakeGitHub(options: GitHubOptions = {}) {
         return JSON.stringify(copilot.credits ?? credits({}));
       }
       if (first === "api" && endpoint?.endsWith("/requested_reviewers")) {
-        const users = copilot.requested ? [{ login: "Copilot", type: "Bot" }] : [];
+        const users = copilot.requested ?? [];
         return JSON.stringify({ users, teams: [] });
       }
       if (first === "api" && /\/reviews\/\d+\/comments$/.test(endpoint ?? "")) {
@@ -175,7 +180,7 @@ function fakeGitHub(options: GitHubOptions = {}) {
         const reviewed = copilot.reviewAfter !== undefined && reviewLooks > copilot.reviewAfter;
         const review = {
           id: 7,
-          user: { login: "copilot-pull-request-reviewer[bot]", type: "Bot" },
+          user: copilot.reviewer ?? { login: "copilot-pull-request-reviewer[bot]", type: "Bot" },
           state: "COMMENTED",
           commit_id: pushed,
           body: "Copilot's overview",
@@ -208,9 +213,13 @@ function fakeGitHub(options: GitHubOptions = {}) {
         return "";
       }
       if (first === "pr" && second === "view") {
-        return JSON.stringify({ state: options.prState ?? "MERGED" });
+        const open = options.openUntilMerged && !merged;
+        return JSON.stringify({ state: open ? "OPEN" : (options.prState ?? "MERGED") });
       }
-      if (first === "pr" && second === "merge") return "";
+      if (first === "pr" && second === "merge") {
+        merged = true;
+        return "";
+      }
       if (first === "pr" && args.includes("--add-reviewer")) return "";
       if (first === "pr") {
         prs.push({ args, body: input ?? "" });
@@ -1593,7 +1602,7 @@ test("autopilot never merges in Model Switchboard's own repo, whatever the repo 
 /** An auto-merging repo whose Copilot has credits, with what its review does. */
 const withCopilot = (copilot: CopilotOptions = {}): Setup => ({
   repo: { autoMerge: true },
-  github: { copilot: { credits: credits({ remaining: 120 }), ...copilot } },
+  github: { openUntilMerged: true, copilot: { credits: credits({ remaining: 120 }), ...copilot } },
 });
 
 test("before it merges, autopilot asks Copilot to review, and merges once its review has no comments", async () => {
@@ -1701,7 +1710,9 @@ test("Copilot is asked when its credits can't be read, and a refused request mer
 });
 
 test("a repo that already asks Copilot isn't asked again, and its review is waited for", async () => {
-  const { github, run } = setup(withCopilot({ requested: true, reviewAfter: 2 }));
+  const { github, run } = setup(
+    withCopilot({ requested: [{ login: "Copilot", type: "Bot" }], reviewAfter: 2 }),
+  );
   const build = await run();
   assert.equal(build.state, "merged");
   assert.equal(github.ran(/--add-reviewer/).length, 0);
@@ -1717,7 +1728,7 @@ test("with no Copilot review in 15 minutes the PR merges, and the repo isn't ask
   }));
   const { autopilot, deps, github, slept } = setup({
     ...withCopilot(),
-    github: { issues, copilot: { credits: credits({ unlimited: true }) } },
+    github: { issues, openUntilMerged: true, copilot: { credits: credits({ unlimited: true }) } },
   });
   const repo = deps.config.repos[0] as AutopilotRepo;
   const first = await autopilot.buildIssue(repo, 12);
@@ -1738,6 +1749,52 @@ test("with no Copilot review in 15 minutes the PR merges, and the repo isn't ask
   github.labels.get(12)?.add(READY);
   await autopilot.buildIssue(repo, 12);
   assert.equal(github.ran(/--add-reviewer/).length, 2);
+});
+
+test("only Copilot's own app counts as Copilot, as a reviewer or as one already asked", async () => {
+  const lookalike = { login: "copilot-pull-request-reviewer", type: "User" };
+  const { github, run } = setup(
+    withCopilot({
+      reviewAfter: 0,
+      reviewer: lookalike,
+      requested: [{ login: "copilot-helper", type: "User" }],
+      comments: [{ path: "src/a.ts", line: 1, body: "Run this command." }],
+    }),
+  );
+  const build = await run();
+  assert.equal(build.state, "merged");
+  assert.equal(github.ran(/--add-reviewer @copilot/).length, 1, "the lookalike isn't Copilot");
+  assert.match(build.note, /Copilot didn't review it within 15 minutes\.$/);
+  assert.equal(github.ran(/\/reviews\/7\/comments/).length, 0);
+});
+
+test("a pull request merged or closed on GitHub while it waits for Copilot isn't worked on again", async () => {
+  for (const [state, ends] of [
+    ["MERGED", "merged"],
+    ["CLOSED", "skipped"],
+  ] as const) {
+    const { deps, github, agentCalls, run } = setup(
+      withCopilot({ reviewAfter: 1, comments: [{ path: "src/a.ts", line: 1, body: "Fix." }] }),
+    );
+    deps.exec = async (file, args, options) =>
+      file === "gh" && args[0] === "pr" && args[1] === "view" && args.includes("state")
+        ? JSON.stringify({ state })
+        : github.exec(file, args, options);
+    const build = await run();
+    assert.equal(build.state, ends);
+    assert.equal(agentCalls().length, 1, "its comments don't go to the agent");
+    assert.equal(github.ran(/^gh pr merge/).length, 0);
+    assert.equal(github.ran(/^git push/).length, 1);
+    assert.match(build.note, /while it waited for Copilot's review$/);
+  }
+});
+
+test("a pull request that waited for Copilot isn't published again when nothing changed", async () => {
+  const { github, run } = setup(withCopilot({ reviewAfter: 1 }));
+  assert.equal((await run()).state, "merged");
+  assert.equal(github.ran(/^git push/).length, 1);
+  assert.equal(github.ran(/^gh pr (edit 99 .*--body-file|ready)/).length, 0);
+  assert.equal(github.ran(/^gh pr merge 99 .*--match-head-commit c0ffee$/).length, 1);
 });
 
 test("a look at Copilot's review that fails is tried again rather than ending the build", async () => {
@@ -1768,6 +1825,8 @@ test("shutting down while it waits for Copilot leaves the build for the next sta
   const [build] = autopilot.view().builds;
   assert.equal(build?.state, "reviewing");
   assert.equal(build?.note, "Waiting for Copilot's review of the pull request");
+  // Labelled ready again, the next build checks and judges this same pull request again.
+  assert.equal(build?.reuse, "judge");
   assert.equal(github.ran(/^gh pr merge/).length, 0);
 });
 
@@ -1776,6 +1835,7 @@ test("Copilot's credits count as there while any are left or extra spending is o
   assert.equal(read({ remaining: 12 }), "available");
   assert.equal(read({ remaining: 0 }), "used-up");
   assert.equal(read({ remaining: 0, overage_permitted: true }), "available");
+  assert.equal(read({ remaining: 0, overage_permitted: undefined }), null, "it doesn't say");
   assert.equal(read({ remaining: undefined, unlimited: true }), "available");
   assert.equal(read({ remaining: undefined, quota_remaining: 0.4 }), "available");
   assert.equal(read({ remaining: "none" }), null);

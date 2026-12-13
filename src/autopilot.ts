@@ -242,6 +242,11 @@ interface Run {
   copilot: string | null;
   /** What the agent is asked first in the next stretch of work, such as Copilot's comments. */
   ask: string | null;
+  /**
+   * The commit last pushed to the pull request with its description, so one that waited for
+   * Copilot unchanged isn't published again over edits made meanwhile.
+   */
+  published: string | null;
 }
 
 /** A comment Copilot left on the code in its review of a pull request. */
@@ -289,8 +294,10 @@ const COPILOT_WAIT_MS = 15 * 60_000;
 const COPILOT_POLL_MS = 30_000;
 /** How long a repo whose last pull request got no Copilot review in time isn't asked again. */
 const COPILOT_QUIET_MS = 6 * 60 * 60_000;
-/** The account Copilot's pull request reviews come from. */
-const COPILOT_REVIEWER = /^copilot-pull-request-reviewer(\[bot\])?$/i;
+/** The GitHub App account Copilot's pull request reviews come from, as the REST API names it. */
+const COPILOT_REVIEWER = "copilot-pull-request-reviewer[bot]";
+/** Copilot as the REST API lists it among a pull request's requested reviewers. */
+const COPILOT_REQUESTED = "Copilot";
 const MAX_COPILOT_COMMENT = 4_000;
 const MAX_OUTPUT_IN_PR = 3_000;
 const MAX_OUTPUT_IN_PROMPT = 8_000;
@@ -735,7 +742,7 @@ export function copilotFixPrompt(comments: CopilotComment[]): string {
 
 /**
  * Whether Copilot can review on the credits GitHub's `copilot_internal/user` reports: "used-up"
- * when none are left and extra spending is off. Null when the reply doesn't say.
+ * when none are left and it says extra spending is off. Null when the reply doesn't say.
  */
 export function copilotCredits(text: string): "available" | "used-up" | null {
   let credits: unknown;
@@ -750,7 +757,9 @@ export function copilotCredits(text: string): "available" | "used-up" | null {
   if (quota.unlimited === true || quota.overage_permitted === true) return "available";
   const remaining = quota.remaining ?? quota.quota_remaining;
   if (typeof remaining !== "number" || !Number.isFinite(remaining)) return null;
-  return remaining > 0 ? "available" : "used-up";
+  if (remaining > 0) return "available";
+  // Only a reply that says extra spending is off shows the credits can't stretch further.
+  return quota.overage_permitted === false ? "used-up" : null;
 }
 
 /** What the model that judges the build against its goal is asked. */
@@ -1706,6 +1715,7 @@ export class Autopilot {
         met: null,
         copilot: null,
         ask: null,
+        published: null,
       };
       const why = carryOn ? resumed : null;
       let outcome = await this.work(build, info, repo, issue, goal, why, run);
@@ -1727,6 +1737,8 @@ export class Autopilot {
         if (landed === "review") {
           // Waited for out of turn, so other pull requests in the repo can land meanwhile.
           const comments = await this.copilotComments(build, info, target, current.sha ?? "", run);
+          // You may have merged or closed it meanwhile, which settles it.
+          if (await this.settledWhileWaiting(build, target)) break;
           // With nothing to fix, what was checked and judged goes on to merge.
           if (!comments.length) continue;
           run.ask = copilotFixPrompt(comments);
@@ -1740,6 +1752,8 @@ export class Autopilot {
           });
           run.behind = !(await this.mergeBase(worktree, info.base));
           run.judgeFirst = !run.behind;
+          // What it takes in is always published again, as its checks and verdict may differ.
+          run.published = null;
         } else break;
         outcome = await this.work(build, info, repo, issue, goal, why, run);
       }
@@ -2088,67 +2102,75 @@ export class Autopilot {
         "The agent made no commits, so there is no pull request",
       );
     }
-    const testChanges = testFileChanges(
-      await this.git(["diff", "--name-status", `origin/${info.base}...${sha}`], worktree),
-    );
-    const earlierPr = build.prUrl;
-    this.update(build, {
-      state: "opening",
-      note: earlierPr ? "Updating the pull request" : "Opening the pull request",
-    });
-    await this.git(["push", "origin", `${sha}:refs/heads/${build.branch}`], worktree);
     const draft = outcome.failure !== null;
-    const body = prBody({
-      issue: issue.number,
-      // Links into this worktree would point at this machine; they point at the pushed commit.
-      description: repoLinks(outcome.description, worktree, info.name, sha),
-      goal,
-      checks: outcome.checks,
-      review: outcome.review,
-      testChanges,
-      models: build.models,
-      rounds: outcome.rounds,
-      fixRounds: this.config.fixRounds,
-      failure: outcome.failure,
-    });
-    if (earlierPr) {
-      const number = prNumber(earlierPr);
-      await this.gh(
-        // Into the base as it is now: an earlier build's may have been into another.
-        ["pr", "edit", number, "--repo", info.name, "--base", info.base, "--body-file", "-"],
-        worktree,
-        body,
+    const earlierPr = build.prUrl;
+    let prUrl: string;
+    if (earlierPr && !draft && run.published === sha) {
+      // Published as it is before it waited for Copilot: pushing and describing it again would
+      // only undo edits made to the pull request meanwhile.
+      prUrl = earlierPr;
+    } else {
+      const testChanges = testFileChanges(
+        await this.git(["diff", "--name-status", `origin/${info.base}...${sha}`], worktree),
       );
-      const undo = draft ? ["--undo"] : [];
-      await this.gh(["pr", "ready", number, "--repo", info.name, ...undo], worktree);
+      this.update(build, {
+        state: "opening",
+        note: earlierPr ? "Updating the pull request" : "Opening the pull request",
+      });
+      await this.git(["push", "origin", `${sha}:refs/heads/${build.branch}`], worktree);
+      const body = prBody({
+        issue: issue.number,
+        // Links into this worktree would point at this machine; they point at the pushed commit.
+        description: repoLinks(outcome.description, worktree, info.name, sha),
+        goal,
+        checks: outcome.checks,
+        review: outcome.review,
+        testChanges,
+        models: build.models,
+        rounds: outcome.rounds,
+        fixRounds: this.config.fixRounds,
+        failure: outcome.failure,
+      });
+      if (earlierPr) {
+        const number = prNumber(earlierPr);
+        await this.gh(
+          // Into the base as it is now: an earlier build's may have been into another.
+          ["pr", "edit", number, "--repo", info.name, "--base", info.base, "--body-file", "-"],
+          worktree,
+          body,
+        );
+        const undo = draft ? ["--undo"] : [];
+        await this.gh(["pr", "ready", number, "--repo", info.name, ...undo], worktree);
+      }
+      const create = () =>
+        this.gh(
+          [
+            "pr",
+            "create",
+            "--repo",
+            info.name,
+            "--base",
+            info.base,
+            "--head",
+            build.branch,
+            "--title",
+            issue.title,
+            "--body-file",
+            "-",
+            ...(draft ? ["--draft"] : []),
+          ],
+          worktree,
+          body,
+        );
+      const created = earlierPr ?? (await create());
+      prUrl = created.match(/https:\/\/\S+/)?.[0] ?? created.trim();
+      // Anything the checks left behind stays on the local branch, not in the pull request.
+      await this.saveWork(
+        worktree,
+        "Keep files left after the last checks (not in the pull request)",
+      );
+      run.published = sha;
     }
-    const create = () =>
-      this.gh(
-        [
-          "pr",
-          "create",
-          "--repo",
-          info.name,
-          "--base",
-          info.base,
-          "--head",
-          build.branch,
-          "--title",
-          issue.title,
-          "--body-file",
-          "-",
-          ...(draft ? ["--draft"] : []),
-        ],
-        worktree,
-        body,
-      );
-    const created = earlierPr ?? (await create());
-    const prUrl = created.match(/https:\/\/\S+/)?.[0] ?? created.trim();
-    // Anything the checks left behind stays on the local branch, not in the pull request.
-    await this.saveWork(
-      worktree,
-      "Keep files left after the last checks (not in the pull request)",
-    );
     if (draft) {
       const unjudged = outcome.review?.askAgain === true;
       this.update(build, { prUrl, ...(unjudged ? { reuse: "judge" as const } : {}) });
@@ -2175,6 +2197,8 @@ export class Autopilot {
         this.update(build, {
           state: "reviewing",
           note: "Waiting for Copilot's review of the pull request",
+          // A restart while it waits hands it back, and the next build carries on with this PR.
+          reuse: "judge",
         });
         return "review";
       }
@@ -2296,8 +2320,10 @@ export class Autopilot {
       if ((await this.copilotReview(info, number, sha, cwd)) !== null) return true;
       const requested = JSON.parse(
         await this.gh(["api", `repos/${info.name}/pulls/${number}/requested_reviewers`], cwd),
-      ) as { users?: { login?: string }[] };
-      return (requested.users ?? []).some((user) => /^copilot\b/i.test(user.login ?? ""));
+      ) as { users?: { login?: string; type?: string }[] };
+      return (requested.users ?? []).some(
+        (user) => user.login === COPILOT_REQUESTED && user.type === "Bot",
+      );
     } catch (error) {
       return this.unlessStopping(error, false);
     }
@@ -2315,11 +2341,14 @@ export class Autopilot {
         ["api", "--paginate", "--slurp", `repos/${info.name}/pulls/${number}/reviews?per_page=100`],
         cwd,
       ),
-    ) as { id?: number; user?: { login?: string }; commit_id?: string }[][];
+    ) as { id?: number; user?: { login?: string; type?: string }; commit_id?: string }[][];
     const reviews = pages
       .flat()
       .filter(
-        (review) => COPILOT_REVIEWER.test(review.user?.login ?? "") && review.commit_id === sha,
+        (review) =>
+          review.user?.login === COPILOT_REVIEWER &&
+          review.user.type === "Bot" &&
+          review.commit_id === sha,
       );
     return reviews.at(-1)?.id ?? null;
   }
@@ -2354,8 +2383,35 @@ export class Autopilot {
         run.copilot = "Copilot didn't review it within 15 minutes.";
         return [];
       }
-      await this.sleep(COPILOT_POLL_MS);
+      await this.sleep(Math.min(COPILOT_POLL_MS, deadline - this.now()));
     }
+  }
+
+  /**
+   * Ends a build whose pull request was merged or closed on GitHub while it waited for Copilot,
+   * as `followPrs` would have, and says whether it did. A failed lookup leaves it to go on.
+   */
+  private async settledWhileWaiting(build: Build, cwd: string): Promise<boolean> {
+    const state = await this.prState(build.prUrl ?? "", cwd).catch((error: unknown) =>
+      this.unlessStopping(error, "OPEN"),
+    );
+    if (state === "MERGED") {
+      this.update(build, {
+        state: "merged",
+        note: "The pull request was merged on GitHub while it waited for Copilot's review",
+        pending: { label: LABELS.prOpen.name, comment: null },
+      });
+    } else if (state === "CLOSED") {
+      // The next build of the issue starts over rather than going on with a closed pull request.
+      this.update(build, {
+        state: "skipped",
+        reuse: null,
+        note: "The pull request was closed on GitHub without merging while it waited for Copilot's review",
+        pending: { label: "", comment: null },
+      });
+    } else return false;
+    await this.deliver(build);
+    return true;
   }
 
   /**
