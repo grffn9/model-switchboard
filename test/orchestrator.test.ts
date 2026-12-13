@@ -61,6 +61,8 @@ interface Models {
   verdicts?: string[];
   /** The charters models write for a draft, in turn. */
   charters?: string[];
+  /** What the agent that checks locked tests replies, in turn. */
+  repairs?: string[];
 }
 
 /** One script for every backend, answering by what it is asked. */
@@ -70,6 +72,7 @@ function models(options: Models) {
   const rewrites = [...(options.rewrites ?? [])];
   const verdicts = [...(options.verdicts ?? ["VERDICT: DONE"])];
   const charters = [...(options.charters ?? [])];
+  const repairs = [...(options.repairs ?? [])];
   const asked: { kind: string; text: string }[] = [];
   const script: Script = async function* (input) {
     const text = prompt(input);
@@ -85,6 +88,20 @@ function models(options: Models) {
         );
       }
       reply = turn.reply;
+    } else if (text.startsWith("Builds of")) {
+      asked.push({ kind: "repair", text });
+      // A throwaway checkout of the app's branch has the app file the setup wrote.
+      if (input.folder) {
+        mkdirSync(path.join(input.folder, ".switchboard"), { recursive: true });
+        writeFileSync(
+          path.join(input.folder, ".switchboard", "app.json"),
+          JSON.stringify(APP_FILE),
+        );
+      }
+      reply = repairs.shift() ?? "The tests are right.";
+    } else if (text.startsWith("The fix changed files outside")) {
+      asked.push({ kind: "repair-fix", text });
+      reply = "Put them back.";
     } else if (text.includes("app.json")) {
       asked.push({ kind: "setup-fix", text });
       reply = "Fixed.";
@@ -134,6 +151,10 @@ interface GitOptions {
   setupInto?: string;
   /** What `git status` says the checks left changed in a setup's checkout, in turn. */
   changed?: string[];
+  /** What `git rev-parse HEAD` says, in turn; `revs` once they run out. */
+  headRevs?: string[];
+  /** What `git diff --name-only` says, in turn; nothing once they run out. */
+  diffs?: string[];
 }
 
 /** A pretend git and gh that records calls and keeps the issues it was asked to make. */
@@ -186,7 +207,11 @@ function fakeGit(options: GitOptions = {}) {
       if (first === "commit") dirty = false;
       if (first === "for-each-ref") return options.heads ?? "main ba5e\n";
       if (first === "rev-list") return `${options.ahead ?? 3}\n`;
+      if (first === "rev-parse" && args.length === 2 && options.headRevs?.length) {
+        return `${options.headRevs.shift()}\n`;
+      }
       if (first === "rev-parse") return options.revs ?? "c0ffee\nba5e\n";
+      if (first === "diff" && args.includes("--name-only")) return options.diffs?.shift() ?? "";
       return "";
     }
     const final = "https://github.com/me/trip-planner/pull/8";
@@ -512,6 +537,145 @@ test("a goal that comes back again after its rewrite waits for you again", async
   assert.equal(open.length, 1);
   assert.equal(open[0]?.issue, 1);
   assert.match(app.note, /The last build said: It still can't be met\./);
+});
+
+const REPORT = "acceptance/test_keys.py: the ID regex matches //127 in the host, not an ID.";
+const lockedBuild: Outcome = {
+  state: "refine-goal",
+  handback: `The agent says a locked test is wrong: ${REPORT}`,
+  lockedTest: REPORT,
+};
+
+test("a build that says a locked test is wrong has an agent fix it, and the goal is built again", async () => {
+  const { git, asked, built, start } = setup({
+    models: {
+      plans: [plan("Add stops")],
+      repairs: ["Fixed the regex in acceptance/test_keys.py to match only the path."],
+    },
+    builds: [lockedBuild],
+    git: { headRevs: ["ba5e", "f1x"] },
+    checks: { [ACCEPTANCE]: failing("not yet") },
+  });
+  const app = await start();
+  assert.equal(app.step, "done", app.note);
+  assert.deepEqual(app.questions, [], "nothing is asked of you");
+  assert.equal(built.length, 2);
+  assert.equal(asked.filter((entry) => entry.kind === "rewrite").length, 0);
+  const repairs = asked.filter((entry) => entry.kind === "repair");
+  assert.equal(repairs.length, 1);
+  assert.match(repairs[0]?.text ?? "", /^Builds of Trip planner say that some of its acceptance/);
+  assert.match(repairs[0]?.text ?? "", /- #1 Add stops: acceptance\/test_keys\.py: the ID regex/);
+  assert.match(repairs[0]?.text ?? "", /in the repo's main checkout/);
+  assert.match(repairs[0]?.text ?? "", /Never loosen a test/);
+  assert.equal(git.ran(/^git push origin HEAD:refs\/heads\/main$/).length, 2, "setup and fix");
+  assert.equal(app.goals[0]?.handback, null);
+  assert.equal(app.goals[0]?.repairs, 1);
+  assert.equal(app.goals[0]?.tries, 0, "a fixed test doesn't use up a try");
+  assert.deepEqual(app.repairs, []);
+});
+
+test("a locked test the agent finds right has the goal rewritten with its reasons, not asked about", async () => {
+  const { asked, built, start } = setup({
+    models: {
+      plans: [plan("Add stops")],
+      repairs: ["The test is right: the charter asks for a 404 on another user's trip."],
+      rewrites: [JSON.stringify({ goal: "Trips 404 for others.\n\nDone when:\n- A 404." })],
+    },
+    builds: [lockedBuild],
+    checks: { [ACCEPTANCE]: failing("not yet") },
+  });
+  const app = await start();
+  assert.equal(app.step, "done", app.note);
+  assert.deepEqual(app.questions, []);
+  assert.equal(built.length, 2);
+  const rewrite = asked.find((entry) => entry.kind === "rewrite")?.text ?? "";
+  assert.match(rewrite, /Why it came back: The agent says a locked test is wrong: acceptance/);
+  assert.match(rewrite, /kept them as they are: The test is right: the charter asks for a 404/);
+  assert.equal(app.goals[0]?.tries, 1);
+});
+
+test("a goal whose builds keep saying a locked test is wrong comes to you after two checks", async () => {
+  const rewritten = JSON.stringify({ goal: "Stops exist.\n\nDone when:\n- A stop." });
+  const { asked, built, start } = setup({
+    models: { plans: [plan("Add stops")], rewrites: [rewritten, rewritten] },
+    builds: [lockedBuild, lockedBuild, lockedBuild],
+    checks: { [ACCEPTANCE]: failing("not yet") },
+  });
+  const app = await start();
+  assert.equal(built.length, 3);
+  assert.equal(asked.filter((entry) => entry.kind === "repair").length, 2);
+  const open = app.questions.filter((question) => !question.answered);
+  assert.equal(open.length, 1);
+  assert.match(open[0]?.text ?? "", /^How should #1 Add stops go on\?/);
+});
+
+test("a fix of the locked tests that changes anything else goes back to its agent", async () => {
+  const { asked, start } = setup({
+    models: { plans: [plan("Add stops")], repairs: ["Fixed it."] },
+    builds: [lockedBuild],
+    git: { headRevs: ["ba5e", "f1x"], diffs: ["src/app.ts\0acceptance/test_keys.py\0", ""] },
+    checks: { [ACCEPTANCE]: failing("not yet") },
+  });
+  const app = await start();
+  assert.equal(app.step, "done", app.note);
+  const fix = asked.find((entry) => entry.kind === "repair-fix")?.text ?? "";
+  assert.match(
+    fix,
+    /^The fix changed files outside acceptance\/ and \.switchboard\/: src\/app\.ts\./,
+  );
+});
+
+test("in a repo of yours, a fix of the locked tests merges by its own pull request", async () => {
+  const { git, asked, built, startInYours } = setup({
+    models: { plans: [plan("Share a trip")], repairs: ["Fixed the regex."] },
+    builds: [lockedBuild],
+    checks: { [ACCEPTANCE]: failing("not yet") },
+  });
+  const app = await startInYours();
+  assert.equal(app.step, "done", app.note);
+  assert.deepEqual(app.questions, []);
+  assert.equal(built.length, 2);
+  const repair = asked.find((entry) => entry.kind === "repair")?.text ?? "";
+  assert.match(repair, /You're in a worktree of the branch this work is built on\./);
+  const titles = git.ran(/^gh pr create/).map(({ args }) => args[args.indexOf("--title") + 1]);
+  // Then the app's own pull request into your main branch, once it's done.
+  assert.deepEqual(titles, [
+    "Set up Trip sharing",
+    "Fix Trip sharing's acceptance tests",
+    "Trip sharing",
+  ]);
+  const body = git.ran(/^gh pr create/)[1]?.input ?? "";
+  assert.match(body, /^Fixes acceptance tests that builds of Trip sharing said were wrong/);
+  assert.match(body, /Fixed the regex\./);
+});
+
+test("a goal saved waiting for you over a locked test goes to an agent after a restart", async () => {
+  const file = path.join(tempDir("apps-state-"), "apps.json");
+  const first = setup({
+    file,
+    models: { plans: [plan("Add stops")] },
+    builds: [
+      {
+        state: "refine-goal",
+        handback: "The agent says the goal can't be met as written: fix acceptance/test_keys.py",
+      },
+    ],
+    git: { headRevs: ["ba5e", "f1x"] },
+    checks: { [ACCEPTANCE]: failing("not yet") },
+  });
+  const waiting = await first.start();
+  assert.equal(waiting.questions.length, 1, "an older build asked you");
+  first.orchestrator.stop();
+
+  const restarted = new Orchestrator({ ...first.deps, file });
+  restarted.start();
+  await restarted.idle();
+  const app = restarted.view().apps[0] as App;
+  assert.equal(app.step, "done", app.note);
+  assert.deepEqual(app.questions, []);
+  assert.equal(first.asked.filter((entry) => entry.kind === "repair").length, 1);
+  assert.equal(first.built.length, 2);
+  restarted.stop();
 });
 
 test("a goal's build session says where to answer once the build is over", async () => {

@@ -72,6 +72,8 @@ export interface AppGoal {
    * or built again until you have, since the same charter would give the same goal.
    */
   answered?: boolean;
+  /** How many times an agent has checked the locked tests because a build of it said one was wrong. */
+  repairs?: number;
   /** Failures in a row to start its build or rewrite it: retried with a wait, then asked about. */
   failures?: number;
   /** When it may next be worked on, after a failure or while builds are full. */
@@ -98,6 +100,15 @@ interface SetupPr {
   url: string;
   sha: string;
   revise?: boolean;
+  /** Set when it fixes locked tests builds said were wrong: what the agent changed. */
+  repair?: string;
+}
+
+/** A locked test a build says is wrong, waiting for an agent to check it against the charter. */
+export interface TestRepair {
+  issue: number;
+  /** What the build said is wrong. Model output only. */
+  report: string;
 }
 
 export interface App {
@@ -130,6 +141,11 @@ export interface App {
   writing?: boolean;
   /** Whether you edited the charter after the acceptance tests were written from it. */
   revise?: boolean;
+  /**
+   * Locked tests builds say are wrong. Once the goals at work are over, an agent checks them
+   * against the charter and fixes the ones that are, and the goals they held go on.
+   */
+  repairs?: TestRepair[];
   /**
    * The pull request that sets up a repo of yours, once it's open, the commit it was made at, and
    * whether it brings the tests in line with a charter you edited.
@@ -245,6 +261,13 @@ const MAX_FINDINGS = 6_000;
 const MAX_FILES = 400;
 /** The title of the pull request that brings a repo's tests in line with an edited charter. */
 const reviseTitle = (name: string) => `Bring ${name}'s tests in line`;
+/** The title of the pull request that fixes locked tests builds said were wrong. */
+const repairTitle = (name: string) => `Fix ${name}'s acceptance tests`;
+/**
+ * Times one goal's builds may send the locked tests to be checked. After that, its next complaint
+ * comes to you, since an agent has already kept the tests twice.
+ */
+const MAX_REPAIRS = 2;
 /** Where an app goes once its repo is set up. */
 const SET_UP = { step: "check", failures: 0, note: "Set up. Checking the app" } as const;
 /** How long an app waits for a free build slot before trying again. */
@@ -333,6 +356,41 @@ export function reviseSetupPrompt(name: string, existing: boolean): string {
     "",
     "Never spend money, create accounts or API keys, deploy or publish anything. If the change needs a decision only the charter's author can make, reply with only a line that starts CHARTER QUESTION: and asks it. Otherwise reply with a short summary of what you changed.",
   ].join("\n");
+}
+
+/** What the agent is asked when builds say that locked acceptance tests are wrong. */
+export function repairTestsPrompt(
+  name: string,
+  existing: boolean,
+  reports: { issue: number; title: string; report: string }[],
+): string {
+  return [
+    `Builds of ${name} say that some of its acceptance tests are wrong. The tests are under ${LOCKED}, written from ${CHARTER}, and the AI agents that build it one goal at a time can't change them, so a wrong test holds them up for good. No one is watching. ${existing ? "You're in a worktree of the branch this work is built on." : "You're in the repo's main checkout."} Check each report against the charter and the tests, and fix only the tests that are wrong.`,
+    "",
+    "What the builds said:",
+    "",
+    ...reports.map(
+      ({ issue, title, report }) => `- #${issue} ${title}: ${report.replace(/\s+/g, " ").trim()}`,
+    ),
+    "",
+    `1. Read ${CHARTER} and the tests the reports name.`,
+    `2. A test is wrong when it fails on what the charter asks for or allows however the app is written: a bug in the test itself, a check of something the charter doesn't ask for, or a clash with what the charter says. Fix such a test so it checks what the charter asks, no less. Never loosen a test to let missing or broken behaviour pass. A test that checks what the charter asks is right however hard it is to pass: leave it as it is.`,
+    `3. Change only files under ${LOCKED}, and ${APP_FILE.replaceAll("\\", "/")} only if the acceptance command in it is wrong. Leave the app's code, its other tests and AGENTS.md as they are.`,
+    `4. Run the acceptance tests you changed to make sure they now fail only where the app is missing or wrong.`,
+    existing
+      ? "5. Make sure the checks pass, with your changes in place. Commit in small steps on what's checked out. Don't make a branch, push or open a pull request."
+      : "5. Make sure the checks pass, and commit in small steps. Don't push.",
+    "",
+    "Never spend money, create accounts or API keys, deploy or publish anything. If a report needs a decision only the charter's author can make, reply with only a line that starts CHARTER QUESTION: and asks it. Otherwise reply with a short summary: for each report, what you fixed, or why the test is right as it is.",
+  ].join("\n");
+}
+
+/** The repo-relative files changed between two commits that builds may change: outside the locked paths. */
+export function unlockedFiles(nameOnly: string): string[] {
+  return nameOnly
+    .split(/\0|\r?\n/)
+    .map((file) => file.replaceAll("\\", "/"))
+    .filter((file) => file && !file.startsWith(LOCKED) && !file.startsWith(LOCKED_SETUP));
 }
 
 /** What a model is asked to write a charter from what you say you want. */
@@ -653,9 +711,38 @@ function restored(app: App): App {
       ? { ...goal, handback: handback || "The build didn't say why." }
       : goal,
   );
+  // Saved while a goal whose build said a locked test was wrong waited for you to say how it goes
+  // on: an agent checks the test instead.
+  const repairs = [...(rest.repairs ?? [])];
+  const questions = rest.questions.filter((question) => {
+    const goal = goals.find((entry) => entry.issue === question.issue);
+    const report = goal?.handback;
+    if (
+      !goal ||
+      !report ||
+      question.answered ||
+      question.kind !== "charter" ||
+      !isBuilding(goal) ||
+      goal.answered ||
+      !question.text.includes(REFINE_ASKED) ||
+      !namesLocked(report) ||
+      (goal.repairs ?? 0) >= MAX_REPAIRS
+    ) {
+      return true;
+    }
+    goal.repairs = (goal.repairs ?? 0) + 1;
+    if (!repairs.some((entry) => entry.issue === goal.issue)) {
+      repairs.push({ issue: goal.issue, report });
+    }
+    return false;
+  });
+  const moved = repairs.length > (rest.repairs ?? []).length;
   return {
     ...rest,
     goals,
+    questions,
+    repairs,
+    ...(moved && { note: REPAIR_WAITS }),
     step: step === "answer" ? "build" : step,
     ...(rest.writing && {
       writing: false,
@@ -670,6 +757,17 @@ function restored(app: App): App {
  */
 function onMain(app: App): boolean {
   return Boolean(app.existing) && !app.mergeInto && !["draft", "create"].includes(app.step);
+}
+
+/** Words of the question a goal that came back to be refined asks you. */
+const REFINE_ASKED = "Its build handed the goal back to be refined";
+const REPAIR_WAITS =
+  "A build says a locked acceptance test is wrong. An agent checks it against the charter once the goals at work are over";
+
+/** Whether text names a path builds can't change. */
+function namesLocked(text: string): boolean {
+  const slashed = text.replaceAll("\\", "/");
+  return slashed.includes(LOCKED) || slashed.includes(LOCKED_SETUP);
 }
 
 function isBuilding(goal: AppGoal): boolean {
@@ -1193,9 +1291,10 @@ export class Orchestrator {
     const edited = typeof app.charter === "string";
     // A finished app still writes in answers you gave, or an edit you made, after it was done.
     if (app.step === "done") return edited || app.decisions.length > 0;
+    const repairing = Boolean(app.repairs?.length);
     // An edit, and the acceptance tests that follow it, wait for the goals at work to be over.
-    if (this.atWork(app) && (edited || app.revise)) return false;
-    return app.step !== "build" || edited || app.decisions.length > 0 || onMain(app);
+    if (this.atWork(app) && (edited || app.revise || repairing)) return false;
+    return app.step !== "build" || edited || app.decisions.length > 0 || repairing || onMain(app);
   }
 
   /** The goals that may be worked on now, beside the ones that are. */
@@ -1203,8 +1302,9 @@ export class Orchestrator {
     if (app.paused || this.blocked(app)) return [];
     // Its own branch comes first, so that none of it goes into yours.
     if (onMain(app)) return [];
-    // What you've written goes into the charter first.
+    // What you've written goes into the charter first, and tests a build said were wrong are fixed.
     if (typeof app.charter === "string" || app.decisions.length) return [];
+    if (app.repairs?.length) return [];
     const open = app.step === "build" || (["check", "plan"].includes(app.step) && !app.revise);
     if (!open) return [];
     return app.goals.filter(
@@ -1257,6 +1357,16 @@ export class Orchestrator {
           setupPr: null,
           failures: 0,
           note: "The charter changed. An agent is bringing the acceptance tests in line with it",
+        });
+      }
+      if (app.repairs?.length && ["check", "plan", "build"].includes(app.step)) {
+        if (this.atWork(app)) return;
+        // Builds can't change the acceptance tests, so a wrong one would hold its goal for good.
+        this.update(app, {
+          step: "scaffold",
+          setupPr: null,
+          failures: 0,
+          note: "A build says a locked acceptance test is wrong. An agent is checking it against the charter",
         });
       }
       if (app.step === "done") {
@@ -1655,10 +1765,17 @@ export class Orchestrator {
     await this.onBase(app);
     await this.git(["merge", "--ff-only", `origin/${app.base}`], app.folder);
     const again = app.revise && app.acceptance !== null;
+    const repair = !again && this.repairing(app);
+    const from = repair ? (await this.git(["rev-parse", "HEAD"], app.folder)).trim() : "";
     const setup = await this.runSetup(
       app,
       app.folder,
-      again ? reviseSetupPrompt(app.name, false) : scaffoldPrompt(app.name),
+      again
+        ? reviseSetupPrompt(app.name, false)
+        : repair
+          ? this.repairPrompt(app, false)
+          : scaffoldPrompt(app.name),
+      repair ? this.onlyLocked(app.folder, from) : undefined,
     );
     // Pushed even with a question to ask, so nothing waits only in this checkout while you answer.
     const asks = "question" in setup;
@@ -1671,6 +1788,69 @@ export class Orchestrator {
       acceptance: setup.acceptance,
       revise: false,
       ...SET_UP,
+    });
+    if (repair) {
+      const fixed = (await this.git(["rev-parse", "HEAD"], app.folder)).trim() !== from;
+      this.repaired(app, fixed, setup.reply);
+    }
+  }
+
+  /** Whether the setup's next run checks locked tests builds said were wrong. */
+  private repairing(app: App): boolean {
+    return app.acceptance !== null && Boolean(app.repairs?.length);
+  }
+
+  private repairPrompt(app: App, existing: boolean): string {
+    const reports = (app.repairs ?? []).map(({ issue, report }) => ({
+      issue,
+      report,
+      title: app.goals.find((goal) => goal.issue === issue)?.title ?? "",
+    }));
+    return repairTestsPrompt(app.name, existing, reports);
+  }
+
+  /** Sends a fix of the locked tests back to its agent when it changed anything else. */
+  private onlyLocked(
+    tree: string,
+    from: string,
+  ): () => Promise<{ why: string; detail: string } | null> {
+    return async () => {
+      await this.commitLeftovers(tree, "Fix the acceptance tests");
+      const diff = await this.git(["diff", "-z", "--name-only", from, "HEAD"], tree);
+      const files = unlockedFiles(diff);
+      if (!files.length) return null;
+      return {
+        why: `The fix changed files outside ${LOCKED} and ${LOCKED_SETUP}: ${files.join(", ")}`,
+        detail: `Only the locked tests may change here. Put each back as it was (\`git checkout ${from} -- <path>\`, or delete a file you added).`,
+      };
+    };
+  }
+
+  /**
+   * Lets the goals that waited on a check of the locked tests go on: built again on the fixed
+   * tests, or, when the agent kept them, rewritten from the charter with its reasons, which give
+   * the rewrite something the charter alone didn't.
+   */
+  private repaired(app: App, fixed: boolean, summary: string): void {
+    const said = tail(summary.trim(), 2_000) || "The agent didn't say why.";
+    for (const { issue } of app.repairs ?? []) {
+      const goal = app.goals.find((entry) => entry.issue === issue);
+      if (!goal || !isBuilding(goal)) continue;
+      Object.assign(goal, { failures: 0, retryAt: 0 });
+      if (fixed) {
+        goal.handback = null;
+        goal.answered = false;
+      } else {
+        const before = goal.handback ?? "Its build said a locked test was wrong.";
+        goal.handback = `${before}\n\nAn agent checked the locked tests against the charter and kept them as they are: ${said}`;
+        goal.answered = true;
+      }
+    }
+    this.update(app, {
+      repairs: [],
+      note: fixed
+        ? "An agent fixed the acceptance tests builds said were wrong. Checking the app"
+        : "An agent found the acceptance tests right, so the goals that said otherwise are rewritten. Checking the app",
     });
   }
 
@@ -1685,7 +1865,7 @@ export class Orchestrator {
     prompt: string,
     verify: (checks: string[]) => Promise<{ why: string; detail: string } | null> = async () =>
       null,
-  ): Promise<{ checks: string[]; acceptance: string } | { question: string }> {
+  ): Promise<{ checks: string[]; acceptance: string; reply: string } | { question: string }> {
     const session = this.deps.sessions.create(folder, {
       group: app.folder,
       title: `${app.name}: setup`,
@@ -1710,7 +1890,7 @@ export class Orchestrator {
           wrong = { why: `${APP_FILE.replaceAll("\\", "/")} ${setup}`, detail: "" };
         } else {
           const found = await verify(setup.checks);
-          if (!found) return setup;
+          if (!found) return { ...setup, reply: run.reply };
           wrong = found;
         }
         if (round >= 1) throw new Error(wrong.why);
@@ -1732,14 +1912,23 @@ export class Orchestrator {
   private async scaffoldExisting(app: App): Promise<void> {
     if (app.setupPr) return this.mergeSetup(app, app.setupPr);
     const again = app.revise && app.acceptance !== null;
+    const repair = !again && this.repairing(app);
     const tree = await this.scratchTree(app, "setup");
     let pr: SetupPr;
     try {
+      const from = repair ? (await this.git(["rev-parse", "HEAD"], tree)).trim() : "";
+      const locked = this.onlyLocked(tree, from);
       const setup = await this.runSetup(
         app,
         tree,
-        again ? reviseSetupPrompt(app.name, true) : existingSetupPrompt(app.name),
+        again
+          ? reviseSetupPrompt(app.name, true)
+          : repair
+            ? this.repairPrompt(app, true)
+            : existingSetupPrompt(app.name),
         async (checks) => {
+          const outside = repair ? await locked() : null;
+          if (outside) return outside;
           // Committed first, so files the checks leave behind aren't part of the setup.
           await this.commitLeftovers(tree, "Finish the setup");
           const head = async () => (await this.git(["rev-parse", "HEAD"], tree)).trim();
@@ -1777,16 +1966,24 @@ export class Orchestrator {
       const [sha, main] = (await this.git(["rev-parse", "HEAD", `origin/${app.base}`], tree))
         .trim()
         .split(/\s+/);
-      // It may be set up already, such as by an app you took off the list.
+      // It may be set up already, such as by an app you took off the list, and an agent checking
+      // locked tests may have kept them all.
       if (!sha || sha === main) {
-        return this.update(app, { checks, acceptance, revise: false, ...SET_UP });
+        this.update(app, { checks, acceptance, revise: false, ...SET_UP });
+        if (repair) this.repaired(app, false, setup.reply);
+        return;
       }
       const branch = `switchboard/${app.id}-setup`;
       // Over an earlier try's, which is given up.
       await this.git(["push", "--force", "origin", `HEAD:refs/heads/${branch}`], tree);
-      const title = again ? reviseTitle(app.name) : `Set up ${app.name}`;
-      const url = await this.openSetupPr(app, tree, branch, title, setup);
-      pr = { url, sha, revise: again };
+      const title = again
+        ? reviseTitle(app.name)
+        : repair
+          ? repairTitle(app.name)
+          : `Set up ${app.name}`;
+      const fix = repair ? tail(setup.reply.trim(), 4_000) : undefined;
+      const url = await this.openSetupPr(app, tree, branch, title, setup, fix);
+      pr = { url, sha, revise: again, ...(fix !== undefined && { repair: fix }) };
       this.update(app, {
         checks,
         acceptance,
@@ -1807,9 +2004,13 @@ export class Orchestrator {
     branch: string,
     title: string,
     setup: { checks: string[]; acceptance: string },
+    /** What an agent fixed in locked tests builds said were wrong, when that's what it's for. */
+    fix?: string,
   ): Promise<string> {
     const body = [
-      `Sets this repo up so Model Switchboard can build ${app.name}, the work in \`${CHARTER}\`, goal by goal. It merges itself into \`${app.base}\`, and so does each goal.`,
+      fix === undefined
+        ? `Sets this repo up so Model Switchboard can build ${app.name}, the work in \`${CHARTER}\`, goal by goal. It merges itself into \`${app.base}\`, and so does each goal.`
+        : `Fixes acceptance tests that builds of ${app.name} said were wrong, after an agent checked them against \`${CHARTER}\`. Builds can't change \`${LOCKED}\`, so this merges itself into \`${app.base}\` and the goals they held go on.\n\n${fix || "The agent didn't summarize the fix."}`,
       "",
       `- The acceptance tests, under \`${LOCKED}\`, come from the charter. They fail until the work is done: \`${setup.acceptance}\``,
       "- Every goal must pass these checks, which pass here too:",
@@ -1852,11 +2053,17 @@ export class Orchestrator {
     const before = await look();
     // One saved before it was recorded says what it's for in its title.
     const revise = pr.revise ?? before.title === reviseTitle(app.name);
+    const repair = pr.repair !== undefined;
     const startOver = (why: string): never => {
       this.update(app, {
         setupPr: null,
-        // Back to what this setup was for: an edited charter's tests, or the repo's first.
-        ...(revise ? { revise: true } : { revise: false, checks: [], acceptance: null }),
+        // Back to what this setup was for: a fix of locked tests, which stay asked for, an edited
+        // charter's tests, or the repo's first.
+        ...(repair
+          ? {}
+          : revise
+            ? { revise: true }
+            : { revise: false, checks: [], acceptance: null }),
       });
       throw new Error(`${why}, so the setup starts over`);
     };
@@ -1892,6 +2099,7 @@ export class Orchestrator {
     }
     await this.git(["fetch", "origin", "--prune"], app.folder);
     this.update(app, { setupPr: null, ...SET_UP });
+    if (repair) this.repaired(app, true, pr.repair ?? "");
   }
 
   /**
@@ -2140,6 +2348,9 @@ export class Orchestrator {
     if (build.state === "refine-goal") {
       goal.handback = build.handback || build.note || "The build didn't say why.";
       goal.answered = false;
+      if (build.lockedTest && (goal.repairs ?? 0) < MAX_REPAIRS) {
+        return this.queueRepair(app, goal, build.lockedTest);
+      }
       return this.askToRefine(app, goal);
     }
     goal.tries += 1;
@@ -2153,6 +2364,19 @@ export class Orchestrator {
       `#${goal.issue} ${goal.title} didn't build after ${goal.tries} tries. The last one stopped: ${build.note} Answer to try again.`,
       { kind: "retry", blocking: true, issue: goal.issue },
     );
+  }
+
+  /**
+   * Holds a goal whose build said a locked test is wrong until an agent has checked the tests
+   * against the charter, which happens once the goals at work are over.
+   */
+  private queueRepair(app: App, goal: AppGoal, report: string): void {
+    goal.repairs = (goal.repairs ?? 0) + 1;
+    const others = (app.repairs ?? []).filter((entry) => entry.issue !== goal.issue);
+    this.update(app, {
+      repairs: [...others, { issue: goal.issue, report }],
+      note: `#${goal.issue}'s build says a locked acceptance test is wrong. An agent checks it against the charter once the goals at work are over`,
+    });
   }
 
   /**
@@ -2213,7 +2437,7 @@ export class Orchestrator {
     // reason is in the note and on the issue.
     this.ask(
       app,
-      `How should #${goal.issue} ${goal.title} go on? Its build handed the goal back to be refined, and it isn't built again until you answer.`,
+      `How should #${goal.issue} ${goal.title} go on? ${REFINE_ASKED}, and it isn't built again until you answer.`,
       { kind: "charter", blocking: true, issue: goal.issue },
     );
     this.update(app, {
