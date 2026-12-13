@@ -80,6 +80,12 @@ test("three goals built at once all merge, the two that conflict included", asyn
       });
     }
     if (first === "label") return second === "list" ? "[]" : "";
+    // No Copilot credits left, so goals merge without waiting for its review.
+    if (first === "api" && second === "copilot_internal/user") {
+      return JSON.stringify({
+        quota_snapshots: { premium_interactions: { remaining: 0, overage_permitted: false } },
+      });
+    }
     if (first === "issue" && second === "create") {
       const number = issues.size + 1;
       issues.set(number, { title: value("--title"), body: input ?? "", open: true });
