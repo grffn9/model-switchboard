@@ -3,6 +3,8 @@ import {
   autopilotSummary,
   capsText,
   lastChecked,
+  removable,
+  removePrompt,
   renderKey,
   STATE_LABELS,
   stateTone,
@@ -813,6 +815,24 @@ function buildItem(build) {
     pr.rel = "noopener noreferrer";
     pr.dataset.focus = `pr:${build.id}`;
     actions.append(pr);
+  }
+  if (removable(build)) {
+    const remove = el("button", "quiet mini", "Remove");
+    remove.type = "button";
+    remove.setAttribute("aria-label", `Remove issue ${build.issue} from this list`);
+    remove.dataset.focus = `remove:${build.id}`;
+    remove.addEventListener("click", async () => {
+      if (!confirm(removePrompt(build))) return;
+      remove.disabled = true;
+      try {
+        // The button goes with the build, so focus moves to the panel's own controls.
+        renderAutopilot(await api("/api/autopilot/remove", { id: build.id }), "pause");
+      } catch (error) {
+        showStatusError(error);
+        remove.disabled = false;
+      }
+    });
+    actions.append(remove);
   }
   if (actions.childElementCount) item.append(actions);
   return item;

@@ -31,6 +31,43 @@ export function stateTone(state) {
 }
 
 /**
+ * @typedef {object} RemovableBuild
+ * @property {number} issue
+ * @property {string} state
+ * @property {string} branch
+ * @property {string | null} prUrl
+ * @property {"judge" | "build" | null} reuse
+ * @property {unknown} pending
+ * @property {boolean} cleanup
+ */
+
+/**
+ * Whether a build can be taken off the list: autopilot is done with it, with no issue update
+ * still to make and no worktree still to close. The server checks the same.
+ * @param {RemovableBuild} build
+ * @returns {boolean}
+ */
+export function removable(build) {
+  return !ACTIVE.has(build.state) && !build.pending && !build.cleanup;
+}
+
+/**
+ * What you are asked before a build is removed: only the list changes, and a build the next one
+ * of its issue would go on from is forgotten.
+ * @param {RemovableBuild} build
+ * @returns {string}
+ */
+export function removePrompt(build) {
+  const base = `Remove #${build.issue} from this list? Nothing on GitHub changes.`;
+  const carriesOn =
+    ["refine-goal", "needs-you", "skipped"].includes(build.state) &&
+    build.branch !== "" &&
+    (!build.prUrl || build.reuse !== null);
+  if (!carriesOn) return base;
+  return `${base} If it's labelled ready again, its next build starts over instead of going on from ${build.branch}.`;
+}
+
+/**
  * @typedef {object} AutopilotView
  * @property {boolean} enabled
  * @property {boolean} paused

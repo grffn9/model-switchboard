@@ -1112,6 +1112,33 @@ export class Autopilot {
     return this.view();
   }
 
+  /**
+   * Takes a finished build off the list, such as one whose repo or pull request you dealt with
+   * yourself. Nothing on GitHub changes. A build still in progress, with an issue update still to
+   * make or with its worktree still to close can't be removed, since autopilot isn't done with it.
+   * A build the next one of its issue would go on from is forgotten, so that one starts over.
+   */
+  remove(id: string): AutopilotView {
+    const build = this.saved.builds.find((entry) => entry.id === id);
+    if (!build) throw new RangeError(`There's no build ${id} to remove`);
+    if (this.running.has(id) || ACTIVE.includes(build.state)) {
+      throw new RangeError(`#${build.issue} is still being built; remove it once it stops`);
+    }
+    if (build.pending) {
+      throw new RangeError(
+        `#${build.issue} still has an update to make on GitHub; remove it once that's done`,
+      );
+    }
+    if (build.cleanup) {
+      throw new RangeError(
+        `#${build.issue}'s worktree and session are still to be closed; remove it once they are`,
+      );
+    }
+    this.saved.builds = this.saved.builds.filter((entry) => entry !== build);
+    this.save();
+    return this.view();
+  }
+
   private get maxPerDay(): number {
     return this.saved.maxPerDay ?? this.config.maxPerDay;
   }
