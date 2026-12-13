@@ -1132,8 +1132,9 @@ export class Autopilot {
   }
 
   /**
-   * Retries issue updates that failed earlier, then, when polling is on and not paused, checks
-   * every repo for ready issues and starts what the caps allow. One check at a time.
+   * Retries issue updates that failed earlier and follows open pull requests to a merge or close
+   * on GitHub, then, when polling is on and not paused, checks every repo for ready issues and
+   * starts what the caps allow. One check at a time.
    */
   poll(): Promise<void> {
     if (this.stopping) return Promise.resolve();
@@ -1151,6 +1152,7 @@ export class Autopilot {
         errors.push(`#${build.issue}: couldn't update the issue yet (${build.handoffError})`);
       }
     }
+    await this.followPrs();
     if (this.config.enabled && !this.saved.paused) {
       for (const repo of this.config.repos) {
         try {
@@ -1163,6 +1165,36 @@ export class Autopilot {
     if (this.stopping) return;
     this.lastPollAt = this.now();
     this.error = errors.join("\n") || null;
+  }
+
+  /**
+   * Moves builds out of "PR open" once their pull request is merged or closed on GitHub, such as
+   * by you. Only the dashboard's record changes: the issue's labels and comments stay as they are.
+   * A lookup that fails leaves the build as it is, for the next poll to try again.
+   */
+  private async followPrs(): Promise<void> {
+    for (const build of this.saved.builds.filter((entry) => entry.state === "pr-open")) {
+      const prUrl = build.prUrl;
+      if (!prUrl || this.stopping) continue;
+      let state: string;
+      try {
+        state = await this.prState(prUrl, build.folder);
+      } catch {
+        continue;
+      }
+      // Something else may have moved the build on while GitHub answered.
+      if (build.state !== "pr-open") continue;
+      if (state === "MERGED") {
+        this.update(build, { state: "merged", note: "The pull request was merged on GitHub" });
+      } else if (state === "CLOSED") {
+        // The next build of the issue starts over rather than going on with a closed pull request.
+        this.update(build, {
+          state: "skipped",
+          reuse: null,
+          note: "The pull request was closed on GitHub without merging",
+        });
+      }
+    }
   }
 
   private async pollRepo(repo: AutopilotRepo): Promise<void> {
@@ -2080,6 +2112,14 @@ export class Autopilot {
       await this.gh(["pr", "view", prNumber(prUrl), "--repo", info.name, "--json", "state"], cwd),
     ) as { state?: string };
     return data.state?.toUpperCase() === "MERGED";
+  }
+
+  /** A pull request's state on GitHub, by its URL: "OPEN", "MERGED" or "CLOSED". */
+  private async prState(prUrl: string, cwd: string): Promise<string> {
+    const data = JSON.parse(await this.gh(["pr", "view", prUrl, "--json", "state"], cwd)) as {
+      state?: string;
+    };
+    return data.state?.toUpperCase() ?? "";
   }
 
   /** Whether `commit` has `ancestor` in its history. */
