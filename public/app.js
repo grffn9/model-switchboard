@@ -825,8 +825,10 @@ function buildItem(build) {
       if (!confirm(removePrompt(build))) return;
       remove.disabled = true;
       try {
-        // The button goes with the build, so focus moves to the panel's own controls.
+        // The button goes with the build, so focus moves to the panel's Pause button, or to the
+        // cap input when there is no Pause button, as with polling off.
         renderAutopilot(await api("/api/autopilot/remove", { id: build.id }), "pause");
+        if (!$("autopilot").contains(document.activeElement)) $("autopilot-cap-input").focus();
       } catch (error) {
         showStatusError(error);
         remove.disabled = false;
