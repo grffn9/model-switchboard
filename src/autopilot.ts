@@ -7,6 +7,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { withoutSecrets } from "model-backends";
 import { askModels, backendModels, message, modelMaker, runAgentTurn } from "./agents.ts";
 import type { AgentRun } from "./agents.ts";
@@ -234,6 +235,21 @@ interface Run {
   round: number;
   /** The diff last found to meet the goal, so the same one isn't judged twice. */
   met: { diff: string; review: Review } | null;
+  /**
+   * What came of asking Copilot to review the pull request before it merges, for the build's
+   * note; null until it has been asked, or found not to be worth asking. It's asked once a build.
+   */
+  copilot: string | null;
+  /** What the agent is asked first in the next stretch of work, such as Copilot's comments. */
+  ask: string | null;
+}
+
+/** A comment Copilot left on the code in its review of a pull request. */
+export interface CopilotComment {
+  path: string;
+  /** The line it's on, or null when GitHub gives none, such as on a whole file. */
+  line: number | null;
+  body: string;
 }
 
 export interface AutopilotDeps {
@@ -256,6 +272,8 @@ export interface AutopilotDeps {
   ownFolder?: string;
   /** Where an issue handed back to you is announced. */
   alerts?: Pick<Alerts, "raise">;
+  /** Waits, such as between looks for Copilot's review, ending early with an error on shutdown. */
+  sleep?: (ms: number, signal: AbortSignal) => Promise<void>;
 }
 
 const DAY_MS = 24 * 60 * 60_000;
@@ -265,6 +283,15 @@ const MAX_CATCH_UPS = 5;
 const MAX_KEPT = 30;
 /** Bigger diffs are left unreviewed rather than cut, since a partial review could approve. */
 const MAX_REVIEW_DIFF = 200_000;
+/** How long a pull request waits for Copilot's review before it merges without one. */
+const COPILOT_WAIT_MS = 15 * 60_000;
+/** How often GitHub is asked whether Copilot's review is in. */
+const COPILOT_POLL_MS = 30_000;
+/** How long a repo whose last pull request got no Copilot review in time isn't asked again. */
+const COPILOT_QUIET_MS = 6 * 60 * 60_000;
+/** The account Copilot's pull request reviews come from. */
+const COPILOT_REVIEWER = /^copilot-pull-request-reviewer(\[bot\])?$/i;
+const MAX_COPILOT_COMMENT = 4_000;
 const MAX_OUTPUT_IN_PR = 3_000;
 const MAX_OUTPUT_IN_PROMPT = 8_000;
 const MAX_BODY = 60_000;
@@ -693,6 +720,39 @@ export function fixGoalPrompt(review: Review): string {
   ].join("\n");
 }
 
+/** Sends the comments Copilot left in its review of the pull request to the agent. */
+export function copilotFixPrompt(comments: CopilotComment[]): string {
+  return [
+    `GitHub Copilot reviewed the pull request and left ${comments.length === 1 ? "this comment" : `these ${comments.length} comments`}. Fix what each correct one points out and commit. Leave the code as it is for any you disagree with. Then reply again with only the full pull request description, saying which comments you didn't act on and why.`,
+    ...comments.flatMap((comment, index) => [
+      "",
+      `Comment ${index + 1}, on \`${comment.path}\`${comment.line === null ? "" : ` line ${comment.line}`}:`,
+      "",
+      tail(comment.body.trim(), MAX_COPILOT_COMMENT) || "(No text.)",
+    ]),
+  ].join("\n");
+}
+
+/**
+ * Whether Copilot can review on the credits GitHub's `copilot_internal/user` reports: "used-up"
+ * when none are left and extra spending is off. Null when the reply doesn't say.
+ */
+export function copilotCredits(text: string): "available" | "used-up" | null {
+  let credits: unknown;
+  try {
+    const body = JSON.parse(text) as { quota_snapshots?: { premium_interactions?: unknown } };
+    credits = body?.quota_snapshots?.premium_interactions;
+  } catch {
+    return null;
+  }
+  if (!credits || typeof credits !== "object") return null;
+  const quota = credits as Record<string, unknown>;
+  if (quota.unlimited === true || quota.overage_permitted === true) return "available";
+  const remaining = quota.remaining ?? quota.quota_remaining;
+  if (typeof remaining !== "number" || !Number.isFinite(remaining)) return null;
+  return remaining > 0 ? "available" : "used-up";
+}
+
 /** What the model that judges the build against its goal is asked. */
 export function goalCheckPrompt(input: {
   repo: string;
@@ -954,6 +1014,8 @@ export class Autopilot {
   private readonly controller = new AbortController();
   /** Each build's issue update in flight, so two callers never send the same one twice. */
   private readonly delivering = new Map<string, Promise<boolean>>();
+  /** Until when each repo, by lowercase name, isn't asked for Copilot's review again. */
+  private readonly copilotQuiet = new Map<string, number>();
 
   constructor(deps: AutopilotDeps) {
     this.deps = deps;
@@ -1064,6 +1126,16 @@ export class Autopilot {
   /** Ends a build partway when the dashboard shuts down, before it does anything else. */
   private live(): void {
     if (this.stopping) throw new Error("The dashboard is shutting down");
+  }
+
+  /** Waits `ms`, or throws once the dashboard starts shutting down. */
+  private async sleep(ms: number): Promise<void> {
+    const { signal } = this.controller;
+    await (this.deps.sleep ?? ((wait, abort) => delay(wait, undefined, { signal: abort })))(
+      ms,
+      signal,
+    );
+    this.live();
   }
 
   /** Whether a build still has this session to seal, such as after a restart cut it short. */
@@ -1632,22 +1704,44 @@ export class Autopilot {
         session: null,
         round: 0,
         met: null,
+        copilot: null,
+        ask: null,
       };
       const why = carryOn ? resumed : null;
-      for (let catchUps = 0; ; catchUps += 1) {
-        const outcome = await this.work(build, info, repo, issue, goal, why, run);
+      let outcome = await this.work(build, info, repo, issue, goal, why, run);
+      for (let catchUps = 0; ;) {
+        const current = outcome;
         const landed = await this.inTurn(info.name, () =>
-          this.finish(build, info, repo, issue, goal, target, outcome, catchUps < MAX_CATCH_UPS),
+          this.finish(
+            build,
+            info,
+            repo,
+            issue,
+            goal,
+            target,
+            current,
+            catchUps < MAX_CATCH_UPS,
+            run,
+          ),
         );
-        if (landed !== "behind") break;
-        // Its pull request is open by now, so from here on that is what's brought up to date.
-        this.update(build, {
-          state: "building",
-          reuse: "judge",
-          note: `Other work merged into ${info.base}. Taking it in`,
-        });
-        run.behind = !(await this.mergeBase(worktree, info.base));
-        run.judgeFirst = !run.behind;
+        if (landed === "review") {
+          // Waited for out of turn, so other pull requests in the repo can land meanwhile.
+          const comments = await this.copilotComments(build, info, target, current.sha ?? "", run);
+          // With nothing to fix, what was checked and judged goes on to merge.
+          if (!comments.length) continue;
+          run.ask = copilotFixPrompt(comments);
+        } else if (landed === "behind") {
+          catchUps += 1;
+          // Its pull request is open by now, so from here on that is what's brought up to date.
+          this.update(build, {
+            state: "building",
+            reuse: "judge",
+            note: `Other work merged into ${info.base}. Taking it in`,
+          });
+          run.behind = !(await this.mergeBase(worktree, info.base));
+          run.judgeFirst = !run.behind;
+        } else break;
+        outcome = await this.work(build, info, repo, issue, goal, why, run);
       }
     } catch (error) {
       // Shutting down: the build stays in progress, and the next start hands it back.
@@ -1791,22 +1885,32 @@ export class Autopilot {
         resumed: why,
         behind,
       });
+    // Copilot's comments, when it left some, come before anything else.
+    let asked = run.ask;
+    run.ask = null;
     /** What the agent is asked next; null when there is nothing to ask before judging. */
-    let prompt = judgeFirst ? null : run.session ? catchUpPrompt(info.base) : start(resumed);
+    let prompt =
+      asked ?? (judgeFirst ? null : run.session ? catchUpPrompt(info.base) : start(resumed));
     for (let { round } = run; ; round += 1) {
       run.round = round;
       let agent: AgentRun | null = null;
       if (prompt !== null) {
+        const note = asked
+          ? "The agent is working through Copilot's comments"
+          : round
+            ? `Fix round ${round} of ${fixRounds}`
+            : "The agent is working";
         this.update(build, {
-          state: round ? "fixing" : "building",
+          state: asked || round ? "fixing" : "building",
           round,
-          note: round ? `Fix round ${round} of ${fixRounds}` : "The agent is working",
+          note,
           // From here its work differs from what was waiting for a verdict.
           reuse: build.prUrl ? "build" : null,
         });
         this.live();
         // An agent new to the work is told all of it, not only what to fix.
-        if (!run.session && round) prompt = start(prompt);
+        if (!run.session && (round || asked)) prompt = start(prompt);
+        asked = null;
         run.session ??= this.openSession(build, issue, worktree);
         const { sessionId, key } = run.session;
         agent = await runAgentTurn(this.deps.sessions, sessionId, key, prompt, joined);
@@ -1905,7 +2009,8 @@ export class Autopilot {
    * Pushes the commit that was checked and judged, never anything added after, and opens the pull
    * request; or hands the goal back to you to refine, or the issue when there is nothing to open.
    * With `mayCatchUp`, returns "behind" when the pull request can't merge yet because the base has
-   * moved on from what was checked.
+   * moved on from what was checked. Returns "review" when Copilot has been asked to review it
+   * before it merges, which the caller waits for.
    */
   private async finish(
     build: Build,
@@ -1916,7 +2021,8 @@ export class Autopilot {
     worktree: string,
     outcome: Outcome,
     mayCatchUp: boolean,
-  ): Promise<void | "behind"> {
+    run: Run,
+  ): Promise<void | "behind" | "review"> {
     if (outcome.refine) {
       const unsaved = await this.saveWork(
         worktree,
@@ -2062,6 +2168,18 @@ export class Autopilot {
       await this.deliver(build);
       return;
     }
+    if (run.copilot === null) {
+      this.update(build, { prUrl, note: "Asking Copilot to review the pull request" });
+      const skipped = await this.askCopilot(info, prUrl, sha, worktree);
+      if (skipped === null) {
+        this.update(build, {
+          state: "reviewing",
+          note: "Waiting for Copilot's review of the pull request",
+        });
+        return "review";
+      }
+      run.copilot = skipped;
+    }
     this.update(build, { prUrl, note: "Merging the pull request" });
     // Only what was checked and judged against the base as it is now may merge.
     await this.git(["fetch", "origin", "--prune"], worktree);
@@ -2109,7 +2227,7 @@ export class Autopilot {
     // One that merged into another branch stays open until that branch does.
     this.update(build, {
       state: "merged",
-      note: "Checks pass, the goal is met, and the pull request is merged",
+      note: `Checks pass, the goal is met, and the pull request is merged${run.copilot ? `. ${run.copilot}` : ""}`,
       pending: { label: LABELS.prOpen.name, comment: null },
     });
     await this.deliver(build);
@@ -2131,6 +2249,152 @@ export class Autopilot {
       .then((name) => name.trim())
       .catch(() => "");
     return !this.ownName || this.ownName.toLowerCase() !== info.name.toLowerCase();
+  }
+
+  /**
+   * Asks Copilot to review the pull request at commit `sha` before it merges, unless it already
+   * has been, such as by a repo that asks on every pull request. Returns null once it's asked, or
+   * why it wasn't: its credits are used up with extra spending off, GitHub refused the request,
+   * or the repo's last pull request got no review in time.
+   */
+  private async askCopilot(
+    info: RepoInfo,
+    prUrl: string,
+    sha: string,
+    cwd: string,
+  ): Promise<string | null> {
+    const quietUntil = this.copilotQuiet.get(info.name.toLowerCase()) ?? 0;
+    if (this.now() < quietUntil) {
+      return "Copilot wasn't asked to review it, since it didn't review an earlier pull request here in time.";
+    }
+    const credits = await this.gh(["api", "copilot_internal/user"], cwd).then(
+      copilotCredits,
+      (error: unknown) => this.unlessStopping(error, null),
+    );
+    if (credits === "used-up") {
+      return "Copilot wasn't asked to review it, since your Copilot credits are used up and extra spending is off.";
+    }
+    const number = prNumber(prUrl);
+    if (await this.copilotAsked(info, number, sha, cwd)) return null;
+    try {
+      await this.gh(["pr", "edit", number, "--repo", info.name, "--add-reviewer", "@copilot"], cwd);
+    } catch (error) {
+      this.live();
+      return `Copilot couldn't be asked to review it: ${brief(message(error), 200)}.`;
+    }
+    return null;
+  }
+
+  /** Whether Copilot has reviewed commit `sha` of the pull request, or is asked to review it. */
+  private async copilotAsked(
+    info: RepoInfo,
+    number: string,
+    sha: string,
+    cwd: string,
+  ): Promise<boolean> {
+    try {
+      if ((await this.copilotReview(info, number, sha, cwd)) !== null) return true;
+      const requested = JSON.parse(
+        await this.gh(["api", `repos/${info.name}/pulls/${number}/requested_reviewers`], cwd),
+      ) as { users?: { login?: string }[] };
+      return (requested.users ?? []).some((user) => /^copilot\b/i.test(user.login ?? ""));
+    } catch (error) {
+      return this.unlessStopping(error, false);
+    }
+  }
+
+  /** The id of Copilot's latest review of commit `sha` of the pull request, or null. */
+  private async copilotReview(
+    info: RepoInfo,
+    number: string,
+    sha: string,
+    cwd: string,
+  ): Promise<number | null> {
+    const pages = JSON.parse(
+      await this.gh(
+        ["api", "--paginate", "--slurp", `repos/${info.name}/pulls/${number}/reviews?per_page=100`],
+        cwd,
+      ),
+    ) as { id?: number; user?: { login?: string }; commit_id?: string }[][];
+    const reviews = pages
+      .flat()
+      .filter(
+        (review) => COPILOT_REVIEWER.test(review.user?.login ?? "") && review.commit_id === sha,
+      );
+    return reviews.at(-1)?.id ?? null;
+  }
+
+  /**
+   * Waits up to 15 minutes for the review Copilot was asked for, then returns its comments on
+   * the code, minus any replies. No review in time leaves the repo unasked for a while, since
+   * Copilot may not review there at all. A failed look is tried again until the time is up.
+   */
+  private async copilotComments(
+    build: Build,
+    info: RepoInfo,
+    cwd: string,
+    sha: string,
+    run: Run,
+  ): Promise<CopilotComment[]> {
+    const number = prNumber(build.prUrl ?? "");
+    const deadline = this.now() + COPILOT_WAIT_MS;
+    for (;;) {
+      const comments = await this.copilotReviewComments(info, number, sha, cwd).catch(
+        (error: unknown) => this.unlessStopping(error, null),
+      );
+      if (comments !== null) {
+        const count = comments.length === 1 ? "a comment" : `${comments.length} comments`;
+        run.copilot = comments.length
+          ? `Copilot left ${count} on it, which the agent worked through.`
+          : "Copilot reviewed it and left no comments.";
+        return comments;
+      }
+      if (this.now() >= deadline) {
+        this.copilotQuiet.set(info.name.toLowerCase(), this.now() + COPILOT_QUIET_MS);
+        run.copilot = "Copilot didn't review it within 15 minutes.";
+        return [];
+      }
+      await this.sleep(COPILOT_POLL_MS);
+    }
+  }
+
+  /**
+   * The comments on the code in Copilot's review of commit `sha`, minus any replies, or null
+   * while there is no such review.
+   */
+  private async copilotReviewComments(
+    info: RepoInfo,
+    number: string,
+    sha: string,
+    cwd: string,
+  ): Promise<CopilotComment[] | null> {
+    const review = await this.copilotReview(info, number, sha, cwd);
+    if (review === null) return null;
+    const pages = JSON.parse(
+      await this.gh(
+        [
+          "api",
+          "--paginate",
+          "--slurp",
+          `repos/${info.name}/pulls/${number}/reviews/${review}/comments?per_page=100`,
+        ],
+        cwd,
+      ),
+    ) as { path?: string; line?: number | null; body?: string; in_reply_to_id?: unknown }[][];
+    return pages
+      .flat()
+      .filter((comment) => !comment.in_reply_to_id && comment.body?.trim())
+      .map((comment) => ({
+        path: comment.path ?? "",
+        line: typeof comment.line === "number" ? comment.line : null,
+        body: comment.body ?? "",
+      }));
+  }
+
+  /** `fallback`, unless the dashboard is shutting down, which ends the build instead. */
+  private unlessStopping<T>(error: unknown, fallback: T): T {
+    if (this.stopping) throw error;
+    return fallback;
   }
 
   /** Whether GitHub shows the pull request merged. */
