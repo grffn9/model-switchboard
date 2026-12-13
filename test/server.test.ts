@@ -626,7 +626,7 @@ test("closing the page's request closes the folder picker", async () => {
   }
 });
 
-test("the autopilot routes show its view, pause it and check now", async () => {
+test("the autopilot routes show its view, pause it, remove a build and check now", async () => {
   const view = { enabled: true, paused: false, builds: [] as unknown[] };
   let polls = 0;
   const autopilot = {
@@ -638,6 +638,10 @@ test("the autopilot routes show its view, pause it and check now", async () => {
     setMaxPerDay: (maxPerDay: number) => {
       if (maxPerDay > 100) throw new RangeError("Give a whole number from 1 to 100");
       return { ...view, maxPerDay };
+    },
+    remove: (id: string) => {
+      if (id !== "me/app#1") throw new RangeError(`There's no build ${id} to remove`);
+      return structuredClone(view);
     },
     poll: async () => {
       polls += 1;
@@ -673,6 +677,11 @@ test("the autopilot routes show its view, pause it and check now", async () => {
     const over = await call("POST", "/api/autopilot/cap", { maxPerDay: 400 });
     assert.equal(over.status, 400);
     assert.match(String(over.body.error), /from 1 to 100/);
+    assert.equal((await call("POST", "/api/autopilot/remove", { id: "me/app#1" })).status, 200);
+    const missing = await call("POST", "/api/autopilot/remove", { id: "me/app#2" });
+    assert.equal(missing.status, 400);
+    assert.match(String(missing.body.error), /no build me\/app#2/);
+    assert.equal((await call("POST", "/api/autopilot/remove", { id: 1 })).status, 400);
     const polled = await call("POST", "/api/autopilot/poll", {});
     assert.equal(polled.status, 200);
     assert.equal(polls, 1);

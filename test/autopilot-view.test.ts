@@ -5,6 +5,8 @@ import {
   autopilotSummary,
   capsText,
   lastChecked,
+  removable,
+  removePrompt,
   renderKey,
   STATE_LABELS,
   stateTone,
@@ -74,4 +76,25 @@ test("the panel redraws only when what it shows changes, so focus stays put", ()
   assert.notEqual(renderKey({ ...shown, paused: true }, now, ["s1"]), key);
   assert.notEqual(renderKey(shown, now + 60_000, ["s1"]), key, "the minutes since the check moved");
   assert.notEqual(renderKey(shown, now, ["s1", "s2"]), key, "a session to open appeared");
+});
+
+test("only builds autopilot is done with can be removed, and you're told what that forgets", () => {
+  const build = {
+    issue: 145,
+    state: "pr-open",
+    branch: "switchboard/145-test",
+    prUrl: "https://x/pull/146",
+    reuse: null,
+    pending: null,
+    cleanup: false,
+  };
+  assert.equal(removable(build), true);
+  assert.equal(removable({ ...build, state: "building" }), false);
+  assert.equal(removable({ ...build, pending: { label: "", comment: null } }), false);
+  assert.equal(removable({ ...build, cleanup: true }), false);
+  assert.equal(removePrompt(build), "Remove #145 from this list? Nothing on GitHub changes.");
+  assert.match(
+    removePrompt({ ...build, state: "refine-goal", prUrl: null }),
+    /next build starts over instead of going on from switchboard\/145-test\.$/,
+  );
 });

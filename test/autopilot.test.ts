@@ -2370,3 +2370,40 @@ test("the agent is told to name files by their path in the repo", () => {
     /Refer to files by their path in the repo, such as src\/app\.ts, never by a path on this machine or a file:\/\/ link\./,
   );
 });
+
+test("a finished build can be removed from the list, and stays removed after a restart", () => {
+  const file = path.join(tempDir("autopilot-state-"), "autopilot.json");
+  const { deps, github, repo } = setup({ file });
+  const builds = [
+    savedBuild(repo, { id: "me/app#1", issue: 1, state: "pr-open", prUrl: "https://x/pull/2" }),
+    savedBuild(repo, { id: "me/app#3", issue: 3, state: "building", cleanup: true }),
+    savedBuild(repo, {
+      id: "me/app#4",
+      issue: 4,
+      state: "merged",
+      pending: { label: "", comment: null },
+    }),
+    savedBuild(repo, { id: "me/app#5", issue: 5, state: "skipped", cleanup: true }),
+    savedBuild(repo, { id: "me/app#12" }),
+  ];
+  writeFileSync(file, JSON.stringify({ paused: false, started: [], builds }));
+  const autopilot = new Autopilot({ ...deps, file });
+  const ids = () => autopilot.view().builds.map((build) => build.id);
+
+  assert.deepEqual(
+    autopilot.remove("me/app#1").builds.map((build) => build.id),
+    ["me/app#3", "me/app#4", "me/app#5", "me/app#12"],
+  );
+  // One the next build of its issue would go on from can be removed too.
+  autopilot.remove("me/app#12");
+  assert.throws(() => autopilot.remove("me/app#3"), /still being built/);
+  assert.throws(() => autopilot.remove("me/app#4"), /update to make on GitHub/);
+  assert.throws(() => autopilot.remove("me/app#5"), /still to be closed/);
+  assert.throws(() => autopilot.remove("me/app#99"), RangeError);
+  assert.deepEqual(ids(), ["me/app#3", "me/app#4", "me/app#5"]);
+  assert.deepEqual(
+    new Autopilot({ ...deps, file }).view().builds.map((build) => build.id),
+    ["me/app#3", "me/app#4", "me/app#5"],
+  );
+  assert.equal(github.calls.length, 0, "nothing on GitHub changes");
+});

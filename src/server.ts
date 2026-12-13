@@ -169,7 +169,7 @@ export interface ServerExtras {
   /** First-run setup: linking accounts, instructions and MCP servers. */
   setup?: SetupService;
   /** Builds issues labelled ready into pull requests. */
-  autopilot?: Pick<Autopilot, "view" | "setPaused" | "setMaxPerDay" | "poll">;
+  autopilot?: Pick<Autopilot, "view" | "setPaused" | "setMaxPerDay" | "remove" | "poll">;
   /** Builds whole apps from a charter you write. */
   apps?: Pick<
     Orchestrator,
@@ -259,6 +259,16 @@ export function createServer(
       const { maxPerDay } = await readJson(req);
       try {
         return sendJson(res, 200, autopilot.setMaxPerDay(Number(maxPerDay)));
+      } catch (error) {
+        if (error instanceof RangeError) throw new HttpError(400, error.message);
+        throw error;
+      }
+    }
+    if (key === "POST /api/autopilot/remove") {
+      const { id } = await readJson(req);
+      if (typeof id !== "string") throw new HttpError(400, "id must be a build's id");
+      try {
+        return sendJson(res, 200, autopilot.remove(id));
       } catch (error) {
         if (error instanceof RangeError) throw new HttpError(400, error.message);
         throw error;
