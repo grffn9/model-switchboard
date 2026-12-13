@@ -78,7 +78,8 @@ apps:
   private: true
   # Goals one app may file before it asks you whether to go on.
   maxGoals: 40
-  # Builds and rewrites a goal gets before it comes to you.
+  # Builds and rewrites a goal gets before it comes to you. A goal handed back to be refined
+  # comes to you at once, and isn't built again until you answer.
   goalTries: 3
 
 accounts:

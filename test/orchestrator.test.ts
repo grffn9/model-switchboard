@@ -444,8 +444,32 @@ test("the charter stays in the app's repo, not in the dashboard's saved apps", a
   assert.match(saved, /"step":"done"/);
 });
 
-test("a goal that comes back is rewritten from the charter and built again", async () => {
-  const { git, asked, built, start } = setup({
+test("a goal that comes back to be refined waits for you, and isn't rewritten or built again", async () => {
+  const { asked, built, start } = setup({
+    models: {
+      plans: [plan("Add stops")],
+      rewrites: [JSON.stringify({ goal: "Stops exist, without maps.\n\nDone when:\n- A stop." })],
+    },
+    builds: [{ state: "refine-goal", handback: "The agent says the goal contradicts itself." }],
+    checks: { [ACCEPTANCE]: failing("not yet") },
+  });
+  const app = await start();
+  assert.equal(app.step, "build");
+  assert.equal(built.length, 1, "the goal isn't built again");
+  assert.equal(asked.filter((entry) => entry.kind === "rewrite").length, 0, "nor rewritten");
+  const [question] = app.questions;
+  assert.equal(question?.kind, "charter");
+  assert.equal(question?.blocking, true);
+  assert.equal(question?.issue, 1);
+  assert.match(question?.text ?? "", /^How should #1 Add stops go on\?/);
+  // The question goes into the charter with your answer, so the build's words stay out of it.
+  assert.doesNotMatch(question?.text ?? "", /contradicts itself/);
+  assert.match(app.note, /#1.*The last build said: The agent says the goal contradicts itself\./);
+  assert.equal(app.goals[0]?.handback, "The agent says the goal contradicts itself.");
+});
+
+test("once you answer, a goal that came back is rewritten from the charter and built again", async () => {
+  const { orchestrator, git, asked, built, settle, start } = setup({
     models: {
       plans: [plan("Add stops")],
       rewrites: [JSON.stringify({ goal: "Stops exist, without maps.\n\nDone when:\n- A stop." })],
@@ -453,14 +477,84 @@ test("a goal that comes back is rewritten from the charter and built again", asy
     builds: [{ state: "refine-goal", handback: "other judged the goal can't be met as written." }],
     checks: { [ACCEPTANCE]: failing("not yet") },
   });
-  const app = await start();
+  const waiting = await start();
+  orchestrator.answer(waiting.id, waiting.questions[0]?.id, "Leave maps out for now.");
+  const app = await settle();
   assert.equal(app.step, "done");
   assert.equal(built.length, 2);
   const rewrite = asked.find((entry) => entry.kind === "rewrite")?.text ?? "";
   assert.match(rewrite, /Why it came back: other judged the goal can't be met as written\./);
   assert.match(rewrite, /The goal of #1 Add stops:\n\nStops exist\./);
+  assert.match(rewrite, /Leave maps out for now\./, "the rewrite reads your answer");
   assert.match(git.issues.get(1)?.body ?? "", /## Goal\n\nStops exist, without maps\./);
   assert.equal(app.goals[0]?.tries, 1);
+  assert.equal(app.goals[0]?.handback, null);
+});
+
+test("a goal that comes back again after its rewrite waits for you again", async () => {
+  const { orchestrator, asked, built, settle, start } = setup({
+    models: {
+      plans: [plan("Add stops")],
+      rewrites: [JSON.stringify({ goal: "Stops exist, without maps.\n\nDone when:\n- A stop." })],
+    },
+    builds: [
+      { state: "refine-goal", handback: "It can't be met." },
+      { state: "refine-goal", handback: "It still can't be met." },
+    ],
+    checks: { [ACCEPTANCE]: failing("not yet") },
+  });
+  const first = await start();
+  orchestrator.answer(first.id, first.questions[0]?.id, "Leave maps out.");
+  const app = await settle();
+  assert.equal(built.length, 2);
+  assert.equal(asked.filter((entry) => entry.kind === "rewrite").length, 1);
+  const open = app.questions.filter((question) => !question.answered);
+  assert.equal(open.length, 1);
+  assert.equal(open[0]?.issue, 1);
+  assert.match(app.note, /The last build said: It still can't be met\./);
+});
+
+test("a goal's build session says where to answer once the build is over", async () => {
+  const { orchestrator, deps, sessions, settle, start } = setup({
+    models: {
+      plans: [plan("Add stops")],
+      rewrites: [JSON.stringify({ goal: "Stops exist, without maps.\n\nDone when:\n- A stop." })],
+    },
+    checks: { [ACCEPTANCE]: failing("not yet") },
+  });
+  const over = "Autopilot's build of issue #1 is over, so this session is read-only.";
+  const sealed = () => {
+    const { id } = sessions.create(null);
+    sessions.hold(id, "Autopilot is building issue #1 here.");
+    sessions.seal(id, over);
+    return id;
+  };
+  const cameBack = sealed();
+  const merged = sealed();
+  const outcomes: Partial<Build>[] = [
+    {
+      state: "refine-goal",
+      handback: "The agent says the goal needs a decision.",
+      sessionId: cameBack,
+    },
+    { state: "merged", sessionId: merged },
+  ];
+  deps.autopilot.buildIssue = async () =>
+    ({ note: "", handback: null, ...outcomes.shift() }) as Build;
+
+  const waiting = await start();
+  assert.equal(waiting.questions[0]?.kind, "charter");
+  assert.equal(
+    sessions.get(cameBack).held,
+    `${over} Trip planner goes on from the Apps panel, where anything it needs from you waits. Answering a charter question there adds your answer to the charter.`,
+  );
+  assert.equal(sessions.get(cameBack).sealed, true);
+  assert.throws(() => sessions.send(cameBack, { text: "Use Python" }), /read-only/);
+
+  orchestrator.answer(waiting.id, waiting.questions[0]?.id, "Use Python.");
+  assert.equal((await settle()).step, "done");
+  // A merged goal needs nothing from you.
+  assert.equal(sessions.get(merged).held, over);
 });
 
 test("what the charter can't settle comes to you, and your answer goes into the charter", async () => {
@@ -475,10 +569,12 @@ test("what the charter can't settle comes to you, and your answer goes into the 
     builds: [{ state: "refine-goal", handback: "The agent says the goal needs a decision." }],
     checks: { [ACCEPTANCE]: failing("not yet") },
   });
-  const waiting = await start();
+  const cameBack = await start();
+  orchestrator.answer(cameBack.id, cameBack.questions[0]?.id, "Keep it small.");
+  const waiting = await settle();
   assert.equal(waiting.step, "build");
   assert.match(waiting.note, /^Waiting for you: Should stops have times\?/);
-  const [question] = waiting.questions;
+  const question = waiting.questions.find((entry) => !entry.answered);
   assert.equal(question?.kind, "charter");
   assert.equal(built.length, 1, "nothing more is built while it waits");
 
@@ -489,7 +585,7 @@ test("what the charter can't settle comes to you, and your answer goes into the 
   // Written from a throwaway checkout of main and pushed, not in the app's own checkout.
   assert.match(
     git.charter() ?? "",
-    /\n## Decisions\n\n- \*\*Should stops have times\?\*\* Yes, a start time\.\n$/,
+    /\n## Decisions\n\n- \*\*How should #1 Add stops go on\?[^\n]*\*\* Keep it small\.\n- \*\*Should stops have times\?\*\* Yes, a start time\.\n$/,
   );
   assert.equal(
     readFileSync(path.join(app.folder, "CHARTER.md"), "utf8").includes("Decisions"),
@@ -498,7 +594,7 @@ test("what the charter can't settle comes to you, and your answer goes into the 
   const pushed = git
     .ran(/^git push origin HEAD:refs\/heads\/main$/)
     .filter((call) => call.cwd.includes("-charter-"));
-  assert.equal(pushed.length, 1);
+  assert.equal(pushed.length, 2, "each answer is pushed before the step that reads it");
   assert.equal(existsSync(pushed[0]!.cwd), false, "the charter checkout is removed");
   assert.ok(git.ran(/^git commit -m Add your answers to the charter$/).length);
   assert.deepEqual(app.decisions, [], "the answer isn't kept once it's in the charter");
@@ -2062,7 +2158,7 @@ test("an edit of the charter waits for every goal being built, and no new one st
   );
 });
 
-test("an app saved while one goal was being rewritten carries on from that", async () => {
+test("an app saved while one goal was being rewritten asks you before rewriting it", async () => {
   const file = path.join(tempDir("apps-state-"), "apps.json");
   const { deps, asked, start } = setup({
     file,
@@ -2080,6 +2176,12 @@ test("an app saved while one goal was being rewritten carries on from that", asy
   clock.now += 10 * 60_000;
   const restarted = new Orchestrator(deps);
   restarted.start();
+  await restarted.idle();
+  // Saved by a version that rewrote goals by itself: it isn't rewritten until you answer.
+  assert.equal(asked.filter((entry) => entry.kind === "rewrite").length, 0);
+  const waiting = restarted.view().apps[0]!;
+  assert.match(waiting.note, /The last build said: It can't be met\./);
+  restarted.answer(waiting.id, waiting.questions[0]?.id, "Fewer stops.");
   await restarted.idle();
   restarted.stop();
   assert.match(asked.find((entry) => entry.kind === "rewrite")?.text ?? "", /It can't be met\./);

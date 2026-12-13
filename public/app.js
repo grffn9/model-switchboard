@@ -938,15 +938,20 @@ function setBusy(busy) {
 }
 
 /**
- * A session autopilot holds takes no prompt from you, so the composer is off and says why.
- * While its agent runs, Stop still works.
+ * A session autopilot holds takes no prompt from you, so the composer is off and says why, in
+ * full: the reason ends with where to go instead. While its agent runs, Stop still works.
  */
 function renderHold() {
   const summary = state.sessions.find((session) => session.id === state.activeId);
   const held = state.activeId ? (summary?.held ?? state.session?.held ?? "") : "";
   const blocked = Boolean(held) && state.activeStatus !== "running";
-  $("prompt").disabled = blocked;
+  const prompt = $("prompt");
+  prompt.dataset.placeholder ??= prompt.placeholder;
+  prompt.placeholder = blocked ? "This session is read-only." : prompt.dataset.placeholder;
+  prompt.disabled = blocked;
   $("send").disabled = blocked;
+  $("open-prompts").disabled = blocked;
+  $("composer-status").classList.toggle("held", blocked);
   if (blocked) $("composer-status").textContent = held;
   else if ($("composer-status").textContent === state.shownHold) {
     $("composer-status").textContent = "";

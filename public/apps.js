@@ -211,18 +211,23 @@ export function goalLinks(goal, build) {
   return { sessionId, prUrl };
 }
 
-/** Builds the orchestrator goes on with by itself, so they don't wait for you as others do. */
+/**
+ * Builds the orchestrator goes on with by itself, so they don't wait for you as others do. A goal
+ * handed back to be refined is the exception until you answer about it.
+ */
 const HANDED_BACK = new Set(["needs-you", "refine-goal", "skipped"]);
 
 /**
  * A goal's status word and light: its build's while there is one.
- * @param {{ state: string }} goal
+ * @param {{ state: string, handback?: string | null, answered?: boolean }} goal
  * @param {{ state: string }} [build]
  * @returns {{ tone: string, text: string }}
  */
 export function goalStatus(goal, build) {
   if (goal.state === "merged") return { tone: "good", text: "Merged" };
   if (goal.state === "closed") return { tone: "off", text: "Closed" };
+  // Handed back to be refined, it waits for your answer whether or not its build is still listed.
+  if (goal.handback && !goal.answered) return { tone: "warning", text: "Needs you" };
   if (!build) return { tone: "off", text: "Waiting" };
   if (HANDED_BACK.has(build.state)) return { tone: "off", text: "Came back" };
   return { tone: stateTone(build.state), text: STATE_LABELS[build.state] ?? build.state };
