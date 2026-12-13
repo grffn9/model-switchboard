@@ -2012,6 +2012,76 @@ test("a handed-back build outlives the panel's history, so it's still carried on
   assert.equal(kept.at(-1)?.id, "me/app#12");
 });
 
+/** A poll over one saved build, with GitHub showing its pull request in `prState`. */
+async function pollSaved(fields: Partial<Build>, github: Parameters<typeof fakeGitHub>[0] = {}) {
+  const file = path.join(tempDir("autopilot-state-"), "autopilot.json");
+  const setUp = setup({ github: { issues: [], ...github }, file });
+  const saved = savedBuild(setUp.repo, {
+    note: "Checks pass and the goal is met",
+    handback: null,
+    ...fields,
+  });
+  writeFileSync(file, JSON.stringify({ paused: false, started: [], builds: [saved] }));
+  const autopilot = new Autopilot({ ...setUp.deps, file });
+  await autopilot.poll();
+  const build = autopilot.view().builds[0] as Build;
+  const views = setUp.github.ran(/^gh pr view/);
+  return { build, views, github: setUp.github, file };
+}
+
+const PR = "https://github.com/me/app/pull/146";
+
+test("a pull request merged by hand on GitHub moves its build from PR open to merged", async () => {
+  const { build, views, github, file } = await pollSaved(
+    { state: "pr-open", prUrl: PR },
+    { prState: "MERGED" },
+  );
+  assert.equal(build.state, "merged");
+  assert.equal(build.note, "The pull request was merged on GitHub");
+  assert.deepEqual(views[0]?.args, ["pr", "view", PR, "--json", "state"]);
+  assert.equal(github.ran(/^gh issue (edit|comment)/).length, 0, "the issue is left alone");
+  const stored = JSON.parse(readFileSync(file, "utf8")) as { builds: Build[] };
+  assert.equal(stored.builds[0]?.state, "merged", "the change is saved");
+});
+
+test("a pull request closed on GitHub without merging ends its build with a note", async () => {
+  const { build, github } = await pollSaved(
+    { state: "pr-open", prUrl: PR, reuse: "build" },
+    { prState: "CLOSED" },
+  );
+  assert.equal(build.state, "skipped");
+  assert.equal(build.note, "The pull request was closed on GitHub without merging");
+  assert.equal(build.reuse, null, "the next build starts over");
+  assert.equal(build.prUrl, PR);
+  assert.equal(github.ran(/^gh issue (edit|comment)/).length, 0, "the issue is left alone");
+});
+
+test("a build whose pull request is still open stays PR open", async () => {
+  const { build, views } = await pollSaved({ state: "pr-open", prUrl: PR }, { prState: "OPEN" });
+  assert.equal(views.length, 1);
+  assert.equal(build.state, "pr-open");
+  assert.equal(build.note, "Checks pass and the goal is met");
+  assert.equal(build.updatedAt, 1);
+});
+
+test("a failed pull request lookup leaves the build as it is", async () => {
+  const { build, views } = await pollSaved(
+    { state: "pr-open", prUrl: PR },
+    { prState: "MERGED", failures: [{ pattern: /^gh pr view/, times: 1 }] },
+  );
+  assert.equal(views.length, 1);
+  assert.equal(build.state, "pr-open");
+  assert.equal(build.updatedAt, 1);
+});
+
+test("only builds with a pull request open are looked up on GitHub", async () => {
+  for (const state of ["merged", "needs-you", "skipped", "refine-goal"] as const) {
+    const { build, views } = await pollSaved({ state, prUrl: PR }, { prState: "CLOSED" });
+    assert.equal(views.length, 0, state);
+    assert.equal(build.state, state);
+  }
+});
+
 test("a build turned down for its labeller keeps the earlier branch, and the next one carries on", async () => {
   const file = path.join(tempDir("autopilot-state-"), "autopilot.json");
   const { deps, github, repo, agentCalls } = setup({ file, github: { labeler: "stranger" } });
