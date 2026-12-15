@@ -61,6 +61,17 @@ export function startNote(existing) {
  * @property {boolean} blocking
  * @property {boolean} answered
  * @property {number | null} [issue] the goal it's about, which is all that waits for the answer
+ * @property {QuestionAdvice | null} [advice] the question laid out as options, once a model has;
+ *   null when no model could
+ */
+
+/**
+ * @typedef {object} QuestionAdvice
+ * @property {string} decision what you're deciding, in a line
+ * @property {{ label: string, detail: string }[]} options
+ * @property {number} recommended the index of the option a model recommends
+ * @property {string} why
+ * @property {string} by the model that laid it out
  */
 
 /**
@@ -160,6 +171,34 @@ export function answerControl(kind) {
   if (kind === "retry") return { label: "Try again", text: false };
   if (kind === "goals") return { label: "Allow more", text: false };
   return { label: "Answer", text: true };
+}
+
+/**
+ * Where a question's options are: a model still laying them out, ready, or none because no model
+ * could. Null for a question one press answers, which needs none.
+ * @param {AppQuestion} question
+ * @returns {"waiting" | "ready" | "none" | null}
+ */
+export function adviceState(question) {
+  if (question.kind !== "charter") return null;
+  if (question.advice === undefined) return "waiting";
+  return question.advice ? "ready" : "none";
+}
+
+/**
+ * The answer that goes into the charter: the option you picked and what it means, then anything
+ * you added. With "own", or an option that isn't there, it's only what you wrote.
+ * @param {QuestionAdvice} advice
+ * @param {number | "own"} choice
+ * @param {string} note
+ * @returns {string}
+ */
+export function adviceAnswer(advice, choice, note) {
+  const added = note.replace(/\s+/g, " ").trim();
+  const option = choice === "own" ? undefined : advice.options[choice];
+  if (!option) return added;
+  const picked = option.detail ? `${option.label}: ${option.detail}` : option.label;
+  return added ? `${picked} ${added}` : picked;
 }
 
 /**

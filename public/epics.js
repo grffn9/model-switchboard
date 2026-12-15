@@ -2,6 +2,8 @@
 // to write its charter, follow its goals and answer it. Wording that needs no page is in apps.js.
 
 import {
+  adviceAnswer,
+  adviceState,
   answerControl,
   appStatus,
   appTone,
@@ -93,10 +95,14 @@ export function createEpics({ api, el, renderMarkdown, sessions, builds, openSes
     const focused = focus ?? (container.contains(active) ? active?.dataset?.focus : null);
     const all = (selector) => [...container.querySelectorAll(selector)];
     const typed = new Map(all("[data-keep]").map((node) => [node.dataset.keep, node.value]));
+    const picked = new Set(all("input[type=radio][data-keep]:checked").map((n) => n.dataset.keep));
     const open = new Set(all("details[open]").map((node) => node.dataset.fold));
     container.replaceChildren(...nodes);
     for (const node of all("[data-keep]")) {
       if (typed.has(node.dataset.keep)) node.value = typed.get(node.dataset.keep);
+    }
+    for (const node of all("input[type=radio][data-keep]")) {
+      if (picked.has(node.dataset.keep)) node.checked = true;
     }
     for (const node of all("details")) node.open = open.has(node.dataset.fold);
     if (focused)
@@ -125,39 +131,162 @@ export function createEpics({ api, el, renderMarkdown, sessions, builds, openSes
     return node;
   }
 
-  function questionItem(place, app, question) {
-    const item = el("li", "app-question");
-    item.append(el("p", "", question.text));
-    const control = answerControl(question.kind);
-    const answer = (text) =>
-      api(`/api/apps/${app.id}/answer`, { question: question.id, answer: text });
-    if (!control.text) {
-      const label = `${control.label}: ${question.text}`;
-      item.append(action(place, control.label, label, `q:${question.id}`, () => answer("")));
-      return item;
-    }
-    const form = el("form", "field-row");
-    const box = el("textarea", "app-answer");
-    box.rows = 2;
-    box.required = true;
-    box.setAttribute("aria-label", `Your answer: ${question.text}`);
-    box.dataset.focus = `${place}:a:${question.id}`;
-    box.dataset.keep = question.id;
-    const send = el("button", "quiet mini", control.label);
-    send.type = "submit";
-    form.append(box, send);
+  /** Sends a form's answer, with its button off while it goes. `text` reads the answer. */
+  function onAnswer(form, send, text, answer) {
     form.addEventListener("submit", async (event) => {
       event.preventDefault();
       send.disabled = true;
       clearError();
       try {
-        render(await answer(box.value));
+        render(await answer(text()));
       } catch (error) {
         showError(error);
       } finally {
         send.disabled = false;
       }
     });
+  }
+
+  /** The box for an answer in your own words, kept as you type across redraws. */
+  function answerBox(place, question, label, required) {
+    const box = el("textarea", "app-answer");
+    box.rows = 2;
+    box.required = required;
+    box.setAttribute("aria-label", label);
+    box.dataset.focus = `${place}:a:${question.id}`;
+    box.dataset.keep = question.id;
+    return box;
+  }
+
+  /** What you're deciding, as a line of its own. */
+  function decisionLine(advice) {
+    const line = el("p", "app-decision");
+    line.append(el("span", "app-decision-label", "Deciding"), el("strong", "", advice.decision));
+    return line;
+  }
+
+  /**
+   * A question laid out as a choice. The rail shows what you're deciding and the recommended
+   * answer, to accept in one press or open on the page; the page shows every option, with the
+   * recommended one picked, a box to add to it or answer your own way, and the question as asked.
+   */
+  function choiceItem(place, app, question, item, answer) {
+    const { advice } = question;
+    const recommended = advice.options[advice.recommended];
+    if (place === "rail") {
+      item.append(decisionLine(advice));
+      const pick = el("p", "footnote app-pick");
+      pick.append("Recommended: ", el("strong", "", recommended.label));
+      const actions = el("div", "account-actions");
+      const take = `Accept the recommended answer, ${recommended.label}: ${advice.decision}`;
+      actions.append(
+        action(place, "Accept", take, `q:${question.id}`, () =>
+          answer(adviceAnswer(advice, advice.recommended, "")),
+        ),
+      );
+      const see = button("See options", "quiet mini", () => open(app.id));
+      see.setAttribute("aria-label", `See every option: ${advice.decision}`);
+      see.dataset.focus = `${place}:options:${question.id}`;
+      actions.append(see);
+      item.append(pick, actions);
+      return item;
+    }
+    const form = el("form", "app-choice");
+    const options = el("fieldset", "app-options");
+    const legend = el("legend", "app-decision");
+    legend.append(el("span", "app-decision-label", "Deciding"), el("strong", "", advice.decision));
+    options.append(legend);
+    const name = `${place}:choice:${question.id}`;
+    const radio = (value, checked) => {
+      const input = el("input");
+      input.type = "radio";
+      input.name = name;
+      input.value = String(value);
+      input.checked = checked;
+      input.dataset.keep = `${question.id}:${value}`;
+      input.dataset.focus = `${place}:${question.id}:${value}`;
+      return input;
+    };
+    advice.options.forEach((option, index) => {
+      const row = el("label", "app-option");
+      const text = el("span", "app-option-text");
+      const head = el("span", "app-option-head");
+      head.append(el("strong", "", option.label));
+      if (index === advice.recommended) head.append(el("span", "tag", "Recommended"));
+      text.append(head);
+      if (option.detail) text.append(el("span", "app-option-detail", option.detail));
+      row.append(radio(index, index === advice.recommended), text);
+      options.append(row);
+    });
+    const own = el("label", "app-option");
+    own.append(radio("own", false), el("span", "app-option-text", "Something else"));
+    options.append(own);
+    const why = el("p", "footnote app-why");
+    why.append(el("strong", "", "Why recommended: "), advice.why, ` Suggested by ${advice.by}.`);
+    const box = answerBox(
+      place,
+      question,
+      `Anything to add, or your own answer: ${advice.decision}`,
+      false,
+    );
+    box.placeholder = "Anything to add (optional), or your own answer";
+    const send = el("button", "mini", "Answer");
+    send.type = "submit";
+    const row = el("div", "field-row");
+    row.append(box, send);
+    const asked = el("details", "app-asked");
+    asked.dataset.fold = `asked:${question.id}`;
+    asked.append(el("summary", "", "The question as asked"), el("p", "", question.text));
+    form.append(options, why, row, asked);
+    onAnswer(
+      form,
+      send,
+      () => {
+        const chosen = [...options.querySelectorAll("input[type=radio]")].find(
+          (n) => n.checked,
+        )?.value;
+        return adviceAnswer(
+          advice,
+          chosen === "own" || !chosen ? "own" : Number(chosen),
+          box.value,
+        );
+      },
+      answer,
+    );
+    item.append(form);
+    return item;
+  }
+
+  function questionItem(place, app, question) {
+    const item = el("li", "app-question");
+    const control = answerControl(question.kind);
+    const answer = (text) =>
+      api(`/api/apps/${app.id}/answer`, { question: question.id, answer: text });
+    const state = adviceState(question);
+    if (state === "ready") return choiceItem(place, app, question, item, answer);
+    item.append(el("p", "", question.text));
+    if (!control.text) {
+      const label = `${control.label}: ${question.text}`;
+      item.append(action(place, control.label, label, `q:${question.id}`, () => answer("")));
+      return item;
+    }
+    if (state === "waiting") {
+      item.append(
+        el(
+          "p",
+          "footnote app-pick",
+          "Laying out your options and a recommendation. You can answer in your own words meanwhile.",
+        ),
+      );
+    } else if (state === "none") {
+      item.append(el("p", "footnote app-pick", "No model could lay out options for this one."));
+    }
+    const form = el("form", "field-row");
+    const box = answerBox(place, question, `Your answer: ${question.text}`, true);
+    const send = el("button", "quiet mini", control.label);
+    send.type = "submit";
+    form.append(box, send);
+    onAnswer(form, send, () => box.value, answer);
     item.append(form);
     return item;
   }

@@ -94,6 +94,11 @@ export interface AppQuestion {
   issue: number | null;
   answered: boolean;
   askedAt: number;
+  /**
+   * A charter question laid out as options with a recommendation, once a model has. Null when no
+   * model could, so it isn't asked again and you answer in your own words.
+   */
+  advice?: QuestionAdvice | null;
 }
 
 interface SetupPr {
@@ -609,6 +614,92 @@ export function parseRewrite(text: string): { goal: string } | { question: strin
     return { question: data.question.trim() };
   }
   return null;
+}
+
+/**
+ * A question laid out as a choice: what you're deciding, the answers that fit the charter, and the
+ * one a model recommends, with why. Model output only, shown beside the question it came from.
+ */
+export interface QuestionAdvice {
+  /** What you're deciding, in a line. */
+  decision: string;
+  /** Two to four answers, each a short label and what choosing it means. */
+  options: { label: string; detail: string }[];
+  /** The index of the option the model recommends. */
+  recommended: number;
+  /** Why, from the charter. */
+  why: string;
+  /** The model that gave it. */
+  by: string;
+}
+
+const ADVICE_LIMITS = { decision: 200, label: 80, detail: 400, why: 500, options: 4 };
+
+/** Text squeezed onto one line and cut to a length, or "" when there is none. */
+function oneLine(value: unknown, max: number): string {
+  if (typeof value !== "string") return "";
+  const text = value.replace(/\s+/g, " ").trim();
+  return text.length > max ? `${text.slice(0, max - 1).trimEnd()}…` : text;
+}
+
+/** What a model is asked to turn a question for you into a choice with a recommendation. */
+export function advicePrompt(input: {
+  name: string;
+  charter: string;
+  question: string;
+  /** The goal the question is about, and why its build came back, if it did. */
+  goal?: { issue: number; title: string; handback?: string | null };
+}): string {
+  const { goal } = input;
+  return [
+    `Help the author of ${input.name} answer a question. AI agents are building the app from its charter, and they have stopped on a question only the author can settle. The author will read your reply in a small panel, so lay the question out as a clear choice and recommend one answer.`,
+    "",
+    "The charter, in the author's words, with the decisions they've made since:",
+    "",
+    input.charter.trim() || "(The charter is empty.)",
+    "",
+    `The question: ${input.question.trim()}`,
+    ...(goal
+      ? [
+          "",
+          `It is about the goal #${goal.issue} ${goal.title}.`,
+          ...(goal.handback ? [`Why its build came back: ${goal.handback.trim()}`] : []),
+        ]
+      : []),
+    "",
+    "Reply with only a JSON object:",
+    '{"decision": "...", "options": [{"label": "...", "detail": "..."}], "recommended": 0, "why": "..."}',
+    '- "decision": what the author is deciding, in one plain line under 120 characters, such as "Which currency trip costs are shown in".',
+    '- "options": 2 to 4 distinct answers the author could give, most likely first. "label" is a few words; "detail" says in one or two sentences what choosing it means for the app. Each must be a complete answer an agent could act on without asking again.',
+    '- "recommended": the index in "options" of the answer that best fits the charter and its goal.',
+    '- "why": one or two sentences on why, pointing to what in the charter settles it, or saying that the charter doesn\'t and it is the simplest choice to change later.',
+    NO_HARM,
+  ].join("\n");
+}
+
+/** The choice a model laid out, or null when the reply isn't one: fewer than two options, say. */
+export function parseAdvice(text: string): Omit<QuestionAdvice, "by"> | null {
+  const data = jsonIn(text);
+  if (!data) return null;
+  const decision = oneLine(data.decision, ADVICE_LIMITS.decision);
+  const why = oneLine(data.why, ADVICE_LIMITS.why);
+  const listed: unknown[] = Array.isArray(data.options) ? data.options : [];
+  const options = listed
+    .map((entry) => {
+      const { label, detail } = (entry ?? {}) as Record<string, unknown>;
+      return {
+        label: oneLine(label, ADVICE_LIMITS.label),
+        detail: oneLine(detail, ADVICE_LIMITS.detail),
+      };
+    })
+    .filter((option) => option.label);
+  const { recommended } = data;
+  if (!decision || !why || options.length < 2) return null;
+  if (typeof recommended !== "number" || !Number.isInteger(recommended)) return null;
+  if (recommended < 0 || recommended >= Math.min(options.length, ADVICE_LIMITS.options)) {
+    return null;
+  }
+  return { decision, options: options.slice(0, ADVICE_LIMITS.options), recommended, why };
 }
 
 /** What a model is asked once the acceptance tests pass: does the app meet its charter? */
@@ -1329,6 +1420,63 @@ export class Orchestrator {
       for (const goal of this.startable(app)) {
         this.track(this.goalKey(app, goal), this.advanceGoal(app, goal));
       }
+      for (const question of app.questions) {
+        const key = `advice:${question.id}`;
+        const lays = question.kind === "charter" && !question.answered;
+        if (lays && question.advice === undefined && !this.running.has(key)) {
+          this.track(key, this.advise(app, question));
+        }
+      }
+    }
+  }
+
+  /**
+   * Has a model lay a question for you out as options, with the one that best fits the charter
+   * recommended, so you see what you're deciding. It runs beside the app's steps and holds none of
+   * them up: you can answer in your own words before it's done.
+   */
+  private async advise(app: App, question: AppQuestion): Promise<void> {
+    try {
+      let charter: string;
+      try {
+        charter = await this.charterText(app);
+      } catch {
+        // A charter that isn't in the repo yet, such as a repo of yours before its setup.
+        charter = app.charter ?? "";
+      }
+      const fresh = app.decisions.filter((decision) => !charter.includes(decisionLine(decision)));
+      if (fresh.length) charter = withDecisions(charter, fresh);
+      const goal = app.goals.find((entry) => entry.issue === question.issue);
+      const answer = await askModels(
+        this.deps.engine,
+        advicePrompt({
+          name: app.name,
+          charter,
+          question: question.text,
+          ...(goal && {
+            goal: { issue: goal.issue, title: goal.title, handback: goal.handback ?? null },
+          }),
+        }),
+        {
+          accept: parseAdvice,
+          noAnswer: "no model laid out options",
+          signal: this.controller.signal,
+          live: () => this.live(),
+          timeoutMs: this.deps.askMs,
+        },
+      );
+      this.live();
+      question.advice = "why" in answer ? null : { ...answer.result, by: answer.label };
+    } catch {
+      // Shutting down leaves it to ask again at the next start; anything else isn't retried.
+      if (this.stopping) return;
+      question.advice = null;
+    }
+    const waiting = `Waiting for you: ${question.text}`;
+    if (question.advice && app.note === waiting && !question.answered) {
+      this.update(app, { note: `Waiting for you: ${question.advice.decision}` });
+    } else {
+      this.save();
     }
   }
 

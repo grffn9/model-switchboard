@@ -18,10 +18,12 @@ import { ExecError } from "../src/commands.ts";
 import type { CheckOutcome, Exec } from "../src/commands.ts";
 import { Engine } from "../src/engine.ts";
 import {
+  advicePrompt,
   AppError,
   charterQuestion,
   LOCKED,
   Orchestrator,
+  parseAdvice,
   parseAppVerdict,
   parseCharter,
   parsePlan,
@@ -63,6 +65,8 @@ interface Models {
   charters?: string[];
   /** What the agent that checks locked tests replies, in turn. */
   repairs?: string[];
+  /** What a model replies when asked to lay out a question for you as options, in turn. */
+  advice?: string[];
 }
 
 /** One script for every backend, answering by what it is asked. */
@@ -73,11 +77,17 @@ function models(options: Models) {
   const verdicts = [...(options.verdicts ?? ["VERDICT: DONE"])];
   const charters = [...(options.charters ?? [])];
   const repairs = [...(options.repairs ?? [])];
+  const advice = [...(options.advice ?? [])];
   const asked: { kind: string; text: string }[] = [];
+  /** The prompts that asked for options, kept apart so the steps' own order reads as before. */
+  const advised: string[] = [];
   const script: Script = async function* (input) {
     const text = prompt(input);
     let reply = "";
-    if (text.startsWith("Set up this repo")) {
+    if (text.startsWith("Help the author of")) {
+      advised.push(text);
+      reply = advice.shift() ?? "";
+    } else if (text.startsWith("Set up this repo")) {
       asked.push({ kind: "setup", text });
       const turn = setup.shift() ?? { reply: "Done." };
       if (turn.writeAppFile !== false && input.folder) {
@@ -120,7 +130,7 @@ function models(options: Models) {
     }
     yield { type: "text", text: reply };
   };
-  return { script, asked };
+  return { script, asked, advised };
 }
 
 const plan = (title: string, goal = "Stops exist.\n\nDone when:\n- A stop can be added.") =>
@@ -282,7 +292,7 @@ const clock = { now: 1_800_000_000_000 };
 
 function setup(options: Setup = {}) {
   const folder = tempDir("apps-");
-  const { script, asked } = models(options.models ?? {});
+  const { script, asked, advised } = models(options.models ?? {});
   const backends = [
     makeBackend({ id: "builder", adapter: "claude-cli", model: "claude-opus-5-5" }),
     makeBackend({ id: "other", adapter: "openai", model: "gpt-6" }),
@@ -362,6 +372,7 @@ function setup(options: Setup = {}) {
     deps,
     git,
     asked,
+    advised,
     built,
     checked,
     sessions,
@@ -1066,6 +1077,100 @@ test("a question already asked isn't asked again, and the planner is told it's w
   );
 });
 
+const currencyPlan = JSON.stringify({
+  title: "Add stops",
+  goal: "G.",
+  questions: ["Which currency?"],
+});
+
+test("a question for you is laid out as options with a recommendation", async () => {
+  const { advised, start } = setup({
+    models: { plans: [currencyPlan], advice: [JSON.stringify(ADVICE)] },
+    checks: { [ACCEPTANCE]: failing("not yet") },
+  });
+  const app = await start();
+  const [question] = app.questions;
+  const { by, ...advice } = question?.advice ?? { by: "" };
+  assert.deepEqual(advice, ADVICE);
+  assert.ok(["builder", "other"].includes(by), "it says which model gave it");
+  assert.equal(advised.length, 1);
+  assert.match(advised[0] ?? "", /The question: Which currency\?/);
+  assert.match(advised[0] ?? "", /A trip planner for two\./, "it reads the charter");
+});
+
+test("an app waiting on you says what you're deciding once the options are in", async () => {
+  const decision = "Whether the app runs in a browser or on a phone";
+  const { start } = setup({
+    models: {
+      setup: [{ reply: "CHARTER QUESTION: Web or mobile?", writeAppFile: false }],
+      advice: [JSON.stringify({ ...ADVICE, decision })],
+    },
+  });
+  const waiting = await start();
+  assert.equal(waiting.step, "scaffold");
+  assert.equal(waiting.questions[0]?.text, "Web or mobile?", "the question itself is kept");
+  assert.equal(waiting.note, `Waiting for you: ${decision}`);
+});
+
+test("the options for a goal that came back read why its build came back", async () => {
+  const { advised, start } = setup({
+    models: { plans: [plan("Add stops")] },
+    builds: [{ state: "refine-goal", handback: "The agent says the goal contradicts itself." }],
+    checks: { [ACCEPTANCE]: failing("not yet") },
+  });
+  await start();
+  assert.ok(advised.length >= 1);
+  assert.match(advised[0] ?? "", /about the goal #1 Add stops/);
+  assert.match(advised[0] ?? "", /came back: The agent says the goal contradicts itself\./);
+});
+
+test("a question no model could lay out is still answered in your own words, and not retried", async () => {
+  const { orchestrator, advised, settle, start } = setup({
+    models: { plans: [currencyPlan], advice: ["Euros, probably."] },
+    checks: { [ACCEPTANCE]: failing("not yet") },
+  });
+  let app = await start();
+  assert.equal(app.questions[0]?.advice, null);
+  const tries = advised.length;
+  assert.ok(tries >= 1);
+  orchestrator.wake();
+  app = await settle();
+  assert.equal(advised.length, tries, "it isn't asked again");
+  orchestrator.answer(app.id, app.questions[0]?.id, "Euros.");
+  assert.equal((await settle()).questions[0]?.answered, true);
+});
+
+test("a question with one obvious answer, such as trying a step again, gets no options", async () => {
+  const { advised, start } = setup({
+    models: { plans: [plan("Add stops")] },
+    config: { maxGoals: 0 },
+    checks: { [ACCEPTANCE]: failing("not yet") },
+  });
+  const app = await start();
+  assert.equal(app.questions[0]?.kind, "goals");
+  assert.equal(app.questions[0]?.advice, undefined);
+  assert.equal(advised.length, 0);
+});
+
+test("a question saved before options were laid out gets them after a restart", async () => {
+  const file = path.join(tempDir("apps-state-"), "apps.json");
+  const { deps, advised, start } = setup({
+    file,
+    models: { plans: [currencyPlan], advice: ["", "", JSON.stringify(ADVICE)] },
+    checks: { [ACCEPTANCE]: failing("not yet") },
+  });
+  await start();
+  const saved = JSON.parse(readFileSync(file, "utf8")) as { apps: App[] };
+  delete saved.apps[0]!.questions[0]!.advice;
+  writeFileSync(file, JSON.stringify(saved));
+  const restarted = new Orchestrator(deps);
+  restarted.start();
+  await restarted.idle();
+  restarted.stop();
+  assert.equal(advised.length, 3);
+  assert.equal(restarted.view().apps[0]?.questions[0]?.advice?.decision, ADVICE.decision);
+});
+
 test("answering a question the app isn't waiting on leaves its back-off alone", async () => {
   const { orchestrator, settle, start } = setup({
     models: {
@@ -1159,6 +1264,60 @@ test("the planner's, rewriter's and judge's replies are read strictly", () => {
 
   assert.deepEqual(jsonIn('Sure.\n```\n{"a": 1}\n```\nDone.'), { a: 1 });
   assert.equal(jsonIn("[1, 2]"), null);
+});
+
+const ADVICE = {
+  decision: "Which currency trip costs are shown in",
+  options: [
+    { label: "Euros", detail: "Every cost in EUR, which the charter's trips through France use." },
+    { label: "Each stop's own", detail: "Show each cost in the currency it was paid in." },
+  ],
+  recommended: 0,
+  why: "The charter's trips are all in France.",
+};
+
+test("a model's options for a question are read strictly", () => {
+  assert.deepEqual(parseAdvice("```json\n" + JSON.stringify(ADVICE) + "\n```"), ADVICE);
+  const spaced = {
+    ...ADVICE,
+    decision: "  Which\n currency  ",
+    options: [{ label: " Euros ", detail: " EUR " }, ADVICE.options[1]],
+  };
+  assert.deepEqual(parseAdvice(JSON.stringify(spaced)), {
+    ...ADVICE,
+    decision: "Which currency",
+    options: [{ label: "Euros", detail: "EUR" }, ADVICE.options[1]],
+  });
+  const one = { ...ADVICE, options: ADVICE.options.slice(0, 1) };
+  assert.equal(parseAdvice(JSON.stringify(one)), null, "one option is no choice");
+  const five = { ...ADVICE, options: [...ADVICE.options, ...ADVICE.options, ADVICE.options[0]] };
+  assert.equal(parseAdvice(JSON.stringify(five))?.options.length, 4, "at most four are kept");
+  const past = { ...ADVICE, recommended: 2 };
+  assert.equal(parseAdvice(JSON.stringify(past)), null, "it recommends one of its options");
+  assert.equal(parseAdvice(JSON.stringify({ ...ADVICE, recommended: "0" })), null);
+  assert.equal(parseAdvice(JSON.stringify({ ...ADVICE, decision: " " })), null);
+  assert.equal(parseAdvice(JSON.stringify({ ...ADVICE, why: "" })), null);
+  const blank = { ...ADVICE, options: [{ label: "", detail: "x" }, ...ADVICE.options] };
+  assert.equal(parseAdvice(JSON.stringify(blank))?.options.length, 2, "a blank label is dropped");
+  assert.equal(parseAdvice("no json"), null);
+  const long = { ...ADVICE, decision: "d".repeat(500) };
+  assert.ok((parseAdvice(JSON.stringify(long))?.decision.length ?? 0) <= 200);
+});
+
+test("the model that lays out your options reads the charter, the question and the goal", () => {
+  const text = advicePrompt({
+    name: "Trip planner",
+    charter: CHARTER,
+    question: "How should #1 Add stops go on?",
+    goal: { issue: 1, title: "Add stops", handback: "The goal asks for maps and no network." },
+  });
+  assert.match(text, /^Help the author of Trip planner/);
+  assert.match(text, /A trip planner for two\./);
+  assert.match(text, /How should #1 Add stops go on\?/);
+  assert.match(text, /#1 Add stops/);
+  assert.match(text, /The goal asks for maps and no network\./);
+  assert.match(text, /"recommended"/);
+  assert.doesNotMatch(advicePrompt({ name: "A", charter: CHARTER, question: "Q?" }), /Why its/);
 });
 
 test("your answers are added to the charter under one Decisions heading", () => {
