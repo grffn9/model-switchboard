@@ -122,7 +122,7 @@ function handbackPrompt(input: Handback): string {
       ? "It came back for the owner to refine the goal, since a build couldn't meet it as written."
       : "It stopped and came back for the owner to look at.";
   return [
-    `Help the owner of ${input.repo} decide what to do with issue #${input.issue} ${input.title}. Autopilot, an AI agent, builds issues labelled \`${READY}\` toward the Goal section in the issue, until a model from another maker confirms every point of it. It handed this one back with the \`${label}\` label. ${why} The owner will read your reply in a small panel, so lay the decision out as a clear choice and recommend one answer.`,
+    `Help the owner of ${input.repo} decide what to do with issue #${input.issue} ${input.title}. Autopilot, an AI agent, builds issues labelled \`${READY}\` toward the Goal section in the issue, until a model that didn't build it confirms every point of it. It handed this one back with the \`${label}\` label. ${why} The owner will read your reply in a small panel, so lay the decision out as a clear choice and recommend one answer.`,
     "",
     "The issue's goal:",
     "",

@@ -294,8 +294,8 @@ interface Setup {
   drafts?: string[];
   /** What a model replies, in turn, when asked to lay out a hand-back as options. */
   advice?: string[];
-  /** Leave out the reviewer from another maker. */
-  noOtherMaker?: boolean;
+  /** Leave out the one model that may judge the builder's work. */
+  noOtherJudge?: boolean;
   checks?: CheckOutcome[];
   config?: Partial<AutopilotConfig>;
   /** Settings for the one repo autopilot watches, beside its folder and checks. */
@@ -311,13 +311,13 @@ function setup(options: Setup = {}) {
   const worktrees = path.join(tempDir("autopilot-data-"), "worktrees");
   const backends = [
     makeBackend({ id: "builder", adapter: "claude-cli", model: "claude-opus-5-5" }),
-    // Ranks first for the review, but is by the same maker as the builder.
-    makeBackend({ id: "same-maker", adapter: "anthropic", model: "claude-sonnet-5-5" }),
-    ...(options.noOtherMaker
+    // Ranks first for the review, but runs the builder's model on the builder's account.
+    makeBackend({ id: "same-model", adapter: "claude-cli", model: "claude-opus-5-5" }),
+    ...(options.noOtherJudge
       ? []
       : [
           makeBackend({
-            id: "other-maker",
+            id: "other-model",
             adapter: "openai",
             model: "gpt-6",
             skills: { code: 5, chat: 5 },
@@ -337,8 +337,8 @@ function setup(options: Setup = {}) {
       isDraft(input) ? drafts(input) : isAdvice(input) ? advice(input) : script(input);
   const { adapters, calls } = scriptedAdapters({
     builder: drafting(options.builder ?? inTurn(["Closes #12\n\nAdds a dark theme."])),
-    "same-maker": drafting(reviews),
-    "other-maker": drafting(reviews),
+    "same-model": drafting(reviews),
+    "other-model": drafting(reviews),
   });
   const ledger = new UsageLedger(":memory:");
   ledgers.push(ledger);
@@ -456,7 +456,7 @@ test("a ready issue with a goal becomes a pull request that meets it, built in i
   // The review skipped the higher-ranked model by the builder's maker.
   assert.deepEqual(
     reviewCalls().map((call) => call.backend),
-    ["other-maker"],
+    ["other-model"],
   );
   assert.match(lastPrompt(reviewCalls()[0]!.input), /```diff\ndiff --git a\/x b\/x/);
   assert.ok(lastPrompt(reviewCalls()[0]!.input).includes(`Goal:\n\n${GOAL}`));
@@ -472,7 +472,7 @@ test("a ready issue with a goal becomes a pull request that meets it, built in i
   assert.ok(pr && !pr.args.includes("--draft"));
   assert.equal(pr.args[pr.args.indexOf("--title") + 1], "Add dark mode");
   assert.equal(pr.body.match(/Closes #12/g)?.length, 1);
-  assert.match(pr.body, /\*\*Goal met\*\*, judged by other-maker\./);
+  assert.match(pr.body, /\*\*Goal met\*\*, judged by other-model\./);
   assert.match(pr.body, /### Goal\n\n> A dark theme you can switch on\.\n>\n> Done when:/);
   assert.match(pr.body, /- Passed: `npm test`/);
   assert.equal(github.ran(/^gh pr merge/).length, 0);
@@ -547,20 +547,79 @@ test("goal points found unmet go back to the agent, then the goal is met", async
   assert.equal(reviewCalls().length, 2);
   assert.match(
     lastPrompt(agentCalls()[1]!.input),
-    /other-maker checked the diff against the goal[\s\S]*The toggle isn't saved\./,
+    /other-model checked the diff against the goal[\s\S]*The toggle isn't saved\./,
   );
-  assert.match(github.prs[0]?.body ?? "", /\*\*Goal met\*\*, judged by other-maker/);
+  assert.match(github.prs[0]?.body ?? "", /\*\*Goal met\*\*, judged by other-model/);
 });
 
-test("with no model from another maker, the PR opens as a draft that says it wasn't reviewed", async () => {
-  const { github, reviewCalls, run } = setup({ noOtherMaker: true });
+test("with no model that may judge it, the PR opens as a draft that says it wasn't reviewed", async () => {
+  const { github, reviewCalls, run } = setup({ noOtherJudge: true });
   const build = await run();
   assert.equal(build.state, "needs-you");
   assert.equal(reviewCalls().length, 0);
   const [pr] = github.prs;
   assert.ok(pr?.args.includes("--draft"));
   assert.ok(pr);
-  assert.match(pr.body, /Not checked: no model from a maker other than Anthropic is available/);
+  const why =
+    "no model is free to take it. builder worked on it and same-model runs the same model on the same account, so none of them may judge it";
+  assert.ok(pr.body.includes(`Not checked: ${why}`));
+  // The next build waits for a judge, and the issue says so.
+  assert.equal(build.noJudge, why);
+  assert.equal(build.reuse, "judge");
+  assert.match(github.comments.at(-1)?.body ?? "", /once a model that didn't build it is free/);
+});
+
+test("a build that found no judge waits for one without starting, then starts once one is free", async () => {
+  const file = path.join(tempDir("autopilot-state-"), "autopilot.json");
+  const waiting = (repo: string) =>
+    savedBuild(repo, {
+      state: "needs-you",
+      reuse: "judge",
+      prUrl: "https://github.com/me/app/pull/7",
+      models: ["builder"],
+      builders: ["builder"],
+      noJudge: "no model is free to take it",
+    });
+  const held = setup({ noOtherJudge: true, file });
+  writeFileSync(
+    file,
+    JSON.stringify({
+      paused: false,
+      started: [],
+      builds: [waiting(held.repo)],
+      tracksBuilders: true,
+    }),
+  );
+  const blocked = new Autopilot({ ...held.deps, file, exec: withBranch(held.github) });
+  await blocked.poll();
+  await blocked.idle();
+  const [build] = blocked.view().builds;
+  assert.equal(build?.state, "needs-you");
+  assert.match(build?.note ?? "", /^Waiting for a model to check the goal: no model is free/);
+  assert.equal(blocked.view().startedToday, 0, "waiting isn't a build");
+  assert.equal(held.github.ran(/^git worktree add/).length, 0);
+  assert.equal(held.reviewCalls().length, 0);
+
+  // With a model free to judge it, the same record starts a build that only judges.
+  const free = setup({ file, github: { openUntilMerged: true } });
+  writeFileSync(
+    file,
+    JSON.stringify({
+      paused: false,
+      started: [],
+      builds: [waiting(free.repo)],
+      tracksBuilders: true,
+    }),
+  );
+  const judged = new Autopilot({ ...free.deps, file, exec: withBranch(free.github) });
+  await judged.poll();
+  await judged.idle();
+  assert.equal(judged.view().startedToday, 1);
+  assert.deepEqual(
+    free.reviewCalls().map((call) => call.backend),
+    ["other-model"],
+  );
+  assert.equal(free.agentCalls().length, 0, "its work isn't built again");
 });
 
 /** A build no model gave a verdict on, then whatever `reviews` say once it's labelled again. */
@@ -606,7 +665,7 @@ test("a build that only lacks a verdict is judged again, not built again", async
   const [edit] = github.ran(/^gh pr edit 99 /);
   assert.match(edit?.input ?? "", /^Closes #12\n\nAdds a dark theme\.\n\n---\n\n## Autopilot\n/);
   assert.equal(edit?.input?.match(/## Autopilot/g)?.length, 1);
-  assert.match(edit?.input ?? "", /\*\*Goal met\*\*, judged by other-maker/);
+  assert.match(edit?.input ?? "", /\*\*Goal met\*\*, judged by other-model/);
   assert.equal(github.ran(/^gh pr ready 99 /).length, 1);
 });
 
@@ -766,13 +825,13 @@ test("an issue handed back alerts you once, with a link but no issue text or age
 });
 
 test("a draft PR's alert links the PR, and a ready PR doesn't alert", async () => {
-  const draft = setup({ noOtherMaker: true });
+  const draft = setup({ noOtherJudge: true });
   const drafts = recordAlerts(draft.deps);
   await draft.run();
   assert.equal(drafts.length, 1);
   assert.match(
     drafts[0]?.alert.message ?? "",
-    /^Its pull request isn't ready, so it was opened as a draft\. The issue says why\. Its pull request is https:\/\/github\.com\/me\/app\/pull\/99\. Add the `autopilot: ready` label again to have its work judged again, without building it again\.$/,
+    /^Its pull request isn't ready, so it was opened as a draft\. The issue says why\. Its pull request is https:\/\/github\.com\/me\/app\/pull\/99\. Add the `autopilot: ready` label again to have its work judged, without building it again, once a model that didn't build it is free: until then it waits\.$/,
   );
 
   const ready = setup();
@@ -1313,10 +1372,10 @@ test("a goal judged impossible comes back to you, and the next build carries on 
   assert.equal(github.prs.length, 0);
   assert.equal(
     build.handback,
-    "other-maker judged that the goal can't be met as written.\n\nother-maker's findings:\n- The toggle can't be both hidden and on the settings page.",
+    "other-model judged that the goal can't be met as written.\n\nother-model's findings:\n- The toggle can't be both hidden and on the settings page.",
   );
   const comment = github.comments[0]?.body ?? "";
-  assert.match(comment, /other-maker's findings:\n\n- The toggle can't be both hidden/);
+  assert.match(comment, /other-model's findings:\n\n- The toggle can't be both hidden/);
 
   // You refine the goal and label it ready: the build carries on from the same branch.
   const refs = ["refs/heads/switchboard/12-add-dark-mode"];
@@ -1336,11 +1395,11 @@ test("a goal judged impossible comes back to you, and the next build carries on 
   assert.match(prompt, /already has the commits of an earlier build toward this goal/);
   assert.match(
     prompt,
-    /Why the earlier build stopped:\n\nother-maker judged that the goal can't be met as written\.\n\nother-maker's findings:\n- The toggle/,
+    /Why the earlier build stopped:\n\nother-model judged that the goal can't be met as written\.\n\nother-model's findings:\n- The toggle/,
   );
   assert.match(prompt, /Goal:\n\nA dark theme, on the settings page\./);
   assert.equal(next.branch, "switchboard/12-add-dark-mode");
-  assert.match(next.handback ?? "", /^other-maker judged that the goal can't be met as written\./);
+  assert.match(next.handback ?? "", /^other-model judged that the goal can't be met as written\./);
 });
 
 test("a branch checked out elsewhere carries on in a new branch made from it", async () => {
@@ -1507,7 +1566,7 @@ test("a goal still unmet when the rounds run out comes back to you, not as a dra
   assert.equal(build.state, "refine-goal");
   assert.equal(agentCalls().length, 3);
   assert.equal(github.prs.length, 0);
-  assert.match(build.note, /^other-maker still finds the goal unmet after 2 of 2 fix rounds\./);
+  assert.match(build.note, /^other-model still finds the goal unmet after 2 of 2 fix rounds\./);
   assert.match(
     github.comments[0]?.body ?? "",
     /or leave it as it is to give the build another try/,
@@ -2282,7 +2341,7 @@ function savedBuild(repo: string, fields: Partial<Build>): Build {
     note: "Handed back",
     round: 0,
     models: [],
-    makers: [],
+    builders: [],
     pending: null,
     handoffError: null,
     handback: "It came back.",
@@ -2303,35 +2362,39 @@ const withBranch =
       ? ""
       : github.exec(file, args, options);
 
-test("a carried-on build is never judged by a maker that worked on the branch before", async () => {
+test("a carried-on build is never judged by a model that worked on the branch before", async () => {
   const file = path.join(tempDir("autopilot-state-"), "autopilot.json");
   const { deps, github, repo, reviewCalls } = setup({ file });
-  // An OpenAI model built the first attempt; this one is built by an Anthropic model.
-  const earlier = savedBuild(repo, { models: ["Codex"], makers: ["OpenAI"] });
-  writeFileSync(file, JSON.stringify({ paused: false, started: [], builds: [earlier] }));
+  // other-model built the first attempt; this one is built by builder.
+  const earlier = savedBuild(repo, { models: ["other-model"], builders: ["other-model"] });
+  writeFileSync(
+    file,
+    JSON.stringify({ paused: false, started: [], builds: [earlier], tracksBuilders: true }),
+  );
   const autopilot = new Autopilot({ ...deps, file, exec: withBranch(github) });
   await autopilot.poll();
   await autopilot.idle();
   const build = autopilot.view().builds[0] as Build;
-  assert.equal(reviewCalls().length, 0, "neither other-maker (OpenAI) nor same-maker may judge");
-  assert.deepEqual(build.makers?.sort(), ["Anthropic", "OpenAI"]);
-  assert.deepEqual(build.models, ["Codex", "builder"]);
-  assert.match(
-    github.prs[0]?.body ?? "",
-    /Not checked: no model from a maker other than OpenAI, Anthropic/,
+  assert.equal(reviewCalls().length, 0, "neither other-model nor same-model may judge");
+  assert.deepEqual(build.builders, ["other-model", "builder"]);
+  assert.deepEqual(build.models, ["other-model", "builder"]);
+  assert.ok(
+    (github.prs[0]?.body ?? "").includes(
+      "Not checked: no model is free to take it. builder and other-model worked on it and same-model runs the same model on the same account, so none of them may judge it",
+    ),
   );
   assert.match(
     github.prs[0]?.body ?? "",
-    /Built by Model Switchboard autopilot with Codex, builder/,
+    /Built by Model Switchboard autopilot with other-model, builder/,
   );
 });
 
-test("a build saved before makers were recorded has them worked out from its models, or isn't judged", async () => {
+test("a build saved before builders were recorded has them worked out from its models, or isn't judged", async () => {
   const carryOn = async (models: string[]) => {
     const file = path.join(tempDir("autopilot-state-"), "autopilot.json");
     const { deps, github, repo, reviewCalls } = setup({ file });
     const earlier: Partial<Build> = savedBuild(repo, { models });
-    delete earlier.makers;
+    delete earlier.builders;
     writeFileSync(file, JSON.stringify({ paused: false, started: [], builds: [earlier] }));
     const autopilot = new Autopilot({ ...deps, file, exec: withBranch(github) });
     await autopilot.poll();
@@ -2339,16 +2402,16 @@ test("a build saved before makers were recorded has them worked out from its mod
     const build = autopilot.view().builds[0] as Build;
     return { build, judged: reviewCalls().map((call) => call.backend), pr: github.prs[0] };
   };
-  // An Anthropic model built it, so an OpenAI one may judge.
-  const known = await carryOn(["same-maker"]);
-  assert.deepEqual(known.build.makers, ["Anthropic"]);
-  assert.deepEqual(known.judged, ["other-maker"]);
+  // same-model built it, and builder carried on, so other-model may judge.
+  const known = await carryOn(["same-model"]);
+  assert.deepEqual(known.build.builders, ["same-model", "builder"]);
+  assert.deepEqual(known.judged, ["other-model"]);
   assert.equal(known.build.state, "pr-open");
 
-  // One that's gone from the config, or none at all, could have been any maker's.
-  for (const models of [["same-maker", "A model since removed"], []]) {
+  // One that's gone from the config, or none at all, could have been any model.
+  for (const models of [["same-model", "A model since removed"], []]) {
     const unknown = await carryOn(models);
-    assert.equal(unknown.build.makers, null);
+    assert.equal(unknown.build.builders, null);
     assert.deepEqual(unknown.judged, []);
     assert.equal(unknown.build.state, "needs-you");
     assert.ok(unknown.pr?.args.includes("--draft"));
@@ -2359,30 +2422,49 @@ test("a build saved before makers were recorded has them worked out from its mod
   }
 });
 
-test("makers that can't be worked out when a build is loaded stay unknown, whoever works on it next", async () => {
+test("builders that can't be worked out when a build is loaded stay unknown, whoever works on it next", async () => {
   // What's saved about who worked on a branch, and who may then have, as the next build has it.
-  const carryOn = async (fields: Partial<Build>, tracksMakers?: boolean) => {
+  const carryOn = async (
+    fields: Partial<Build> & { makers?: string[] | null },
+    saved: { tracksMakers?: boolean; tracksBuilders?: boolean } = {},
+  ) => {
     const file = path.join(tempDir("autopilot-state-"), "autopilot.json");
     const { deps, github, repo } = setup({ file });
-    const state = { paused: false, started: [], builds: [savedBuild(repo, fields)], tracksMakers };
-    writeFileSync(file, JSON.stringify(state));
+    const build: Partial<Build> = savedBuild(repo, fields);
+    // Files from before builders were recorded have none.
+    if (!saved.tracksBuilders) delete build.builders;
+    writeFileSync(file, JSON.stringify({ paused: false, started: [], builds: [build], ...saved }));
     const autopilot = new Autopilot({ ...deps, file, exec: withBranch(github) });
     await autopilot.poll();
     await autopilot.idle();
-    const saved = JSON.parse(readFileSync(file, "utf8")) as { tracksMakers?: boolean };
-    assert.equal(saved.tracksMakers, true);
-    return autopilot.view().builds[0]?.makers;
+    const after = JSON.parse(readFileSync(file, "utf8")) as {
+      tracksBuilders?: boolean;
+      builds: { makers?: unknown }[];
+    };
+    assert.equal(after.tracksBuilders, true);
+    assert.equal("makers" in (after.builds[0] ?? {}), false, "makers aren't saved any more");
+    return autopilot.view().builds[0]?.builders;
   };
   // Older files hold an empty list for makers nothing recorded.
-  assert.deepEqual(await carryOn({ models: ["same-maker"], makers: [] }), ["Anthropic"]);
+  assert.deepEqual(await carryOn({ models: ["same-model"], makers: [] }), [
+    "same-model",
+    "builder",
+  ]);
   assert.equal(await carryOn({ models: ["A model since removed"], makers: [] }), null);
   assert.equal(await carryOn({ models: [], makers: [] }), null);
-  // Newer ones hold it when no model has started.
-  assert.deepEqual(await carryOn({ models: [], makers: [] }, true), ["Anthropic"]);
+  // Files that recorded makers hold an empty list when no model has started.
+  assert.deepEqual(await carryOn({ models: [], makers: [] }, { tracksMakers: true }), ["builder"]);
   // One already found to be unknown isn't guessed at from the models that worked on it since.
-  for (const tracked of [true, undefined]) {
-    assert.equal(await carryOn({ models: ["same-maker"], makers: null }, tracked), null);
+  for (const tracksMakers of [true, undefined]) {
+    assert.equal(await carryOn({ models: ["same-model"], makers: null }, { tracksMakers }), null);
   }
+  // Files that record builders hold them as they are.
+  const tracksBuilders = { tracksBuilders: true };
+  assert.deepEqual(
+    await carryOn({ models: ["other-model"], builders: ["other-model"] }, tracksBuilders),
+    ["other-model", "builder"],
+  );
+  assert.equal(await carryOn({ models: ["same-model"], builders: null }, tracksBuilders), null);
 });
 
 test("a model that was working when the dashboard stopped is still known after it restarts", async () => {
@@ -2393,7 +2475,7 @@ test("a model that was working when the dashboard stopped is still known after i
   // Saved before the model is done, as a crash would leave it.
   const saved = () => (JSON.parse(readFileSync(file, "utf8")) as { builds: Build[] }).builds[0];
   assert.deepEqual(saved()?.models, ["builder"]);
-  assert.deepEqual(saved()?.makers, ["Anthropic"]);
+  assert.deepEqual(saved()?.builders, ["builder"]);
   assert.equal(autopilot.holds(session), true);
 
   autopilot.stop();
@@ -2407,7 +2489,7 @@ test("a model that was working when the dashboard stopped is still known after i
   const [build] = restarted.view().builds;
   assert.equal(build?.state, "needs-you");
   assert.deepEqual(build?.models, ["builder"]);
-  assert.deepEqual(build?.makers, ["Anthropic"]);
+  assert.deepEqual(build?.builders, ["builder"]);
   assert.equal(restarted.holds(session), false);
 });
 

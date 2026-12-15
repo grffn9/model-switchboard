@@ -11,7 +11,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { withoutSecrets } from "model-backends";
 import { advicePrompt, parseAdvice } from "./advice.ts";
 import type { QuestionAdvice } from "./advice.ts";
-import { askModels, backendModels, message, modelMaker, runAgentTurn } from "./agents.ts";
+import { askable, askModels, backendModels, message, modelMaker, runAgentTurn } from "./agents.ts";
 import type { AgentRun } from "./agents.ts";
 import type { Alert, Alerts } from "./alerts.ts";
 import type { Exec, RunCheck } from "./commands.ts";
@@ -114,11 +114,16 @@ export interface Build {
   /** The models that worked on it, by label, including on earlier builds of its branch. */
   models: string[];
   /**
-   * The makers of every model that worked on its branch, earlier builds included, none of which
-   * may judge it. Null when they can't all be known, since an earlier build was saved without
-   * them: then no model may.
+   * The backends that worked on its branch, earlier builds included, by id. None of them may judge
+   * it, nor another backend running the same model on the same account. Null when they can't all
+   * be known, since an earlier build was saved without them: then no model may.
    */
-  makers: string[] | null;
+  builders: string[] | null;
+  /**
+   * Why no model could judge the branch's work, when that's why the build stopped. A build of the
+   * issue waits to start until one can, rather than judging again only to stop the same way.
+   */
+  noJudge?: string | null;
   /**
    * An issue update still to make, kept until GitHub takes it: the label to set ("" clears every
    * autopilot label), then the comment. Each is null once done.
@@ -161,11 +166,11 @@ export interface CheckResult {
   output: string;
 }
 
-/** A model from another maker's judgement of the diff against the goal. */
+/** A judgement of the diff against the goal, by a model that didn't build it. */
 export interface Review {
   /**
-   * "impossible" when the goal can't be met as written, and "none" when no model from another
-   * maker could judge it.
+   * "impossible" when the goal can't be met as written, and "none" when no model that didn't
+   * build it could judge it.
    */
   verdict: "met" | "unmet" | "impossible" | "none";
   reviewer: string | null;
@@ -173,6 +178,8 @@ export interface Review {
   findings: string;
   /** Whether there was no verdict only because no model gave one in time, so asking again may. */
   askAgain?: boolean;
+  /** Whether no model could even be asked, so asking again waits until one can be. */
+  blocked?: boolean;
 }
 
 export interface Issue {
@@ -203,8 +210,8 @@ interface Saved {
   /** When each build started, for the daily cap. */
   started: number[];
   builds: Build[];
-  /** Whether makers were recorded as each model started. Files from before that lack this. */
-  tracksMakers: true;
+  /** Whether builders were recorded as each model started. Files from before that lack this. */
+  tracksBuilders: true;
   /** Whether hand-backs are laid out as options. Files from before that lack this. */
   advises: true;
 }
@@ -574,11 +581,12 @@ export function lockedTestReport(reply: string, locked: string[]): string | null
 }
 
 /** What labelling a handed-back issue ready again does: carry on from its branch, or start over. */
-function readyAgain(build: Pick<Build, "prUrl" | "branch" | "reuse">): string {
+function readyAgain(build: Pick<Build, "prUrl" | "branch" | "reuse" | "noJudge">): string {
   if (!carriesOn(build)) return "to start over";
-  return build.reuse === "judge"
-    ? "to have its work judged again, without building it again"
-    : "to carry on from its branch";
+  if (build.reuse !== "judge") return "to carry on from its branch";
+  return build.noJudge
+    ? "to have its work judged, without building it again, once a model that didn't build it is free: until then it waits"
+    : "to have its work judged again, without building it again";
 }
 
 /**
@@ -586,7 +594,10 @@ function readyAgain(build: Pick<Build, "prUrl" | "branch" | "reuse">): string {
  * has the full reason, which can quote agent or tool output, so the alert never does.
  */
 export function needsYouAlert(
-  build: Pick<Build, "id" | "repo" | "issue" | "url" | "prUrl" | "branch" | "reuse" | "startedAt">,
+  build: Pick<
+    Build,
+    "id" | "repo" | "issue" | "url" | "prUrl" | "branch" | "reuse" | "noJudge" | "startedAt"
+  >,
   summary: string,
 ): { key: string; alert: Alert } {
   const pr = build.prUrl ? ` Its pull request is ${build.prUrl}.` : "";
@@ -1034,7 +1045,7 @@ export function prBody(input: {
  * An issue without a Goal section gets one drafted into it and comes back to you to refine; you
  * label it ready again to start the build. Each build is an ordinary agent session in its own
  * worktree, held so only autopilot can send to it; the dashboard then runs the repo's checks, has
- * a model from another maker judge the diff against the goal, sends failures and unmet points back
+ * a model that didn't build it judge the diff against the goal, sends failures and unmet points back
  * to the agent, and opens the PR from exactly the commit that was checked and judged. A goal that
  * can't be met as written, or isn't met when the rounds run out, comes back to you to refine, and
  * the next build carries on from the same branch. It never merges.
@@ -1081,36 +1092,48 @@ export class Autopilot {
       maxPerDay: null,
       started: [],
       builds: [],
-      tracksMakers: true,
+      tracksBuilders: true,
       advises: true,
     };
     if (!this.deps.file) return empty;
     try {
-      const data = JSON.parse(readFileSync(this.deps.file, "utf8")) as Partial<Saved>;
+      type SavedBuild = Build & { makers?: string[] | null };
+      const data = JSON.parse(readFileSync(this.deps.file, "utf8")) as Omit<
+        Partial<Saved>,
+        "builds"
+      > & { tracksMakers?: boolean; builds?: SavedBuild[] };
       // Worked out once, as the file is first read: a model that starts later says nothing about
-      // the ones before it, so makers that can't be known now stay unknown.
-      const makers = (build: Build): string[] | null => {
-        if (data.tracksMakers || build.makers?.length) return build.makers ?? null;
-        return build.makers === null ? null : this.makersOf(build.models);
+      // the ones before it, so builders that can't be known now stay unknown. Files from before
+      // builders were recorded have their models' labels, and makers or nothing.
+      const builders = (build: SavedBuild): string[] | null => {
+        if (data.tracksBuilders) return build.builders ?? null;
+        if (build.makers === null) return null;
+        if (!build.models.length) return data.tracksMakers ? [] : null;
+        return this.buildersOf(build.models);
       };
       return {
         paused: data.paused === true,
         maxPerDay: validCap(data.maxPerDay) ? data.maxPerDay : null,
         started: Array.isArray(data.started) ? data.started.filter(Number.isFinite) : [],
-        // Builds saved before handoffs were retried, goals or makers lack those fields.
+        // Builds saved before handoffs were retried, goals or builders lack those fields.
         builds: Array.isArray(data.builds)
-          ? data.builds.map((build) => ({
-              ...build,
-              reuse: build.reuse ?? null,
-              pending: build.pending ?? null,
-              handback: build.handback ?? null,
-              cleanup: build.cleanup ?? false,
-              makers: makers(build),
-              // Hand-backs from before options aren't all laid out at once on the first start.
-              advice: data.advises ? build.advice : (build.advice ?? null),
-            }))
+          ? data.builds.map((saved) => {
+              // Makers were what an older file had in place of builders, and aren't kept.
+              const build: SavedBuild = { ...saved };
+              delete build.makers;
+              return {
+                ...build,
+                reuse: build.reuse ?? null,
+                pending: build.pending ?? null,
+                handback: build.handback ?? null,
+                cleanup: build.cleanup ?? false,
+                builders: builders(saved),
+                // Hand-backs from before options aren't all laid out at once on the first start.
+                advice: data.advises ? build.advice : (build.advice ?? null),
+              };
+            })
           : [],
-        tracksMakers: true,
+        tracksBuilders: true,
         advises: true,
       };
     } catch {
@@ -1388,10 +1411,27 @@ export class Autopilot {
       // as GitHub has it now, and only while it's still labelled ready.
       const now = await this.issueNow(info, issue.number, repo.folder);
       if (!this.canLaunch()) return;
-      if (now.ready && this.mayStart(`${info.name}#${issue.number}`)) {
-        void this.launch(info, repo, now.issue);
-      }
+      const id = `${info.name}#${issue.number}`;
+      if (!now.ready || !this.mayStart(id)) continue;
+      const held = await this.heldForJudge(id, info, repo, now.issue);
+      if (!held && this.canLaunch() && this.mayStart(id)) void this.launch(info, repo, now.issue);
     }
+  }
+
+  /**
+   * The issue's last record, if its next build would only find no model to judge it again, after
+   * noting that it waits for one. Null when the build can start.
+   */
+  private async heldForJudge(
+    id: string,
+    info: RepoInfo,
+    repo: AutopilotRepo,
+    issue: Issue,
+  ): Promise<Build | null> {
+    const last = this.saved.builds.find((entry) => entry.id === id && resumable(entry));
+    if (!last?.noJudge) return null;
+    const why = await this.judgeWaits(last, info, repo, issue);
+    return why ? this.waitForJudge(last, why) : null;
   }
 
   /**
@@ -1522,7 +1562,7 @@ export class Autopilot {
         sessionId: earlier.reuse === "judge" ? earlier.sessionId : null,
         handback: earlier.handback,
         models: [...earlier.models],
-        makers: earlier.makers && [...earlier.makers],
+        builders: earlier.builders && [...earlier.builders],
       });
     }
     return build;
@@ -1564,7 +1604,7 @@ export class Autopilot {
       note: "Starting",
       round: 0,
       models: [],
-      makers: [],
+      builders: [],
       pending: null,
       handoffError: null,
       handback: null,
@@ -1621,6 +1661,10 @@ export class Autopilot {
       throw new Error(`issue #${number} is closed`);
     }
     if (!this.canLaunch() || !this.mayStart(id)) return null;
+    // Back as it was, still waiting for a judge, with no build started or counted.
+    const held = await this.heldForJudge(id, info, repo, now.issue);
+    if (held) return structuredClone(held);
+    if (!this.canLaunch() || !this.mayStart(id)) return null;
     await this.launch(info, repo, now.issue, true);
     const build = last();
     // Shutting down mid-build leaves it in progress, for the next start to hand back.
@@ -1669,7 +1713,7 @@ export class Autopilot {
       await this.handBack(build, {
         note: `${answer.label} drafted a goal at the end of the issue. Refine it there, then label the issue ready.`,
         comment: [
-          `Autopilot drafted a goal for this issue with ${answer.label} and added it at the end, under **Goal**. Refine it there: a build works until a model from another maker confirms every point of it, so make each point something it can check from the diff and the check results.`,
+          `Autopilot drafted a goal for this issue with ${answer.label} and added it at the end, under **Goal**. Refine it there: a build works until a model that didn't build it confirms every point of it, so make each point something it can check from the diff and the check results.`,
           "",
           `Settle or delete any open questions, ${ready}.`,
         ].join("\n"),
@@ -1720,7 +1764,7 @@ export class Autopilot {
       if (!carryOn) {
         Object.assign(build, {
           models: [],
-          makers: [],
+          builders: [],
           prUrl: null,
           reuse: null,
           sessionId: null,
@@ -1871,16 +1915,16 @@ export class Autopilot {
     return { sessionId: session.id, key };
   }
 
-  /** The makers of models known only by their labels, or null unless every one is known. */
-  private makersOf(labels: string[]): string[] | null {
-    const known = [...backendModels(this.deps.engine).values()];
-    const makers = new Set<string>();
+  /** The backends of models known only by their labels, or null unless every one is known. */
+  private buildersOf(labels: string[]): string[] | null {
+    const known = [...backendModels(this.deps.engine)];
+    const builders: string[] = [];
     for (const label of labels) {
-      const backend = known.find((entry) => entry.label === label);
+      const backend = known.find(([, entry]) => entry.label === label);
       if (!backend) return null;
-      makers.add(modelMaker(backend.model));
+      if (!builders.includes(backend[0])) builders.push(backend[0]);
     }
-    return makers.size ? [...makers] : null;
+    return builders.length ? builders : null;
   }
 
   /**
@@ -1910,7 +1954,7 @@ export class Autopilot {
   /**
    * The agent's rounds of work toward the goal. After each, the dashboard commits what the agent
    * left, runs the checks on that commit and, once they pass without changing any file, has a
-   * model from another maker judge it against the goal. What fails or is unmet goes back to the
+   * model that didn't build it judge it against the goal. What fails or is unmet goes back to the
    * agent until the rounds run out. With `judgeFirst`, it starts with no agent: the branch's work
    * was finished by an earlier build and only lacks a verdict, or took in other work on the base.
    */
@@ -1932,7 +1976,7 @@ export class Autopilot {
         list.includes(entry) ? list : [...list, entry];
       this.update(build, {
         models: add(build.models, backend?.label ?? id),
-        makers: build.makers && add(build.makers, modelMaker(backend?.model ?? id)),
+        builders: build.builders && add(build.builders, id),
       });
     };
     const start = (why: string | null) =>
@@ -2052,7 +2096,7 @@ export class Autopilot {
 
       this.update(build, {
         state: "reviewing",
-        note: "A model from another maker is checking the goal",
+        note: "A model that didn't build it is checking the goal",
       });
       const review = await this.review(build, info, issue, goal, repo.checks, run, sha);
       this.live();
@@ -2230,7 +2274,9 @@ export class Autopilot {
     }
     if (draft) {
       const unjudged = outcome.review?.askAgain === true;
-      this.update(build, { prUrl, ...(unjudged ? { reuse: "judge" as const } : {}) });
+      // With no model to judge it, the next build waits for one rather than stopping the same way.
+      const noJudge = outcome.review?.blocked ? outcome.review.findings : null;
+      this.update(build, { prUrl, noJudge, ...(unjudged ? { reuse: "judge" as const } : {}) });
       return this.giveUp(
         build,
         `${outcome.failure}. The draft pull request ${prUrl} has the details.`,
@@ -2794,7 +2840,7 @@ export class Autopilot {
     sha: string,
   ): Promise<Review> {
     const none = (findings: string): Review => ({ verdict: "none", reviewer: null, findings });
-    if (!build.makers) {
+    if (!build.builders) {
       return none(
         "an earlier build of this branch didn't record every model that worked on it, so none can be sure it isn't judging its own work",
       );
@@ -2809,13 +2855,58 @@ export class Autopilot {
     }
     const answer = await this.ask(goalCheckPrompt({ repo: info.name, issue, goal, checks, diff }), {
       accept: parseVerdict,
-      noAnswer: "no model from another maker gave a verdict",
-      avoid: new Set(build.makers),
+      noAnswer: "no model that didn't build it gave a verdict",
+      avoid: new Set(build.builders),
     });
-    if ("why" in answer) return { ...none(answer.why), askAgain: true };
+    if ("why" in answer) {
+      return { ...none(answer.why), askAgain: true, ...(answer.blocked && { blocked: true }) };
+    }
     const review: Review = { ...answer.result, reviewer: answer.label };
     if (review.verdict === "met") run.met = { diff, review };
     return review;
+  }
+
+  /**
+   * Why the issue's next build would find no model to judge it, as its last one did, or null when
+   * one could now or the last build didn't stop for that. It asks the router about the branch's
+   * diff as the build would, without starting one, so waiting for a judge costs no build.
+   */
+  private async judgeWaits(
+    build: Build,
+    info: RepoInfo,
+    repo: AutopilotRepo,
+    issue: Issue,
+  ): Promise<string | null> {
+    const goal = goalOf(issue.body);
+    if (!build.noJudge || build.reuse !== "judge" || !build.builders || !goal) return null;
+    try {
+      const diff = await this.git(
+        ["diff", `origin/${info.base}...refs/heads/${build.branch}`],
+        build.folder,
+      );
+      const prompt = goalCheckPrompt({ repo: info.name, issue, goal, checks: repo.checks, diff });
+      const picked = await askable(
+        this.deps.engine,
+        prompt,
+        new Set(build.builders),
+        this.controller.signal,
+      );
+      return "why" in picked ? picked.why : null;
+    } catch {
+      // The build finds out for itself, such as when the branch has gone.
+      this.live();
+      return null;
+    }
+  }
+
+  /**
+   * Holds an issue whose build would find no model to judge it. Its record says why, and it starts
+   * once one is free: on a later check while it's labelled ready, or the orchestrator's next try.
+   */
+  private waitForJudge(build: Build, why: string): Build {
+    const note = `Waiting for a model to check the goal: ${why}. The build starts once one is free.`;
+    if (build.note !== note || build.noJudge !== why) this.update(build, { note, noJudge: why });
+    return build;
   }
 
   /** A tool-free question to the best models, stopped with the dashboard. */

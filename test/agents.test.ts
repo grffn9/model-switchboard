@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { after, test } from "node:test";
 import { UsageLedger } from "model-backends";
-import { askModels } from "../src/agents.ts";
+import { askable, askModels } from "../src/agents.ts";
 import { Engine } from "../src/engine.ts";
 import { BackendError } from "../src/types.ts";
 import { makeAccount, makeBackend, makeConfig, scriptedAdapters } from "./helpers.ts";
@@ -225,4 +225,64 @@ test("models an account-wide refusal paused aren't tries either", async () => {
     calls.map((call) => call.backend),
     ["a", "e"],
   );
+});
+
+/** Backends by id, each `[account, model, extra settings]`, ranked in the order given. */
+function engineWith(backends: [string, string, string, object?][]) {
+  const ledger = new UsageLedger(":memory:");
+  ledgers.push(ledger);
+  const accounts = [...new Set(backends.map(([, account]) => account))];
+  return new Engine({
+    config: makeConfig(
+      backends.map(([id, account, model, extra], index) =>
+        makeBackend({ id, account, model, skills: { code: 9 - index }, ...extra }),
+      ),
+      accounts.map((account) => makeAccount(account)),
+    ),
+    ledger,
+    adapters: scriptedAdapters({}).adapters,
+    env: {},
+    hasCommand: () => true,
+  });
+}
+
+const signal = new AbortController().signal;
+
+test("a model may judge unless it runs a builder's model on that builder's account", async () => {
+  const engine = engineWith([
+    ["builder", "max", "claude-opus-5-5"],
+    ["twin", "max", "claude-opus-5-5"],
+    ["other-account", "copilot", "claude-opus-5-5"],
+    ["other-model", "max", "claude-sonnet-5-5"],
+  ]);
+  const picked = await askable(engine, "Judge this.", new Set(["builder"]), signal);
+  assert.ok("candidates" in picked);
+  assert.deepEqual(
+    picked.candidates.map((candidate) => candidate.id),
+    ["other-account", "other-model"],
+  );
+});
+
+test("with no model free, the reason names who may not judge and what keeps the rest out", async () => {
+  const engine = engineWith([
+    ["builder", "max", "claude-opus-5-5"],
+    ["twin", "max", "claude-opus-5-5"],
+    ["cheap", "deepseek", "deepseek-v4", { trust: "low" }],
+    ["grok", "xai", "grok-4.7", { requiresEnv: ["XAI_API_KEY"] }],
+  ]);
+  // The test fixture looks like a secret, so models not trusted with private data are out.
+  const prompt = 'Judge this diff.\n+SECRET = "test-secret-key-at-least-32-characters"';
+  const picked = await askable(engine, prompt, new Set(["builder"]), signal);
+  assert.deepEqual(picked, {
+    why: "no model is free to take it. builder worked on it and twin runs the same model on the same account, so none of them may judge it. The others are out: Not trusted with private data, as it looks like it holds a password (cheap); Set XAI_API_KEY (grok)",
+  });
+
+  const answer = await askModels(engine, prompt, {
+    accept: () => "never asked",
+    noAnswer: "no verdict",
+    signal,
+    avoid: new Set(["builder"]),
+  });
+  assert.ok("why" in answer);
+  assert.equal(answer.blocked, true, "no model could be asked, so asking again waits");
 });

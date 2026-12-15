@@ -903,6 +903,40 @@ test("a goal that keeps failing to build comes to you, and an answer starts its 
   assert.equal(app.goals[0]?.state, "merged");
 });
 
+test("a goal waiting for a model to judge it isn't a try and asks nothing, then builds once one is free", async () => {
+  const waiting = {
+    state: "needs-you" as const,
+    note: "The goal wasn't checked.",
+    noJudge: "no model is free to take it",
+  };
+  const { orchestrator, built, settle, start } = setup({
+    models: { plans: [plan("Add stops")] },
+    checks: { [ACCEPTANCE]: failing("not yet") },
+    // More waits than it has tries.
+    builds: [waiting, waiting, waiting, waiting],
+    config: { goalTries: 3 },
+  });
+  let app = await start();
+  assert.match(
+    app.note,
+    /#1 passes its checks and waits for a model to check its goal: no model is free to take it\. Autopilot looks again every 10 minutes\./,
+  );
+  // Not before the wait is over.
+  clock.now += 2 * 60_000;
+  orchestrator.wake();
+  app = await settle();
+  assert.equal(built.length, 1);
+  for (let wait = 0; wait < 4; wait += 1) {
+    clock.now += 10 * 60_000;
+    orchestrator.wake();
+    app = await settle();
+  }
+  assert.equal(built.length, 5);
+  assert.deepEqual(app.questions, [], "nothing to answer: trying again can't free a judge");
+  assert.equal(app.step, "done");
+  assert.equal(app.goals[0]?.state, "merged");
+});
+
 test("the judge's findings go to the next plan when the acceptance tests pass but more is due", async () => {
   const { asked, start } = setup({
     models: {

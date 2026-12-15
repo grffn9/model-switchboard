@@ -1,12 +1,12 @@
 /**
  * What autopilot and the app orchestrator share for handing work to models: a tool-free question
- * to the best model that isn't from a maker you name, and one turn of an agent-mode session.
+ * to the best model that isn't one you name, and one turn of an agent-mode session.
  */
 import type { Engine } from "./engine.ts";
 import type { SessionStore } from "./sessions.ts";
-import type { ChatMessage, Effort, FailureKind } from "./types.ts";
+import type { ChatMessage, Decision, Effort, FailureKind } from "./types.ts";
 
-/** Which company made a model, read from its id, so a judgement can come from somewhere else. */
+/** Which company made a model, read from its id, since one maker's models tend to be as slow. */
 const MAKERS: [RegExp, string][] = [
   [/claude|fable|opus|sonnet|haiku/i, "Anthropic"],
   [/gpt|codex|(^|\/)o\d/i, "OpenAI"],
@@ -46,30 +46,135 @@ const ASK_EFFORT_AFTER_TIMEOUT: Effort = "medium";
  */
 const REFUSALS: FailureKind[] = ["unavailable", "rate_limit", "auth"];
 
-export type Answer<T> = { result: T; label: string } | { why: string };
+/**
+ * What a model answered and who it was, or why none did. `blocked` is set when no model could be
+ * asked at all, so asking again finds the same until one is freed, such as by a limit resetting.
+ */
+export type Answer<T> = { result: T; label: string } | { why: string; blocked?: true };
 
 export function message(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-/** Each backend's label and model id, by backend id. */
+/** Each backend's label, model id and account, by backend id. */
 export function backendModels(
   engine: Pick<Engine, "status">,
-): Map<string, { label: string; model: string }> {
+): Map<string, { label: string; model: string; account: string }> {
   return new Map(
     engine
       .status()
-      .backends.map((backend) => [backend.id, { label: backend.label, model: backend.model }]),
+      .backends.map((backend) => [
+        backend.id,
+        { label: backend.label, model: backend.model, account: backend.account },
+      ]),
   );
 }
 
+const ASK_HINTS = { task: "code" as const, priority: "quality" as const };
+
+/** Reasons a model is out that `askable` names before it sums up the rest. */
+const MAX_REASONS = 4;
+
+/** Models `askable` names for each reason before it counts the rest. */
+const MAX_NAMED = 2;
+
+/** "A", "A and B", or "A, B and C". */
+function listed(items: string[]): string {
+  return items.length < 2
+    ? (items[0] ?? "")
+    : `${items.slice(0, -1).join(", ")} and ${items.at(-1)}`;
+}
+
+/** "an API key", "a password". */
+function withArticle(noun: string): string {
+  return `${/^[aeiou]/i.test(noun) ? "an" : "a"} ${noun}`;
+}
+
 /**
- * Asks models for a tool-free answer, best ranked for a quality code task first and none by a
- * maker in `avoid`, until one finishes a reply that `accept` takes. Returns what it took and who
- * gave it, or why none did. `live` runs before each model is asked and may throw to stop. A model
- * gets `timeoutMs` to answer; one that takes longer is stopped, and counts as a try. The models
- * after it think less, and its maker's other models go to the back of the line, since they tend to
- * be as slow.
+ * Why no model may take a question: the models that worked on it and those running the same model
+ * on the same account as one that did, then what keeps each other model out.
+ */
+function noneFree(decision: Decision, built: string[], twins: string[]): string {
+  const parts = ["no model is free to take it"];
+  const who = [
+    ...(built.length ? [`${listed(built)} worked on it`] : []),
+    ...(twins.length
+      ? [
+          `${listed(twins)} ${twins.length === 1 ? "runs" : "run"} the same model on the same account`,
+        ]
+      : []),
+  ];
+  if (who.length) {
+    const one = built.length + twins.length === 1;
+    parts.push(
+      `${who.join(" and ")}, so ${one ? "it" : "none of them"} may ${one ? "not " : ""}judge it`,
+    );
+  }
+  const reasons = new Map<string, string[]>();
+  for (const entry of decision.excluded) {
+    reasons.set(entry.reason, [...(reasons.get(entry.reason) ?? []), entry.label]);
+  }
+  const ranked = [...reasons].sort((a, b) => b[1].length - a[1].length);
+  const named = ranked.slice(0, MAX_REASONS).map(([reason, labels]) => {
+    const more = labels.length - MAX_NAMED;
+    const names =
+      more > 0 ? `${labels.slice(0, MAX_NAMED).join(", ")} and ${more} more` : listed(labels);
+    const holds =
+      reason === "Not trusted with private data" && decision.privateReasons.length
+        ? `, as it looks like it holds ${listed(decision.privateReasons.map(withArticle))}`
+        : "";
+    return `${reason}${holds} (${names})`;
+  });
+  const rest = ranked.slice(MAX_REASONS).reduce((sum, [, labels]) => sum + labels.length, 0);
+  if (rest) named.push(`${rest} more for other reasons`);
+  if (named.length) parts.push(`The others are out: ${named.join("; ")}`);
+  return parts.join(". ");
+}
+
+/**
+ * The models that may take a tool-free question, best ranked for a quality code task first, or why
+ * none may. A model may not when it runs the same model on the same account as a backend in
+ * `avoid`: the same model through another account, or another model, may.
+ */
+export async function askable(
+  engine: Pick<Engine, "route" | "status">,
+  prompt: string,
+  avoid: Set<string>,
+  signal: AbortSignal,
+): Promise<{ candidates: Decision["candidates"] } | { why: string }> {
+  const messages: ChatMessage[] = [{ role: "user", content: prompt }];
+  let decision: Decision;
+  try {
+    decision = await engine.route(
+      { messages, hints: { ...ASK_HINTS, useDecisionModel: false } },
+      signal,
+    );
+  } catch (error) {
+    return { why: `no model could take it (${message(error)})` };
+  }
+  const models = backendModels(engine);
+  const key = (id: string) => {
+    const backend = models.get(id);
+    return backend ? `${backend.account}\n${backend.model}` : id;
+  };
+  const same = new Set([...avoid].map(key));
+  const mayNot = (id: string) => avoid.has(id) || same.has(key(id));
+  const candidates = decision.candidates.filter((candidate) => !mayNot(candidate.id));
+  if (candidates.length) return { candidates };
+  const label = (id: string) => models.get(id)?.label ?? id;
+  const ids = decision.candidates.map((candidate) => candidate.id);
+  const built = ids.filter((id) => avoid.has(id)).map(label);
+  const twins = ids.filter((id) => !avoid.has(id)).map(label);
+  return { why: noneFree(decision, built, twins) };
+}
+
+/**
+ * Asks models for a tool-free answer, best ranked for a quality code task first and none that
+ * `askable` rules out for `avoid`, until one finishes a reply that `accept` takes. Returns what it
+ * took and who gave it, or why none did. `live` runs before each model is asked and may throw to
+ * stop. A model gets `timeoutMs` to answer; one that takes longer is stopped, and counts as a try.
+ * The models after it think less, and its maker's other models go to the back of the line, since
+ * they tend to be as slow.
  */
 export async function askModels<T>(
   engine: Pick<Engine, "route" | "run" | "status">,
@@ -92,27 +197,12 @@ export async function askModels<T>(
     timeoutMs = ASK_TIMEOUT_MS,
   } = options;
   const messages: ChatMessage[] = [{ role: "user", content: prompt }];
-  const hints = { task: "code" as const, priority: "quality" as const };
-  let candidates;
-  try {
-    const decision = await engine.route(
-      { messages, hints: { ...hints, useDecisionModel: false } },
-      signal,
-    );
-    candidates = decision.candidates;
-  } catch (error) {
-    return { why: `no model could take it (${message(error)})` };
-  }
+  const hints = ASK_HINTS;
+  const picked = await askable(engine, prompt, avoid, signal);
+  if ("why" in picked) return { why: picked.why, blocked: true };
+  const others = [...picked.candidates];
   const models = backendModels(engine);
   const makerOf = (id: string) => modelMaker(models.get(id)?.model ?? id);
-  const others = candidates.filter((candidate) => !avoid.has(makerOf(candidate.id)));
-  if (!others.length) {
-    return {
-      why: avoid.size
-        ? `no model from a maker other than ${[...avoid].join(", ")} is available`
-        : "no model is available",
-    };
-  }
   let asked = 0;
   /** Makers with a model that ran out of time. */
   const slow = new Set<string>();
