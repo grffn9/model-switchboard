@@ -4,6 +4,7 @@ import {
   capsText,
   lastChecked,
   removable,
+  handbackAdvice,
   removePrompt,
   renderKey,
   STATE_LABELS,
@@ -774,6 +775,35 @@ function autopilotButton(text, label, focus, onClick) {
   return button;
 }
 
+/**
+ * An issue handed back to you laid out as a choice: what you're deciding, each option with what
+ * picking it means, the recommended one and why, and the hand-back as autopilot gave it in a fold.
+ */
+function handbackChoice(advice, note) {
+  const box = el("div", "build-choice");
+  const decision = el("p", "app-decision");
+  decision.append(el("span", "app-decision-label", "Deciding"), el("strong", "", advice.decision));
+  const options = el("ol", "build-options");
+  advice.options.forEach((option, index) => {
+    const row = el("li", "app-option-text");
+    const head = el("span", "app-option-head");
+    head.append(el("strong", "", option.label));
+    if (index === advice.recommended) head.append(el("span", "tag", "Recommended"));
+    row.append(head);
+    if (option.detail) row.append(el("span", "app-option-detail", option.detail));
+    options.append(row);
+  });
+  const why = el("p", "footnote app-why");
+  why.append(el("strong", "", "Why recommended: "), advice.why, ` Suggested by ${advice.by}.`);
+  box.append(decision, options, why);
+  if (note) {
+    const asked = el("details", "app-asked");
+    asked.append(el("summary", "", "Why it came back"), el("p", "", note));
+    box.append(asked);
+  }
+  return box;
+}
+
 function buildItem(build) {
   const item = el("li", "autopilot-build");
   const head = el("div", "build-head");
@@ -788,7 +818,13 @@ function buildItem(build) {
   head.append(title, el("span", `status ${stateTone(build.state)}`, STATE_LABELS[build.state]));
   item.append(head);
   // Notes are also posted on GitHub, where backticks mark code; here they are plain text.
-  if (build.note) item.append(el("p", "footnote build-note", build.note.replaceAll("`", "")));
+  const note = build.note ? build.note.replaceAll("`", "") : "";
+  const advised = handbackAdvice(build);
+  if (advised === "ready") item.append(handbackChoice(build.advice, note));
+  else if (note) item.append(el("p", "footnote build-note", note));
+  if (advised === "waiting") {
+    item.append(el("p", "footnote muted build-note", "Laying out your options…"));
+  }
   const actions = el("div", "account-actions");
   if (build.sessionId && state.sessions.some((session) => session.id === build.sessionId)) {
     const open = el("button", "quiet mini", "Open session");

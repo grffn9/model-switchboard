@@ -4,6 +4,7 @@ import {
   autopilotStatus,
   autopilotSummary,
   capsText,
+  handbackAdvice,
   lastChecked,
   removable,
   removePrompt,
@@ -97,4 +98,27 @@ test("only builds autopilot is done with can be removed, and you're told what th
     removePrompt({ ...build, state: "refine-goal", prUrl: null }),
     /next build starts over instead of going on from switchboard\/145-test\.$/,
   );
+});
+
+test("an issue handed back shows its options once a model has laid them out", () => {
+  const advice = {
+    decision: "Whether to narrow the goal",
+    options: [
+      { label: "Narrow it", detail: "Edit the Goal, then label it ready." },
+      { label: "Close it", detail: "Close the issue." },
+    ],
+    recommended: 0,
+    why: "The checks fail on the theme.",
+    by: "Claude",
+  };
+  for (const state of ["refine-goal", "needs-you"]) {
+    assert.equal(handbackAdvice({ state }), "waiting");
+    assert.equal(handbackAdvice({ state, advice }), "ready");
+    assert.equal(handbackAdvice({ state, advice: null }), "none", "no model could");
+  }
+  assert.equal(handbackAdvice({ state: "pr-open", advice }), null, "only a hand-back has them");
+  assert.equal(handbackAdvice({ state: "building" }), null);
+  assert.equal(handbackAdvice({ state: "skipped" }), null);
+  // An app's goal is asked about in the Apps panel.
+  assert.equal(handbackAdvice({ state: "refine-goal", forApp: true }), null);
 });
