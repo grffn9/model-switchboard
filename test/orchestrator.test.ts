@@ -12,18 +12,17 @@ import os from "node:os";
 import path from "node:path";
 import { after, test } from "node:test";
 import { UsageLedger } from "model-backends";
+import { advicePrompt, parseAdvice } from "../src/advice.ts";
 import { jsonIn } from "../src/agents.ts";
 import type { Build } from "../src/autopilot.ts";
 import { ExecError } from "../src/commands.ts";
 import type { CheckOutcome, Exec } from "../src/commands.ts";
 import { Engine } from "../src/engine.ts";
 import {
-  advicePrompt,
   AppError,
   charterQuestion,
   LOCKED,
   Orchestrator,
-  parseAdvice,
   parseAppVerdict,
   parseCharter,
   parsePlan,
