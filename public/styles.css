@@ -1548,6 +1548,20 @@ h1::before {
   overflow-wrap: anywhere;
 }
 
+/* An issue handed back to you, laid out as options to pick from on GitHub. */
+.build-choice {
+  margin-top: var(--space-2);
+}
+
+.build-options {
+  display: grid;
+  gap: var(--space-2);
+  margin: var(--space-2) 0;
+  padding: 0 0 0 var(--space-3);
+  border-left: 1px solid var(--line);
+  list-style: none;
+}
+
 /* Your cap on builds a day. */
 .cap-form {
   display: flex;

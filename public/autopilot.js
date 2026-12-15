@@ -31,6 +31,28 @@ export function stateTone(state) {
 }
 
 /**
+ * @typedef {object} HandbackAdvice
+ * @property {string} decision what you're deciding, in a line
+ * @property {{ label: string, detail: string }[]} options each with what picking it means
+ * @property {number} recommended the index of the option a model recommends
+ * @property {string} why
+ * @property {string} by the model that laid it out
+ */
+
+/**
+ * Where an issue handed back to you stands on options: a model still laying them out, ready, or
+ * none because no model could, when the panel shows the hand-back as it is. Null for a build that
+ * hasn't handed its issue back, or one of an app's goals, which the Apps panel asks about.
+ * @param {{ state: string, advice?: HandbackAdvice | null, forApp?: boolean }} build
+ * @returns {"waiting" | "ready" | "none" | null}
+ */
+export function handbackAdvice(build) {
+  if (build.forApp || (build.state !== "refine-goal" && build.state !== "needs-you")) return null;
+  if (build.advice === undefined) return "waiting";
+  return build.advice ? "ready" : "none";
+}
+
+/**
  * @typedef {object} RemovableBuild
  * @property {number} issue
  * @property {string} state
