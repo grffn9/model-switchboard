@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
+  adviceAnswer,
+  adviceState,
   answerControl,
   appStatus,
   appTone,
@@ -91,6 +93,38 @@ test("a charter question takes text; a retry or more goals take one press", () =
   assert.deepEqual(answerControl("charter"), { label: "Answer", text: true });
   assert.deepEqual(answerControl("retry"), { label: "Try again", text: false });
   assert.deepEqual(answerControl("goals"), { label: "Allow more", text: false });
+});
+
+const advice = {
+  decision: "Which currency trip costs are shown in",
+  options: [
+    { label: "Euros", detail: "Every cost in EUR." },
+    { label: "Each stop's own", detail: "" },
+  ],
+  recommended: 0,
+  why: "The trips are in France.",
+  by: "Claude",
+};
+
+test("a charter question shows its options once a model has laid them out", () => {
+  const asked = question("a", true);
+  assert.equal(adviceState(asked), "waiting");
+  assert.equal(adviceState({ ...asked, advice }), "ready");
+  assert.equal(adviceState({ ...asked, advice: null }), "none", "no model could");
+  assert.equal(adviceState({ ...asked, kind: "retry" }), null, "one press needs no options");
+  assert.equal(adviceState({ ...asked, kind: "goals" }), null);
+});
+
+test("picking an option answers with what it means, and anything you add", () => {
+  assert.equal(adviceAnswer(advice, 0, ""), "Euros: Every cost in EUR.");
+  assert.equal(adviceAnswer(advice, 1, "  "), "Each stop's own");
+  assert.equal(
+    adviceAnswer(advice, 0, " Round to the euro.\n"),
+    "Euros: Every cost in EUR. Round to the euro.",
+  );
+  assert.equal(adviceAnswer(advice, "own", " Dollars. "), "Dollars.", "or your own answer");
+  assert.equal(adviceAnswer(advice, "own", ""), "", "which the server asks you to write");
+  assert.equal(adviceAnswer(advice, 7, "x"), "x", "an option that isn't there is your own");
 });
 
 test("the charter hints name the parts the orchestrator plans from", () => {
