@@ -279,6 +279,8 @@ const MAX_REPAIRS = 2;
 const SET_UP = { step: "check", failures: 0, note: "Set up. Checking the app" } as const;
 /** How long an app waits for a free build slot before trying again. */
 const BUSY_WAIT_MS = 2 * 60_000;
+/** How often a goal whose build waits for a model to judge it looks again for one. */
+const JUDGE_WAIT_MS = 10 * 60_000;
 
 function tail(text: string, max: number): string {
   return text.length > max ? `…${text.slice(-max)}` : text;
@@ -2413,6 +2415,16 @@ export class Orchestrator {
         return this.queueRepair(app, goal, build.lockedTest);
       }
       return this.askToRefine(app, goal);
+    }
+    if (build.noJudge) {
+      // Built, and its checks pass. Trying again can't free a model to judge it, so this isn't a
+      // try, and nothing is asked: a limit resetting, a key or a config change frees one.
+      goal.retryAt = this.now() + JUDGE_WAIT_MS;
+      this.say(
+        app,
+        `#${goal.issue} passes its checks and waits for a model to check its goal: ${build.noJudge}. Autopilot looks again every ${JUDGE_WAIT_MS / 60_000} minutes.`,
+      );
+      return;
     }
     goal.tries += 1;
     if (goal.tries < this.deps.config.goalTries) {
