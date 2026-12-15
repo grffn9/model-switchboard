@@ -270,6 +270,21 @@ function inTurn(texts: string[]): Script {
 
 const lastPrompt = (input: RoutedInput) => input.messages.at(-1)?.content ?? "";
 const isDraft = (input: RoutedInput) => lastPrompt(input).startsWith("Draft the goal");
+/** A goal handed back to you, being laid out as options. */
+const isAdvice = (input: RoutedInput) => lastPrompt(input).startsWith("Help the owner of");
+/** Ordinary work: neither a draft nor a hand-back's options. */
+const isWork = (input: RoutedInput) => !isDraft(input) && !isAdvice(input);
+
+/** Options a model lays out for a goal handed back to you. */
+const ADVICE = {
+  decision: "Whether to narrow the goal to the toggle alone",
+  options: [
+    { label: "Narrow it", detail: "Edit the Goal to the toggle alone, then label it ready." },
+    { label: "Try again", detail: "Label the issue ready as it is." },
+  ],
+  recommended: 0,
+  why: "The checks fail on the theme itself.",
+};
 
 interface Setup {
   github?: GitHubOptions;
@@ -277,6 +292,8 @@ interface Setup {
   reviews?: string[];
   /** What a model drafts as an issue's goal, in turn. */
   drafts?: string[];
+  /** What a model replies, in turn, when asked to lay out a hand-back as options. */
+  advice?: string[];
   /** Leave out the reviewer from another maker. */
   noOtherMaker?: boolean;
   checks?: CheckOutcome[];
@@ -311,11 +328,13 @@ function setup(options: Setup = {}) {
   const drafts = inTurn(
     options.drafts ?? ["A dark theme.\n\nDone when:\n- It can be switched on."],
   );
-  // Any model may be asked to draft a goal; the rest of its script is left for its other work.
+  const advice = inTurn(options.advice ?? [JSON.stringify(ADVICE)]);
+  // Any model may be asked to draft a goal or lay out options; the rest of its script is left for
+  // its other work.
   const drafting =
     (script: Script): Script =>
     (input) =>
-      isDraft(input) ? drafts(input) : script(input);
+      isDraft(input) ? drafts(input) : isAdvice(input) ? advice(input) : script(input);
   const { adapters, calls } = scriptedAdapters({
     builder: drafting(options.builder ?? inTurn(["Closes #12\n\nAdds a dark theme."])),
     "same-maker": drafting(reviews),
@@ -368,11 +387,11 @@ function setup(options: Setup = {}) {
   clock.now = NOW;
   // The autopilot keeps this object, so a test can swap a runner in it.
   const autopilot = new Autopilot(deps);
-  const agentCalls = () =>
-    calls.filter((call) => call.backend === "builder" && !isDraft(call.input));
+  const agentCalls = () => calls.filter((call) => call.backend === "builder" && isWork(call.input));
   const reviewCalls = () =>
-    calls.filter((call) => call.backend !== "builder" && !isDraft(call.input));
+    calls.filter((call) => call.backend !== "builder" && isWork(call.input));
   const draftCalls = () => calls.filter((call) => isDraft(call.input));
+  const adviceCalls = () => calls.filter((call) => isAdvice(call.input));
   const run = async () => {
     await autopilot.poll();
     await autopilot.idle();
@@ -388,6 +407,7 @@ function setup(options: Setup = {}) {
     agentCalls,
     reviewCalls,
     draftCalls,
+    adviceCalls,
     checked,
     slept,
     run,
@@ -2877,4 +2897,94 @@ test("a finished build can be removed from the list, and stays removed after a r
     ["me/app#3", "me/app#4", "me/app#5"],
   );
   assert.equal(github.calls.length, 0, "nothing on GitHub changes");
+});
+
+test("a goal handed back to refine is laid out as options, from its goal and why it came back", async () => {
+  const failing = { ok: false, code: 2, output: "Error: broken theme" };
+  const { autopilot, adviceCalls, run } = setup({ checks: [failing, failing, failing] });
+  const build = await run();
+  assert.equal(build.state, "refine-goal");
+  assert.equal(adviceCalls().length, 1);
+  const { by, ...laidOut } = build.advice ?? { by: "" };
+  assert.deepEqual(laidOut, ADVICE);
+  assert.ok(by, "it says which model laid them out");
+  const asked = lastPrompt(adviceCalls()[0]!.input);
+  assert.match(asked, /^Help the owner of me\/app decide what to do with issue #12 Add dark mode/);
+  assert.match(
+    asked,
+    /The settings page has a dark theme toggle\./,
+    "the goal as the issue has it",
+  );
+  assert.match(asked, /still fails after 2 of 2 fix rounds/, "the build's note");
+  assert.match(asked, /Error: broken theme/, "more on why");
+  assert.match(asked, /carries on from it/, "the branch the next build goes on from");
+  // The panel gets the options with the build.
+  assert.deepEqual(autopilot.view().builds[0]?.advice, build.advice);
+});
+
+test("a build that needs you is laid out as options too", async () => {
+  const broken = setup();
+  broken.deps.exec = async (file, args, options) => {
+    if (file === "git" && args[0] === "fetch") throw new ExecError("git fetch failed: offline", "");
+    return broken.github.exec(file, args, options);
+  };
+  const build = await broken.run();
+  assert.equal(build.state, "needs-you");
+  assert.equal(build.advice?.decision, ADVICE.decision);
+  assert.match(lastPrompt(broken.adviceCalls()[0]!.input), /autopilot: needs-you/);
+});
+
+test("when no model gives options, the hand-back stays as it was and isn't asked again", async () => {
+  const failing = { ok: false, code: 2, output: "Error" };
+  const { autopilot, adviceCalls, run } = setup({
+    checks: [failing, failing, failing],
+    advice: ["I'd narrow it."],
+  });
+  const build = await run();
+  assert.equal(build.state, "refine-goal");
+  assert.equal(build.advice, null);
+  assert.match(build.note, /still fails after 2 of 2 fix rounds/);
+  const asked = adviceCalls().length;
+  assert.ok(asked >= 1);
+  await autopilot.poll();
+  await autopilot.idle();
+  assert.equal(adviceCalls().length, asked);
+});
+
+test("a goal an app's build hands back isn't laid out here, since the app asks you itself", async () => {
+  const failing = { ok: false, code: 2, output: "Error" };
+  const { autopilot, deps, github, adviceCalls } = setup({
+    config: { enabled: false },
+    checks: [failing, failing, failing],
+  });
+  github.labels.get(12)?.clear();
+  const build = await autopilot.buildIssue(deps.config.repos[0] as AutopilotRepo, 12);
+  await autopilot.idle();
+  assert.equal(build?.state, "refine-goal");
+  assert.equal(build?.forApp, true);
+  assert.equal(adviceCalls().length, 0);
+  assert.equal(autopilot.view().builds[0]?.advice, undefined);
+});
+
+test("a hand-back a restart cut short is laid out at the next start; one from before options isn't", async () => {
+  const restart = async (advises?: true) => {
+    const file = path.join(tempDir("autopilot-state-"), "autopilot.json");
+    const { deps, adviceCalls, repo } = setup({ file, config: { enabled: false } });
+    const state = { paused: false, started: [], builds: [savedBuild(repo, {})], advises };
+    writeFileSync(file, JSON.stringify(state));
+    const autopilot = new Autopilot({ ...deps, file });
+    await autopilot.start();
+    await autopilot.idle();
+    autopilot.stop();
+    const saved = JSON.parse(readFileSync(file, "utf8")) as { builds: Build[] };
+    return { build: autopilot.view().builds[0], asked: adviceCalls().length, saved };
+  };
+  const cut = await restart(true);
+  assert.equal(cut.asked, 1);
+  assert.equal(cut.build?.advice?.decision, ADVICE.decision);
+  assert.equal(cut.saved.builds[0]?.advice?.decision, ADVICE.decision, "and kept");
+  // Saved before hand-backs had options: none are asked for all at once on the first start.
+  const older = await restart();
+  assert.equal(older.asked, 0);
+  assert.equal(older.build?.advice, null);
 });

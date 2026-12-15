@@ -9,6 +9,8 @@ import {
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { withoutSecrets } from "model-backends";
+import { advicePrompt, parseAdvice } from "./advice.ts";
+import type { QuestionAdvice } from "./advice.ts";
 import { askModels, backendModels, message, modelMaker, runAgentTurn } from "./agents.ts";
 import type { AgentRun } from "./agents.ts";
 import type { Alert, Alerts } from "./alerts.ts";
@@ -65,6 +67,9 @@ export type BuildState =
   | "skipped";
 
 const ACTIVE: BuildState[] = ["drafting", "building", "checking", "reviewing", "fixing", "opening"];
+
+/** States in which a build has handed its issue back to you, for you to decide what's next. */
+const HANDED_BACK = ["refine-goal", "needs-you"] as const;
 
 /** States a build can end in with work on its branch for the next build to carry on from. */
 const RESUMABLE: BuildState[] = ["refine-goal", "needs-you", "skipped"];
@@ -137,6 +142,14 @@ export interface Build {
    * that's why it handed the goal back. Model output only.
    */
   lockedTest?: string | null;
+  /**
+   * What you're deciding about an issue handed back to you, laid out as options with one
+   * recommended, from its goal and why it came back: undefined until a model has been asked, null
+   * when none could. Model output only.
+   */
+  advice?: QuestionAdvice | null;
+  /** Started by the app orchestrator, which asks you about the goal itself when it comes back. */
+  forApp?: boolean;
   startedAt: number;
   updatedAt: number;
 }
@@ -192,6 +205,8 @@ interface Saved {
   builds: Build[];
   /** Whether makers were recorded as each model started. Files from before that lack this. */
   tracksMakers: true;
+  /** Whether hand-backs are laid out as options. Files from before that lack this. */
+  advises: true;
 }
 
 export interface AutopilotView {
@@ -1047,6 +1062,8 @@ export class Autopilot {
   private readonly delivering = new Map<string, Promise<boolean>>();
   /** Until when each repo, by lowercase name, isn't asked for Copilot's review again. */
   private readonly copilotQuiet = new Map<string, number>();
+  /** Hand-backs a model is laying out as options, so none is asked for twice at once. */
+  private readonly advising = new Map<Build, Promise<void>>();
 
   constructor(deps: AutopilotDeps) {
     this.deps = deps;
@@ -1065,6 +1082,7 @@ export class Autopilot {
       started: [],
       builds: [],
       tracksMakers: true,
+      advises: true,
     };
     if (!this.deps.file) return empty;
     try {
@@ -1088,9 +1106,12 @@ export class Autopilot {
               handback: build.handback ?? null,
               cleanup: build.cleanup ?? false,
               makers: makers(build),
+              // Hand-backs from before options aren't all laid out at once on the first start.
+              advice: data.advises ? build.advice : (build.advice ?? null),
             }))
           : [],
         tracksMakers: true,
+        advises: true,
       };
     } catch {
       return empty;
@@ -1134,6 +1155,8 @@ export class Autopilot {
   async start(): Promise<void> {
     this.recovering = this.recover();
     await this.recovering;
+    // Hand-backs whose options a restart cut short.
+    for (const build of this.saved.builds) this.advise(build);
     void this.poll();
     this.timer = setInterval(() => void this.poll(), this.config.pollMs);
     this.timer.unref();
@@ -1176,9 +1199,11 @@ export class Autopilot {
     );
   }
 
-  /** Resolves once no build is in progress. */
+  /** Resolves once no build is in progress, and no hand-back is being laid out as options. */
   async idle(): Promise<void> {
-    while (this.running.size) await Promise.all(this.running.values());
+    while (this.running.size || this.advising.size) {
+      await Promise.all([...this.running.values(), ...this.advising.values()]);
+    }
   }
 
   view(): AutopilotView {
@@ -1554,10 +1579,11 @@ export class Autopilot {
    * daily cap, or builds toward it. A build after the goal came back to you carries on from the
    * last build's branch.
    */
-  private launch(info: RepoInfo, repo: AutopilotRepo, issue: Issue): Promise<void> {
+  private launch(info: RepoInfo, repo: AutopilotRepo, issue: Issue, forApp = false): Promise<void> {
     const now = this.now();
     // The branch the last build left is carried on from, even across a new draft.
     const build = this.fresh(info, repo, issue, now);
+    if (forApp) build.forApp = true;
     const goal = goalOf(issue.body);
     if (goal) this.saved.started.push(now);
     else Object.assign(build, { state: "drafting", note: "Drafting a goal from the issue" });
@@ -1595,7 +1621,7 @@ export class Autopilot {
       throw new Error(`issue #${number} is closed`);
     }
     if (!this.canLaunch() || !this.mayStart(id)) return null;
-    await this.launch(info, repo, now.issue);
+    await this.launch(info, repo, now.issue, true);
     const build = last();
     // Shutting down mid-build leaves it in progress, for the next start to hand back.
     return build && !ACTIVE.includes(build.state) ? structuredClone(build) : null;
@@ -2556,6 +2582,7 @@ export class Autopilot {
       console.error("Could not send the autopilot alert:", message(error));
     });
     await this.deliver(build);
+    this.advise(build);
   }
 
   /**
@@ -2574,6 +2601,58 @@ export class Autopilot {
       pending: { label: LABELS.refineGoal.name, comment: input.comment },
     });
     await this.deliver(build);
+    this.advise(build);
+  }
+
+  /**
+   * Has a model lay an issue handed back to you out as options, with the one that best fits its
+   * goal recommended, so the panel shows what you're deciding. It runs beside the builds and holds
+   * none of them up. A build of an app's goal is left alone, since the app asks you about it.
+   */
+  private advise(build: Build): void {
+    const state = HANDED_BACK.find((entry) => entry === build.state);
+    if (!state || build.forApp || build.advice !== undefined) return;
+    if (this.stopping || this.advising.has(build)) return;
+    const work = this.layOut(build, state).finally(() => this.advising.delete(build));
+    this.advising.set(build, work);
+  }
+
+  private async layOut(build: Build, state: (typeof HANDED_BACK)[number]): Promise<void> {
+    let advice: QuestionAdvice | null;
+    try {
+      // The goal as the issue has it now, since you may have started on it.
+      const { body } = JSON.parse(
+        await this.gh(
+          ["issue", "view", String(build.issue), "--repo", build.repo, "--json", "body"],
+          build.folder,
+        ),
+      ) as { body?: string };
+      const answer = await this.ask(
+        advicePrompt({
+          handback: {
+            repo: build.repo,
+            issue: build.issue,
+            title: build.title,
+            goal: goalOf(body ?? ""),
+            state,
+            note: build.note,
+            details: build.handback,
+            branch: resumable(build) ? build.branch : null,
+          },
+        }),
+        { accept: parseAdvice, noAnswer: "no model laid out options" },
+      );
+      this.live();
+      advice = "why" in answer ? null : { ...answer.result, by: answer.label };
+    } catch {
+      // Shutting down leaves it to ask again at the next start; anything else isn't retried.
+      if (this.stopping) return;
+      advice = null;
+    }
+    // One labelled ready again or taken off the list meanwhile has no use for it.
+    if (build.state !== state || !this.saved.builds.includes(build)) return;
+    build.advice = advice;
+    this.save();
   }
 
   /**
