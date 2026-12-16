@@ -10,6 +10,7 @@ import {
   CHARTER_HINT,
   EXISTING_HINT,
   goalsText,
+  goalAsked,
   goalLinks,
   goalStatus,
   openQuestions,
@@ -199,6 +200,21 @@ test("a goal shows its build's state, and one that came back isn't yours to fix"
   });
   assert.equal(goalStatus({ state: "merged" }, builds[0]).text, "Merged");
   assert.equal(goalStatus({ state: "closed" }).text, "Closed");
+});
+
+test("a goal with a question waiting on you, such as one whose build you stopped, needs you", () => {
+  const stopped = { issue: 3, state: "building" };
+  const retry = { kind: "retry", blocking: true, issue: 3, answered: false };
+  const asking = { ...app, questions: [retry, { ...retry, issue: 4 }] };
+  assert.equal(goalAsked(asking, stopped), true);
+  assert.equal(goalAsked({ ...app, questions: [{ ...retry, answered: true }] }, stopped), false);
+  assert.equal(goalAsked({ ...app, questions: [{ ...retry, blocking: false }] }, stopped), false);
+  assert.equal(goalAsked({ ...app, questions: [{ ...retry, issue: null }] }, stopped), false);
+  assert.deepEqual(goalStatus(stopped, { state: "needs-you" }, false, true), {
+    tone: "warning",
+    text: "Needs you",
+  });
+  assert.deepEqual(goalStatus(stopped, { state: "needs-you" }), { tone: "off", text: "Came back" });
 });
 
 test("a repo another app is built in says so", () => {

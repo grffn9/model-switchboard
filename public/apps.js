@@ -305,19 +305,34 @@ export function goalLinks(goal, build) {
 const HANDED_BACK = new Set(["needs-you", "refine-goal", "skipped"]);
 
 /**
+ * Whether a question the goal can't go on without waits on you, such as whether to build it again
+ * after you stopped its build or it failed too often.
+ * @param {{ questions: { blocking: boolean, answered: boolean, issue?: number | null }[] }} app
+ * @param {{ issue: number }} goal
+ * @returns {boolean}
+ */
+export function goalAsked(app, goal) {
+  return app.questions.some(
+    (question) => question.blocking && !question.answered && question.issue === goal.issue,
+  );
+}
+
+/**
  * A goal's status word and light: its build's while there is one.
  * @param {{ state: string, handback?: string | null, answered?: boolean }} goal
  * @param {{ state: string }} [build]
  * @param {boolean} [testsChecked] whether it waits for an agent to check a locked test its build
  *   said is wrong, which needs nothing from you
+ * @param {boolean} [asked] whether a question about it waits on you, from `goalAsked`
  * @returns {{ tone: string, text: string }}
  */
-export function goalStatus(goal, build, testsChecked = false) {
+export function goalStatus(goal, build, testsChecked = false, asked = false) {
   if (goal.state === "merged") return { tone: "good", text: "Merged" };
   if (goal.state === "closed") return { tone: "off", text: "Closed" };
   if (testsChecked) return { tone: "running", text: "Checking tests" };
   // Handed back to be refined, it waits for your answer whether or not its build is still listed.
   if (goal.handback && !goal.answered) return { tone: "warning", text: "Needs you" };
+  if (asked) return { tone: "warning", text: "Needs you" };
   if (!build) return { tone: "off", text: "Waiting" };
   if (HANDED_BACK.has(build.state)) return { tone: "off", text: "Came back" };
   return { tone: stateTone(build.state), text: STATE_LABELS[build.state] ?? build.state };

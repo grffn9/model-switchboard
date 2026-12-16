@@ -164,6 +164,11 @@ export interface Build {
    * when none could. Model output only.
    */
   advice?: QuestionAdvice | null;
+  /**
+   * Stopped by hand from its session, rather than failing or the dashboard stopping: the app
+   * orchestrator waits for you rather than building the goal again by itself.
+   */
+  stopped?: boolean;
   /** Started by the app orchestrator, which asks you about the goal itself when it comes back. */
   forApp?: boolean;
   /** How big the app orchestrator's planner said the goal is, which sets the first turn's effort. */
@@ -2554,6 +2559,7 @@ export class Autopilot {
       const saved = unsaved
         ? ` Its last changes couldn't be committed: ${unsaved}`
         : ` Its work so far is on the local branch \`${build.branch}\`.`;
+      this.update(build, { stopped: true });
       return this.giveUp(build, `The build was stopped.${saved}`, "The build was stopped");
     }
     let sha = outcome.sha;
