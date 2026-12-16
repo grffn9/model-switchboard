@@ -49,6 +49,7 @@ import type {
   Complexity,
   Config,
   Decision,
+  Effort,
   FailureKind,
   InputMode,
   LimitUsage,
@@ -104,11 +105,15 @@ interface Prepared {
   attachments: Attachment[];
   hints: NonNullable<RunRequest["hints"]>;
   lastText: string;
+  /** What the task and complexity go by: the latest message without a frame around it. */
+  sizedText: string;
   /** What the decision model reads: your words, any library prompt, the conversation so far. */
   decisionInput: DecisionInput;
   injected: boolean;
   /** Set for agent mode: the folder the CLI works in. */
   folder?: string;
+  /** An agent run no one is reading, such as an autopilot build. */
+  unattended: boolean;
   /** A rerun: the model you picked runs with no fallback. */
   alone: boolean;
   tag?: CallTag;
@@ -476,6 +481,16 @@ export class Engine {
     ) {
       throw new RequestError("library needs a prompt name and text");
     }
+    const frame = hints.frame;
+    if (
+      frame !== undefined &&
+      (typeof frame?.name !== "string" || typeof frame.text !== "string")
+    ) {
+      throw new RequestError("frame needs a name and text");
+    }
+    if (hints.effortReason !== undefined && typeof hints.effortReason !== "string") {
+      throw new RequestError("effortReason must be text");
+    }
 
     // The decision model reads your own words apart from any library prompt framing them.
     const decisionInput: DecisionInput = {
@@ -498,14 +513,26 @@ export class Engine {
         decisionInput.library = { name: library.name, text };
       }
     }
+    let sizedText = last.content;
+    if (expanded === null && frame?.text.trim()) {
+      const text = frame.text.trim();
+      const at = last.content.indexOf(text);
+      // Only fixed instructions, so the decision model isn't told of them: just the request.
+      if (at >= 0) {
+        sizedText = (last.content.slice(0, at) + last.content.slice(at + text.length)).trim();
+        decisionInput.request = sizedText;
+      }
+    }
     return {
       messages,
       attachments,
       hints,
       lastText: last.content,
+      sizedText,
       decisionInput,
       injected,
       folder,
+      unattended: folder !== undefined && request.unattended === true,
       alone: request.alone === true,
       tag: checkTag(request.tag),
     };
@@ -626,7 +653,7 @@ export class Engine {
   }
 
   private async decide(prepared: Prepared, signal: AbortSignal): Promise<Decision> {
-    const { hints, attachments, messages, lastText } = prepared;
+    const { hints, attachments, messages, sizedText } = prepared;
     // One lookup for the whole decision: ranking, the decision model and any re-rank.
     const has = this.lookup();
     await this.refreshUsage(has);
@@ -637,8 +664,8 @@ export class Engine {
     const inFolder = prepared.folder !== undefined;
     // Work in a folder is coding work, whatever the prompt's wording suggests.
     const fixedTask = hints.task ?? (inFolder ? "code" : undefined);
-    let task = fixedTask ?? classify(lastText, modes);
-    let complexity = estimateComplexity(lastText);
+    let task = fixedTask ?? classify(sizedText, modes);
+    let complexity = estimateComplexity(sizedText);
     const forced = hints.backend && hints.backend !== "auto" ? hints.backend : null;
     let { ranked, excluded } = this.rank(
       task,
@@ -775,6 +802,22 @@ export class Engine {
 
   async route(request: RunRequest, signal: AbortSignal = new AbortController().signal) {
     return this.decide(await this.prepare(request), signal);
+  }
+
+  /**
+   * Why a backend runs at an effort, from the reason the run was given, saying so when the model
+   * doesn't take the level asked for and runs at the nearest it does.
+   */
+  private effortReason(
+    backend: RoutedBackend,
+    hints: Prepared["hints"],
+    effort: Effort | undefined,
+  ): string | undefined {
+    const reason = hints.effortReason?.trim();
+    if (!reason) return undefined;
+    const asked = hints.effort && hints.effort !== "auto" ? hints.effort : undefined;
+    if (!asked || !effort || effort === asked) return reason;
+    return `${reason}; ${effort} is the nearest level ${backend.label} takes`;
   }
 
   /**
@@ -952,12 +995,14 @@ export class Engine {
         decision.priority,
         prepared.hints.effort,
       );
+      const effortReason = this.effortReason(backend, prepared.hints, effort);
       yield {
         type: "attempt",
         backend: id,
         label: backend.label,
         attempt,
         effort: effort ?? null,
+        ...(effortReason && { effortReason }),
         startedAt: this.now(),
       };
 
@@ -976,6 +1021,7 @@ export class Engine {
           effort,
           signal,
           folder: prepared.folder,
+          unattended: prepared.unattended || undefined,
           instructions: this.instructions || undefined,
           tag: prepared.tag,
         },

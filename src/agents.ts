@@ -4,7 +4,7 @@
  */
 import type { Engine } from "./engine.ts";
 import type { SessionStore } from "./sessions.ts";
-import type { CallTag, ChatMessage, Decision, Effort, FailureKind } from "./types.ts";
+import type { CallTag, ChatMessage, Decision, Effort, FailureKind, RunHints } from "./types.ts";
 
 /** Which company made a model, read from its id, since one maker's models tend to be as slow. */
 const MAKERS: [RegExp, string][] = [
@@ -47,10 +47,12 @@ const ASK_EFFORT_AFTER_TIMEOUT: Effort = "medium";
 const REFUSALS: FailureKind[] = ["unavailable", "rate_limit", "auth"];
 
 /**
- * What a model answered and who it was, or why none did. `blocked` is set when no model could be
- * asked at all, so asking again finds the same until one is freed, such as by a limit resetting.
+ * What a model answered and who it was, by label and backend id, or why none did. `blocked` is set
+ * when no model could be asked at all, so asking again finds the same until one is freed, such as
+ * by a limit resetting.
  */
-export type Answer<T> = { result: T; label: string } | { why: string; blocked?: true };
+export type Answer<T> =
+  { result: T; label: string; backend: string } | { why: string; blocked?: true };
 
 export function message(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -174,7 +176,9 @@ export async function askable(
  * took and who gave it, or why none did. `live` runs before each model is asked and may throw to
  * stop. A model gets `timeoutMs` to answer; one that takes longer is stopped, and counts as a try.
  * The models after it think less, and its maker's other models go to the back of the line, since
- * they tend to be as slow. Every model asked is tagged with `tag`, for the ledger.
+ * they tend to be as slow. `prefer` names a backend to ask before the rest, such as the one that
+ * answered last time, when it's one that may take the question; otherwise it's left out. Every
+ * model asked is tagged with `tag`, for the ledger.
  */
 export async function askModels<T>(
   engine: Pick<Engine, "route" | "run" | "status">,
@@ -187,6 +191,7 @@ export async function askModels<T>(
     live?: () => void;
     timeoutMs?: number;
     tag?: CallTag;
+    prefer?: string;
   },
 ): Promise<Answer<T>> {
   const {
@@ -197,12 +202,15 @@ export async function askModels<T>(
     live = () => {},
     timeoutMs = ASK_TIMEOUT_MS,
     tag,
+    prefer,
   } = options;
   const messages: ChatMessage[] = [{ role: "user", content: prompt }];
   const hints = ASK_HINTS;
   const picked = await askable(engine, prompt, avoid, signal);
   if ("why" in picked) return { why: picked.why, blocked: true };
   const others = [...picked.candidates];
+  const preferred = others.findIndex((candidate) => candidate.id === prefer);
+  if (preferred > 0) others.unshift(...others.splice(preferred, 1));
   const models = backendModels(engine);
   const makerOf = (id: string) => modelMaker(models.get(id)?.model ?? id);
   let asked = 0;
@@ -238,7 +246,7 @@ export async function askModels<T>(
     if (refused) continue;
     asked += 1;
     const result = finished ? accept(text) : null;
-    if (result !== null) return { result, label: candidate.label };
+    if (result !== null) return { result, label: candidate.label, backend: candidate.id };
     if (!finished && limit.aborted) slow.add(makerOf(candidate.id));
   }
   return { why: noAnswer };
@@ -248,11 +256,14 @@ export interface AgentRun {
   reply: string;
   error: string | null;
   stopped: boolean;
+  /** The backend that ran last, and the effort it ran at, or null when none started. */
+  ran: { backend: string; effort: Effort | null } | null;
 }
 
 /**
  * Sends one prompt to a held agent-mode session and waits for its reply. `started` is told each
- * backend that takes part, as it starts. The turn's calls are tagged with `tag`, for the ledger.
+ * backend that takes part, as it starts. `hints` steer the run, such as its effort. The turn's
+ * calls are tagged with `tag`, for the ledger.
  */
 export async function runAgentTurn(
   sessions: Pick<SessionStore, "send" | "follow" | "get">,
@@ -260,20 +271,25 @@ export async function runAgentTurn(
   key: string,
   text: string,
   started: (backend: string) => void = () => {},
+  hints?: RunHints,
   tag?: CallTag,
 ): Promise<AgentRun> {
-  sessions.send(sessionId, { text, tag }, key);
+  sessions.send(sessionId, { text, ...(hints && { hints }), ...(tag && { tag }) }, key);
+  let ran: AgentRun["ran"] = null;
   for await (const event of sessions.follow(sessionId, 0)) {
-    if (event.type === "attempt") started(event.backend);
+    if (event.type !== "attempt") continue;
+    ran = { backend: event.backend, effort: event.effort };
+    started(event.backend);
   }
   const last = sessions.get(sessionId).messages.at(-1);
   if (last?.role !== "assistant") {
-    return { reply: "", error: "The run ended early", stopped: true };
+    return { reply: "", error: "The run ended early", stopped: true, ran };
   }
   return {
     reply: last.content,
     error: last.error ?? null,
     stopped: last.stopped === true,
+    ran,
   };
 }
 

@@ -16,12 +16,20 @@ import { askable, askModels, backendModels, message, modelMaker, runAgentTurn } 
 import type { AgentRun } from "./agents.ts";
 import type { Alert, Alerts } from "./alerts.ts";
 import type { Exec, RunCheck } from "./commands.ts";
+import { raiseEffort, sizeEffort } from "./effort.ts";
 import type { Engine } from "./engine.ts";
 import { folderName } from "./folders.ts";
 import type { SessionStore } from "./sessions.ts";
 import { buildJob, summarize } from "./token-usage.ts";
 import type { TokenSummary } from "./token-usage.ts";
-import type { AutopilotConfig, AutopilotRepo, CallTag } from "./types.ts";
+import type {
+  AutopilotConfig,
+  AutopilotRepo,
+  CallTag,
+  Effort,
+  GoalSize,
+  RunHints,
+} from "./types.ts";
 
 export { buildJob, modelMaker };
 
@@ -158,6 +166,8 @@ export interface Build {
   advice?: QuestionAdvice | null;
   /** Started by the app orchestrator, which asks you about the goal itself when it comes back. */
   forApp?: boolean;
+  /** How big the app orchestrator's planner said the goal is, which sets the first turn's effort. */
+  size?: GoalSize;
   startedAt: number;
   updatedAt: number;
 }
@@ -177,6 +187,8 @@ export interface Review {
    */
   verdict: "met" | "unmet" | "impossible" | "none";
   reviewer: string | null;
+  /** The backend id of the model that gave the verdict, so it can be asked first next time. */
+  backend?: string;
   /** The reviewer's findings, or why there was no review. */
   findings: string;
   /** Whether there was no verdict only because no model gave one in time, so asking again may. */
@@ -263,6 +275,12 @@ interface Outcome {
   sha: string | null;
 }
 
+/**
+ * What an agent's turn is, which sets its effort: the first of the build, one that keeps the
+ * level the turn before ran at, or a fix round that raises it after a failure.
+ */
+type Turn = { kind: "first" } | { kind: "keep" } | { kind: "raise"; after: string };
+
 /** Where a build's work is at, kept from one stretch of it to the next. */
 interface Run {
   worktree: string;
@@ -274,10 +292,17 @@ interface Run {
   description: string;
   /** The agent's session, once one has been needed. */
   session: { sessionId: string; key: string } | null;
+  /** The backend the agent's last turn ran on and the effort it ran at, when it had one. */
+  effort: { backend: string; effort: Effort } | null;
   /** Fix rounds used so far. */
   round: number;
-  /** The diff last found to meet the goal, so the same one isn't judged twice. */
-  met: { diff: string; review: Review } | null;
+  /**
+   * The diff last found to meet the goal and the commit it was judged at, so the same diff isn't
+   * judged twice and a later check is told what changed since.
+   */
+  met: { diff: string; review: Review; sha: string } | null;
+  /** The last verdict a model gave, so the next check of the build is told what it found. */
+  last: Review | null;
   /**
    * What came of asking Copilot to review the pull request before it merges, for the build's
    * note; null until it has been asked, or found not to be worth asking. It's asked once a build.
@@ -333,6 +358,8 @@ const MAX_CATCH_UPS = 5;
 const MAX_KEPT = 30;
 /** Bigger diffs are left unreviewed rather than cut, since a partial review could approve. */
 const MAX_REVIEW_DIFF = 200_000;
+/** The most of an earlier verdict's findings the next goal check is given. */
+const MAX_EARLIER_FINDINGS = 10_000;
 /** How long a pull request waits for Copilot's review before it merges without one. */
 const COPILOT_WAIT_MS = 15 * 60_000;
 /** How often GitHub is asked whether Copilot's review is in. */
@@ -392,6 +419,11 @@ function fenced(text: string, language = ""): string {
 
 function tail(text: string, max: number): string {
   return text.length > max ? `…${text.slice(-max)}` : text;
+}
+
+/** The start of a text, such as findings listed most important first, cut to `max` characters. */
+function head(text: string, max: number): string {
+  return text.length > max ? `${text.slice(0, max)}…` : text;
 }
 
 /** A pull request's number, from its URL. */
@@ -627,8 +659,8 @@ export function needsYouAlert(
   };
 }
 
-/** What the building agent is asked to do. */
-export function buildPrompt(input: {
+/** What a build prompt is made from. */
+export interface BuildPromptInput {
   repo: string;
   issue: Issue;
   goal: string;
@@ -644,14 +676,28 @@ export function buildPrompt(input: {
   resumed?: string | null;
   /** Whether the branch is behind the base, which merging in would conflict with. */
   behind?: boolean;
-}): string {
+}
+
+/** The name the router is given for autopilot's build instructions. */
+export const BUILD_FRAME = "Autopilot's build instructions";
+
+/**
+ * What the building agent is asked to do, in two parts: the fixed instructions that frame every
+ * build, then the goal and the issue. The router sizes the build by the second part alone, so the
+ * instructions don't make every goal look long and hard.
+ */
+export function buildParts(input: BuildPromptInput): { frame: string; request: string } {
   const { repo, issue, goal, branch, base, checks, locked = [], resumed, behind } = input;
   const where =
     typeof resumed === "string"
       ? `You are in a git worktree on branch ${branch}, which already has the commits of an earlier build toward this goal: carry on from them. The goal may have been refined since.`
       : `You are in a git worktree on branch ${branch}, made from ${base}.`;
   const background = withoutGoal(issue.body);
-  return [
+  // The epic planner lists the files a goal starts from under this heading, outside the goal.
+  const startHere = headingLevels(background.split(/\r?\n/)).some(
+    ({ level, title }) => level && /^start here:?$/i.test(title),
+  );
+  const frame = [
     `Work on GitHub issue #${issue.number} in ${repo} until its goal is met. ${where} No one is watching, so make the decisions yourself instead of asking questions.`,
     "",
     ...(resumed ? ["Why the earlier build stopped:", "", resumed.trim(), ""] : []),
@@ -661,18 +707,15 @@ export function buildPrompt(input: {
           "",
         ]
       : []),
-    "The goal is the definition of done, and its author agreed it before this build started. When you finish, the repo's checks run and a model from another company checks your diff against every point of the goal. Anything it finds unmet comes back to you.",
-    "",
-    "Goal:",
-    "",
-    goal,
-    "",
-    `Issue #${issue.number}: ${issue.title}`,
-    "",
-    background || "(The issue says nothing beyond its goal.)",
+    "The goal, which comes after these instructions, is the definition of done, and its author agreed it before this build started. When you finish, the repo's checks run and a model from another company checks your diff against every point of the goal. Anything it finds unmet comes back to you.",
     "",
     "How to work:",
     "- Work only in this folder, and follow the repo's AGENTS.md or CLAUDE.md if it has one.",
+    ...(startHere
+      ? [
+          "- Start with the files under the issue's Start here heading: read them first, and add the ones marked new where they're named. They're a starting point, not a limit: other files may need changing too.",
+        ]
+      : []),
     "- Commit in small, logical steps with clear messages. Don't push and don't open a pull request: Model Switchboard does that once the checks pass and the goal is met.",
     checks.length
       ? `- The checks are ${quoted(checks)}. Run them yourself before you finish.`
@@ -687,6 +730,22 @@ export function buildPrompt(input: {
     "- Do only what the goal asks. If it can't be met as written, because it contradicts itself or the code or needs a decision only its author can make, commit what you have and reply with only a line that starts GOAL QUESTION: and says what in the goal has to change. Never do that because the work is hard or slow.",
     `- When you are done, reply with only the pull request description. Follow the repo's pull request template if it has one (such as .github/pull_request_template.md), and include "Closes #${issue.number}". Refer to files by their path in the repo, such as src/app.ts, never by a path on this machine or a file:// link.`,
   ].join("\n");
+  const request = [
+    "Goal:",
+    "",
+    goal,
+    "",
+    `Issue #${issue.number}: ${issue.title}`,
+    "",
+    background || "(The issue says nothing beyond its goal.)",
+  ].join("\n");
+  return { frame, request };
+}
+
+/** What the building agent is asked to do: its instructions, then the goal and the issue. */
+export function buildPrompt(input: BuildPromptInput): string {
+  const { frame, request } = buildParts(input);
+  return `${frame}\n\n${request}`;
 }
 
 /** Sends a failed check back to the agent. */
@@ -826,6 +885,119 @@ export function copilotCredits(text: string): "available" | "used-up" | null {
   return quota.overage_permitted === false ? "used-up" : null;
 }
 
+/**
+ * Lockfiles, by name in any folder. A judge can't check them against a goal, and one new
+ * dependency can add thousands of their lines, so the goal check leaves them out.
+ */
+const LOCKFILES = [
+  "package-lock.json",
+  "npm-shrinkwrap.json",
+  "yarn.lock",
+  "pnpm-lock.yaml",
+  "bun.lock",
+  "bun.lockb",
+  "uv.lock",
+  "poetry.lock",
+  "Pipfile.lock",
+  "Cargo.lock",
+  "go.sum",
+  "Gemfile.lock",
+  "composer.lock",
+];
+
+/**
+ * Pathspecs for what the goal check leaves out: lockfiles, and files the repo's `.gitattributes`
+ * marks generated or without a diff. They're patterns rather than a list of paths, so a build
+ * that adds thousands of generated files can't make git's command line too long.
+ */
+const LEFT_OUT_PATHSPECS = [
+  ...LOCKFILES.map((name) => `:(exclude,glob)**/${name}`),
+  ":(exclude,attr:linguist-generated)",
+  ":(exclude,attr:linguist-generated=true)",
+  ":(exclude,attr:-diff)",
+];
+
+/** Why a file is left out of the goal check's diff. */
+export type LeftOutWhy = "lockfile" | "generated" | "no diff";
+
+/** A changed file left out of the goal check's diff, with its lines; null for a binary file. */
+export interface LeftOutFile {
+  path: string;
+  added: number | null;
+  removed: number | null;
+  why: LeftOutWhy;
+}
+
+/** The diff the goal check reads, and the changed files it leaves out. */
+export interface GoalDiff {
+  diff: string;
+  leftOut: LeftOutFile[];
+}
+
+/** Runs git in the checkout the diff is taken in, with `input` on its stdin. */
+export type GitIn = (args: string[], input?: string) => Promise<string>;
+
+/**
+ * The diff of `range`, such as `origin/main...<sha>`, that the goal check reads: without
+ * lockfiles or files the repo's `.gitattributes` marks `linguist-generated` or `-diff`, which it
+ * lists with their lines from `git diff --numstat` instead. Attributes are read as git reads them
+ * in the checkout, so the list and the diff always leave out the same files.
+ */
+export async function goalDiff(git: GitIn, range: string): Promise<GoalDiff> {
+  const counts = new Map<string, { added: number | null; removed: number | null }>();
+  // With -z and no renames, each file is "added<TAB>removed<TAB>path" and a NUL; "-" when binary.
+  const numstat = await git(["diff", "--numstat", "-z", "--no-renames", range]);
+  for (const record of numstat.split("\0")) {
+    const [added, removed, file] = record.split("\t");
+    if (!file || added === undefined || removed === undefined) continue;
+    counts.set(file, {
+      added: added === "-" ? null : Number(added),
+      removed: removed === "-" ? null : Number(removed),
+    });
+  }
+  const why = new Map<string, LeftOutWhy>();
+  const rest: string[] = [];
+  for (const file of counts.keys()) {
+    if (LOCKFILES.includes(file.slice(file.lastIndexOf("/") + 1))) why.set(file, "lockfile");
+    else rest.push(file);
+  }
+  if (rest.length) {
+    const fields = (
+      await git(
+        ["check-attr", "-z", "--stdin", "linguist-generated", "diff"],
+        `${rest.join("\0")}\0`,
+      )
+    ).split("\0");
+    for (let index = 0; index + 2 < fields.length; index += 3) {
+      const [file, attribute, value] = fields.slice(index, index + 3) as [string, string, string];
+      if (attribute === "linguist-generated" && (value === "set" || value === "true")) {
+        why.set(file, "generated");
+      } else if (attribute === "diff" && value === "unset" && !why.has(file)) {
+        why.set(file, "no diff");
+      }
+    }
+  }
+  const leftOut = [...counts]
+    .filter(([file]) => why.has(file))
+    .map(([file, lines]) => ({ path: file, ...lines, why: why.get(file) as LeftOutWhy }));
+  return { diff: await git(["diff", range, "--", ...LEFT_OUT_PATHSPECS]), leftOut };
+}
+
+const LEFT_OUT_REASONS: Record<LeftOutWhy, string> = {
+  lockfile: "a lockfile",
+  generated: "marked linguist-generated in .gitattributes",
+  "no diff": "marked -diff in .gitattributes",
+};
+
+/** One line on a file left out of the goal check's diff: its lines, and why. */
+function leftOutLine(file: LeftOutFile): string {
+  const lines =
+    file.added === null || file.removed === null
+      ? "binary"
+      : `+${file.added} -${file.removed} lines`;
+  return `- \`${file.path}\`: ${lines}, ${LEFT_OUT_REASONS[file.why]}`;
+}
+
 /** What the model that judges the build against its goal is asked. */
 export function goalCheckPrompt(input: {
   repo: string;
@@ -833,15 +1005,41 @@ export function goalCheckPrompt(input: {
   goal: string;
   checks: string[];
   diff: string;
+  /** Changed files left out of the diff, which the judge is told about. */
+  leftOut?: LeftOutFile[];
+  /** The last verdict on this build, met or not, whose findings the judge goes through again. */
+  previous?: Review | null;
+  /**
+   * The commit last judged to meet the goal, when the diff changed since, such as for Copilot's
+   * comments or to take in the base, with the changes since it; null when they're too large.
+   */
+  metAt?: { sha: string; changes: string | null } | null;
 }): string {
-  const { repo, issue, goal, checks, diff } = input;
+  const { repo, issue, goal, checks, diff, leftOut = [], previous, metAt } = input;
   const background = withoutGoal(issue.body);
+  const earlier =
+    previous && (previous.verdict === "met" || previous.verdict === "unmet") ? previous : null;
   return [
     `Check whether a pull request that an AI agent made meets its goal. The goal was agreed for GitHub issue #${issue.number} in ${repo}, and the issue is background.${checks.length ? ` The repo's checks (${quoted(checks)}) pass.` : ""}`,
     "",
     "For each point of the goal, decide whether this diff meets it. A real bug in the change, or a test weakened, skipped or deleted to get the checks to pass, also means the goal isn't met. Ignore style and naming unless they cause a bug, and don't ask for anything the goal doesn't.",
     "",
     "Start your answer with one line that is exactly VERDICT: MET, VERDICT: NOT MET or VERDICT: IMPOSSIBLE, then list your findings, most important first. For NOT MET, name each point that isn't met and what's missing. Use IMPOSSIBLE only when the goal can't be met as written, because it contradicts itself or the code or needs a decision only its author can make, and say what in the goal has to change. Never use it because the work is unfinished.",
+    ...(earlier
+      ? [
+          "",
+          earlier.verdict === "met"
+            ? `An earlier check of this pull request, by ${earlier.reviewer ?? "another model"}, gave VERDICT: MET. For each of its findings, say whether it still holds.`
+            : `An earlier check of this pull request, by ${earlier.reviewer ?? "another model"}, gave VERDICT: NOT MET, and the agent was asked to fix what it found. For each of its findings, say whether it's met now.`,
+          "Still judge every point of the goal against the whole diff, not only those findings. You may raise a finding the earlier check didn't, but only for a real bug or a point of the goal that isn't met.",
+        ]
+      : []),
+    ...(metAt
+      ? [
+          "",
+          `The goal was judged met at commit ${metAt.sha}. Since then the diff changed, to work through GitHub Copilot's review or to take in work merged into the base. Look hardest at those changes, which come before the whole diff below.`,
+        ]
+      : []),
     "",
     "Goal:",
     "",
@@ -850,10 +1048,36 @@ export function goalCheckPrompt(input: {
     `Issue #${issue.number}: ${issue.title}`,
     "",
     background || "(The issue says nothing beyond its goal.)",
+    ...(earlier
+      ? [
+          "",
+          "The earlier check's findings:",
+          "",
+          head(earlier.findings, MAX_EARLIER_FINDINGS) || "(It gave none.)",
+        ]
+      : []),
+    ...(metAt
+      ? [
+          "",
+          `Changes since ${metAt.sha}:`,
+          "",
+          metAt.changes === null
+            ? "(Too large to show beside the whole diff, so judge the whole diff.)"
+            : fenced(metAt.changes, "diff"),
+        ]
+      : []),
     "",
     "The diff:",
     "",
     fenced(diff, "diff"),
+    ...(leftOut.length
+      ? [
+          "",
+          "Left out of the diff, since they can't be checked against a goal. They changed, so don't count them as missing:",
+          "",
+          ...leftOut.map(leftOutLine),
+        ]
+      : []),
   ].join("\n");
 }
 
@@ -1644,11 +1868,17 @@ export class Autopilot {
    * daily cap, or builds toward it. A build after the goal came back to you carries on from the
    * last build's branch.
    */
-  private launch(info: RepoInfo, repo: AutopilotRepo, issue: Issue, forApp = false): Promise<void> {
+  private launch(
+    info: RepoInfo,
+    repo: AutopilotRepo,
+    issue: Issue,
+    app: { forApp: boolean; size?: GoalSize } = { forApp: false },
+  ): Promise<void> {
     const now = this.now();
     // The branch the last build left is carried on from, even across a new draft.
     const build = this.fresh(info, repo, issue, now);
-    if (forApp) build.forApp = true;
+    if (app.forApp) build.forApp = true;
+    if (app.size) build.size = app.size;
     const goal = goalOf(issue.body);
     if (goal) this.saved.started.push(now);
     else Object.assign(build, { state: "drafting", note: "Drafting a goal from the issue" });
@@ -1670,7 +1900,11 @@ export class Autopilot {
    * with the build once it is over, or null when it can't start now: paused, at a cap, shutting
    * down, already building, or with an issue update GitHub hasn't taken yet.
    */
-  async buildIssue(repo: AutopilotRepo, number: number): Promise<Build | null> {
+  async buildIssue(
+    repo: AutopilotRepo,
+    number: number,
+    options: { size?: GoalSize } = {},
+  ): Promise<Build | null> {
     // A build recovery is still handing back mustn't be confused with a new one.
     await this.recovering;
     if (!this.canLaunch()) return null;
@@ -1690,7 +1924,7 @@ export class Autopilot {
     const held = await this.heldForJudge(id, info, repo, now.issue);
     if (held) return structuredClone(held);
     if (!this.canLaunch() || !this.mayStart(id)) return null;
-    await this.launch(info, repo, now.issue, true);
+    await this.launch(info, repo, now.issue, { forApp: true, size: options.size });
     const build = last();
     // Shutting down mid-build leaves it in progress, for the next start to hand back.
     return build && !ACTIVE.includes(build.state) ? structuredClone(build) : null;
@@ -1829,8 +2063,10 @@ export class Autopilot {
         judgeFirst: judgeFirst && !behind,
         description: pr?.description ?? "",
         session: null,
+        effort: null,
         round: 0,
         met: null,
+        last: null,
         copilot: null,
         ask: null,
         published: null,
@@ -1978,6 +2214,38 @@ export class Autopilot {
   }
 
   /**
+   * The effort an agent's turn runs at, and why. The first turn of a goal the planner sized runs at
+   * the effort for its size; without a size, the router matches it to the goal. A fix round after
+   * failed checks or an unmet goal runs a level above the turn before, up to xhigh; other turns,
+   * such as Copilot's comments or catching up, keep the level the turn before ran at.
+   */
+  private turnEffort(
+    build: Build,
+    run: Run,
+    turn: Turn,
+  ): Pick<RunHints, "effort" | "effortReason"> {
+    const last = run.effort;
+    if (last && turn.kind === "keep") {
+      return { effort: last.effort, effortReason: "kept from the turn before" };
+    }
+    if (last && turn.kind === "raise") {
+      const backend = this.deps.engine.status().backends.find((entry) => entry.id === last.backend);
+      const effort = raiseEffort(backend?.efforts ?? [], last.effort);
+      return {
+        effort,
+        effortReason:
+          effort === last.effort
+            ? `kept at the highest level for a fix round, after ${turn.after}`
+            : `raised a level after ${turn.after}`,
+      };
+    }
+    if (build.size) {
+      return { effort: sizeEffort(build.size), effortReason: `goal sized ${build.size}` };
+    }
+    return { effort: "auto", effortReason: "matched to the goal's size" };
+  }
+
+  /**
    * The agent's rounds of work toward the goal. After each, the dashboard commits what the agent
    * left, runs the checks on that commit and, once they pass without changing any file, has a
    * model that didn't build it judge it against the goal. What fails or is unmet goes back to the
@@ -2005,8 +2273,10 @@ export class Autopilot {
         builders: build.builders && add(build.builders, id),
       });
     };
-    const start = (why: string | null) =>
-      buildPrompt({
+    /** The instructions framing the last full build prompt, which the router doesn't size. */
+    let frame = "";
+    const start = (why: string | null) => {
+      const parts = buildParts({
         repo: info.name,
         issue,
         goal,
@@ -2017,6 +2287,9 @@ export class Autopilot {
         resumed: why,
         behind,
       });
+      frame = parts.frame;
+      return `${parts.frame}\n\n${parts.request}`;
+    };
     // Copilot's comments, when it left some, come before anything else.
     let asked = run.ask;
     run.ask = null;
@@ -2026,6 +2299,8 @@ export class Autopilot {
     /** What the first turn is, in the ledger. Each turn after it is a fix round. */
     const first = asked ? "Copilot fix" : run.session ? "catch-up" : "build";
     const firstRound = run.round;
+    /** What the next turn is, which sets its effort: Copilot's comments and catching up keep it. */
+    let turn: Turn = asked || run.session ? { kind: "keep" } : { kind: "first" };
     for (let { round } = run; ; round += 1) {
       run.round = round;
       let agent: AgentRun | null = null;
@@ -2049,14 +2324,23 @@ export class Autopilot {
         run.session ??= this.openSession(build, issue, worktree);
         const { sessionId, key } = run.session;
         const stage = round === firstRound ? first : `fix round ${round}`;
+        const hints: RunHints = {
+          ...this.turnEffort(build, run, turn),
+          ...(frame && prompt.includes(frame) && { frame: { name: BUILD_FRAME, text: frame } }),
+        };
         agent = await runAgentTurn(
           this.deps.sessions,
           sessionId,
           key,
           prompt,
           joined,
+          hints,
           buildTag(build, stage),
         );
+        if (agent.ran) {
+          const { backend, effort } = agent.ran;
+          run.effort = effort ? { backend, effort } : null;
+        }
       }
       this.live();
       const outcome = (fields: Partial<Outcome>): Outcome => ({
@@ -2103,6 +2387,8 @@ export class Autopilot {
       if (touched.length) {
         if (round < fixRounds) {
           prompt = fixLockedPrompt(touched, info.base);
+          // Putting files back is no harder than the work was.
+          turn = { kind: "keep" };
           continue;
         }
         return outcome({
@@ -2120,6 +2406,7 @@ export class Autopilot {
       if (failed || changed.trim()) {
         if (round < fixRounds) {
           prompt = failed ? fixChecksPrompt(failed) : fixChangedFilesPrompt(changed);
+          turn = { kind: "raise", after: failed ? "failed checks" : "the checks changed files" };
           continue;
         }
         return outcome({
@@ -2139,6 +2426,7 @@ export class Autopilot {
       this.live();
       if (review.verdict === "unmet" && round < fixRounds) {
         prompt = fixGoalPrompt(review);
+        turn = { kind: "raise", after: "the goal was judged unmet" };
         continue;
       }
       const fields = { checks, review, sha };
@@ -2886,7 +3174,10 @@ export class Autopilot {
         "an earlier build of this branch didn't record every model that worked on it, so none can be sure it isn't judging its own work",
       );
     }
-    const diff = await this.git(["diff", `origin/${info.base}...${sha}`], run.worktree);
+    const { diff, leftOut } = await goalDiff(
+      (args, input) => this.git(args, run.worktree, input),
+      `origin/${info.base}...${sha}`,
+    );
     // Taking in other work left this build's own change as it was, and the checks pass on both.
     if (run.met?.diff === diff) return run.met.review;
     if (diff.length > MAX_REVIEW_DIFF) {
@@ -2894,17 +3185,40 @@ export class Autopilot {
         `the diff is ${diff.length.toLocaleString("en")} characters, too large to review`,
       );
     }
-    const answer = await this.ask(goalCheckPrompt({ repo: info.name, issue, goal, checks, diff }), {
+    let metAt: { sha: string; changes: string | null } | null = null;
+    if (run.met) {
+      const since = await goalDiff(
+        (args, input) => this.git(args, run.worktree, input),
+        `${run.met.sha}..${sha}`,
+      );
+      const fits = diff.length + since.diff.length <= MAX_REVIEW_DIFF;
+      metAt = { sha: run.met.sha, changes: fits ? since.diff : null };
+    }
+    const previous = run.last;
+    const prompt = goalCheckPrompt({
+      repo: info.name,
+      issue,
+      goal,
+      checks,
+      diff,
+      leftOut,
+      previous,
+      metAt,
+    });
+    const answer = await this.ask(prompt, {
       accept: parseVerdict,
       noAnswer: "no model that didn't build it gave a verdict",
       avoid: new Set(build.builders),
       tag: buildTag(build, "goal check"),
+      // Asked first, so a fix is judged by the model that asked for it when it's free.
+      ...(previous?.backend && { prefer: previous.backend }),
     });
     if ("why" in answer) {
       return { ...none(answer.why), askAgain: true, ...(answer.blocked && { blocked: true }) };
     }
-    const review: Review = { ...answer.result, reviewer: answer.label };
-    if (review.verdict === "met") run.met = { diff, review };
+    const review: Review = { ...answer.result, reviewer: answer.label, backend: answer.backend };
+    run.last = review;
+    if (review.verdict === "met") run.met = { diff, review, sha };
     return review;
   }
 
@@ -2922,11 +3236,12 @@ export class Autopilot {
     const goal = goalOf(issue.body);
     if (!build.noJudge || build.reuse !== "judge" || !build.builders || !goal) return null;
     try {
-      const diff = await this.git(
-        ["diff", `origin/${info.base}...refs/heads/${build.branch}`],
-        build.folder,
+      const { diff, leftOut } = await goalDiff(
+        (args, input) => this.git(args, build.folder, input),
+        `origin/${info.base}...refs/heads/${build.branch}`,
       );
-      const prompt = goalCheckPrompt({ repo: info.name, issue, goal, checks: repo.checks, diff });
+      const checks = repo.checks;
+      const prompt = goalCheckPrompt({ repo: info.name, issue, goal, checks, diff, leftOut });
       const picked = await askable(
         this.deps.engine,
         prompt,
@@ -2959,6 +3274,7 @@ export class Autopilot {
       noAnswer: string;
       avoid?: Set<string>;
       tag: CallTag;
+      prefer?: string;
     },
   ) {
     return askModels(this.deps.engine, prompt, {
@@ -3073,13 +3389,13 @@ export class Autopilot {
   }
 
   /** git keeps GitHub tokens, which a credential helper such as gh's may push with. */
-  private git(args: string[], cwd: string): Promise<string> {
+  private git(args: string[], cwd: string, input?: string): Promise<string> {
     this.live();
     const env = {
       ...withoutSecrets(this.deps.env ?? process.env, { keepGithubTokens: true }),
       GIT_TERMINAL_PROMPT: "0",
     };
-    return this.deps.exec("git", args, { cwd, env });
+    return this.deps.exec("git", args, { cwd, env, ...(input !== undefined && { input }) });
   }
 
   private gh(args: string[], cwd: string, input?: string): Promise<string> {

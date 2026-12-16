@@ -54,7 +54,7 @@ export function makeConfig(
       labelers: [],
       askMinutes: 3,
     },
-    apps: { folder: os.tmpdir(), private: true, maxGoals: 40, goalTries: 3 },
+    apps: { folder: os.tmpdir(), private: true, maxGoals: 40, goalTries: 3, planAhead: 0 },
   };
 }
 

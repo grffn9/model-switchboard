@@ -34,7 +34,8 @@ import type { FolderEntry } from "./folders.ts";
 import type { SessionStore } from "./sessions.ts";
 import { appJob, appTokens } from "./token-usage.ts";
 import type { TokenSummary } from "./token-usage.ts";
-import type { AppsConfig, AutopilotRepo } from "./types.ts";
+import { GOAL_SIZES } from "./types.ts";
+import type { AppsConfig, AutopilotRepo, GoalSize } from "./types.ts";
 
 export { appJob };
 
@@ -65,6 +66,8 @@ export interface AppGoal {
   issue: number;
   title: string;
   url: string;
+  /** How big the planner said it is, which sets the effort its build starts at. */
+  size?: GoalSize;
   /** Builds and rewrites so far, toward the goal tries the config allows. */
   tries: number;
   /** "closed" when its issue was closed without the orchestrator seeing it merge. */
@@ -85,6 +88,42 @@ export interface AppGoal {
   failures?: number;
   /** When it may next be worked on, after a failure or while builds are full. */
   retryAt?: number;
+  /** The files the planner said its build starts from, as its issue lists them. */
+  files?: StartFile[];
+}
+
+/** A file a goal's build should read or change first, or add where `path` says when it's new. */
+export interface StartFile {
+  path: string;
+  new: boolean;
+}
+
+/** A goal planned ahead. It isn't filed as an issue until it starts, so the plan can still change. */
+export interface QueuedGoal {
+  /** Names it in the needs of goals queued after it, until it's filed. */
+  key: string;
+  title: string;
+  text: string;
+  /** What must merge before it starts: `#12` for a filed goal, or the key of one queued before it. */
+  needs: string[];
+  /** How big the planner said it is, which sets the effort its build starts at. */
+  size?: GoalSize;
+  /** The files the planner said its build starts from. */
+  files?: StartFile[];
+}
+
+/**
+ * The goals a plan queued after the ones it started, in order. Each starts once what it needs has
+ * merged, with no plan in between, until something the plan was made from changes.
+ */
+export interface GoalQueue {
+  goals: QueuedGoal[];
+  /** A fingerprint of the charter it was planned from, so an edit plans again. Not the charter. */
+  charter: string;
+  /** The command the app check failed when it was planned, or null when only the judge found more. */
+  failing: string | null;
+  /** Why it's planned again before any more of it starts: a goal came back or failed. */
+  stale?: string | null;
 }
 
 /**
@@ -182,6 +221,10 @@ export interface App {
   decisions: { question: string; answer: string }[];
   /** What the last check of the whole app found, for the next plan. */
   findings: string | null;
+  /** The command the last check of the whole app failed, or null when its commands all passed. */
+  failing?: string | null;
+  /** Goals planned ahead, started as what they need merges. */
+  queue?: GoalQueue | null;
   /** Whether a goal merged since the check in progress began, so the app is checked again. */
   again?: boolean;
   /** Failures of the current step in a row: retried with a wait, then asked about. */
@@ -278,6 +321,8 @@ const REPO_NOTES = ["README.md", "AGENTS.md", "CLAUDE.md"];
 const MAX_NOTE = 12_000;
 const MAX_FINDINGS = 6_000;
 const MAX_FILES = 400;
+/** The most files a goal's issue lists for its build to start from. */
+const MAX_START_FILES = 8;
 /** The title of the pull request that brings a repo's tests in line with an edited charter. */
 const reviseTitle = (name: string) => `Bring ${name}'s tests in line`;
 /** The title of the pull request that fixes locked tests builds said were wrong. */
@@ -306,10 +351,22 @@ function fileList(names: string): string {
   return files.length > MAX_FILES ? `${shown}\n… and ${files.length - MAX_FILES} more` : shown;
 }
 
+/** A goal's files as a line of Markdown: each path in code, with the new ones marked. */
+function startLine(files: StartFile[]): string {
+  return files.map((file) => `\`${file.path}\`${file.new ? " (new)" : ""}`).join(", ");
+}
+
+/** The goals so far, with the files each one in progress starts from, to keep new goals apart. */
 function goalLines(goals: AppGoal[]): string {
   if (!goals.length) return "None yet.";
   const states = { merged: "merged", building: "in progress", closed: "closed unmerged" };
-  return goals.map((goal) => `- #${goal.issue} ${goal.title} (${states[goal.state]})`).join("\n");
+  return goals
+    .map((goal) => {
+      const files =
+        isBuilding(goal) && goal.files?.length ? `, starting from ${startLine(goal.files)}` : "";
+      return `- #${goal.issue} ${goal.title} (${states[goal.state]})${files}`;
+    })
+    .join("\n");
 }
 
 /** How a check failed, in a few words. */
@@ -507,8 +564,14 @@ export function planPrompt(input: {
   existing?: boolean;
   /** How many goals it may pick. */
   room?: number;
+  /** How many more it may queue after those; 0 queues none. */
+  ahead?: number;
+  /** Goals it queued when last asked, which it may keep, reorder or drop. */
+  queued?: QueuedGoal[];
+  /** Why it's asked again while goals it queued are left. */
+  why?: string | null;
 }): string {
-  const { room = 1 } = input;
+  const { room = 1, ahead = 0, queued = [] } = input;
   const building = input.goals.some(isBuilding);
   const beside = [
     ...(room > 1 ? ["every other goal you pick"] : []),
@@ -551,13 +614,21 @@ export function planPrompt(input: {
     "",
     ...(beside
       ? [
-          `Each goal you pick is built side by side with ${beside}, by agents that can't see each other's work. So it must be possible in the repo as it is now, needing nothing those goals add, and it shouldn't change the same files as they do. Leave out work that builds on one of them: you'll be asked again once it merges. ${building ? 'If nothing can be built side by side with them, reply with an empty "goals" list.' : "Pick one goal alone while everything else still depends on it, such as the app's foundations."}`,
+          `Each goal you pick is built side by side with ${beside}, by agents that can't see each other's work. So it must be possible in the repo as it is now, needing nothing those goals add, and it shouldn't change the same files as they do: give each goal's "files" and keep the lists apart${building ? ", away from the files the goals in progress start from" : ""}. Leave out work that builds on one of them: you'll be asked again once it merges. ${building ? 'If nothing can be built side by side with them, reply with an empty "goals" list.' : "Pick one goal alone while everything else still depends on it, such as the app's foundations."}`,
           "",
         ]
       : []),
-    `Reply with only a JSON object: {"goals": [{"title": "...", "goal": "..."}], "questions": ["..."]}, with ${room > 1 ? "the most useful goal first" : "one goal in the list"}.`,
+    ...(ahead > 0 ? queueLines(room, ahead, queued, input.why) : []),
+    `Reply with only a JSON object: {"goals": [{"title": "...", "goal": "...", "size": "small" | "medium" | "large", "files": [{"path": "..."}, {"path": "...", "new": true}]}],${ahead > 0 ? ' "queue": [{"title": "...", "goal": "...", "size": "...", "files": [{"path": "..."}], "needs": ["#12", 1]}],' : ""} "questions": ["..."]}, with ${room > 1 ? "the most useful goal first" : "one goal in the list"}.`,
     '- "title": the issue title, in the imperative, under 80 characters.',
     '- "goal": Markdown with one sentence on the end state, then "Done when:" and 2 to 7 points a reviewer can confirm from the diff and the check results, then "Out of scope:".',
+    '- "size": how much work the goal is for the agent that builds it, which sets how hard it thinks: "small" for a change to one or two files with an obvious approach, such as a fix or a small addition; "medium" for a feature across a few files; "large" for work that needs design, such as a new subsystem or a change across many files. Size it by the work, not by how much it matters. A goal sized too small costs a fix round, so size up when unsure.',
+    `- "files": up to ${MAX_START_FILES} paths from the list above that a build of the goal should read or change first, most important first, so it needn't search the repo for them. Name a file the goal should add by the path it should have, with "new": true. It's a starting point for the build, not part of the goal.`,
+    ...(ahead > 0
+      ? [
+          `- "queue": up to ${ahead} goal${ahead > 1 ? "s" : ""} to build next, in order, each with "files" and "needs". Leave it empty when what comes next isn't clear yet.`,
+        ]
+      : []),
     '- "questions": decisions only the author can make that the charter leaves open, one question each. Leave it empty when there are none.',
     ...(building
       ? []
@@ -565,9 +636,141 @@ export function planPrompt(input: {
   ].join("\n");
 }
 
+/**
+ * A goal the planner picked: its issue title, its text, how big it said it is, and the files its
+ * build starts from, when it gave them.
+ */
+export interface PlannedGoal {
+  title: string;
+  text: string;
+  size?: GoalSize;
+  files?: StartFile[];
+}
+
+/** What a planned goal needs merged first: a goal so far, one earlier in the reply, or one queued. */
+export type PlanNeed = { issue: number } | { goal: number } | { queued: number };
+
+/** A goal in a plan: a new one, or one queued before, by its number in the queue, kept as it is. */
+export type PlanGoal = (PlannedGoal | { queued: number }) & { needs?: PlanNeed[] };
+
 export interface Plan {
-  goals: { title: string; text: string }[];
+  /** Each goal, with its size and the files its build starts from when the planner gave them. */
+  goals: PlanGoal[];
+  /** Goals to build after those, when the planner was asked to queue some. */
+  queue?: PlanGoal[];
   questions: string[];
+}
+
+/** How the planner is asked to queue goals beyond the ones to start now. */
+function queueLines(
+  room: number,
+  ahead: number,
+  queued: QueuedGoal[],
+  why: string | null | undefined,
+): string[] {
+  const label = (need: string) => {
+    const at = queued.findIndex((goal) => goal.key === need);
+    return at === -1 ? need : `Q${at + 1}`;
+  };
+  const shown = queued.flatMap((goal, at) => [
+    `Q${at + 1}. ${goal.title}${goal.needs.length ? ` (needs ${goal.needs.map(label).join(", ")})` : ""}${goal.files?.length ? `, starting from ${startLine(goal.files)}` : ""}`,
+    "",
+    goal.text.trim(),
+    "",
+  ]);
+  return [
+    `Then queue up to ${ahead} more goal${ahead > 1 ? "s" : ""} to build after ${room > 1 ? "those" : "it"}, in the order to build them, so each starts as soon as what it needs has merged, without planning again. Queue only what the charter and the findings make clear now. A queued goal starts beside whatever else is being built once all its "needs" have merged, so list every goal it builds on or would change the same files as: "#12" for a goal so far, or the number of an earlier goal in your reply, counting the goals to start now from 1 and the queue on from there.`,
+    "",
+    ...(queued.length
+      ? [
+          "Goals you queued when last asked, not started yet:",
+          "",
+          ...shown,
+          `${why ? `You're asked again because ${why}. ` : ""}Keep, reorder or drop them: to keep one as it is, put {"queued": 1} in "goals" or "queue" in place of its title and goal, with "needs" if those change. One you leave out is dropped.`,
+          "",
+        ]
+      : []),
+  ];
+}
+
+/** What a goal of the plan needs: numbers for goals earlier in the reply, `#12`, or `Q1`. */
+function parseNeeds(value: unknown): PlanNeed[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  return value.flatMap((entry): PlanNeed[] => {
+    const text = typeof entry === "number" ? String(entry) : typeof entry === "string" ? entry : "";
+    const match = /^\s*(#|Q)?(\d+)\s*$/i.exec(text);
+    if (!match) return [];
+    const number = Number(match[2]);
+    if (!match[1]) return [{ goal: number }];
+    return [match[1] === "#" ? { issue: number } : { queued: number }];
+  });
+}
+
+/** The goals in one list of the planner's reply. */
+function planGoals(listed: unknown[]): PlanGoal[] {
+  return listed.flatMap((entry): PlanGoal[] => {
+    const { title, goal, queued, needs, size, files } = (entry ?? {}) as Record<string, unknown>;
+    const parsed = parseNeeds(needs);
+    const withNeeds = parsed ? { needs: parsed } : {};
+    if (typeof queued === "number" && Number.isInteger(queued) && queued > 0) {
+      return [{ queued, ...withNeeds }];
+    }
+    if (typeof title !== "string" || typeof goal !== "string") return [];
+    const picked: PlannedGoal = {
+      title: title.replace(/\s+/g, " ").trim().slice(0, 120),
+      text: goal.trim(),
+    };
+    if (!picked.title || !picked.text) return [];
+    // A size it doesn't know is left out, and the build sizes the goal itself.
+    const sized = typeof size === "string" ? size.trim().toLowerCase() : "";
+    if (GOAL_SIZES.includes(sized as GoalSize)) picked.size = sized as GoalSize;
+    const start = plannedFiles(files);
+    return [{ ...picked, ...(start.length && { files: start }), ...withNeeds }];
+  });
+}
+
+/**
+ * A path the planner named, as a path in the repo with forward slashes, or null when it isn't one:
+ * outside the repo, absolute, or with characters that would break the issue's list.
+ */
+function repoPath(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const file = raw
+    .trim()
+    .replaceAll("\\", "/")
+    .replace(/^(\.\/)+/, "");
+  if (!file || file.includes("`") || [...file].some((char) => char < " ")) return null;
+  if (/^([a-z]:)?\//i.test(file)) return null;
+  return file.split("/").includes("..") ? null : file;
+}
+
+/** The files a goal in the planner's reply starts from: repo paths, each once, at most eight. */
+function plannedFiles(listed: unknown): StartFile[] {
+  if (!Array.isArray(listed)) return [];
+  const files: StartFile[] = [];
+  for (const entry of listed) {
+    const named =
+      typeof entry === "string" ? { path: entry } : ((entry ?? {}) as Record<string, unknown>);
+    const file = repoPath(named.path);
+    if (!file || files.some((seen) => seen.path === file)) continue;
+    files.push({ path: file, new: named.new === true });
+    if (files.length === MAX_START_FILES) break;
+  }
+  return files;
+}
+
+/**
+ * The files a goal's issue lists: those on the base branch, whose files `tree` names one per line,
+ * and new ones a build may add, outside the locked folders. One marked new that is there already
+ * is listed as it is.
+ */
+export function startFiles(files: StartFile[], tree: string): StartFile[] {
+  const there = new Set(tree.split(/\r?\n/).filter(Boolean));
+  return files.flatMap((file) => {
+    if (there.has(file.path)) return [{ path: file.path, new: false }];
+    const locked = [LOCKED, LOCKED_SETUP].some((folder) => file.path.startsWith(folder));
+    return file.new && !locked ? [file] : [];
+  });
 }
 
 /**
@@ -581,15 +784,15 @@ export function parsePlan(text: string): Plan | null {
     ? data.questions.filter((entry): entry is string => typeof entry === "string" && !!entry.trim())
     : [];
   const listed: unknown[] = Array.isArray(data.goals) ? data.goals : [data];
-  const goals = listed.flatMap((entry) => {
-    const { title, goal } = (entry ?? {}) as Record<string, unknown>;
-    if (typeof title !== "string" || typeof goal !== "string") return [];
-    const picked = { title: title.replace(/\s+/g, " ").trim().slice(0, 120), text: goal.trim() };
-    return picked.title && picked.text ? [picked] : [];
-  });
+  const goals = planGoals(listed);
+  const queue = Array.isArray(data.queue) ? planGoals(data.queue) : [];
   const none = Array.isArray(data.goals) && !data.goals.length;
-  if (!goals.length && !questions.length && !none) return null;
-  return { goals, questions: questions.map((entry) => entry.trim()) };
+  if (!goals.length && !queue.length && !questions.length && !none) return null;
+  return {
+    goals,
+    ...(queue.length && { queue }),
+    questions: questions.map((entry) => entry.trim()),
+  };
 }
 
 /** What a model is asked when a goal came back: rewrite it from the charter, or ask you. */
@@ -1493,6 +1696,7 @@ export class Orchestrator {
       return;
     }
     failing.failures = 0;
+    if (goal) this.unsettle(app, `#${goal.issue} ${goal.title} failed`);
     this.ask(app, `${why}, ${failures} times in a row. Answer to try again.`, {
       kind: "retry",
       blocking: true,
@@ -1957,10 +2161,18 @@ export class Orchestrator {
     try {
       let next = prompt;
       for (let round = 0; ; round += 1) {
-        const run = await runAgentTurn(this.deps.sessions, session.id, key, next, undefined, {
-          job: appJob(app),
-          stage: "setup",
-        });
+        const run = await runAgentTurn(
+          this.deps.sessions,
+          session.id,
+          key,
+          next,
+          undefined,
+          undefined,
+          {
+            job: appJob(app),
+            stage: "setup",
+          },
+        );
         this.live();
         if (run.stopped) throw new Error("the setup agent was stopped");
         if (run.error) throw new Error(`the setup agent's run failed: ${run.error}`);
@@ -2204,6 +2416,7 @@ export class Orchestrator {
         this.update(app, {
           step: "plan",
           failures: 0,
+          failing: command,
           findings: `${howFailed(command, outcome)}. ${outputEnd(outcome)}`,
           note: acceptance
             ? "The acceptance tests don't pass yet. Planning what's next"
@@ -2245,6 +2458,8 @@ export class Orchestrator {
           step: "done",
           failures: 0,
           findings: null,
+          failing: null,
+          queue: null,
           finalPr,
           note: `Done: the acceptance tests pass, and ${answer.label} judged that the app meets its charter.${merge}`,
         });
@@ -2253,6 +2468,7 @@ export class Orchestrator {
       this.update(app, {
         step: "plan",
         failures: 0,
+        failing: null,
         findings: `The acceptance tests pass, but ${answer.label} judged that the app doesn't meet its charter yet:\n\n${tail(answer.result.findings, MAX_FINDINGS)}`,
         note: "The acceptance tests pass, but the charter isn't met yet. Planning what's next",
       });
@@ -2279,7 +2495,9 @@ export class Orchestrator {
 
   /**
    * Has a model pick the next goals from the charter, as many as there is room for beside the ones
-   * in progress, and files them as issues in the repo.
+   * in progress, and files them as issues in the repo. It may queue more to build after those,
+   * which start here as what they need merges, with no model asked, until something the queue was
+   * planned from changes.
    */
   private async plan(app: App): Promise<void> {
     const left = app.maxGoals - app.goals.length;
@@ -2294,21 +2512,35 @@ export class Orchestrator {
       );
       return;
     }
+    const ahead = this.deps.config.planAhead;
+    const charter = await this.charterText(app);
+    const queued = ahead > 0 ? (app.queue?.goals ?? []) : [];
     const files = await this.git(
       ["ls-tree", "-r", "--name-only", `origin/${app.base}`],
       app.folder,
     );
+    let why = queued.length ? this.replanWhy(app, charter) : null;
+    if (queued.length && !why) {
+      const ready = this.ready(app, files).slice(0, room);
+      for (const goal of ready) await this.file(app, goal, goal.key);
+      // What's left waits for the goals it needs, which are being built.
+      if (ready.length || building) return this.planned(app);
+      why = "none of them can start: what they need hasn't merged and isn't being built";
+    }
     const answer = await askModels(
       this.deps.engine,
       planPrompt({
         name: app.name,
-        charter: await this.charterText(app),
+        charter,
         goals: app.goals,
         findings: app.findings,
         files,
         waiting: app.questions.filter((question) => !question.answered).map((q) => q.text),
         existing: app.existing,
         room,
+        ahead,
+        queued,
+        why,
       }),
       {
         accept: parsePlan,
@@ -2322,12 +2554,31 @@ export class Orchestrator {
     this.live();
     if ("why" in answer) throw new Error(answer.why);
     const { questions } = answer.result;
-    const goals = answer.result.goals
-      .map((goal) => ({ ...goal, text: cleanDraft(goal.text) }))
-      .filter((goal) => goal.text)
-      .slice(0, room);
+    const picked = this.resolvePlan(app, answer.result, queued, files);
+    const goals = picked.now.slice(0, room);
+    // Goals picked beyond the room go first in the queue, since they need nothing more.
+    const queue = [...picked.now.slice(room), ...picked.queue].slice(0, ahead);
+    // What a goal cut from the plan was to give can't be waited for.
+    const kept = new Set([...goals, ...queue].map((goal) => goal.key));
+    this.update(app, {
+      // With planAhead at 0, a queue saved before is dropped, so nothing starts from it.
+      queue:
+        ahead > 0
+          ? {
+              goals: queue.map((goal) => ({
+                ...goal,
+                needs: goal.needs.filter((need) => need.startsWith("#") || kept.has(need)),
+              })),
+              charter: fingerprint(charter),
+              failing: app.failing ?? null,
+              stale: null,
+            }
+          : null,
+    });
+    // Queued goals that need nothing still being built start now too, in the room left.
+    const ready = this.ready(app, files).slice(0, room - goals.length);
     // Goals that were in progress may have merged meanwhile, which leaves something to check.
-    const idle = !goals.length && !app.again && !app.goals.some(isBuilding);
+    const idle = !goals.length && !ready.length && !app.again && !building;
     // A question you've been asked before isn't asked again.
     const asked = new Set(app.questions.map((question) => question.text.toLowerCase()));
     const fresh = questions.filter((question) => !asked.has(question.toLowerCase()));
@@ -2343,12 +2594,94 @@ export class Orchestrator {
       this.update(app, { note: `Waiting for you: ${first.text}` });
       return;
     }
-    for (const goal of goals) await this.file(app, goal);
+    for (const goal of goals) await this.file(app, goal, goal.key);
+    for (const goal of ready) await this.file(app, goal, goal.key);
     this.planned(app);
   }
 
-  /** Files a planned goal as an issue in the app's repo. */
-  private async file(app: App, goal: { title: string; text: string }): Promise<void> {
+  /**
+   * The goals of a plan to start now, and the ones it queues, each with a key and what it needs as
+   * keys of goals in the plan or `#12`. A goal kept from the queue keeps its key, and what it
+   * needed unless the plan says again. Needs on goals that aren't there, or that come
+   * later in the plan, are left out, since nothing could meet them.
+   */
+  private resolvePlan(
+    app: App,
+    plan: Plan,
+    queued: QueuedGoal[],
+    tree: string,
+  ): { now: QueuedGoal[]; queue: QueuedGoal[] } {
+    const all = [...plan.goals, ...(plan.queue ?? [])];
+    const keyed = all.map((goal) => {
+      const kept = "queued" in goal ? queued[goal.queued - 1] : undefined;
+      if ("queued" in goal && !kept) return null;
+      const title = kept ? kept.title : (goal as { title: string }).title;
+      const text = cleanDraft(kept ? kept.text : (goal as { text: string }).text);
+      const planned = (kept ?? goal) as PlannedGoal;
+      const files = startFiles(planned.files ?? [], tree);
+      const size = planned.size;
+      return text ? { key: kept?.key ?? randomUUID(), title, text, size, files, kept, goal } : null;
+    });
+    const filed = new Set(app.goals.map((goal) => `#${goal.issue}`));
+    const resolved = keyed.map((entry, at) => {
+      if (!entry) return null;
+      const earlier = new Set(keyed.slice(0, at).flatMap((other) => (other ? [other.key] : [])));
+      const named = entry.goal.needs?.map((need) => {
+        if ("issue" in need) return `#${need.issue}`;
+        if ("goal" in need) return keyed[need.goal - 1]?.key ?? "";
+        return queued[need.queued - 1]?.key ?? "";
+      });
+      const needs = (named ?? entry.kept?.needs ?? []).filter(
+        (need, index, list) =>
+          (filed.has(need) || earlier.has(need)) && list.indexOf(need) === index,
+      );
+      const { key, title, text, size, files } = entry;
+      return { key, title, text, needs, ...(size && { size }), ...(files.length && { files }) };
+    });
+    const present = (goals: (QueuedGoal | null)[]) =>
+      goals.filter((goal): goal is QueuedGoal => goal !== null);
+    const start = plan.goals.length;
+    return { now: present(resolved.slice(0, start)), queue: present(resolved.slice(start)) };
+  }
+
+  /**
+   * The queued goals whose needs have all merged, in order, with their files as the repo's files,
+   * `tree`, now have them: a file planned as new may have been added since.
+   */
+  private ready(app: App, tree: string): QueuedGoal[] {
+    const merged = new Set(
+      app.goals.filter((goal) => goal.state === "merged").map((goal) => `#${goal.issue}`),
+    );
+    return (app.queue?.goals ?? [])
+      .filter((goal) => goal.needs.every((need) => merged.has(need)))
+      .map((goal) => ({ ...goal, files: startFiles(goal.files ?? [], tree) }));
+  }
+
+  /** Why the goals queued ahead are planned again before more of them start, or null if not. */
+  private replanWhy(app: App, charter: string): string | null {
+    const queue = app.queue;
+    if (!queue) return null;
+    if (queue.stale) return queue.stale;
+    if (queue.charter !== fingerprint(charter)) return "the charter changed";
+    const failing = app.failing ?? null;
+    if (failing === queue.failing) return null;
+    return failing
+      ? `the app check now fails \`${failing}\``
+      : "the app check's commands now pass, and a model judged that the charter isn't met yet";
+  }
+
+  /** Has the goals queued ahead planned again before any more of them start. */
+  private unsettle(app: App, why: string): void {
+    if (app.queue && !app.queue.stale) app.queue.stale = why;
+  }
+
+  /**
+   * Files a planned goal as an issue in the app's repo, with the files its build starts from under
+   * a heading of their own, outside the goal, so they're background and never a point to meet. One
+   * from the queue leaves it, and goals queued after it that need it name it by its issue from then
+   * on.
+   */
+  private async file(app: App, goal: PlannedGoal, key: string | null = null): Promise<void> {
     const body = [
       `Planned by Model Switchboard toward the charter of ${app.name}, as one goal a single build can meet.`,
       "",
@@ -2356,6 +2689,16 @@ export class Orchestrator {
       "",
       goal.text,
       "",
+      ...(goal.files?.length
+        ? [
+            "## Start here",
+            "",
+            "The planner expects a build of this goal to read or change these files first, and to add the ones marked new. They're a starting point, not a requirement: other files may need changing too.",
+            "",
+            ...goal.files.map((file) => `- \`${file.path}\`${file.new ? " (new)" : ""}`),
+            "",
+          ]
+        : []),
     ].join("\n");
     const created = await this.gh(
       ["issue", "create", "--repo", app.repo ?? "", "--title", goal.title, "--body-file", "-"],
@@ -2364,19 +2707,31 @@ export class Orchestrator {
     );
     const url = created.match(/https:\/\/\S+\/issues\/(\d+)/);
     if (!url) throw new Error(`gh didn't say which issue it made: ${created.trim()}`);
+    const issue = Number(url[1]);
     app.goals.push({
-      issue: Number(url[1]),
+      issue,
       title: goal.title,
       url: url[0],
+      ...(goal.size && { size: goal.size }),
       tries: 0,
       state: "building",
+      ...(goal.files?.length && { files: goal.files }),
     });
+    if (key && app.queue) {
+      app.queue.goals = app.queue.goals
+        .filter((entry) => entry.key !== key)
+        .map((entry) => ({
+          ...entry,
+          needs: entry.needs.map((need) => (need === key ? `#${issue}` : need)),
+        }));
+    }
     this.save();
   }
 
   /** Records that a goal is over, and has the app checked: now, or after what it's doing. */
   private over(app: App, goal: AppGoal, state: "merged" | "closed"): void {
     goal.state = state;
+    if (state === "closed") this.unsettle(app, `#${goal.issue} ${goal.title} was closed unmerged`);
     const what =
       state === "merged" ? `Merged #${goal.issue} ${goal.title}` : `#${goal.issue} was closed`;
     this.update(
@@ -2416,7 +2771,7 @@ export class Orchestrator {
       autoMerge: true,
       ...(app.mergeInto && { base: app.base }),
     };
-    const build = await this.deps.autopilot.buildIssue(repo, goal.issue);
+    const build = await this.deps.autopilot.buildIssue(repo, goal.issue, { size: goal.size });
     this.live();
     if (!build) {
       goal.retryAt = this.now() + BUSY_WAIT_MS;
@@ -2430,6 +2785,7 @@ export class Orchestrator {
     if (build.state === "merged") return this.over(app, goal, "merged");
     this.pointToApp(app, build.sessionId);
     if (build.state === "refine-goal") {
+      this.unsettle(app, `#${goal.issue} ${goal.title} came back to be refined`);
       goal.handback = build.handback || build.note || "The build didn't say why.";
       goal.answered = false;
       if (build.lockedTest && (goal.repairs ?? 0) < MAX_REPAIRS) {
@@ -2453,6 +2809,7 @@ export class Orchestrator {
       this.say(app, `#${goal.issue}'s build stopped: ${build.note} Trying again.`);
       return;
     }
+    this.unsettle(app, `#${goal.issue} ${goal.title} failed to build`);
     this.ask(
       app,
       `#${goal.issue} ${goal.title} didn't build after ${goal.tries} tries. The last one stopped: ${build.note} Answer to try again.`,

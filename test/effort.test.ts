@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { chooseEffort } from "../src/effort.ts";
+import { chooseEffort, raiseEffort, sizeEffort } from "../src/effort.ts";
 import { makeBackend } from "./helpers.ts";
 
 const claude = makeBackend({ id: "c", efforts: ["low", "medium", "high", "xhigh", "max"] });
@@ -26,4 +26,23 @@ test("a chosen effort is used, clamped to the nearest level the model accepts", 
 
 test("a model without effort levels gets no effort", () => {
   assert.equal(chooseEffort(makeBackend({ id: "n" }), 3, "quality", "max"), undefined);
+});
+
+test("a goal's size sets its first turn's effort", () => {
+  assert.equal(sizeEffort("small"), "low");
+  assert.equal(sizeEffort("medium"), "medium");
+  assert.equal(sizeEffort("large"), "high");
+});
+
+test("a fix round raises effort one level the model takes, up to xhigh and never to max", () => {
+  const levels = claude.efforts;
+  assert.equal(raiseEffort(levels, "low"), "medium");
+  assert.equal(raiseEffort(levels, "high"), "xhigh");
+  assert.equal(raiseEffort(levels, "xhigh"), "xhigh");
+  assert.equal(raiseEffort(levels, "max"), "max", "never lowered");
+  // Levels the model doesn't take are skipped, and its highest below max is the top.
+  assert.equal(raiseEffort(["low", "high", "max"], "low"), "high");
+  assert.equal(raiseEffort(["low", "high", "max"], "high"), "high");
+  // A level between the model's own goes to the next it takes.
+  assert.equal(raiseEffort(["low", "high"], "medium"), "high");
 });

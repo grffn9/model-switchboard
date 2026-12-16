@@ -127,7 +127,7 @@ test("against real git, only main's own commits and your answers reach main, onc
   const file = path.join(base, "apps.json");
   let checks = 0;
   const deps = {
-    config: { folder: apps, private: true, maxGoals: 40, goalTries: 3 },
+    config: { folder: apps, private: true, maxGoals: 40, goalTries: 3, planAhead: 0 },
     engine,
     sessions: new SessionStore(engine, null),
     autopilot: {
@@ -248,7 +248,7 @@ test("shutting down mid-check leaves no checkout behind", async () => {
   let started!: () => void;
   const running = new Promise<void>((resolve) => (started = resolve));
   const orchestrator = new Orchestrator({
-    config: { folder: base, private: true, maxGoals: 40, goalTries: 3 },
+    config: { folder: base, private: true, maxGoals: 40, goalTries: 3, planAhead: 0 },
     engine,
     sessions: new SessionStore(engine, null),
     autopilot: { buildIssue: async () => null },
@@ -352,7 +352,13 @@ test("against real git, an epic in a repo of yours leaves your checkout exactly 
   });
   const worktrees = path.join(base, "worktrees3");
   const orchestrator = new Orchestrator({
-    config: { folder: path.join(base, "apps"), private: true, maxGoals: 40, goalTries: 3 },
+    config: {
+      folder: path.join(base, "apps"),
+      private: true,
+      maxGoals: 40,
+      goalTries: 3,
+      planAhead: 0,
+    },
     engine,
     sessions: new SessionStore(engine, null),
     autopilot: { buildIssue: async () => null },

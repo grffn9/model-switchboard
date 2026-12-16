@@ -12,6 +12,7 @@ import {
   cleanDraft,
   copilotCredits,
   fixChangedFilesPrompt,
+  goalCheckPrompt,
   goalOf,
   goalQuestion,
   lockedTestReport,
@@ -35,7 +36,7 @@ import type { CheckOutcome, Exec } from "../src/commands.ts";
 import { Engine } from "../src/engine.ts";
 import { SessionStore } from "../src/sessions.ts";
 import { BackendError } from "../src/types.ts";
-import type { AutopilotConfig, AutopilotRepo, RoutedInput } from "../src/types.ts";
+import type { AutopilotConfig, AutopilotRepo, Effort, RoutedInput } from "../src/types.ts";
 import { makeBackend, makeConfig, scriptedAdapters } from "./helpers.ts";
 import type { Script } from "./helpers.ts";
 
@@ -65,6 +66,8 @@ interface GitHubOptions {
   commits?: number;
   refs?: string[];
   diff?: string;
+  /** What `git diff --numstat` returns: the changed files with their lines. */
+  numstat?: string;
   nameStatus?: string;
   /** What each `git diff --name-status` returns in turn, before falling back to nameStatus. */
   nameStatuses?: string[];
@@ -250,6 +253,7 @@ function fakeGitHub(options: GitHubOptions = {}) {
       if (first === "diff" && args.includes("--name-status")) {
         return nameStatuses.shift() ?? options.nameStatus ?? "";
       }
+      if (first === "diff" && args.includes("--numstat")) return options.numstat ?? "";
       if (first === "diff") return options.diff ?? "diff --git a/x b/x\n+dark mode\n";
     }
     return "";
@@ -299,11 +303,15 @@ interface Setup {
   advice?: string[];
   /** Leave out the one model that may judge the builder's work. */
   noOtherJudge?: boolean;
+  /** Add another judge, ranked below the first, with what it replies in turn. */
+  secondJudge?: string[];
   checks?: CheckOutcome[];
   config?: Partial<AutopilotConfig>;
   /** Settings for the one repo autopilot watches, beside its folder and checks. */
   repo?: Partial<AutopilotRepo>;
   file?: string | null;
+  /** The effort levels the builder's model takes; none unless given. */
+  builderEfforts?: Effort[];
 }
 
 /** A clock tests can move on. */
@@ -313,7 +321,12 @@ function setup(options: Setup = {}) {
   const repo = tempDir("autopilot-repo-");
   const worktrees = path.join(tempDir("autopilot-data-"), "worktrees");
   const backends = [
-    makeBackend({ id: "builder", adapter: "claude-cli", model: "claude-opus-5-5" }),
+    makeBackend({
+      id: "builder",
+      adapter: "claude-cli",
+      model: "claude-opus-5-5",
+      efforts: options.builderEfforts ?? [],
+    }),
     // Ranks first for the review, but runs the builder's model on the builder's account.
     makeBackend({ id: "same-model", adapter: "claude-cli", model: "claude-opus-5-5" }),
     ...(options.noOtherJudge
@@ -326,6 +339,16 @@ function setup(options: Setup = {}) {
             skills: { code: 5, chat: 5 },
           }),
         ]),
+    ...(options.secondJudge
+      ? [
+          makeBackend({
+            id: "second-judge",
+            adapter: "gemini",
+            model: "gemini-4",
+            skills: { code: 3, chat: 3 },
+          }),
+        ]
+      : []),
   ];
   const reviews = inTurn(options.reviews ?? ["VERDICT: MET\n- The toggle is there."]);
   const drafts = inTurn(
@@ -342,6 +365,7 @@ function setup(options: Setup = {}) {
     builder: drafting(options.builder ?? inTurn(["Closes #12\n\nAdds a dark theme."])),
     "same-model": drafting(reviews),
     "other-model": drafting(reviews),
+    "second-judge": drafting(inTurn(options.secondJudge ?? ["VERDICT: MET"])),
   });
   const ledger = new UsageLedger(":memory:");
   ledgers.push(ledger);
@@ -443,7 +467,8 @@ test("a ready issue with a goal becomes a pull request that meets it, built in i
   ]);
   assert.equal(agentCalls()[0]?.input.folder, path.join(worktrees, WORKTREE));
   const prompt = lastPrompt(agentCalls()[0]!.input);
-  assert.ok(prompt.includes(`Goal:\n\n${GOAL}\n\nIssue #12: Add dark mode\n\nAdd a dark theme.\n`));
+  // The goal and the issue come last, after the instructions, so the router can size them alone.
+  assert.ok(prompt.endsWith(`Goal:\n\n${GOAL}\n\nIssue #12: Add dark mode\n\nAdd a dark theme.`));
   assert.equal(prompt.match(/dark theme toggle/g)?.length, 1, "the goal isn't repeated");
   assert.match(prompt, /made from main\./);
   assert.match(lastPrompt(agentCalls()[0]!.input), /Don't push and don't open a pull request/);
@@ -471,7 +496,12 @@ test("a ready issue with a goal becomes a pull request that meets it, built in i
     github.ran(/^git push origin c0ffee:refs\/heads\/switchboard\/12-add-dark-mode$/).length,
     1,
   );
-  assert.equal(github.ran(/^git diff origin\/main\.\.\.c0ffee$/).length, 1);
+  // The diff the judge read, with lockfiles and generated files left out.
+  assert.equal(
+    github.ran(/^git diff origin\/main\.\.\.c0ffee -- :\(exclude,glob\)\*\*\/package-lock\.json /)
+      .length,
+    1,
+  );
   const [pr] = github.prs;
   assert.ok(pr && !pr.args.includes("--draft"));
   assert.equal(pr.args[pr.args.indexOf("--title") + 1], "Add dark mode");
@@ -574,6 +604,72 @@ test("the panel shows a build's tokens by stage, from reported numbers only", as
   assert.equal("tokens" in (saved.builds[0] ?? {}), false);
 });
 
+test("a short goal wrapped in the build instructions is sized by the goal, not the instructions", async () => {
+  // With locked acceptance tests, as the app orchestrator's builds have, the rules run longest.
+  const { agentCalls, run } = setup({ repo: { locked: ["test/acceptance/"] } });
+  await run();
+  const first = agentCalls()[0]!.input;
+  assert.ok(lastPrompt(first).split(/\s+/).length > 400, "the instructions alone are long");
+  assert.ok(first.complexity < 3, `sized ${first.complexity}`);
+});
+
+const CLAUDE_EFFORTS: Effort[] = ["low", "medium", "high", "xhigh", "max"];
+
+/** The effort each of the builder's turns ran at, and why, as its session shows them. */
+function turnEfforts(sessions: SessionStore, build: Build | null | undefined) {
+  return sessions
+    .get(build?.sessionId ?? "")
+    .messages.filter((message) => message.role === "assistant")
+    .map((message) => `${message.effort}: ${message.effortReason}`);
+}
+
+test("the planner's size sets the first turn's effort, and each failed round raises it a level", async () => {
+  const failing = { ok: false, code: 1, output: "1 test failed" };
+  const { autopilot, deps, agentCalls, sessions } = setup({
+    builderEfforts: CLAUDE_EFFORTS,
+    config: { fixRounds: 3 },
+    checks: [failing],
+    reviews: ["VERDICT: UNMET\n- No toggle.", "VERDICT: MET\n- The toggle is there."],
+  });
+  const repo = deps.config.repos[0] as AutopilotRepo;
+  const build = await autopilot.buildIssue(repo, 12, { size: "small" });
+  assert.equal(build?.state, "pr-open");
+  assert.equal(build?.size, "small");
+  assert.deepEqual(
+    agentCalls().map((call) => call.input.effort),
+    ["low", "medium", "high"],
+  );
+  assert.deepEqual(turnEfforts(sessions, build), [
+    "low: goal sized small",
+    "medium: raised a level after failed checks",
+    "high: raised a level after the goal was judged unmet",
+  ]);
+});
+
+test("fix rounds stop raising effort at the model's highest level below max", async () => {
+  const failing = { ok: false, code: 1, output: "1 test failed" };
+  const { autopilot, deps, agentCalls } = setup({
+    builderEfforts: ["low", "medium", "high", "max"],
+    config: { fixRounds: 3 },
+    checks: [failing, failing],
+  });
+  const repo = deps.config.repos[0] as AutopilotRepo;
+  await autopilot.buildIssue(repo, 12, { size: "medium" });
+  assert.deepEqual(
+    agentCalls().map((call) => call.input.effort),
+    ["medium", "high", "high"],
+  );
+});
+
+test("a build with no planned size leaves the first turn's effort to the router, and says so", async () => {
+  const { agentCalls, sessions, run } = setup({ builderEfforts: CLAUDE_EFFORTS });
+  const build = await run();
+  // The goal and the issue run to about 30 words, which the router sizes as 2.
+  assert.equal(agentCalls()[0]?.input.complexity, 2);
+  assert.equal(agentCalls()[0]?.input.effort, "medium");
+  assert.deepEqual(turnEfforts(sessions, build), ["medium: matched to the goal's size"]);
+});
+
 test("checks that still fail after every fix round hand the goal back, with no PR", async () => {
   const failing = { ok: false, code: 2, output: "```\nError: broken\n```" };
   const { github, agentCalls, reviewCalls, run } = setup({ checks: [failing, failing, failing] });
@@ -608,6 +704,51 @@ test("goal points found unmet go back to the agent, then the goal is met", async
     /other-model checked the diff against the goal[\s\S]*The toggle isn't saved\./,
   );
   assert.match(github.prs[0]?.body ?? "", /\*\*Goal met\*\*, judged by other-model/);
+});
+
+test("a goal judged again after a fix round is told the last verdict and its findings", async () => {
+  const { reviewCalls, run } = setup({
+    reviews: ["VERDICT: NOT MET\n- The toggle isn't saved.", "VERDICT: MET"],
+  });
+  assert.equal((await run()).state, "pr-open");
+  const [first, second] = reviewCalls().map((call) => lastPrompt(call.input));
+  assert.doesNotMatch(first ?? "", /earlier check/i, "the first check starts cold");
+  assert.match(
+    second ?? "",
+    /An earlier check of this pull request, by other-model, gave VERDICT: NOT MET, and the agent was asked to fix what it found\. For each of its findings, say whether it's met now\./,
+  );
+  assert.match(second ?? "", /Still judge every point of the goal against the whole diff/);
+  assert.match(second ?? "", /only for a real bug or a point of the goal that isn't met/);
+  assert.match(second ?? "", /The earlier check's findings:\n\n- The toggle isn't saved\./);
+  assert.doesNotMatch(second ?? "", /judged met at commit/, "it was never met");
+});
+
+test("long earlier findings keep their start, where the most important ones are", () => {
+  const findings = `- The toggle isn't saved.\n${"- A minor point.\n".repeat(2_000)}`;
+  const prompt = goalCheckPrompt({
+    repo: "me/app",
+    issue: { number: 12, title: "Add dark mode", body: "", url: "https://x/12" },
+    goal: GOAL,
+    checks: [],
+    diff: "+dark mode\n",
+    previous: { verdict: "unmet", reviewer: "other-model", findings },
+  });
+  assert.match(prompt, /The earlier check's findings:\n\n- The toggle isn't saved\.\n/);
+  assert.ok(prompt.length < findings.length, "the findings are cut");
+});
+
+test("the judge that gave the last verdict is asked first when the build is judged again", async () => {
+  const { github, reviewCalls, run } = setup({
+    // The first-ranked judge gives no verdict, so the second gives it.
+    reviews: ["Hmm.", "VERDICT: MET"],
+    secondJudge: ["VERDICT: NOT MET\n- The toggle isn't saved.", "VERDICT: MET\n- Saved now."],
+  });
+  assert.equal((await run()).state, "pr-open");
+  assert.deepEqual(
+    reviewCalls().map((call) => call.backend),
+    ["other-model", "second-judge", "second-judge"],
+  );
+  assert.match(github.prs[0]?.body ?? "", /\*\*Goal met\*\*, judged by second-judge/);
 });
 
 test("with no model that may judge it, the PR opens as a draft that says it wasn't reviewed", async () => {
@@ -657,6 +798,11 @@ test("a build that found no judge waits for one without starting, then starts on
   assert.equal(blocked.view().startedToday, 0, "waiting isn't a build");
   assert.equal(held.github.ran(/^git worktree add/).length, 0);
   assert.equal(held.reviewCalls().length, 0);
+  // It weighed the diff the judge would read, with lockfiles and generated files left out.
+  assert.equal(
+    held.github.ran(/^git diff origin\/main\.\.\.refs\/heads\/\S+ -- :\(exclude,glob\)/).length,
+    1,
+  );
 
   // With a model free to judge it, the same record starts a build that only judges.
   const free = setup({ file, github: { openUntilMerged: true } });
@@ -1812,7 +1958,12 @@ test("Copilot's comments go to the agent, and its fix is checked, judged and pus
     if (file === "git" && args[0] === "rev-parse" && args[1] === "HEAD") {
       return `${heads[Math.min(agentCalls().length, 2) - 1]}\n`;
     }
-    if (file === "git" && args[0] === "diff" && !args.includes("--name-status")) {
+    if (
+      file === "git" &&
+      args[0] === "diff" &&
+      !args.includes("--name-status") &&
+      !args.includes("--numstat")
+    ) {
       return `+dark mode ${(diffs += 1)}\n`;
     }
     return github.exec(file, args, options);
@@ -1847,6 +1998,44 @@ test("Copilot's comments go to the agent, and its fix is checked, judged and pus
     github.ran(/^gh pr edit 99 .*--body-file/)[0]?.input ?? "",
     /Fixed the load order\./,
   );
+});
+
+test("a met build judged again after Copilot's fixes is told so, with the changes since", async () => {
+  const { deps, github, agentCalls, reviewCalls, run } = setup({
+    ...withCopilot({
+      reviewAfter: 1,
+      comments: [{ path: "src/theme.ts", line: 4, body: "This reads the setting too early." }],
+    }),
+    builder: inTurn(["Closes #12\n\nAdds a dark theme.", "Closes #12\n\nFixed the load order."]),
+  });
+  const heads = ["c0ffee", "f1x3d"];
+  deps.exec = async (file, args, options) => {
+    if (file === "git" && args[0] === "rev-parse" && args[1] === "HEAD") {
+      return `${heads[Math.min(agentCalls().length, 2) - 1]}\n`;
+    }
+    if (
+      file === "git" &&
+      args[0] === "diff" &&
+      !args.includes("--name-status") &&
+      !args.includes("--numstat")
+    ) {
+      if (args.includes("c0ffee..f1x3d")) return "+load the setting first\n";
+      return agentCalls().length > 1 ? "+dark mode, loaded in order\n" : "+dark mode\n";
+    }
+    return github.exec(file, args, options);
+  };
+  assert.equal((await run()).state, "merged");
+  assert.equal(reviewCalls().length, 2);
+  const [first, second] = reviewCalls().map((call) => lastPrompt(call.input));
+  assert.doesNotMatch(first ?? "", /judged met at commit/);
+  assert.match(
+    second ?? "",
+    /An earlier check of this pull request, by other-model, gave VERDICT: MET\. For each of its findings, say whether it still holds\./,
+  );
+  assert.match(second ?? "", /The earlier check's findings:\n\n- The toggle is there\./);
+  assert.match(second ?? "", /The goal was judged met at commit c0ffee\./);
+  assert.match(second ?? "", /Changes since c0ffee:\n\n```diff\n\+load the setting first\n```/);
+  assert.match(second ?? "", /The diff:\n\n```diff\n\+dark mode, loaded in order\n```/);
 });
 
 test("with Copilot's credits used up and extra spending off, the PR merges without asking it", async () => {
@@ -1925,6 +2114,35 @@ test("with no Copilot review in 15 minutes the PR merges, and the repo isn't ask
   github.labels.get(12)?.add(READY);
   await autopilot.buildIssue(repo, 12);
   assert.equal(github.ran(/--add-reviewer/).length, 2);
+});
+
+test("Copilot's comments are worked through at the effort the build is at", async () => {
+  const { autopilot, deps, github, agentCalls, sessions } = setup({
+    ...withCopilot({
+      reviewAfter: 1,
+      comments: [{ path: "src/theme.ts", line: 4, body: "This reads the setting too early." }],
+    }),
+    builderEfforts: CLAUDE_EFFORTS,
+    builder: inTurn(["Closes #12\n\nAdds a dark theme.", "Closes #12\n\nFixed the load order."]),
+  });
+  let diffs = 0;
+  deps.exec = async (file, args, options) => {
+    if (file === "git" && args[0] === "diff" && !args.includes("--name-status")) {
+      return `+dark mode ${(diffs += 1)}\n`;
+    }
+    return github.exec(file, args, options);
+  };
+  const repo = deps.config.repos[0] as AutopilotRepo;
+  const build = await autopilot.buildIssue(repo, 12, { size: "large" });
+  assert.equal(build?.state, "merged");
+  assert.deepEqual(
+    agentCalls().map((call) => call.input.effort),
+    ["high", "high"],
+  );
+  assert.deepEqual(turnEfforts(sessions, build), [
+    "high: goal sized large",
+    "high: kept from the turn before",
+  ]);
 });
 
 test("only Copilot's own app counts as Copilot, as a reviewer or as one already asked", async () => {
@@ -2141,11 +2359,53 @@ test("a goal met against an old base takes in the new one, and is checked again 
   assert.equal(github.ran(/^gh pr merge/).length, 1);
 });
 
+test("a diff over the size limit only for its lockfile is judged, with the lockfile listed", async () => {
+  const { deps, github, reviewCalls, run } = setup({
+    github: { numstat: "9000\t12\tpackage-lock.json\0" },
+  });
+  deps.exec = async (file, args, options) => {
+    if (
+      file === "git" &&
+      args[0] === "diff" &&
+      args[1] !== "--numstat" &&
+      !args.includes("--name-status")
+    ) {
+      const lockLeftOut = args.includes(":(exclude,glob)**/package-lock.json");
+      return `diff --git a/x b/x\n+dark mode\n${lockLeftOut ? "" : `+${"x".repeat(250_000)}\n`}`;
+    }
+    return github.exec(file, args, options);
+  };
+  const build = await run();
+  assert.equal(build.state, "pr-open");
+  assert.doesNotMatch(build.note, /too large/);
+  assert.equal(reviewCalls().length, 1);
+  const prompt = lastPrompt(reviewCalls()[0]!.input);
+  assert.ok(!prompt.includes("x".repeat(100)), "the lockfile's lines aren't sent");
+  assert.match(prompt, /^- `package-lock.json`: \+9000 -12 lines, a lockfile$/m);
+});
+
+test("a diff still over the size limit once its lockfiles are left out isn't judged", async () => {
+  const { deps, github, reviewCalls, run } = setup();
+  deps.exec = async (file, args, options) =>
+    file === "git" &&
+    args[0] === "diff" &&
+    args[1] !== "--numstat" &&
+    !args.includes("--name-status")
+      ? `+${"x".repeat(250_000)}\n`
+      : github.exec(file, args, options);
+  const build = await run();
+  assert.equal(reviewCalls().length, 0);
+  assert.match(build.note, /the diff is 250,002 characters, too large to review/);
+});
+
 test("a change that came out different once the base went in is judged again", async () => {
   const { deps, github, reviewCalls, run } = setup(baseMoves(1));
   let diffs = 0;
   deps.exec = async (file, args, options) =>
-    file === "git" && args[0] === "diff" && !args.includes("--name-status")
+    file === "git" &&
+    args[0] === "diff" &&
+    !args.includes("--name-status") &&
+    !args.includes("--numstat")
       ? `+dark mode ${(diffs += 1)}\n`
       : github.exec(file, args, options);
   assert.equal((await run()).state, "merged");
@@ -3003,6 +3263,30 @@ test("the agent is told to name files by their path in the repo", () => {
     }),
     /Refer to files by their path in the repo, such as src\/app\.ts, never by a path on this machine or a file:\/\/ link\./,
   );
+});
+
+test("a build starts from the files the issue's Start here section lists, as a starting point", () => {
+  const prompt = (body: string) =>
+    buildPrompt({
+      repo: "me/app",
+      issue: { number: 12, title: "T", body, url: "" },
+      goal: GOAL,
+      branch: "b",
+      base: "main",
+      checks: [],
+    });
+  const listed = prompt(
+    "Planned.\n\n## Goal\n\nStops exist.\n\n## Start here\n\nA starting point.\n\n- `src/app.ts`\n- `src/stops.ts` (new)\n",
+  );
+  assert.match(listed, /- `src\/app\.ts`\n- `src\/stops\.ts` \(new\)/);
+  assert.match(
+    listed,
+    /- Start with the files under the issue's Start here heading: read them first, and add the ones marked new where they're named\. They're a starting point, not a limit: other files may need changing too\./,
+  );
+  // An issue without the section builds as it did.
+  const plain = prompt("Planned.\n\n## Goal\n\nStops exist.\n");
+  assert.doesNotMatch(plain, /Start here/);
+  assert.doesNotMatch(prompt("## Goal\n\nStops exist.\n\n```\n## Start here\n```\n"), /Start with/);
 });
 
 test("a finished build can be removed from the list, and stays removed after a restart", () => {

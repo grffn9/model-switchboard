@@ -673,6 +673,55 @@ test("a library prompt from the picker is told apart only while it is unchanged"
   await assert.rejects(engine.route(ask("hi", { library: { name: "x" } as never })), RequestError);
 });
 
+/** Fixed instructions long and hard-sounding enough to size any prompt that holds them as 3. */
+const FRAME = `How to work: never refactor or migrate production code you weren't asked to. ${"Run the checks. ".repeat(150)}`;
+
+test("fixed instructions framing a request are left out of its size and the decision model's request", async () => {
+  const frame = { name: "Autopilot's build instructions", text: FRAME };
+  const request = "Goal:\n\nFix the typo in the README.";
+  const { engine } = setup(makeConfig(twoBackends()), {});
+  const sized = await engine.route(ask(`${FRAME}\n\n${request}`, { frame }));
+  assert.equal(sized.complexity, 1);
+  assert.equal(sized.task, "chat");
+
+  // Changed on the way, it no longer frames anything, so it counts.
+  const edited = FRAME.replace("never", "don't");
+  const changed = await engine.route(ask(`${edited}\n\n${request}`, { frame }));
+  assert.equal(changed.complexity, 3);
+
+  const jev = setup(withJev(), { jev: fails(new BackendError("unavailable", "x")) });
+  await jev.engine.route(ask(`${FRAME}\n\n${request}`, { frame }));
+  const state = sentState(jev.calls);
+  assert.equal(state.request, request);
+  assert.equal(state.libraryPrompt, undefined);
+
+  await assert.rejects(engine.route(ask("hi", { frame: { name: "x" } as never })), RequestError);
+});
+
+test("an effort's reason is sent with each attempt, saying when the model took a nearer level", async () => {
+  const backends = [
+    makeBackend({ id: "best", skills: { chat: 9 }, efforts: ["low", "medium", "high"] }),
+  ];
+  const { engine } = setup(makeConfig(backends), { best: replies("done") });
+  let events = await collect(
+    engine,
+    ask("hello", { effort: "medium", effortReason: "goal sized medium" }),
+  );
+  let attempt = eventOf(events, "attempt");
+  assert.equal(attempt?.effort, "medium");
+  assert.equal(attempt?.effortReason, "goal sized medium");
+
+  events = await collect(engine, ask("hello", { effort: "xhigh", effortReason: "raised" }));
+  attempt = eventOf(events, "attempt");
+  assert.equal(attempt?.effort, "high");
+  assert.equal(attempt?.effortReason, "raised; high is the nearest level best takes");
+
+  events = await collect(engine, ask("hello"));
+  assert.equal(eventOf(events, "attempt")?.effortReason, undefined);
+
+  await assert.rejects(engine.route(ask("hi", { effortReason: 3 as never })), RequestError);
+});
+
 test("usage is recorded with token cost", async () => {
   const backend = makeBackend({
     id: "paid",

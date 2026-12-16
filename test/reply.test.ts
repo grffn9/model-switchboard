@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { addToReply, emptyReply } from "../public/reply.js";
+import { addToReply, emptyReply, replyMeta } from "../public/reply.js";
 import { SessionStore } from "../src/sessions.ts";
 import { Engine } from "../src/engine.ts";
 import type { RunEvent } from "../src/types.ts";
@@ -84,4 +84,15 @@ test("a reply cut off by a limit is cleared, so only the next model's answer sho
 test("a fallback before any reply leaves the reply as it was", () => {
   const reply = fold([{ type: "fallback" }, text("answer")]);
   assert.equal(reply.text, "answer");
+});
+
+test("a reply's line names its model and effort, and why it ran at that effort when it was told", () => {
+  assert.equal(
+    replyMeta("Opus", "medium", "goal sized small"),
+    "Opus · Medium effort (goal sized small)",
+  );
+  assert.equal(replyMeta("Opus", "xhigh"), "Opus · Extra high effort");
+  // With no effort setting there's no level to explain.
+  assert.equal(replyMeta("Opus", null, "goal sized small"), "Opus");
+  assert.equal(replyMeta("", "high"), "");
 });

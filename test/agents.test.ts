@@ -74,7 +74,7 @@ test("models that can't take the question are skipped without using up a try", a
     ["e", answers("VERDICT: MET")],
   ]);
   const answer = await ask(engine);
-  assert.deepEqual(answer, { result: "VERDICT: MET", label: "e" });
+  assert.deepEqual(answer, { result: "VERDICT: MET", label: "e", backend: "e" });
   assert.deepEqual(asked(), ["a", "b", "c", "d", "e"]);
 });
 
@@ -97,7 +97,7 @@ test("a model that runs past the limit is stopped, counts as a try, and the next
   ]);
   const started = Date.now();
   const answer = await ask(engine, undefined, 50);
-  assert.deepEqual(answer, { result: "VERDICT: MET", label: "quick" });
+  assert.deepEqual(answer, { result: "VERDICT: MET", label: "quick", backend: "quick" });
   assert.deepEqual(asked(), ["slow", "quick"]);
   assert.ok(Date.now() - started < 2_000, "it didn't wait for anything longer than the limit");
 
@@ -146,7 +146,7 @@ test("after a timeout, another maker's model is asked next, and at a lower effor
     signal: new AbortController().signal,
     timeoutMs: 50,
   });
-  assert.deepEqual(answer, { result: "VERDICT: MET", label: "grok" });
+  assert.deepEqual(answer, { result: "VERDICT: MET", label: "grok", backend: "grok" });
   assert.deepEqual(
     calls.map((call) => [call.backend, call.input.effort]),
     [
@@ -171,7 +171,11 @@ test("a slow maker's other models are still asked when there is no one else", as
     env: {},
     hasCommand: () => true,
   });
-  assert.deepEqual(await ask(engine, undefined, 50), { result: "VERDICT: MET", label: "fable" });
+  assert.deepEqual(await ask(engine, undefined, 50), {
+    result: "VERDICT: MET",
+    label: "fable",
+    backend: "fable",
+  });
   assert.deepEqual(
     calls.map((call) => call.backend),
     ["opus", "fable"],
@@ -220,11 +224,43 @@ test("models an account-wide refusal paused aren't tries either", async () => {
     env: {},
     hasCommand: () => true,
   });
-  assert.deepEqual(await ask(engine), { result: "VERDICT: MET", label: "e" });
+  assert.deepEqual(await ask(engine), { result: "VERDICT: MET", label: "e", backend: "e" });
   assert.deepEqual(
     calls.map((call) => call.backend),
     ["a", "e"],
   );
+});
+
+test("a preferred model is asked first, and says who answered", async () => {
+  const { engine, asked } = engineFor([
+    ["a", answers("VERDICT: NOT MET")],
+    ["b", answers("VERDICT: MET")],
+  ]);
+  const answer = await askModels(engine, "Judge this.", {
+    accept: (text) => (text.startsWith("VERDICT") ? text : null),
+    noAnswer: "no verdict",
+    signal: new AbortController().signal,
+    prefer: "b",
+  });
+  assert.deepEqual(answer, { result: "VERDICT: MET", label: "b", backend: "b" });
+  assert.deepEqual(asked(), ["b"]);
+});
+
+test("a preferred model that may not take the question is passed over", async () => {
+  const { engine, asked } = engineFor([
+    ["a", answers("VERDICT: NOT MET")],
+    ["b", answers("VERDICT: MET")],
+    ["c", answers("VERDICT: MET")],
+  ]);
+  const answer = await askModels(engine, "Judge this.", {
+    accept: (text) => (text.startsWith("VERDICT") ? text : null),
+    noAnswer: "no verdict",
+    signal: new AbortController().signal,
+    avoid: new Set(["b"]),
+    prefer: "b",
+  });
+  assert.deepEqual(answer, { result: "VERDICT: NOT MET", label: "a", backend: "a" });
+  assert.deepEqual(asked(), ["a"], "the rest are asked in the usual order");
 });
 
 /** Backends by id, each `[account, model, extra settings]`, ranked in the order given. */

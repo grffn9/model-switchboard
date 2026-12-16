@@ -53,6 +53,10 @@ export type Priority = (typeof PRIORITIES)[number];
 
 export type Complexity = 1 | 2 | 3;
 
+/** How big a planned goal is, as the app orchestrator's planner sizes it. */
+export const GOAL_SIZES = ["small", "medium", "large"] as const;
+export type GoalSize = (typeof GOAL_SIZES)[number];
+
 /** A backend with the scores the router ranks it by, read from the config's backend extras. */
 export interface RoutedBackend extends Backend {
   trust: "high" | "low";
@@ -155,6 +159,11 @@ export interface AppsConfig {
   maxGoals: number;
   /** Builds and rewrites a goal gets before it comes to you. */
   goalTries: number;
+  /**
+   * Goals a plan queues beyond the ones it starts, each started as what it needs merges, with no
+   * plan in between. 0 plans again after every merge.
+   */
+  planAhead: number;
 }
 
 export interface Config {
@@ -181,6 +190,15 @@ export interface RunHints {
    * own words. Ignored unless the prompt still contains `text` unchanged.
    */
   library?: { name: string; text: string };
+  /**
+   * Fixed instructions wrapped around the request, such as autopilot's build rules. The decision
+   * model, the task and the complexity all go by the request without them, so they don't make
+   * every prompt they wrap look long and hard. Ignored unless the prompt still contains `text`
+   * unchanged.
+   */
+  frame?: { name: string; text: string };
+  /** Why the effort is what it is, shown beside it on the reply, such as "goal sized small". */
+  effortReason?: string;
 }
 
 /**
@@ -201,6 +219,12 @@ export interface RunRequest {
    * they run inside this folder with their tools on. Unset, it is a tool-free chat.
    */
   folder?: string;
+  /**
+   * Agent mode only: no one is reading this run, as in an autopilot build or an orchestrator
+   * setup run. Claude Code then runs lean: its default output style, only the folder's own
+   * .mcp.json, and a prompt cache shared across worktrees. Hooks and CLAUDE.md still load.
+   */
+  unattended?: boolean;
   /**
    * Runs only the model in hints.backend, with no fallback even on a limit, as a rerun does: you
    * asked for that model's answer to compare. A model picked in the Model menu falls back on a
@@ -293,6 +317,8 @@ export type RunEvent =
       label: string;
       attempt: number;
       effort: Effort | null;
+      /** Why it runs at that effort, when the run was told. */
+      effortReason?: string;
       /** So a page that opens mid-run can show how long the model has been working. */
       startedAt: number;
     }
