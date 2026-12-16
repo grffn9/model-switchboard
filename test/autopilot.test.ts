@@ -64,6 +64,8 @@ interface GitHubOptions {
   commits?: number;
   refs?: string[];
   diff?: string;
+  /** What `git diff --numstat` returns: the changed files with their lines. */
+  numstat?: string;
   nameStatus?: string;
   /** What each `git diff --name-status` returns in turn, before falling back to nameStatus. */
   nameStatuses?: string[];
@@ -249,6 +251,7 @@ function fakeGitHub(options: GitHubOptions = {}) {
       if (first === "diff" && args.includes("--name-status")) {
         return nameStatuses.shift() ?? options.nameStatus ?? "";
       }
+      if (first === "diff" && args.includes("--numstat")) return options.numstat ?? "";
       if (first === "diff") return options.diff ?? "diff --git a/x b/x\n+dark mode\n";
     }
     return "";
@@ -475,7 +478,12 @@ test("a ready issue with a goal becomes a pull request that meets it, built in i
     github.ran(/^git push origin c0ffee:refs\/heads\/switchboard\/12-add-dark-mode$/).length,
     1,
   );
-  assert.equal(github.ran(/^git diff origin\/main\.\.\.c0ffee$/).length, 1);
+  // The diff the judge read, with lockfiles and generated files left out.
+  assert.equal(
+    github.ran(/^git diff origin\/main\.\.\.c0ffee -- :\(exclude,glob\)\*\*\/package-lock\.json /)
+      .length,
+    1,
+  );
   const [pr] = github.prs;
   assert.ok(pr && !pr.args.includes("--draft"));
   assert.equal(pr.args[pr.args.indexOf("--title") + 1], "Add dark mode");
@@ -673,6 +681,11 @@ test("a build that found no judge waits for one without starting, then starts on
   assert.equal(blocked.view().startedToday, 0, "waiting isn't a build");
   assert.equal(held.github.ran(/^git worktree add/).length, 0);
   assert.equal(held.reviewCalls().length, 0);
+  // It weighed the diff the judge would read, with lockfiles and generated files left out.
+  assert.equal(
+    held.github.ran(/^git diff origin\/main\.\.\.refs\/heads\/\S+ -- :\(exclude,glob\)/).length,
+    1,
+  );
 
   // With a model free to judge it, the same record starts a build that only judges.
   const free = setup({ file, github: { openUntilMerged: true } });
@@ -1827,7 +1840,12 @@ test("Copilot's comments go to the agent, and its fix is checked, judged and pus
     if (file === "git" && args[0] === "rev-parse" && args[1] === "HEAD") {
       return `${heads[Math.min(agentCalls().length, 2) - 1]}\n`;
     }
-    if (file === "git" && args[0] === "diff" && !args.includes("--name-status")) {
+    if (
+      file === "git" &&
+      args[0] === "diff" &&
+      !args.includes("--name-status") &&
+      !args.includes("--numstat")
+    ) {
       return `+dark mode ${(diffs += 1)}\n`;
     }
     return github.exec(file, args, options);
@@ -2184,11 +2202,53 @@ test("a goal met against an old base takes in the new one, and is checked again 
   assert.equal(github.ran(/^gh pr merge/).length, 1);
 });
 
+test("a diff over the size limit only for its lockfile is judged, with the lockfile listed", async () => {
+  const { deps, github, reviewCalls, run } = setup({
+    github: { numstat: "9000\t12\tpackage-lock.json\0" },
+  });
+  deps.exec = async (file, args, options) => {
+    if (
+      file === "git" &&
+      args[0] === "diff" &&
+      args[1] !== "--numstat" &&
+      !args.includes("--name-status")
+    ) {
+      const lockLeftOut = args.includes(":(exclude,glob)**/package-lock.json");
+      return `diff --git a/x b/x\n+dark mode\n${lockLeftOut ? "" : `+${"x".repeat(250_000)}\n`}`;
+    }
+    return github.exec(file, args, options);
+  };
+  const build = await run();
+  assert.equal(build.state, "pr-open");
+  assert.doesNotMatch(build.note, /too large/);
+  assert.equal(reviewCalls().length, 1);
+  const prompt = lastPrompt(reviewCalls()[0]!.input);
+  assert.ok(!prompt.includes("x".repeat(100)), "the lockfile's lines aren't sent");
+  assert.match(prompt, /^- `package-lock.json`: \+9000 -12 lines, a lockfile$/m);
+});
+
+test("a diff still over the size limit once its lockfiles are left out isn't judged", async () => {
+  const { deps, github, reviewCalls, run } = setup();
+  deps.exec = async (file, args, options) =>
+    file === "git" &&
+    args[0] === "diff" &&
+    args[1] !== "--numstat" &&
+    !args.includes("--name-status")
+      ? `+${"x".repeat(250_000)}\n`
+      : github.exec(file, args, options);
+  const build = await run();
+  assert.equal(reviewCalls().length, 0);
+  assert.match(build.note, /the diff is 250,002 characters, too large to review/);
+});
+
 test("a change that came out different once the base went in is judged again", async () => {
   const { deps, github, reviewCalls, run } = setup(baseMoves(1));
   let diffs = 0;
   deps.exec = async (file, args, options) =>
-    file === "git" && args[0] === "diff" && !args.includes("--name-status")
+    file === "git" &&
+    args[0] === "diff" &&
+    !args.includes("--name-status") &&
+    !args.includes("--numstat")
       ? `+dark mode ${(diffs += 1)}\n`
       : github.exec(file, args, options);
   assert.equal((await run()).state, "merged");

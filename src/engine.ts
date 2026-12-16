@@ -111,6 +111,8 @@ interface Prepared {
   injected: boolean;
   /** Set for agent mode: the folder the CLI works in. */
   folder?: string;
+  /** An agent run no one is reading, such as an autopilot build. */
+  unattended: boolean;
   /** A rerun: the model you picked runs with no fallback. */
   alone: boolean;
 }
@@ -509,6 +511,7 @@ export class Engine {
       decisionInput,
       injected,
       folder,
+      unattended: folder !== undefined && request.unattended === true,
       alone: request.alone === true,
     };
   }
@@ -990,6 +993,7 @@ export class Engine {
           effort,
           signal,
           folder: prepared.folder,
+          unattended: prepared.unattended || undefined,
           instructions: this.instructions || undefined,
         },
         (event) => {

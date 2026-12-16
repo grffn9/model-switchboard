@@ -362,6 +362,8 @@ export class SessionStore {
       attachments,
       hints: input.hints,
       folder: session.folder ?? undefined,
+      // A held session is an autopilot build or orchestrator run, which no one is reading.
+      unattended: Boolean(session.held),
     });
   }
 
