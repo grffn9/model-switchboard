@@ -54,6 +54,10 @@ export const execText: Exec = (file, args, { cwd, input, env, timeoutMs = 5 * 60
         reject(new ExecError(`${file} ${args[0] ?? ""} failed: ${lastLines(output)}`, output));
       },
     );
+    // A program that ends without reading its input, such as a git command that doesn't read
+    // stdin, closes the pipe under the write. That EPIPE (or the like) says nothing the program's
+    // own exit code and output don't, and unhandled it would end the whole process.
+    child.stdin?.on("error", () => {});
     child.stdin?.end(input ?? "");
   });
 
