@@ -97,6 +97,8 @@ interface CopilotOptions {
   comments?: { path: string; line: number | null; body: string }[];
   /** Who is already asked to review, such as Copilot by a repo that asks on every pull request. */
   requested?: { login: string; type: string }[];
+  /** The pull request's timeline events, oldest first, such as a repo's rule asking Copilot. */
+  timeline?: Record<string, unknown>[];
   /** Who the review comes from: Copilot's app, unless given. */
   reviewer?: { login: string; type: string };
 }
@@ -170,6 +172,9 @@ function fakeGitHub(options: GitHubOptions = {}) {
       if (first === "api" && endpoint?.endsWith("/requested_reviewers")) {
         const users = copilot.requested ?? [];
         return JSON.stringify({ users, teams: [] });
+      }
+      if (first === "api" && endpoint?.endsWith("/timeline")) {
+        return JSON.stringify([copilot.timeline ?? []]);
       }
       if (first === "api" && /\/reviews\/\d+\/comments$/.test(endpoint ?? "")) {
         const comments = (copilot.comments ?? []).map((comment, index) => ({
@@ -2143,6 +2148,46 @@ test("Copilot's comments are worked through at the effort the build is at", asyn
     "high: goal sized large",
     "high: kept from the turn before",
   ]);
+});
+
+/** Copilot's bot account as a pull request's timeline names it. */
+const COPILOT_BOT = { login: "Copilot", type: "Bot" };
+/** Timeline events: the commit being merged pushed, and Copilot asked or no longer asked. */
+const pushedEvent = (sha = SHA) => ({ event: "committed", sha });
+const askedEvent = (reviewer = COPILOT_BOT) => ({
+  event: "review_requested",
+  requested_reviewer: reviewer,
+});
+const unaskedEvent = { event: "review_request_removed", requested_reviewer: COPILOT_BOT };
+
+test("Copilot asked by the repo's own rule, pending on the timeline, isn't asked again", async () => {
+  const { github, run } = setup(
+    withCopilot({ timeline: [pushedEvent(), askedEvent()], reviewAfter: 2 }),
+  );
+  const build = await run();
+  assert.equal(build.state, "merged");
+  assert.equal(github.ran(/--add-reviewer/).length, 0);
+  assert.equal(
+    github.ran(/^gh api --paginate --slurp repos\/me\/app\/issues\/99\/timeline/).length,
+    1,
+  );
+  assert.match(build.note, /Copilot reviewed it and left no comments\.$/);
+});
+
+test("a Copilot request that was removed, already answered or made before the push doesn't count", async () => {
+  const timelines = [
+    [pushedEvent(), askedEvent(), unaskedEvent],
+    [pushedEvent(), askedEvent(), { event: "reviewed", user: COPILOT_BOT, commit_id: "earlier" }],
+    [pushedEvent("earlier"), askedEvent(), pushedEvent()],
+    [pushedEvent(), askedEvent({ login: "Copilot", type: "User" })],
+    [],
+  ];
+  for (const timeline of timelines) {
+    const { github, run } = setup(withCopilot({ timeline, reviewAfter: 2 }));
+    const build = await run();
+    assert.equal(build.state, "merged");
+    assert.equal(github.ran(/--add-reviewer @copilot/).length, 1, JSON.stringify(timeline));
+  }
 });
 
 test("only Copilot's own app counts as Copilot, as a reviewer or as one already asked", async () => {

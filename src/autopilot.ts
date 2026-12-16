@@ -850,6 +850,51 @@ export function fixGoalPrompt(review: Review): string {
   ].join("\n");
 }
 
+/** A GitHub account as the REST API names it. */
+interface GitHubUser {
+  login?: string;
+  type?: string;
+}
+
+/** An event on a pull request's timeline, as far as asking Copilot to review goes. */
+interface TimelineEvent {
+  event?: string;
+  /** The commit a `committed` event pushed. */
+  sha?: string;
+  /** The commit a review or a force-push was of. */
+  commit_id?: string;
+  /** Who a `review_requested` or `review_request_removed` event is about. */
+  requested_reviewer?: GitHubUser;
+  /** Who left a `reviewed` event's review. */
+  user?: GitHubUser;
+}
+
+/** Whether an account is Copilot's own bot as GitHub lists it among those asked to review. */
+const isCopilotRequested = (user: GitHubUser | undefined): boolean =>
+  user?.login === COPILOT_REQUESTED && user.type === "Bot";
+
+/**
+ * Whether a pull request's timeline, oldest event first, shows Copilot asked to review it since
+ * commit `sha` was pushed, and not since unasked or answered with a review. A request from before
+ * the push, or a timeline without the commit, doesn't count.
+ */
+function copilotPending(events: TimelineEvent[], sha: string): boolean {
+  const pushed = events.findLastIndex((event) => event.sha === sha || event.commit_id === sha);
+  if (pushed === -1) return false;
+  let pending = false;
+  for (const event of events.slice(pushed + 1)) {
+    if (event.event === "review_requested" && isCopilotRequested(event.requested_reviewer)) {
+      pending = true;
+    } else if (
+      (event.event === "review_request_removed" && isCopilotRequested(event.requested_reviewer)) ||
+      (event.event === "reviewed" && isCopilotRequested(event.user))
+    ) {
+      pending = false;
+    }
+  }
+  return pending;
+}
+
 /** Sends the comments Copilot left in its review of the pull request to the agent. */
 export function copilotFixPrompt(comments: CopilotComment[]): string {
   return [
@@ -2748,7 +2793,11 @@ export class Autopilot {
     return null;
   }
 
-  /** Whether Copilot has reviewed commit `sha` of the pull request, or is asked to review it. */
+  /**
+   * Whether Copilot has reviewed commit `sha` of the pull request, or is asked to review it.
+   * GitHub doesn't always list Copilot among the requested reviewers while its review is
+   * pending, so the pull request's timeline is read too.
+   */
   private async copilotAsked(
     info: RepoInfo,
     number: string,
@@ -2759,10 +2808,20 @@ export class Autopilot {
       if ((await this.copilotReview(info, number, sha, cwd)) !== null) return true;
       const requested = JSON.parse(
         await this.gh(["api", `repos/${info.name}/pulls/${number}/requested_reviewers`], cwd),
-      ) as { users?: { login?: string; type?: string }[] };
-      return (requested.users ?? []).some(
-        (user) => user.login === COPILOT_REQUESTED && user.type === "Bot",
-      );
+      ) as { users?: GitHubUser[] };
+      if ((requested.users ?? []).some(isCopilotRequested)) return true;
+      const pages = JSON.parse(
+        await this.gh(
+          [
+            "api",
+            "--paginate",
+            "--slurp",
+            `repos/${info.name}/issues/${number}/timeline?per_page=100`,
+          ],
+          cwd,
+        ),
+      ) as TimelineEvent[][];
+      return copilotPending(pages.flat(), sha);
     } catch (error) {
       return this.unlessStopping(error, false);
     }
