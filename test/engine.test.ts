@@ -1620,3 +1620,184 @@ test("an image-gen prompt asks the backend for images, and a chat prompt does no
     ],
   );
 });
+
+/** A build's later turn: two earlier messages, then the fix it is asked for. */
+const fixRound = (folder: string, thread: RunRequest["thread"]): RunRequest => ({
+  messages: [
+    { role: "user", content: "Build the login form" },
+    { role: "assistant", content: "Opened a pull request." },
+    { role: "user", content: "The checks failed: fix them" },
+  ],
+  folder,
+  thread,
+});
+
+function buildSetup(scripts: Record<string, Script>) {
+  const accounts = [makeAccount("max"), makeAccount("ghcp"), makeAccount("api")];
+  const backends = [
+    makeBackend({ id: "claude", account: "max", adapter: "claude-cli", skills: { code: 9 } }),
+    makeBackend({ id: "copilot", account: "ghcp", adapter: "copilot", skills: { code: 6 } }),
+    makeBackend({ id: "router", account: "api", skills: { chat: 1 } }),
+  ];
+  const verdict = { task: "code", complexity: 2, backend: "claude", reason: "best coder" };
+  const made = setup(makeConfig(backends, accounts, ["router"]), {
+    router: replies(JSON.stringify(verdict)),
+    ...scripts,
+  });
+  const folder = mkdtempSync(path.join(os.tmpdir(), "switchboard-work-"));
+  return { ...made, folder };
+}
+
+const backendsCalled = (calls: { backend: string }[]) => calls.map((call) => call.backend);
+
+test("a build's first turn is routed as usual and keeps the CLI's session", async () => {
+  const { engine, calls, folder } = buildSetup({
+    claude: async function* () {
+      yield { type: "session", id: "claude-1" };
+      yield { type: "text", text: "Opened a pull request." };
+    },
+  });
+  try {
+    const events = await collect(engine, { ...ask("Build the login form"), folder, thread: {} });
+    assert.deepEqual(backendsCalled(calls), ["router", "claude"]);
+    assert.deepEqual(calls[1]?.input.session, {});
+    assert.deepEqual(eventOf(events, "session"), {
+      type: "session",
+      backend: "claude",
+      id: "claude-1",
+    });
+    // The session's id is no part of the answer.
+    assert.equal(outputOf(events), "Opened a pull request.");
+  } finally {
+    rmSync(folder, { recursive: true, force: true });
+  }
+});
+
+test("a build's later turn stays on its backend and carries on its session, with no decision model", async () => {
+  const { engine, calls, folder } = buildSetup({ copilot: replies("Fixed the checks.") });
+  try {
+    const events = await collect(engine, fixRound(folder, { backend: "copilot", session: "s1" }));
+    // Copilot ranks below Claude and the decision model would pick Claude, but neither is asked.
+    assert.deepEqual(backendsCalled(calls), ["copilot"]);
+    const decision = eventOf(events, "decision")?.decision;
+    assert.equal(decision?.backend, "copilot");
+    assert.equal(decision?.decidedBy, "carry-on");
+    assert.deepEqual(calls[0]?.input.session, { id: "s1" });
+    assert.equal(outputOf(events), "Fixed the checks.");
+  } finally {
+    rmSync(folder, { recursive: true, force: true });
+  }
+});
+
+test("a later turn whose backend hits a limit moves on with the whole history, as a fresh session", async () => {
+  const { engine, calls, folder } = buildSetup({
+    copilot: async function* () {
+      yield { type: "step", tool: "Edit", summary: "Edited src/login.ts" };
+      throw new BackendError("rate_limit", "copilot exited with 1: out of premium requests");
+    },
+    claude: replies("Fixed the checks."),
+  });
+  try {
+    const events = await collect(engine, fixRound(folder, { backend: "copilot", session: "s1" }));
+    assert.deepEqual(backendsCalled(calls), ["copilot", "claude"]);
+    const next = calls[1]?.input;
+    assert.deepEqual(next?.session, {});
+    assert.equal(next?.messages.length, 3);
+    assert.match(next?.messages.at(-1)?.content ?? "", /another agent started this task/);
+    assert.equal(outputOf(events), "Fixed the checks.");
+  } finally {
+    rmSync(folder, { recursive: true, force: true });
+  }
+});
+
+test("a later turn whose sign-in fails moves on too", async () => {
+  const { engine, calls, folder } = buildSetup({
+    copilot: fails(new BackendError("auth", "copilot exited with 1: not logged in")),
+    claude: replies("Fixed the checks."),
+  });
+  try {
+    await collect(engine, fixRound(folder, { backend: "copilot", session: "s1" }));
+    assert.deepEqual(backendsCalled(calls), ["copilot", "claude"]);
+  } finally {
+    rmSync(folder, { recursive: true, force: true });
+  }
+});
+
+test("a later turn that fails for another reason stays on its backend and stops", async () => {
+  const { engine, calls, folder } = buildSetup({
+    copilot: async function* () {
+      yield { type: "step", tool: "Edit", summary: "Edited src/login.ts" };
+      throw new BackendError("unavailable", "copilot exited with 1: crashed");
+    },
+    claude: replies("Fixed the checks."),
+  });
+  try {
+    const events = await collect(engine, fixRound(folder, { backend: "copilot", session: "s1" }));
+    assert.deepEqual(backendsCalled(calls), ["copilot"]);
+    assert.equal(eventOf(events, "error")?.kind, "unavailable");
+  } finally {
+    rmSync(folder, { recursive: true, force: true });
+  }
+});
+
+test("a session the CLI can't carry on starts afresh on the same backend with the whole history", async () => {
+  const { engine, calls, folder } = buildSetup({
+    copilot: async function* (input) {
+      if (input.session?.id) {
+        throw new BackendError("unavailable", "copilot exited with 1: no session s1");
+      }
+      yield { type: "session", id: "s2" };
+      yield { type: "text", text: "Fixed the checks." };
+    },
+  });
+  try {
+    const events = await collect(engine, fixRound(folder, { backend: "copilot", session: "s1" }));
+    assert.deepEqual(backendsCalled(calls), ["copilot", "copilot"]);
+    assert.deepEqual(calls[1]?.input.session, {});
+    assert.equal(calls[1]?.input.messages.length, 3);
+    assert.equal(eventOf(events, "fallback"), undefined);
+    assert.deepEqual(
+      events.flatMap((event) => (event.type === "session" ? [event.id] : [])),
+      ["s2"],
+    );
+    assert.equal(outputOf(events), "Fixed the checks.");
+  } finally {
+    rmSync(folder, { recursive: true, force: true });
+  }
+});
+
+test("a later turn whose backend is paused is routed without the decision model", async () => {
+  const { engine, calls, ledger, folder } = buildSetup({ claude: replies("Fixed the checks.") });
+  ledger.setCooldown("ghcp", NOW + 60_000, "Provider limit reached");
+  try {
+    const events = await collect(engine, fixRound(folder, { backend: "copilot", session: "s1" }));
+    assert.deepEqual(backendsCalled(calls), ["claude"]);
+    assert.deepEqual(calls[0]?.input.session, {});
+    assert.notEqual(eventOf(events, "decision")?.decision.decidedBy, "router");
+  } finally {
+    rmSync(folder, { recursive: true, force: true });
+  }
+});
+
+test("a chat never keeps a CLI session", async () => {
+  const { engine, calls, folder } = buildSetup({ claude: replies("hi") });
+  rmSync(folder, { recursive: true, force: true });
+  await collect(engine, ask("Say hi", { backend: "claude" }));
+  assert.equal(calls[0]?.input.session, undefined);
+});
+
+test("a kept CLI session is forgotten through its backend, and an unknown backend is ignored", async () => {
+  const forgotten: [string, string][] = [];
+  const engine = new Engine({
+    config: makeConfig([makeBackend({ id: "claude", adapter: "claude-cli" })]),
+    ledger: new UsageLedger(":memory:"),
+    adapters: {},
+    env: {},
+    forgetSession: async (backend, id) => {
+      forgotten.push([backend.id, id]);
+    },
+  });
+  await engine.forgetCliSession("claude", "s1");
+  await engine.forgetCliSession("gone", "s2");
+  assert.deepEqual(forgotten, [["claude", "s1"]]);
+});

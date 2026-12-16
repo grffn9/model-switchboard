@@ -4,6 +4,7 @@ import {
   checkBackend,
   EFFORT_SLOT,
   findCommand,
+  forgetCliSession,
   limitCoversModel,
   lookupOnce,
   modelHeadroom,
@@ -62,6 +63,7 @@ import type {
   RunEvent,
   RunRequest,
   Task,
+  Thread,
 } from "./types.ts";
 
 const RATE_LIMIT_COOLDOWN_MS = 15 * 60_000;
@@ -79,6 +81,8 @@ const MODEL_LIMIT = /usage limit for (?!codex\b)(\S+?)[.,]?\s+switch to another 
 /** A provider turning down the effort level rather than the prompt. */
 const EFFORT_REJECTED = /\beffort\b|thinking.?level/i;
 const FAILS_OVER: FailureKind[] = ["rate_limit", "auth", "unavailable", "timeout"];
+/** A turn carrying on earlier work leaves its backend only when it can't take prompts at all. */
+const CARRY_ON_FAILS_OVER: FailureKind[] = ["rate_limit", "auth"];
 const MAX_ATTACHMENTS = 10;
 
 export class RequestError extends Error {}
@@ -98,6 +102,18 @@ export interface EngineDeps {
   env?: Record<string, string | undefined>;
   hasCommand?: (command: string) => boolean;
   now?: () => number;
+  /** Deletes a CLI session a thread kept; model-backends' forgetCliSession without it. */
+  forgetSession?: (backend: RoutedBackend, id: string) => Promise<void>;
+}
+
+/** What one call to a backend came to. */
+interface CallResult {
+  failure: BackendError | null;
+  hasOutput: boolean;
+  usage: { inputTokens: number; outputTokens: number };
+  usd: number;
+  latencyMs: number;
+  estimated: boolean;
 }
 
 interface Prepared {
@@ -117,6 +133,8 @@ interface Prepared {
   /** A rerun: the model you picked runs with no fallback. */
   alone: boolean;
   tag?: CallTag;
+  /** One agent's turns: see RunRequest's thread. */
+  thread?: Thread;
 }
 
 /** The longest job or stage label kept, since a label is never meant to hold text. */
@@ -474,6 +492,17 @@ export class Engine {
 
     const folder = request.folder === undefined ? undefined : checkFolder(request.folder);
 
+    const thread = request.thread;
+    if (
+      thread !== undefined &&
+      (typeof thread !== "object" ||
+        thread === null ||
+        (thread.backend !== undefined && typeof thread.backend !== "string") ||
+        (thread.session !== undefined && typeof thread.session !== "string"))
+    ) {
+      throw new RequestError("thread needs a backend id and a session id, if any");
+    }
+
     const library = hints.library;
     if (
       library !== undefined &&
@@ -535,6 +564,7 @@ export class Engine {
       unattended: folder !== undefined && request.unattended === true,
       alone: request.alone === true,
       tag: checkTag(request.tag),
+      ...(thread ? { thread: { ...thread } } : {}),
     };
   }
 
@@ -667,6 +697,8 @@ export class Engine {
     let task = fixedTask ?? classify(sizedText, modes);
     let complexity = estimateComplexity(sizedText);
     const forced = hints.backend && hints.backend !== "auto" ? hints.backend : null;
+    // A later turn of one agent's work stays where the work is, when nothing else was asked for.
+    const carried = (!forced && inFolder && prepared.thread?.backend) || null;
     let { ranked, excluded } = this.rank(
       task,
       modes,
@@ -675,7 +707,7 @@ export class Engine {
       isPrivate,
       inFolder,
       has,
-      forced,
+      forced ?? carried,
     );
 
     if (forced) {
@@ -717,11 +749,36 @@ export class Engine {
       );
     }
 
+    const { maxFallbacks, reserve } = this.deps.config.router;
     let chosen = ranked[0] as Candidate;
     let decidedBy = "heuristic";
     let reason = `Top score for ${task} at current quota`;
 
-    if (ranked.length > 1 && hints.useDecisionModel !== false) {
+    if (carried) {
+      const backend = this.byId.get(carried);
+      if (backend && ranked.some((entry) => entry.id === carried)) {
+        return {
+          task,
+          complexity,
+          priority,
+          backend: carried,
+          label: backend.label,
+          effort: chooseEffort(backend, complexity, priority, hints.effort) ?? null,
+          reason: "Carries on the earlier turns of this work",
+          decidedBy: "carry-on",
+          private: isPrivate,
+          privateReasons,
+          fallbacks: fallbackOrder(ranked, carried, reserve).slice(0, maxFallbacks),
+          candidates: ranked,
+          excluded,
+        };
+      }
+      // Its backend is out, so the turn moves, still without the decision model's cost.
+      const why = excluded.find((entry) => entry.id === carried)?.reason ?? "Unavailable";
+      reason = `${backend?.label ?? carried} can't carry on (${why}); top score for ${task}`;
+    }
+
+    if (ranked.length > 1 && hints.useDecisionModel !== false && !carried) {
       const answer = await this.askDecisionModel(
         prepared.decisionInput,
         ranked,
@@ -781,7 +838,6 @@ export class Engine {
       }
     }
 
-    const { maxFallbacks, reserve } = this.deps.config.router;
     const backend = this.byId.get(chosen.id) as RoutedBackend;
     return {
       task,
@@ -824,7 +880,7 @@ export class Engine {
    * Runs one backend, records the call, and reports failures instead of throwing them. If the
    * provider turns down the effort level, the call is retried once at the model's default.
    */
-  private async call(backend: RoutedBackend, input: RoutedInput, emit: Emit) {
+  private async call(backend: RoutedBackend, input: RoutedInput, emit: Emit): Promise<CallResult> {
     let result = await this.callOnce(backend, input, emit);
     const { failure } = result;
     // An {effort} slot is part of the model id, so there is no setting to drop.
@@ -845,7 +901,11 @@ export class Engine {
    * Runs one call and records it. A call that failed is priced only from usage its provider
    * reported: where a billed one was cut off with nothing reported, the cost is left unknown.
    */
-  private async callOnce(backend: RoutedBackend, input: RoutedInput, emit: Emit) {
+  private async callOnce(
+    backend: RoutedBackend,
+    input: RoutedInput,
+    emit: Emit,
+  ): Promise<CallResult> {
     const started = this.now();
     let outputText = "";
     let hasOutput = false;
@@ -866,7 +926,7 @@ export class Engine {
           continue;
         }
         // Progress, not output: an agent that fails after some steps can still fail over.
-        if (event.type === "step") {
+        if (event.type === "step" || event.type === "session") {
           emit(event);
           continue;
         }
@@ -965,6 +1025,7 @@ export class Engine {
     // left. A rerun runs alone, and a model you picked hands over only when it hits a limit.
     const { maxFallbacks, reserve } = this.deps.config.router;
     const manual = decision.decidedBy === "manual";
+    const carried = decision.decidedBy === "carry-on";
     const order = prepared.alone
       ? [decision.backend]
       : [decision.backend, ...fallbackOrder(decision.candidates, decision.backend, reserve)];
@@ -972,9 +1033,13 @@ export class Engine {
       ? []
       : manual
         ? ["rate_limit"]
-        : prepared.folder
-          ? AGENT_FAILS_OVER
-          : FAILS_OVER;
+        : carried
+          ? CARRY_ON_FAILS_OVER
+          : prepared.folder
+            ? AGENT_FAILS_OVER
+            : FAILS_OVER;
+    // Each CLI keeps its session for the thread's next turn; only its own backend carries one on.
+    const thread = prepared.folder ? prepared.thread : undefined;
     let lastFailure: BackendError | null = null;
     let attempt = 0;
     let counted = 0;
@@ -1006,50 +1071,37 @@ export class Engine {
         startedAt: this.now(),
       };
 
-      const queue: RunEvent[] = [];
-      let wake: (() => void) | null = null;
-      let finished = false;
       let steps = 0;
-      const pending = this.call(
-        backend,
-        {
-          messages,
-          attachments: prepared.attachments,
-          task: decision.task,
-          complexity: decision.complexity,
-          images: decision.task === "image-gen",
-          effort,
-          signal,
-          folder: prepared.folder,
-          unattended: prepared.unattended || undefined,
-          instructions: this.instructions || undefined,
-          tag: prepared.tag,
-        },
-        (event) => {
-          // A CLI reports a session only when asked to keep one, which the engine never does.
-          if (event.type === "session") return;
-          if (event.type === "step") steps += 1;
-          queue.push(event);
-          wake?.();
-        },
-      ).finally(() => {
-        finished = true;
-        wake?.();
-      });
-
-      while (!finished || queue.length) {
-        const event = queue.shift();
-        if (event) {
-          yield event;
-          continue;
-        }
-        await new Promise<void>((resolve) => {
-          wake = resolve;
-        });
-        wake = null;
+      const resume = thread?.backend === id ? thread.session : undefined;
+      const input: RoutedInput = {
+        messages,
+        attachments: prepared.attachments,
+        task: decision.task,
+        complexity: decision.complexity,
+        images: decision.task === "image-gen",
+        effort,
+        signal,
+        folder: prepared.folder,
+        unattended: prepared.unattended || undefined,
+        instructions: this.instructions || undefined,
+        tag: prepared.tag,
+        ...(thread ? { session: resume ? { id: resume } : {} } : {}),
+      };
+      const countStep = () => {
+        steps += 1;
+      };
+      let result = yield* this.stream(backend, input, countStep);
+      // The CLI may no longer have the session, such as one its own cleanup removed: rather than
+      // lose the turn, it starts a fresh session here, told everything, as a new agent would be.
+      if (
+        resume &&
+        result.failure?.kind === "unavailable" &&
+        !result.hasOutput &&
+        steps === 0 &&
+        !signal.aborted
+      ) {
+        result = yield* this.stream(backend, { ...input, session: {} }, countStep);
       }
-
-      const result = await pending;
       if (!result.failure) {
         yield {
           type: "done",
@@ -1094,6 +1146,58 @@ export class Engine {
         : "No backend could take this prompt",
       kind: lastFailure?.kind,
     };
+  }
+
+  /** Runs one call, passing its events on as they come, and returns how it went. */
+  private async *stream(
+    backend: RoutedBackend,
+    input: RoutedInput,
+    onStep: () => void,
+  ): AsyncGenerator<RunEvent, CallResult> {
+    const queue: RunEvent[] = [];
+    let wake: (() => void) | null = null;
+    let finished = false;
+    const pending = this.call(backend, input, (event) => {
+      if (event.type === "step") onStep();
+      queue.push(
+        event.type === "session" ? { type: "session", backend: backend.id, id: event.id } : event,
+      );
+      wake?.();
+    }).finally(() => {
+      finished = true;
+      wake?.();
+    });
+
+    while (!finished || queue.length) {
+      const event = queue.shift();
+      if (event) {
+        yield event;
+        continue;
+      }
+      await new Promise<void>((resolve) => {
+        wake = resolve;
+      });
+      wake = null;
+    }
+    return await pending;
+  }
+
+  /**
+   * Deletes a CLI session a thread kept, once its work is over, so it doesn't stay in your own
+   * resume lists. A backend no longer in the config is skipped. Never fails.
+   */
+  async forgetCliSession(backendId: string, id: string): Promise<void> {
+    const backend = this.byId.get(backendId);
+    if (!backend) return;
+    const forget =
+      this.deps.forgetSession ??
+      ((routed: RoutedBackend, session: string) =>
+        forgetCliSession(routed, session, { env: this.deps.env }));
+    try {
+      await forget(backend, id);
+    } catch (error) {
+      console.error(`Could not delete ${backend.label}'s session ${id}:`, error);
+    }
   }
 
   /** Whether one backend can take no prompt right now, checked between attempts of a run. */
