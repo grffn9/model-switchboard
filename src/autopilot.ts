@@ -810,6 +810,119 @@ export function copilotCredits(text: string): "available" | "used-up" | null {
   return quota.overage_permitted === false ? "used-up" : null;
 }
 
+/**
+ * Lockfiles, by name in any folder. A judge can't check them against a goal, and one new
+ * dependency can add thousands of their lines, so the goal check leaves them out.
+ */
+const LOCKFILES = [
+  "package-lock.json",
+  "npm-shrinkwrap.json",
+  "yarn.lock",
+  "pnpm-lock.yaml",
+  "bun.lock",
+  "bun.lockb",
+  "uv.lock",
+  "poetry.lock",
+  "Pipfile.lock",
+  "Cargo.lock",
+  "go.sum",
+  "Gemfile.lock",
+  "composer.lock",
+];
+
+/**
+ * Pathspecs for what the goal check leaves out: lockfiles, and files the repo's `.gitattributes`
+ * marks generated or without a diff. They're patterns rather than a list of paths, so a build
+ * that adds thousands of generated files can't make git's command line too long.
+ */
+const LEFT_OUT_PATHSPECS = [
+  ...LOCKFILES.map((name) => `:(exclude,glob)**/${name}`),
+  ":(exclude,attr:linguist-generated)",
+  ":(exclude,attr:linguist-generated=true)",
+  ":(exclude,attr:-diff)",
+];
+
+/** Why a file is left out of the goal check's diff. */
+export type LeftOutWhy = "lockfile" | "generated" | "no diff";
+
+/** A changed file left out of the goal check's diff, with its lines; null for a binary file. */
+export interface LeftOutFile {
+  path: string;
+  added: number | null;
+  removed: number | null;
+  why: LeftOutWhy;
+}
+
+/** The diff the goal check reads, and the changed files it leaves out. */
+export interface GoalDiff {
+  diff: string;
+  leftOut: LeftOutFile[];
+}
+
+/** Runs git in the checkout the diff is taken in, with `input` on its stdin. */
+export type GitIn = (args: string[], input?: string) => Promise<string>;
+
+/**
+ * The diff of `range`, such as `origin/main...<sha>`, that the goal check reads: without
+ * lockfiles or files the repo's `.gitattributes` marks `linguist-generated` or `-diff`, which it
+ * lists with their lines from `git diff --numstat` instead. Attributes are read as git reads them
+ * in the checkout, so the list and the diff always leave out the same files.
+ */
+export async function goalDiff(git: GitIn, range: string): Promise<GoalDiff> {
+  const counts = new Map<string, { added: number | null; removed: number | null }>();
+  // With -z and no renames, each file is "added<TAB>removed<TAB>path" and a NUL; "-" when binary.
+  const numstat = await git(["diff", "--numstat", "-z", "--no-renames", range]);
+  for (const record of numstat.split("\0")) {
+    const [added, removed, file] = record.split("\t");
+    if (!file || added === undefined || removed === undefined) continue;
+    counts.set(file, {
+      added: added === "-" ? null : Number(added),
+      removed: removed === "-" ? null : Number(removed),
+    });
+  }
+  const why = new Map<string, LeftOutWhy>();
+  const rest: string[] = [];
+  for (const file of counts.keys()) {
+    if (LOCKFILES.includes(file.slice(file.lastIndexOf("/") + 1))) why.set(file, "lockfile");
+    else rest.push(file);
+  }
+  if (rest.length) {
+    const fields = (
+      await git(
+        ["check-attr", "-z", "--stdin", "linguist-generated", "diff"],
+        `${rest.join("\0")}\0`,
+      )
+    ).split("\0");
+    for (let index = 0; index + 2 < fields.length; index += 3) {
+      const [file, attribute, value] = fields.slice(index, index + 3) as [string, string, string];
+      if (attribute === "linguist-generated" && (value === "set" || value === "true")) {
+        why.set(file, "generated");
+      } else if (attribute === "diff" && value === "unset" && !why.has(file)) {
+        why.set(file, "no diff");
+      }
+    }
+  }
+  const leftOut = [...counts]
+    .filter(([file]) => why.has(file))
+    .map(([file, lines]) => ({ path: file, ...lines, why: why.get(file) as LeftOutWhy }));
+  return { diff: await git(["diff", range, "--", ...LEFT_OUT_PATHSPECS]), leftOut };
+}
+
+const LEFT_OUT_REASONS: Record<LeftOutWhy, string> = {
+  lockfile: "a lockfile",
+  generated: "marked linguist-generated in .gitattributes",
+  "no diff": "marked -diff in .gitattributes",
+};
+
+/** One line on a file left out of the goal check's diff: its lines, and why. */
+function leftOutLine(file: LeftOutFile): string {
+  const lines =
+    file.added === null || file.removed === null
+      ? "binary"
+      : `+${file.added} -${file.removed} lines`;
+  return `- \`${file.path}\`: ${lines}, ${LEFT_OUT_REASONS[file.why]}`;
+}
+
 /** What the model that judges the build against its goal is asked. */
 export function goalCheckPrompt(input: {
   repo: string;
@@ -817,8 +930,10 @@ export function goalCheckPrompt(input: {
   goal: string;
   checks: string[];
   diff: string;
+  /** Changed files left out of the diff, which the judge is told about. */
+  leftOut?: LeftOutFile[];
 }): string {
-  const { repo, issue, goal, checks, diff } = input;
+  const { repo, issue, goal, checks, diff, leftOut = [] } = input;
   const background = withoutGoal(issue.body);
   return [
     `Check whether a pull request that an AI agent made meets its goal. The goal was agreed for GitHub issue #${issue.number} in ${repo}, and the issue is background.${checks.length ? ` The repo's checks (${quoted(checks)}) pass.` : ""}`,
@@ -838,6 +953,14 @@ export function goalCheckPrompt(input: {
     "The diff:",
     "",
     fenced(diff, "diff"),
+    ...(leftOut.length
+      ? [
+          "",
+          "Left out of the diff, since they can't be checked against a goal. They changed, so don't count them as missing:",
+          "",
+          ...leftOut.map(leftOutLine),
+        ]
+      : []),
   ].join("\n");
 }
 
@@ -2845,7 +2968,10 @@ export class Autopilot {
         "an earlier build of this branch didn't record every model that worked on it, so none can be sure it isn't judging its own work",
       );
     }
-    const diff = await this.git(["diff", `origin/${info.base}...${sha}`], run.worktree);
+    const { diff, leftOut } = await goalDiff(
+      (args, input) => this.git(args, run.worktree, input),
+      `origin/${info.base}...${sha}`,
+    );
     // Taking in other work left this build's own change as it was, and the checks pass on both.
     if (run.met?.diff === diff) return run.met.review;
     if (diff.length > MAX_REVIEW_DIFF) {
@@ -2853,7 +2979,8 @@ export class Autopilot {
         `the diff is ${diff.length.toLocaleString("en")} characters, too large to review`,
       );
     }
-    const answer = await this.ask(goalCheckPrompt({ repo: info.name, issue, goal, checks, diff }), {
+    const prompt = goalCheckPrompt({ repo: info.name, issue, goal, checks, diff, leftOut });
+    const answer = await this.ask(prompt, {
       accept: parseVerdict,
       noAnswer: "no model that didn't build it gave a verdict",
       avoid: new Set(build.builders),
@@ -2880,11 +3007,12 @@ export class Autopilot {
     const goal = goalOf(issue.body);
     if (!build.noJudge || build.reuse !== "judge" || !build.builders || !goal) return null;
     try {
-      const diff = await this.git(
-        ["diff", `origin/${info.base}...refs/heads/${build.branch}`],
-        build.folder,
+      const { diff, leftOut } = await goalDiff(
+        (args, input) => this.git(args, build.folder, input),
+        `origin/${info.base}...refs/heads/${build.branch}`,
       );
-      const prompt = goalCheckPrompt({ repo: info.name, issue, goal, checks: repo.checks, diff });
+      const checks = repo.checks;
+      const prompt = goalCheckPrompt({ repo: info.name, issue, goal, checks, diff, leftOut });
       const picked = await askable(
         this.deps.engine,
         prompt,
@@ -3026,13 +3154,13 @@ export class Autopilot {
   }
 
   /** git keeps GitHub tokens, which a credential helper such as gh's may push with. */
-  private git(args: string[], cwd: string): Promise<string> {
+  private git(args: string[], cwd: string, input?: string): Promise<string> {
     this.live();
     const env = {
       ...withoutSecrets(this.deps.env ?? process.env, { keepGithubTokens: true }),
       GIT_TERMINAL_PROMPT: "0",
     };
-    return this.deps.exec("git", args, { cwd, env });
+    return this.deps.exec("git", args, { cwd, env, ...(input !== undefined && { input }) });
   }
 
   private gh(args: string[], cwd: string, input?: string): Promise<string> {
