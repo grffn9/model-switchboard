@@ -14,6 +14,8 @@ import {
   goalLinks,
   goalStatus,
   openQuestions,
+  queuedGoals,
+  queueStale,
   renderKey,
   repoLabel,
   stages,
@@ -250,4 +252,59 @@ test("the panel redraws only when what it shows changes", () => {
   const key = renderKey({ apps: [app] });
   assert.equal(renderKey({ apps: [{ ...app }] }), key);
   assert.notEqual(renderKey({ apps: [{ ...app, step: "check" }] }), key);
+});
+
+const queued = (key: string, title: string, needs: string[] = []) => ({
+  key,
+  title,
+  text: `Goal text of ${title}, which the panel doesn't show.`,
+  needs,
+});
+
+test("queued goals are listed in order with what each needs merged first", () => {
+  const queue = {
+    goals: [
+      queued("a", "Add trips", ["#3"]),
+      queued("b", "Share a trip", ["#3", "a"]),
+      queued("c", "Export a trip"),
+      queued("d", "Print a trip", ["gone"]),
+    ],
+    charter: "fingerprint",
+    failing: null,
+    stale: null,
+  };
+  assert.deepEqual(queuedGoals({ ...app, queue }), [
+    { title: "Add trips", needs: "After #3 merges." },
+    { title: "Share a trip", needs: "After #3 and Add trips merge." },
+    { title: "Export a trip", needs: "Needs nothing merged first." },
+    { title: "Print a trip", needs: "Needs nothing merged first." },
+  ]);
+});
+
+test("a goal needing several others names them all", () => {
+  const queue = {
+    goals: [queued("a", "One"), queued("b", "Two"), queued("c", "Three", ["#4", "a", "b"])],
+    charter: "",
+    failing: null,
+  };
+  assert.equal(queuedGoals({ ...app, queue })[2]?.needs, "After #4, One and Two merge.");
+});
+
+test("an app with no queue shows nothing queued, and nothing about planning again", () => {
+  assert.deepEqual(queuedGoals(app), []);
+  assert.deepEqual(queuedGoals({ ...app, queue: null }), []);
+  const empty = { goals: [], charter: "", failing: null, stale: "#3 Add trips failed" };
+  assert.deepEqual(queuedGoals({ ...app, queue: empty }), []);
+  assert.equal(queueStale(app), "");
+  assert.equal(queueStale({ ...app, queue: empty }), "", "nothing queued is planned again");
+});
+
+test("a queue that will be planned again says why", () => {
+  const queue = { goals: [queued("a", "Add trips")], charter: "", failing: null };
+  assert.equal(queueStale({ ...app, queue }), "");
+  assert.equal(queueStale({ ...app, queue: { ...queue, stale: null } }), "");
+  assert.equal(
+    queueStale({ ...app, queue: { ...queue, stale: "#3 Add `trips` failed to build" } }),
+    "Planned again before any of it starts, since #3 Add trips failed to build.",
+  );
 });

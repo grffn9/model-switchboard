@@ -88,6 +88,13 @@ export function startNote(existing) {
  * @property {AppQuestion[]} questions
  * @property {{ issue: number }[]} [repairs] goals whose builds said a locked test is wrong,
  *   waiting for an agent to check the tests
+ * @property {GoalQueue | null} [queue] the goals planned ahead, not filed yet
+ */
+
+/**
+ * @typedef {object} GoalQueue
+ * @property {{ key: string, title: string, needs: string[] }[]} goals in the order they start
+ * @property {string | null} [stale] why it's planned again before more of it starts
  */
 
 /**
@@ -160,6 +167,45 @@ export function goalsText(app) {
   if (!app.goals.length) return "No goals filed yet.";
   const merged = app.goals.filter((goal) => goal.state === "merged").length;
   return `${merged} of ${app.goals.length} goal${app.goals.length === 1 ? "" : "s"} merged.`;
+}
+
+/**
+ * Joins names as "a", "a and b", or "a, b and c".
+ * @param {string[]} names
+ */
+function listOf(names) {
+  return names.length < 2 ? names.join("") : `${names.slice(0, -1).join(", ")} and ${names.at(-1)}`;
+}
+
+/**
+ * The goals the app has planned ahead, in the order they start, each with what it needs merged
+ * first: a filed goal by its issue, one still queued by its title. A need the queue no longer
+ * holds is left out, as the orchestrator does. Titles are planner output: show them as text.
+ * @param {App} app
+ * @returns {{ title: string, needs: string }[]}
+ */
+export function queuedGoals(app) {
+  const goals = app.queue?.goals ?? [];
+  const titles = new Map(goals.map((goal) => [goal.key, goal.title]));
+  return goals.map((goal) => {
+    const names = goal.needs.flatMap((need) =>
+      need.startsWith("#") ? [need] : titles.has(need) ? [titles.get(need) ?? ""] : [],
+    );
+    const needs = names.length
+      ? `After ${listOf(names)} merge${names.length === 1 ? "s" : ""}.`
+      : "Needs nothing merged first.";
+    return { title: goal.title, needs };
+  });
+}
+
+/**
+ * Why the queued goals will be planned again before any more of them start, or nothing.
+ * @param {App} app
+ * @returns {string}
+ */
+export function queueStale(app) {
+  const why = app.queue?.goals.length ? app.queue.stale : null;
+  return why ? `Planned again before any of it starts, since ${why.replaceAll("`", "")}.` : "";
 }
 
 /**

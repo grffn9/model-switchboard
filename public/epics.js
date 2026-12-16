@@ -15,6 +15,8 @@ import {
   goalsText,
   goalStatus,
   openQuestions,
+  queuedGoals,
+  queueStale,
   renderKey,
   repoLabel,
   stages,
@@ -338,6 +340,27 @@ export function createEpics({ api, el, renderMarkdown, sessions, builds, openSes
   /** Notes are also posted on GitHub, where backticks mark code; here they are plain text. */
   const plain = (note) => note.replaceAll("`", "");
 
+  /**
+   * The goals the app has planned ahead and not filed yet, in order, and why they'll be planned
+   * again if they will. Nothing when there's no queue. Titles are planner output, so they're text.
+   */
+  function queueNodes(app) {
+    const goals = queuedGoals(app);
+    if (!goals.length) return [];
+    const list = el("ol", "app-queue");
+    list.setAttribute("aria-label", `Goals ${app.name} has queued`);
+    for (const goal of goals) {
+      const item = el("li");
+      item.append(el("span", "app-queue-title", goal.title), el("span", "footnote", goal.needs));
+      list.append(item);
+    }
+    const count = `${goals.length} goal${goals.length === 1 ? "" : "s"} queued next, filed as each starts:`;
+    const nodes = [el("p", "footnote", count), list];
+    const stale = queueStale(app);
+    if (stale) nodes.push(el("p", "footnote build-note", stale));
+    return nodes;
+  }
+
   // The panel.
 
   /** The pull request a finished app leaves for you to merge, if it has one. */
@@ -361,7 +384,7 @@ export function createEpics({ api, el, renderMarkdown, sessions, builds, openSes
     opener.dataset.focus = `rail:open:${app.id}`;
     actions.append(opener);
     if (!draft) {
-      item.append(el("p", "footnote", goalsText(app)));
+      item.append(el("p", "footnote", goalsText(app)), ...queueNodes(app));
       const tokens = tokensBlock(el, app.tokens, false);
       if (tokens) item.append(tokens);
       if (openQuestions(app).length) item.append(questionList("rail", app));
@@ -746,6 +769,7 @@ export function createEpics({ api, el, renderMarkdown, sessions, builds, openSes
       list.append(...app.goals.toReversed().map((goal) => goalItem(app, goal)));
       goals.append(list);
     }
+    goals.append(...queueNodes(app));
     if (app.acceptance) {
       const checks = app.checks.length ? `Each goal must pass ${app.checks.join(", ")}. ` : "";
       const tests = `The acceptance tests are ${app.acceptance}.`;
