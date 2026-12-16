@@ -960,6 +960,7 @@ test("stopping the build's session hands the issue back and keeps the branch", a
 
   const build = autopilot.view().builds[0] as Build;
   assert.equal(build.state, "needs-you");
+  assert.equal(build.stopped, true, "it says it was stopped by hand");
   assert.equal(github.prs.length, 0);
   assert.equal(github.ran(/^git push/).length, 0);
   assert.deepEqual(
@@ -985,6 +986,7 @@ test("a failed agent run with no commits hands the issue back with the error", a
   const build = await run();
   assert.equal(build.state, "needs-you");
   assert.match(build.note, /The agent's run failed: .*The model refused/);
+  assert.ok(!build.stopped, "a failed run wasn't stopped by hand");
   assert.equal(github.prs.length, 0);
 });
 
@@ -1134,6 +1136,7 @@ test("a build the dashboard stopped in the middle of goes back to you after a re
   const [build] = restarted.view().builds;
   assert.equal(build?.state, "needs-you");
   assert.match(build?.note ?? "", /stopped while this build was running/);
+  assert.ok(!build?.stopped, "a restart isn't a stop by hand");
   assert.equal(raised[0]?.key, "autopilot:me/app#7:1");
   assert.match(raised[0]?.alert.message ?? "", /^The dashboard restarted while it was building\./);
   assert.equal(github.ran(/^git worktree remove/)[0]?.args.at(-1), worktree);

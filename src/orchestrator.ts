@@ -2744,8 +2744,8 @@ export class Orchestrator {
 
   /**
    * Has autopilot build a goal to a merged pull request. A goal that comes back to be refined
-   * waits for you, and is never built again as it is; a build that fails for another reason is
-   * tried again, then asked about.
+   * waits for you, and is never built again as it is; so does one whose build you stopped, until
+   * you answer; a build that fails for another reason is tried again, then asked about.
    */
   private async build(app: App, goal: AppGoal): Promise<void> {
     const issue = JSON.parse(
@@ -2801,6 +2801,17 @@ export class Orchestrator {
         app,
         `#${goal.issue} passes its checks and waits for a model to check its goal: ${build.noJudge}. Autopilot looks again every ${JUDGE_WAIT_MS / 60_000} minutes.`,
       );
+      return;
+    }
+    if (build.stopped) {
+      // You stopped it: building it again by itself would undo that, so it waits for your answer.
+      // That isn't a try, and answering starts its tries over anyway.
+      this.unsettle(app, `#${goal.issue} ${goal.title} was stopped`);
+      this.ask(app, `#${goal.issue} ${goal.title} was stopped by hand. Answer to build it again.`, {
+        kind: "retry",
+        blocking: true,
+        issue: goal.issue,
+      });
       return;
     }
     goal.tries += 1;
