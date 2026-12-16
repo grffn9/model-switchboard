@@ -174,6 +174,8 @@ export interface Review {
    */
   verdict: "met" | "unmet" | "impossible" | "none";
   reviewer: string | null;
+  /** The backend id of the model that gave the verdict, so it can be asked first next time. */
+  backend?: string;
   /** The reviewer's findings, or why there was no review. */
   findings: string;
   /** Whether there was no verdict only because no model gave one in time, so asking again may. */
@@ -262,8 +264,13 @@ interface Run {
   session: { sessionId: string; key: string } | null;
   /** Fix rounds used so far. */
   round: number;
-  /** The diff last found to meet the goal, so the same one isn't judged twice. */
-  met: { diff: string; review: Review } | null;
+  /**
+   * The diff last found to meet the goal and the commit it was judged at, so the same diff isn't
+   * judged twice and a later check is told what changed since.
+   */
+  met: { diff: string; review: Review; sha: string } | null;
+  /** The last verdict a model gave, so the next check of the build is told what it found. */
+  last: Review | null;
   /**
    * What came of asking Copilot to review the pull request before it merges, for the build's
    * note; null until it has been asked, or found not to be worth asking. It's asked once a build.
@@ -317,6 +324,8 @@ const MAX_CATCH_UPS = 5;
 const MAX_KEPT = 30;
 /** Bigger diffs are left unreviewed rather than cut, since a partial review could approve. */
 const MAX_REVIEW_DIFF = 200_000;
+/** The most of an earlier verdict's findings the next goal check is given. */
+const MAX_EARLIER_FINDINGS = 10_000;
 /** How long a pull request waits for Copilot's review before it merges without one. */
 const COPILOT_WAIT_MS = 15 * 60_000;
 /** How often GitHub is asked whether Copilot's review is in. */
@@ -376,6 +385,11 @@ function fenced(text: string, language = ""): string {
 
 function tail(text: string, max: number): string {
   return text.length > max ? `…${text.slice(-max)}` : text;
+}
+
+/** The start of a text, such as findings listed most important first, cut to `max` characters. */
+function head(text: string, max: number): string {
+  return text.length > max ? `${text.slice(0, max)}…` : text;
 }
 
 /** A pull request's number, from its URL. */
@@ -932,15 +946,39 @@ export function goalCheckPrompt(input: {
   diff: string;
   /** Changed files left out of the diff, which the judge is told about. */
   leftOut?: LeftOutFile[];
+  /** The last verdict on this build, met or not, whose findings the judge goes through again. */
+  previous?: Review | null;
+  /**
+   * The commit last judged to meet the goal, when the diff changed since, such as for Copilot's
+   * comments or to take in the base, with the changes since it; null when they're too large.
+   */
+  metAt?: { sha: string; changes: string | null } | null;
 }): string {
-  const { repo, issue, goal, checks, diff, leftOut = [] } = input;
+  const { repo, issue, goal, checks, diff, leftOut = [], previous, metAt } = input;
   const background = withoutGoal(issue.body);
+  const earlier =
+    previous && (previous.verdict === "met" || previous.verdict === "unmet") ? previous : null;
   return [
     `Check whether a pull request that an AI agent made meets its goal. The goal was agreed for GitHub issue #${issue.number} in ${repo}, and the issue is background.${checks.length ? ` The repo's checks (${quoted(checks)}) pass.` : ""}`,
     "",
     "For each point of the goal, decide whether this diff meets it. A real bug in the change, or a test weakened, skipped or deleted to get the checks to pass, also means the goal isn't met. Ignore style and naming unless they cause a bug, and don't ask for anything the goal doesn't.",
     "",
     "Start your answer with one line that is exactly VERDICT: MET, VERDICT: NOT MET or VERDICT: IMPOSSIBLE, then list your findings, most important first. For NOT MET, name each point that isn't met and what's missing. Use IMPOSSIBLE only when the goal can't be met as written, because it contradicts itself or the code or needs a decision only its author can make, and say what in the goal has to change. Never use it because the work is unfinished.",
+    ...(earlier
+      ? [
+          "",
+          earlier.verdict === "met"
+            ? `An earlier check of this pull request, by ${earlier.reviewer ?? "another model"}, gave VERDICT: MET. For each of its findings, say whether it still holds.`
+            : `An earlier check of this pull request, by ${earlier.reviewer ?? "another model"}, gave VERDICT: NOT MET, and the agent was asked to fix what it found. For each of its findings, say whether it's met now.`,
+          "Still judge every point of the goal against the whole diff, not only those findings. You may raise a finding the earlier check didn't, but only for a real bug or a point of the goal that isn't met.",
+        ]
+      : []),
+    ...(metAt
+      ? [
+          "",
+          `The goal was judged met at commit ${metAt.sha}. Since then the diff changed, to work through GitHub Copilot's review or to take in work merged into the base. Look hardest at those changes, which come before the whole diff below.`,
+        ]
+      : []),
     "",
     "Goal:",
     "",
@@ -949,6 +987,24 @@ export function goalCheckPrompt(input: {
     `Issue #${issue.number}: ${issue.title}`,
     "",
     background || "(The issue says nothing beyond its goal.)",
+    ...(earlier
+      ? [
+          "",
+          "The earlier check's findings:",
+          "",
+          head(earlier.findings, MAX_EARLIER_FINDINGS) || "(It gave none.)",
+        ]
+      : []),
+    ...(metAt
+      ? [
+          "",
+          `Changes since ${metAt.sha}:`,
+          "",
+          metAt.changes === null
+            ? "(Too large to show beside the whole diff, so judge the whole diff.)"
+            : fenced(metAt.changes, "diff"),
+        ]
+      : []),
     "",
     "The diff:",
     "",
@@ -1928,6 +1984,7 @@ export class Autopilot {
         session: null,
         round: 0,
         met: null,
+        last: null,
         copilot: null,
         ask: null,
         published: null,
@@ -2979,17 +3036,39 @@ export class Autopilot {
         `the diff is ${diff.length.toLocaleString("en")} characters, too large to review`,
       );
     }
-    const prompt = goalCheckPrompt({ repo: info.name, issue, goal, checks, diff, leftOut });
+    let metAt: { sha: string; changes: string | null } | null = null;
+    if (run.met) {
+      const since = await goalDiff(
+        (args, input) => this.git(args, run.worktree, input),
+        `${run.met.sha}..${sha}`,
+      );
+      const fits = diff.length + since.diff.length <= MAX_REVIEW_DIFF;
+      metAt = { sha: run.met.sha, changes: fits ? since.diff : null };
+    }
+    const previous = run.last;
+    const prompt = goalCheckPrompt({
+      repo: info.name,
+      issue,
+      goal,
+      checks,
+      diff,
+      leftOut,
+      previous,
+      metAt,
+    });
     const answer = await this.ask(prompt, {
       accept: parseVerdict,
       noAnswer: "no model that didn't build it gave a verdict",
       avoid: new Set(build.builders),
+      // Asked first, so a fix is judged by the model that asked for it when it's free.
+      ...(previous?.backend && { prefer: previous.backend }),
     });
     if ("why" in answer) {
       return { ...none(answer.why), askAgain: true, ...(answer.blocked && { blocked: true }) };
     }
-    const review: Review = { ...answer.result, reviewer: answer.label };
-    if (review.verdict === "met") run.met = { diff, review };
+    const review: Review = { ...answer.result, reviewer: answer.label, backend: answer.backend };
+    run.last = review;
+    if (review.verdict === "met") run.met = { diff, review, sha };
     return review;
   }
 
@@ -3040,7 +3119,12 @@ export class Autopilot {
   /** A tool-free question to the best models, stopped with the dashboard. */
   private ask<T>(
     prompt: string,
-    options: { accept: (text: string) => T | null; noAnswer: string; avoid?: Set<string> },
+    options: {
+      accept: (text: string) => T | null;
+      noAnswer: string;
+      avoid?: Set<string>;
+      prefer?: string;
+    },
   ) {
     return askModels(this.deps.engine, prompt, {
       ...options,

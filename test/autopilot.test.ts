@@ -11,6 +11,7 @@ import {
   cleanDraft,
   copilotCredits,
   fixChangedFilesPrompt,
+  goalCheckPrompt,
   goalOf,
   goalQuestion,
   lockedTestReport,
@@ -299,6 +300,8 @@ interface Setup {
   advice?: string[];
   /** Leave out the one model that may judge the builder's work. */
   noOtherJudge?: boolean;
+  /** Add another judge, ranked below the first, with what it replies in turn. */
+  secondJudge?: string[];
   checks?: CheckOutcome[];
   config?: Partial<AutopilotConfig>;
   /** Settings for the one repo autopilot watches, beside its folder and checks. */
@@ -326,6 +329,16 @@ function setup(options: Setup = {}) {
             skills: { code: 5, chat: 5 },
           }),
         ]),
+    ...(options.secondJudge
+      ? [
+          makeBackend({
+            id: "second-judge",
+            adapter: "gemini",
+            model: "gemini-4",
+            skills: { code: 3, chat: 3 },
+          }),
+        ]
+      : []),
   ];
   const reviews = inTurn(options.reviews ?? ["VERDICT: MET\n- The toggle is there."]);
   const drafts = inTurn(
@@ -342,6 +355,7 @@ function setup(options: Setup = {}) {
     builder: drafting(options.builder ?? inTurn(["Closes #12\n\nAdds a dark theme."])),
     "same-model": drafting(reviews),
     "other-model": drafting(reviews),
+    "second-judge": drafting(inTurn(options.secondJudge ?? ["VERDICT: MET"])),
   });
   const ledger = new UsageLedger(":memory:");
   ledgers.push(ledger);
@@ -558,6 +572,51 @@ test("goal points found unmet go back to the agent, then the goal is met", async
     /other-model checked the diff against the goal[\s\S]*The toggle isn't saved\./,
   );
   assert.match(github.prs[0]?.body ?? "", /\*\*Goal met\*\*, judged by other-model/);
+});
+
+test("a goal judged again after a fix round is told the last verdict and its findings", async () => {
+  const { reviewCalls, run } = setup({
+    reviews: ["VERDICT: NOT MET\n- The toggle isn't saved.", "VERDICT: MET"],
+  });
+  assert.equal((await run()).state, "pr-open");
+  const [first, second] = reviewCalls().map((call) => lastPrompt(call.input));
+  assert.doesNotMatch(first ?? "", /earlier check/i, "the first check starts cold");
+  assert.match(
+    second ?? "",
+    /An earlier check of this pull request, by other-model, gave VERDICT: NOT MET, and the agent was asked to fix what it found\. For each of its findings, say whether it's met now\./,
+  );
+  assert.match(second ?? "", /Still judge every point of the goal against the whole diff/);
+  assert.match(second ?? "", /only for a real bug or a point of the goal that isn't met/);
+  assert.match(second ?? "", /The earlier check's findings:\n\n- The toggle isn't saved\./);
+  assert.doesNotMatch(second ?? "", /judged met at commit/, "it was never met");
+});
+
+test("long earlier findings keep their start, where the most important ones are", () => {
+  const findings = `- The toggle isn't saved.\n${"- A minor point.\n".repeat(2_000)}`;
+  const prompt = goalCheckPrompt({
+    repo: "me/app",
+    issue: { number: 12, title: "Add dark mode", body: "", url: "https://x/12" },
+    goal: GOAL,
+    checks: [],
+    diff: "+dark mode\n",
+    previous: { verdict: "unmet", reviewer: "other-model", findings },
+  });
+  assert.match(prompt, /The earlier check's findings:\n\n- The toggle isn't saved\.\n/);
+  assert.ok(prompt.length < findings.length, "the findings are cut");
+});
+
+test("the judge that gave the last verdict is asked first when the build is judged again", async () => {
+  const { github, reviewCalls, run } = setup({
+    // The first-ranked judge gives no verdict, so the second gives it.
+    reviews: ["Hmm.", "VERDICT: MET"],
+    secondJudge: ["VERDICT: NOT MET\n- The toggle isn't saved.", "VERDICT: MET\n- Saved now."],
+  });
+  assert.equal((await run()).state, "pr-open");
+  assert.deepEqual(
+    reviewCalls().map((call) => call.backend),
+    ["other-model", "second-judge", "second-judge"],
+  );
+  assert.match(github.prs[0]?.body ?? "", /\*\*Goal met\*\*, judged by second-judge/);
 });
 
 test("with no model that may judge it, the PR opens as a draft that says it wasn't reviewed", async () => {
@@ -1805,6 +1864,44 @@ test("Copilot's comments go to the agent, and its fix is checked, judged and pus
     github.ran(/^gh pr edit 99 .*--body-file/)[0]?.input ?? "",
     /Fixed the load order\./,
   );
+});
+
+test("a met build judged again after Copilot's fixes is told so, with the changes since", async () => {
+  const { deps, github, agentCalls, reviewCalls, run } = setup({
+    ...withCopilot({
+      reviewAfter: 1,
+      comments: [{ path: "src/theme.ts", line: 4, body: "This reads the setting too early." }],
+    }),
+    builder: inTurn(["Closes #12\n\nAdds a dark theme.", "Closes #12\n\nFixed the load order."]),
+  });
+  const heads = ["c0ffee", "f1x3d"];
+  deps.exec = async (file, args, options) => {
+    if (file === "git" && args[0] === "rev-parse" && args[1] === "HEAD") {
+      return `${heads[Math.min(agentCalls().length, 2) - 1]}\n`;
+    }
+    if (
+      file === "git" &&
+      args[0] === "diff" &&
+      !args.includes("--name-status") &&
+      !args.includes("--numstat")
+    ) {
+      if (args.includes("c0ffee..f1x3d")) return "+load the setting first\n";
+      return agentCalls().length > 1 ? "+dark mode, loaded in order\n" : "+dark mode\n";
+    }
+    return github.exec(file, args, options);
+  };
+  assert.equal((await run()).state, "merged");
+  assert.equal(reviewCalls().length, 2);
+  const [first, second] = reviewCalls().map((call) => lastPrompt(call.input));
+  assert.doesNotMatch(first ?? "", /judged met at commit/);
+  assert.match(
+    second ?? "",
+    /An earlier check of this pull request, by other-model, gave VERDICT: MET\. For each of its findings, say whether it still holds\./,
+  );
+  assert.match(second ?? "", /The earlier check's findings:\n\n- The toggle is there\./);
+  assert.match(second ?? "", /The goal was judged met at commit c0ffee\./);
+  assert.match(second ?? "", /Changes since c0ffee:\n\n```diff\n\+load the setting first\n```/);
+  assert.match(second ?? "", /The diff:\n\n```diff\n\+dark mode, loaded in order\n```/);
 });
 
 test("with Copilot's credits used up and extra spending off, the PR merges without asking it", async () => {
