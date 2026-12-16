@@ -281,3 +281,5 @@ npm run format
 ```
 
 The connection layer (the adapters, availability checks, live usage, the usage ledger, provider setup and keeping API keys out of CLI environments) comes from [`model-backends`](https://github.com/grffn9/model-backends), pinned to a tag in `package.json`, and its tests live there. This repo keeps the router, the engine, the Decisions API adapter and the dashboard. To change the connection layer, change `model-backends`, tag a release and bump the pin here.
+
+GitHub Actions runs `npm ci`, `npm test`, `npm run lint` and `npm run typecheck` on Windows, macOS and Linux with Node 24, for every pull request and every push to `main` ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)). Each OS shows as its own check on the PR. Since `npm ci` installs the private `model-backends`, the workflow needs a repository secret named `MODEL_BACKENDS_TOKEN`: a fine-grained token with read-only Contents access to `grffn9/model-backends`. Add it under Settings, Secrets and variables, Actions. Without it, every run fails at its first step and says so. The token is used only by `npm ci`, never by the tests.

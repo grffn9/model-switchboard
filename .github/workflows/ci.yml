@@ -1,0 +1,47 @@
+# Runs the checks AGENTS.md lists on every OS the code must work on.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest, ubuntu-latest]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: npm
+      - name: Check the model-backends token is set
+        if: env.MODEL_BACKENDS_TOKEN == ''
+        shell: bash
+        run: |
+          echo "::error::Add a MODEL_BACKENDS_TOKEN repository secret: a GitHub token with read access to grffn9/model-backends, which npm ci installs. See the Develop section of README.md."
+          exit 1
+        env:
+          MODEL_BACKENDS_TOKEN: ${{ secrets.MODEL_BACKENDS_TOKEN }}
+      # package-lock.json fetches model-backends over SSH. For this step only, git rewrites that
+      # to HTTPS with the token, so the token never reaches the tests.
+      - run: npm ci
+        env:
+          GIT_CONFIG_COUNT: "1"
+          GIT_CONFIG_KEY_0: url.https://x-access-token:${{ secrets.MODEL_BACKENDS_TOKEN }}@github.com/.insteadOf
+          GIT_CONFIG_VALUE_0: ssh://git@github.com/
+      - run: npm test
+      - run: npm run lint
+      - run: npm run typecheck
