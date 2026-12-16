@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { Engine, RequestError } from "../src/engine.ts";
-import { LiveUsage, LiveUsageError, RateLimitError } from "model-backends";
+import { classifyFailure, LiveUsage, LiveUsageError, RateLimitError } from "model-backends";
 import type { McpHub } from "../src/mcp.ts";
 import { PriceList } from "../src/pricing.ts";
 import { BackendError } from "../src/types.ts";
@@ -1301,6 +1301,24 @@ test("a usage limit error that names a model pauses only that model, not the acc
     again.excluded.find((entry) => entry.id === "spark")?.reason,
     "Usage limit for gpt-5.3-codex-spark reached",
   );
+});
+
+test("a Codex limit pauses until the local time its error gives, not the fixed cooldown", async () => {
+  const failure = classifyFailure(
+    "ERROR: You’ve hit your usage limit for gpt-5.3-codex-spark. Switch to another model now, or try again at 3:04 PM.",
+    "codex",
+    1,
+    NOW,
+  );
+  const { engine, ledger } = codexModelSetup(10, {
+    spark: fails(failure),
+    other: replies("from other"),
+  });
+  await collect(engine, ask("Fix this bug"));
+  const resetAt = new Date(NOW);
+  resetAt.setHours(15, 4, 0, 0);
+  if (resetAt.getTime() <= NOW) resetAt.setDate(resetAt.getDate() + 1);
+  assert.equal(ledger.modelCooldown("spark", NOW)?.until, resetAt.getTime());
 });
 
 test("a usage limit error that names no model still pauses the whole account", async () => {
