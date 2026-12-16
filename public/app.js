@@ -23,7 +23,7 @@ import {
   pastedImages,
   thumbnailSource,
 } from "./paste.js";
-import { addToReply, emptyReply } from "./reply.js";
+import { EFFORT_LABELS, addToReply, emptyReply, replyMeta } from "./reply.js";
 import { createSetup, isPickable, modelOptionsKey } from "./setup.js";
 import {
   deleteManyPrompt,
@@ -93,15 +93,6 @@ function readStored(key) {
 
 /** Lowest first, matching the server's levels. */
 const EFFORTS = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
-const EFFORT_LABELS = {
-  none: "None",
-  minimal: "Minimal",
-  low: "Low",
-  medium: "Medium",
-  high: "High",
-  xhigh: "Extra high",
-  max: "Max",
-};
 
 function el(tag, className, text) {
   const node = document.createElement(tag);
@@ -1034,11 +1025,6 @@ function renderFiles() {
   });
 }
 
-function replyMeta(label, effort) {
-  if (!label) return "";
-  return effort ? `${label} · ${EFFORT_LABELS[effort] ?? effort} effort` : label;
-}
-
 function statsText(stats) {
   const cost = stats.usd > 0 ? `, $${stats.usd.toFixed(4)}` : "";
   const approx = stats.estimated ? "~" : "";
@@ -1118,7 +1104,11 @@ function renderStored(message) {
     if (message.content && names.length) node.foot.textContent = `Attached: ${names.join(", ")}`;
     return node;
   }
-  const node = addMessage("assistant", "", replyMeta(message.label, message.effort));
+  const node = addMessage(
+    "assistant",
+    "",
+    replyMeta(message.label, message.effort, message.effortReason),
+  );
   for (const step of message.steps ?? []) addStep(node, step, false);
   drawReply(node.body, { text: message.content ?? "", images: message.images ?? [] });
   if (message.stats) node.foot.textContent = statsText(message.stats);
@@ -1131,7 +1121,7 @@ function renderStored(message) {
 /** An answer a rerun replaced: kept folded away to compare, and no longer sent to models. */
 function foldReplaced(node, message) {
   const details = el("details", "replaced");
-  const what = replyMeta(message.label, message.effort) || "reply";
+  const what = replyMeta(message.label, message.effort, message.effortReason) || "reply";
   node.metaNode.remove();
   details.append(el("summary", "", `Replaced: ${what}`), ...node.wrapper.childNodes);
   node.wrapper.append(details);
@@ -1170,7 +1160,7 @@ function liveReply(userNode) {
         renderDecision(event.decision);
         break;
       case "attempt":
-        reply.metaNode.textContent = replyMeta(event.label, event.effort);
+        reply.metaNode.textContent = replyMeta(event.label, event.effort, event.effortReason);
         wait(event.label, event.startedAt ?? Date.now());
         break;
       case "fallback":
