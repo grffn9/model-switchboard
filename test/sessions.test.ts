@@ -774,3 +774,124 @@ test("a hold a restart interrupted keeps its folder reserved until it's sealed",
   second.store.seal(build.id, "Over.");
   second.store.create(worktree);
 });
+
+/** A store whose CLI backends report a new session each turn, and record what they were sent. */
+function threadSetup(dir: string | null = null, prefix = "s") {
+  const backends = [
+    makeBackend({ id: "claude", account: "max", adapter: "claude-cli", skills: { code: 9 } }),
+    makeBackend({ id: "copilot", account: "ghcp", adapter: "copilot", skills: { code: 6 } }),
+  ];
+  let made = 0;
+  const kept: Script = async function* (input) {
+    yield { type: "session", id: input.session?.id ?? `${prefix}${++made}` };
+    yield { type: "text", text: "Done." };
+  };
+  const { adapters, calls } = scriptedAdapters({ claude: kept, copilot: kept });
+  const forgotten: [string, string][] = [];
+  const engine = new Engine({
+    config: makeConfig(backends, [makeAccount("max"), makeAccount("ghcp")]),
+    ledger: new UsageLedger(":memory:"),
+    adapters,
+    env: {},
+    forgetSession: async (backend, id) => {
+      forgotten.push([backend.id, id]);
+    },
+  });
+  const folder = tempDir("switchboard-thread-");
+  return { engine, calls, forgotten, folder, store: new SessionStore(engine, dir) };
+}
+
+test("a turn that carries on runs on the last turn's backend, carrying on its CLI session", async () => {
+  const { store, calls, folder } = threadSetup();
+  const session = store.create(folder);
+  store.send(session.id, { text: "Build it", carryOn: true });
+  await store.idle();
+  store.send(session.id, { text: "Fix the checks", carryOn: true });
+  await store.idle();
+  assert.deepEqual(
+    calls.map((call) => [call.backend, call.input.session]),
+    [
+      ["claude", {}],
+      ["claude", { id: "s1" }],
+    ],
+  );
+  // The engine still has the whole conversation, for a turn that has to move.
+  assert.equal(calls[1]?.input.messages.length, 3);
+});
+
+test("a turn that doesn't carry on is routed afresh and keeps no CLI session", async () => {
+  const { store, calls, folder } = threadSetup();
+  const session = store.create(folder);
+  store.send(session.id, { text: "Build it", carryOn: true });
+  await store.idle();
+  store.send(session.id, { text: "Fix the checks" });
+  await store.idle();
+  assert.equal(calls[1]?.input.session, undefined);
+});
+
+test("a turn that moved to another backend is carried on there next time", async () => {
+  const { store, calls, folder, engine } = threadSetup();
+  const session = store.create(folder);
+  store.send(session.id, { text: "Build it", carryOn: true });
+  await store.idle();
+  engine.setCooldown("max", 30);
+  store.send(session.id, { text: "Fix the checks", carryOn: true });
+  await store.idle();
+  engine.setCooldown("max", null);
+  store.send(session.id, { text: "Fix the review comments", carryOn: true });
+  await store.idle();
+  assert.deepEqual(
+    calls.map((call) => [call.backend, call.input.session]),
+    [
+      ["claude", {}],
+      ["copilot", {}],
+      ["copilot", { id: "s2" }],
+    ],
+  );
+});
+
+test("sealing a session forgets every CLI session its turns kept", async () => {
+  const { store, folder, forgotten, engine } = threadSetup();
+  const session = store.create(folder);
+  const key = store.hold(session.id, "Building");
+  store.send(session.id, { text: "Build it", carryOn: true }, key);
+  await store.idle();
+  engine.setCooldown("max", 30);
+  store.send(session.id, { text: "Fix the checks", carryOn: true }, key);
+  await store.idle();
+  store.seal(session.id, "Over");
+  await store.idle();
+  assert.deepEqual(forgotten, [
+    ["claude", "s1"],
+    ["copilot", "s2"],
+  ]);
+  // Nothing is left to forget a second time.
+  store.seal(session.id, "Over");
+  await store.idle();
+  assert.equal(forgotten.length, 2);
+});
+
+test("a restart forgets where a thread left off but still forgets its CLI sessions when sealed", async () => {
+  const dir = tempDir("switchboard-sessions-");
+  const first = threadSetup(dir);
+  const session = first.store.create(first.folder);
+  const key = first.store.hold(session.id, "Building");
+  first.store.send(session.id, { text: "Build it", carryOn: true }, key);
+  await first.store.idle();
+
+  const second = threadSetup(dir, "t");
+  // The build's next turn after a restart starts a fresh CLI with the whole conversation.
+  const again = second.store.hold(session.id, "Building");
+  second.store.send(session.id, { text: "Fix the checks", carryOn: true }, again);
+  await second.store.idle();
+  assert.equal(second.calls[0]?.backend, "claude");
+  assert.deepEqual(second.calls[0]?.input.session, {});
+  assert.equal(second.calls[0]?.input.messages.length, 3);
+
+  second.store.sealOrphans(() => false);
+  await second.store.idle();
+  assert.deepEqual(second.forgotten, [
+    ["claude", "s1"],
+    ["claude", "t1"],
+  ]);
+});
