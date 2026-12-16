@@ -9,6 +9,7 @@ import {
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { withoutSecrets } from "model-backends";
+import type { UsageLedger } from "model-backends";
 import { advicePrompt, parseAdvice } from "./advice.ts";
 import type { QuestionAdvice } from "./advice.ts";
 import { askable, askModels, backendModels, message, modelMaker, runAgentTurn } from "./agents.ts";
@@ -18,9 +19,11 @@ import type { Exec, RunCheck } from "./commands.ts";
 import type { Engine } from "./engine.ts";
 import { folderName } from "./folders.ts";
 import type { SessionStore } from "./sessions.ts";
-import type { AutopilotConfig, AutopilotRepo } from "./types.ts";
+import { buildJob, summarize } from "./token-usage.ts";
+import type { TokenSummary } from "./token-usage.ts";
+import type { AutopilotConfig, AutopilotRepo, CallTag } from "./types.ts";
 
-export { modelMaker };
+export { buildJob, modelMaker };
 
 type Env = Record<string, string | undefined>;
 
@@ -196,6 +199,11 @@ interface RepoInfo {
   base: string;
 }
 
+/** A build's call in the ledger, at one stage of the build. */
+function buildTag(build: Build, stage: string): CallTag {
+  return { job: buildJob(build), stage };
+}
+
 /** The most builds a day the config or the dashboard takes. */
 export const MAX_PER_DAY = 100;
 
@@ -227,7 +235,13 @@ export interface AutopilotView {
   maxRunning: number;
   startedToday: number;
   maxPerDay: number;
-  builds: Build[];
+  builds: BuildEntry[];
+}
+
+/** A build as the panel shows it, with the tokens the ledger has for it. */
+export interface BuildEntry extends Build {
+  /** Reported numbers only; null until a call of the build has been recorded. */
+  tokens: TokenSummary | null;
 }
 
 interface Outcome {
@@ -306,6 +320,8 @@ export interface AutopilotDeps {
   ownFolder?: string;
   /** Where an issue handed back to you is announced. */
   alerts?: Pick<Alerts, "raise">;
+  /** Where each build's tokens are read from, for the panel. Without it, none are shown. */
+  ledger?: Pick<UsageLedger, "jobUsage">;
   /** Waits, such as between looks for Copilot's review, ending early with an error on shutdown. */
   sleep?: (ms: number, signal: AbortSignal) => Promise<void>;
 }
@@ -1241,8 +1257,17 @@ export class Autopilot {
       maxRunning: this.config.maxRunning,
       startedToday: this.startedToday(),
       maxPerDay: this.maxPerDay,
-      builds: structuredClone(this.saved.builds),
+      builds: this.withTokens(structuredClone(this.saved.builds)),
     };
+  }
+
+  /** Each build with what the ledger has for it, read in one query. */
+  private withTokens(builds: Build[]): BuildEntry[] {
+    const rows = this.deps.ledger?.jobUsage(builds.map(buildJob)) ?? [];
+    return builds.map((build) => {
+      const job = buildJob(build);
+      return { ...build, tokens: summarize(rows.filter((row) => row.job === job)) };
+    });
   }
 
   /** Pausing stops new builds from starting; those in progress finish. */
@@ -1682,6 +1707,7 @@ export class Autopilot {
         {
           accept: (text) => cleanDraft(text) || null,
           noAnswer: "no model gave a draft",
+          tag: buildTag(build, "goal draft"),
         },
       );
       this.live();
@@ -1997,6 +2023,9 @@ export class Autopilot {
     /** What the agent is asked next; null when there is nothing to ask before judging. */
     let prompt =
       asked ?? (judgeFirst ? null : run.session ? catchUpPrompt(info.base) : start(resumed));
+    /** What the first turn is, in the ledger. Each turn after it is a fix round. */
+    const first = asked ? "Copilot fix" : run.session ? "catch-up" : "build";
+    const firstRound = run.round;
     for (let { round } = run; ; round += 1) {
       run.round = round;
       let agent: AgentRun | null = null;
@@ -2019,7 +2048,15 @@ export class Autopilot {
         asked = null;
         run.session ??= this.openSession(build, issue, worktree);
         const { sessionId, key } = run.session;
-        agent = await runAgentTurn(this.deps.sessions, sessionId, key, prompt, joined);
+        const stage = round === firstRound ? first : `fix round ${round}`;
+        agent = await runAgentTurn(
+          this.deps.sessions,
+          sessionId,
+          key,
+          prompt,
+          joined,
+          buildTag(build, stage),
+        );
       }
       this.live();
       const outcome = (fields: Partial<Outcome>): Outcome => ({
@@ -2686,7 +2723,11 @@ export class Autopilot {
             branch: resumable(build) ? build.branch : null,
           },
         }),
-        { accept: parseAdvice, noAnswer: "no model laid out options" },
+        {
+          accept: parseAdvice,
+          noAnswer: "no model laid out options",
+          tag: buildTag(build, "advice"),
+        },
       );
       this.live();
       advice = "why" in answer ? null : { ...answer.result, by: answer.label };
@@ -2857,6 +2898,7 @@ export class Autopilot {
       accept: parseVerdict,
       noAnswer: "no model that didn't build it gave a verdict",
       avoid: new Set(build.builders),
+      tag: buildTag(build, "goal check"),
     });
     if ("why" in answer) {
       return { ...none(answer.why), askAgain: true, ...(answer.blocked && { blocked: true }) };
@@ -2912,7 +2954,12 @@ export class Autopilot {
   /** A tool-free question to the best models, stopped with the dashboard. */
   private ask<T>(
     prompt: string,
-    options: { accept: (text: string) => T | null; noAnswer: string; avoid?: Set<string> },
+    options: {
+      accept: (text: string) => T | null;
+      noAnswer: string;
+      avoid?: Set<string>;
+      tag: CallTag;
+    },
   ) {
     return askModels(this.deps.engine, prompt, {
       ...options,
