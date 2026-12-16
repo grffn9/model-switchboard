@@ -15,7 +15,7 @@ import type { UsageLedger } from "model-backends";
 import { advicePrompt, NO_HARM, parseAdvice } from "./advice.ts";
 import type { QuestionAdvice } from "./advice.ts";
 import { askModels, jsonIn, message, runAgentTurn } from "./agents.ts";
-import type { Autopilot } from "./autopilot.ts";
+import type { Autopilot, CopilotComment } from "./autopilot.ts";
 import {
   cleanDraft,
   copilotFixPrompt,
@@ -159,6 +159,11 @@ interface SetupPr {
   revise?: boolean;
   /** Set when it fixes locked tests builds said were wrong: what the agent changed. */
   repair?: string;
+  /**
+   * Set while Copilot's review of it isn't over and worked through, so a restart waits for it
+   * again before the merge. One saved before this was recorded merges as it is.
+   */
+  copilot?: boolean;
 }
 
 /** A locked test a build says is wrong, waiting for an agent to check it against the charter. */
@@ -376,6 +381,11 @@ function goalLines(goals: AppGoal[]): string {
 }
 
 /** How a check failed, in a few words. */
+/** The branch an app's setup is pushed to, for its pull request. */
+function setupBranch(app: App): string {
+  return `switchboard/${app.id}-setup`;
+}
+
 function howFailed(command: string, outcome: CheckOutcome): string {
   const how = outcome.code === null ? "didn't finish" : `failed with exit code ${outcome.code}`;
   return `\`${command}\` ${how}`;
@@ -2231,53 +2241,22 @@ export class Orchestrator {
    * Has an agent set up a repo you already have, in a throwaway checkout of the app's branch, and
    * merges that into it as a pull request once the checks pass, after Copilot's review when it
    * gives one. A try that stops before the pull request is open starts over from the branch, with
-   * any answer you gave in its charter.
+   * any answer you gave in its charter. One that stops before Copilot's review is over and worked
+   * through waits for it again.
    */
   private async scaffoldExisting(app: App): Promise<void> {
-    if (app.setupPr) return this.mergeSetup(app, app.setupPr);
+    if (app.setupPr) {
+      const saved = app.setupPr.copilot ? await this.resumeCopilot(app, app.setupPr) : null;
+      return this.mergeSetup(app, saved ?? app.setupPr);
+    }
     const again = app.revise && app.acceptance !== null;
     const repair = !again && this.repairing(app);
     const tree = await this.scratchTree(app, "setup");
     const session = this.setupSession(app, tree);
     let pr: SetupPr;
     try {
-      const from = repair ? (await this.git(["rev-parse", "HEAD"], tree)).trim() : "";
-      const locked = this.onlyLocked(tree, from);
-      /** The commit the checks last all passed on. */
-      let checkedAt = "";
-      const verify: SetupVerify = async (checks) => {
-        const outside = repair ? await locked() : null;
-        if (outside) return outside;
-        // Committed first, so files the checks leave behind aren't part of the setup.
-        await this.commitLeftovers(tree, "Finish the setup");
-        const head = async () => (await this.git(["rev-parse", "HEAD"], tree)).trim();
-        const sha = await head();
-        for (const command of checks) {
-          this.live();
-          const outcome = await this.deps.runCheck(command, tree, this.controller.signal);
-          this.live();
-          if (!outcome.ok) {
-            return { why: howFailed(command, outcome), detail: outputEnd(outcome) };
-          }
-          // What merges must be what every check passed on.
-          const now = await head();
-          if (now !== sha) {
-            return {
-              why: `\`${command}\` left another commit checked out`,
-              detail: `It was at ${sha} and is now at ${now}. Checks mustn't commit, check out, reset or rebase.`,
-            };
-          }
-          const changed = await this.git(["status", "--porcelain", "--untracked-files=no"], tree);
-          if (changed.trim()) {
-            return {
-              why: `\`${command}\` changed files that are in the repo`,
-              detail: `Running the checks must leave nothing to commit. It changed:\n\n${changed.trimEnd()}`,
-            };
-          }
-        }
-        checkedAt = sha;
-        return null;
-      };
+      const from = repair ? (await this.git(["rev-parse", "HEAD"], tree)).trim() : null;
+      const { verify, checkedAt } = this.setupChecks(tree, from);
       const setup = await this.setupTurns(
         app,
         session,
@@ -2303,7 +2282,7 @@ export class Orchestrator {
         if (repair) this.repaired(app, false, setup.reply);
         return;
       }
-      const branch = `switchboard/${app.id}-setup`;
+      const branch = setupBranch(app);
       // Over an earlier try's, which is given up.
       await this.git(["push", "--force", "origin", `HEAD:refs/heads/${branch}`], tree);
       const title = again
@@ -2313,7 +2292,9 @@ export class Orchestrator {
           : `Set up ${app.name}`;
       const fix = repair ? tail(setup.reply.trim(), 4_000) : undefined;
       const url = await this.openSetupPr(app, tree, branch, title, setup, fix);
-      pr = { url, sha, revise: again, ...(fix !== undefined && { repair: fix }) };
+      // Saved before the wait for Copilot, so a restart during it, or while its comments are
+      // worked through, doesn't open another pull request, and does wait for the review again.
+      pr = { url, sha, revise: again, ...(fix !== undefined && { repair: fix }), copilot: true };
       this.update(app, {
         checks,
         acceptance,
@@ -2321,7 +2302,16 @@ export class Orchestrator {
         revise: false,
         note: "Set up. Asking Copilot to review the setup's pull request, and waiting for its review",
       });
-      pr = await this.copilotFix(app, pr, { tree, branch, fix, session, verify }, () => checkedAt);
+      const { comments, note } = await this.copilotReview(app, pr, tree);
+      pr = comments.length
+        ? await this.copilotFix(
+            app,
+            pr,
+            { comments, note },
+            { tree, branch, fix, session, verify, force: false },
+            checkedAt,
+          )
+        : this.reviewed(app, pr, note);
     } finally {
       this.sealSetup(app, session.id);
       await this.dropTree(app, tree);
@@ -2330,33 +2320,140 @@ export class Orchestrator {
   }
 
   /**
+   * Checks what a setup agent left in `tree`: each of its checks passes, at one commit, leaving
+   * nothing to commit, and a fix of locked tests made from commit `from` changed nothing else.
+   * `checkedAt` is the commit the checks last all passed on.
+   */
+  private setupChecks(
+    tree: string,
+    from: string | null,
+  ): { verify: SetupVerify; checkedAt: () => string } {
+    const locked = from === null ? null : this.onlyLocked(tree, from);
+    let checkedAt = "";
+    const verify: SetupVerify = async (checks) => {
+      const outside = locked ? await locked() : null;
+      if (outside) return outside;
+      // Committed first, so files the checks leave behind aren't part of the setup.
+      await this.commitLeftovers(tree, "Finish the setup");
+      const head = async () => (await this.git(["rev-parse", "HEAD"], tree)).trim();
+      const sha = await head();
+      for (const command of checks) {
+        this.live();
+        const outcome = await this.deps.runCheck(command, tree, this.controller.signal);
+        this.live();
+        if (!outcome.ok) {
+          return { why: howFailed(command, outcome), detail: outputEnd(outcome) };
+        }
+        // What merges must be what every check passed on.
+        const now = await head();
+        if (now !== sha) {
+          return {
+            why: `\`${command}\` left another commit checked out`,
+            detail: `It was at ${sha} and is now at ${now}. Checks mustn't commit, check out, reset or rebase.`,
+          };
+        }
+        const changed = await this.git(["status", "--porcelain", "--untracked-files=no"], tree);
+        if (changed.trim()) {
+          return {
+            why: `\`${command}\` changed files that are in the repo`,
+            detail: `Running the checks must leave nothing to commit. It changed:\n\n${changed.trimEnd()}`,
+          };
+        }
+      }
+      checkedAt = sha;
+      return null;
+    };
+    return { verify, checkedAt: () => checkedAt };
+  }
+
+  /**
    * Asks Copilot to review the setup's pull request before it merges, as autopilot does a goal's,
-   * and has the setup agent work through any comments it leaves. A fix whose checks pass is pushed
-   * to the pull request, which then merges at that commit. One that doesn't pass, or that asks a
-   * question instead, is dropped, and the setup merges as first checked. Copilot isn't asked to
-   * review the fix. Returns the pull request as it is to merge.
+   * and waits for its review. Copilot isn't asked twice about one commit, so a try after a restart
+   * waits for the review it was asked for then.
+   */
+  private async copilotReview(
+    app: App,
+    pr: SetupPr,
+    cwd: string,
+  ): Promise<{ comments: CopilotComment[]; note: string }> {
+    const review = await this.deps.autopilot.reviewByCopilot(
+      { repo: app.repo ?? "", base: app.base, url: pr.url, sha: pr.sha },
+      cwd,
+    );
+    this.live();
+    return review;
+  }
+
+  /** Saves that Copilot's review is over and worked through, and returns the pull request. */
+  private reviewed(app: App, pr: SetupPr, why: string): SetupPr {
+    const done = { ...pr, copilot: false };
+    this.update(app, { setupPr: done, note: `Set up. ${why} Merging the setup's pull request` });
+    return done;
+  }
+
+  /**
+   * After a restart cut Copilot's review of the setup's pull request short, or the setup agent's
+   * work on its comments, waits for that review again, and has a new setup agent work through
+   * any comments in a fresh checkout of the commit that was checked, with the same checks as the
+   * first setup. Returns the pull request as it is to merge, or null when it's no longer open, so
+   * merging says what became of it.
+   */
+  private async resumeCopilot(app: App, pr: SetupPr): Promise<SetupPr | null> {
+    if ((await this.setupPrState(app, pr)).state !== "OPEN") return null;
+    this.update(app, {
+      note: "A restart came before Copilot's review of the setup's pull request was worked through. Waiting for its review again",
+    });
+    const { comments, note } = await this.copilotReview(app, pr, app.folder);
+    if (!comments.length) return this.reviewed(app, pr, note);
+    const tree = await this.scratchTree(app, "setup");
+    const branch = setupBranch(app);
+    // What the comments are on, and not any fix a restart came before saving, which is given up.
+    await this.git(["fetch", "origin", `refs/heads/${branch}`], tree);
+    await this.git(["checkout", "--detach", pr.sha], tree);
+    const session = this.setupSession(app, tree);
+    try {
+      const repair = pr.repair !== undefined;
+      const from = repair
+        ? (await this.git(["merge-base", `origin/${app.base}`, pr.sha], tree)).trim()
+        : null;
+      const { verify, checkedAt } = this.setupChecks(tree, from);
+      return await this.copilotFix(
+        app,
+        pr,
+        { comments, note },
+        { tree, branch, fix: pr.repair, session, verify, force: true, resumed: true },
+        checkedAt,
+      );
+    } finally {
+      this.sealSetup(app, session.id);
+      await this.dropTree(app, tree);
+    }
+  }
+
+  /**
+   * Has the setup agent work through the comments Copilot left on the setup's pull request. A fix
+   * whose checks pass is pushed to the pull request, which then merges at that commit. One that
+   * doesn't pass, or that asks a question instead, is dropped, and the setup merges as first
+   * checked. Copilot isn't asked to review the fix. Returns the pull request as it is to merge.
    */
   private async copilotFix(
     app: App,
     pr: SetupPr,
+    review: { comments: CopilotComment[]; note: string },
     work: {
       tree: string;
       branch: string;
       fix: string | undefined;
       session: { id: string; key: string };
       verify: SetupVerify;
+      /** Whether the push may replace a fix a restart came before saving. */
+      force: boolean;
+      /** Whether it's a new agent, after a restart, which isn't told what the setup is. */
+      resumed?: boolean;
     },
     checkedAt: () => string,
   ): Promise<SetupPr> {
-    const { comments, note } = await this.deps.autopilot.reviewByCopilot(
-      { repo: app.repo ?? "", base: app.base, url: pr.url, sha: pr.sha },
-      work.tree,
-    );
-    this.live();
-    if (!comments.length) {
-      this.update(app, { note: `Set up. ${note} Merging the setup's pull request` });
-      return pr;
-    }
+    const { comments, note } = review;
     this.update(app, { note: "The setup agent is working through Copilot's comments" });
     let fixed: SetupOutcome | null = null;
     /** Why the fix is dropped, when it is. */
@@ -2368,7 +2465,9 @@ export class Orchestrator {
         work.tree,
         copilotFixPrompt(
           comments,
-          "Then reply again, saying which comments you didn't act on and why.",
+          work.resumed
+            ? `You're in a worktree of the pull request that sets up this repo so other AI agents can build ${app.name}, the work its ${CHARTER} describes, goal by goal. Its acceptance tests are under ${LOCKED}, and ${APP_FILE.replaceAll("\\", "/")} lists the checks every build must pass. Make sure they pass. Don't make a branch, push or open a pull request. Then reply again, saying which comments you didn't act on and why.`
+            : "Then reply again, saying which comments you didn't act on and why.",
         ),
         work.verify,
       );
@@ -2382,13 +2481,13 @@ export class Orchestrator {
       const why = dropped
         ? `Copilot left comments on it, but ${dropped}, so it merges as first checked.`
         : "Copilot left comments on it, and its agent changed nothing for them.";
-      this.update(app, { note: `Set up. ${why} Merging the setup's pull request` });
-      return pr;
+      return this.reviewed(app, pr, why);
     }
     // What merges must be what every check passed on, and is saved as soon as it's pushed, so a
     // later try merges it.
-    await this.git(["push", "origin", `${sha}:refs/heads/${work.branch}`], work.tree);
-    const next = { ...pr, sha };
+    const push = work.force ? ["push", "--force"] : ["push"];
+    await this.git([...push, "origin", `${sha}:refs/heads/${work.branch}`], work.tree);
+    const next = { ...pr, sha, copilot: false };
     this.update(app, {
       checks: fixed.checks,
       acceptance: fixed.acceptance,
@@ -2458,18 +2557,24 @@ export class Orchestrator {
     return found;
   }
 
+  /** What GitHub says of the setup's pull request: its state, title and the branch it goes into. */
+  private async setupPrState(
+    app: App,
+    pr: SetupPr,
+  ): Promise<{ state: string | undefined; title: string | undefined; into: string | undefined }> {
+    const fields = "state,title,baseRefName";
+    const view = await this.gh(["pr", "view", pr.url, "--json", fields], app.folder);
+    const { state, title, baseRefName } = JSON.parse(view) as Record<string, string | undefined>;
+    return { state: state?.toUpperCase(), title, into: baseRefName };
+  }
+
   /**
    * Merges the setup's pull request, at the commit whose checks passed. One you merged yourself
    * counts. After one you closed, or once the branch it merges into has moved on from what was checked, the
    * setup starts over.
    */
   private async mergeSetup(app: App, pr: SetupPr): Promise<void> {
-    const look = async () => {
-      const fields = "state,title,baseRefName";
-      const view = await this.gh(["pr", "view", pr.url, "--json", fields], app.folder);
-      const { state, title, baseRefName } = JSON.parse(view) as Record<string, string | undefined>;
-      return { state: state?.toUpperCase(), title, into: baseRefName };
-    };
+    const look = () => this.setupPrState(app, pr);
     const before = await look();
     // One saved before it was recorded says what it's for in its title.
     const revise = pr.revise ?? before.title === reviseTitle(app.name);
@@ -3010,8 +3115,7 @@ export class Orchestrator {
     ) as { headRefName: string }[];
     return merged.some(
       ({ headRefName }) =>
-        headRefName.startsWith(`switchboard/${goal.issue}-`) &&
-        headRefName !== `switchboard/${app.id}-setup`,
+        headRefName.startsWith(`switchboard/${goal.issue}-`) && headRefName !== setupBranch(app),
     );
   }
 
