@@ -48,6 +48,35 @@ test("execText fails with the end of what the program printed", async () => {
   );
 });
 
+test("a program that ends without reading its stdin is judged by its own result", async () => {
+  // More than a pipe holds, so the write is still going when the program has ended and closed it.
+  const input = "x".repeat(4 * 1024 * 1024);
+  const uncaught: unknown[] = [];
+  const onUncaught = (error: unknown) => uncaught.push(error);
+  process.on("uncaughtException", onUncaught);
+  try {
+    for (let run = 0; run < 5; run++) {
+      const out = await execText(process.execPath, ["-e", "process.stdout.write('done')"], {
+        cwd: dir,
+        input,
+      });
+      assert.equal(out, "done");
+      await assert.rejects(
+        execText(process.execPath, ["-e", "console.error('refused'); process.exit(2)"], {
+          cwd: dir,
+          input,
+        }),
+        (error: unknown) => error instanceof ExecError && /failed: refused$/.test(error.message),
+      );
+    }
+    // A failed write can be reported after the program's result, so give it time to show.
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  } finally {
+    process.off("uncaughtException", onUncaught);
+  }
+  assert.deepEqual(uncaught, []);
+});
+
 test("a check passes on exit 0 and fails with its exit code and output", async () => {
   const check = shellCheck(baseEnv);
   const passed = await check(node("console.log('ok')"), dir, signal);
