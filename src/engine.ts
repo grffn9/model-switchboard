@@ -79,11 +79,6 @@ const MODEL_MISSING =
  */
 const MODEL_LIMIT = /usage limit for (?!codex\b)(\S+?)[.,]?\s+switch to another model/i;
 /**
- * A limit that Claude Code words as "You've hit your session limit" or "You've reached your Fable
- * limit for this week". The claude-cli adapter misses some of these, so they count here.
- */
-const LIMIT_HIT = /\b(?:hit|reached) your [\w' -]{0,30}?\blimit\b/i;
-/**
  * The word before "limit" in Claude Code's limit messages, as in "You've hit your Opus limit" or
  * "Fable limit reached". It names a model family only when it covers the failing model's id;
  * account-wide limits put words such as session, usage or spend there.
@@ -929,9 +924,6 @@ export class Engine {
       EFFORT_REJECTED.test(failure.message);
     if (effortRejected)
       result = await this.callOnce(backend, { ...input, effort: undefined }, emit);
-    if (result.failure?.kind === "unavailable" && LIMIT_HIT.test(result.failure.message)) {
-      result = { ...result, failure: new BackendError("rate_limit", result.failure.message) };
-    }
     if (result.failure) this.applyCooldown(backend, result.failure);
     return result;
   }
