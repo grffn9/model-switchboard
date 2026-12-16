@@ -3004,6 +3004,30 @@ test("the agent is told to name files by their path in the repo", () => {
   );
 });
 
+test("a build starts from the files the issue's Start here section lists, as a starting point", () => {
+  const prompt = (body: string) =>
+    buildPrompt({
+      repo: "me/app",
+      issue: { number: 12, title: "T", body, url: "" },
+      goal: GOAL,
+      branch: "b",
+      base: "main",
+      checks: [],
+    });
+  const listed = prompt(
+    "Planned.\n\n## Goal\n\nStops exist.\n\n## Start here\n\nA starting point.\n\n- `src/app.ts`\n- `src/stops.ts` (new)\n",
+  );
+  assert.match(listed, /- `src\/app\.ts`\n- `src\/stops\.ts` \(new\)/);
+  assert.match(
+    listed,
+    /- Start with the files under the issue's Start here heading: read them first, and add the ones marked new where they're named\. They're a starting point, not a limit: other files may need changing too\./,
+  );
+  // An issue without the section builds as it did.
+  const plain = prompt("Planned.\n\n## Goal\n\nStops exist.\n");
+  assert.doesNotMatch(plain, /Start here/);
+  assert.doesNotMatch(prompt("## Goal\n\nStops exist.\n\n```\n## Start here\n```\n"), /Start with/);
+});
+
 test("a finished build can be removed from the list, and stays removed after a restart", () => {
   const file = path.join(tempDir("autopilot-state-"), "autopilot.json");
   const { deps, github, repo } = setup({ file });

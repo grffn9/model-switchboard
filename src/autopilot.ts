@@ -635,6 +635,10 @@ export function buildPrompt(input: {
       ? `You are in a git worktree on branch ${branch}, which already has the commits of an earlier build toward this goal: carry on from them. The goal may have been refined since.`
       : `You are in a git worktree on branch ${branch}, made from ${base}.`;
   const background = withoutGoal(issue.body);
+  // The epic planner lists the files a goal starts from under this heading, outside the goal.
+  const startHere = headingLevels(background.split(/\r?\n/)).some(
+    ({ level, title }) => level && /^start here:?$/i.test(title),
+  );
   return [
     `Work on GitHub issue #${issue.number} in ${repo} until its goal is met. ${where} No one is watching, so make the decisions yourself instead of asking questions.`,
     "",
@@ -657,6 +661,11 @@ export function buildPrompt(input: {
     "",
     "How to work:",
     "- Work only in this folder, and follow the repo's AGENTS.md or CLAUDE.md if it has one.",
+    ...(startHere
+      ? [
+          "- Start with the files under the issue's Start here heading: read them first, and add the ones marked new where they're named. They're a starting point, not a limit: other files may need changing too.",
+        ]
+      : []),
     "- Commit in small, logical steps with clear messages. Don't push and don't open a pull request: Model Switchboard does that once the checks pass and the goal is met.",
     checks.length
       ? `- The checks are ${quoted(checks)}. Run them yourself before you finish.`
