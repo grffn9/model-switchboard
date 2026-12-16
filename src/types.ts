@@ -53,6 +53,10 @@ export type Priority = (typeof PRIORITIES)[number];
 
 export type Complexity = 1 | 2 | 3;
 
+/** How big a planned goal is, as the app orchestrator's planner sizes it. */
+export const GOAL_SIZES = ["small", "medium", "large"] as const;
+export type GoalSize = (typeof GOAL_SIZES)[number];
+
 /** A backend with the scores the router ranks it by, read from the config's backend extras. */
 export interface RoutedBackend extends Backend {
   trust: "high" | "low";
@@ -181,6 +185,15 @@ export interface RunHints {
    * own words. Ignored unless the prompt still contains `text` unchanged.
    */
   library?: { name: string; text: string };
+  /**
+   * Fixed instructions wrapped around the request, such as autopilot's build rules. The decision
+   * model, the task and the complexity all go by the request without them, so they don't make
+   * every prompt they wrap look long and hard. Ignored unless the prompt still contains `text`
+   * unchanged.
+   */
+  frame?: { name: string; text: string };
+  /** Why the effort is what it is, shown beside it on the reply, such as "goal sized small". */
+  effortReason?: string;
 }
 
 export interface RunRequest {
@@ -286,6 +299,8 @@ export type RunEvent =
       label: string;
       attempt: number;
       effort: Effort | null;
+      /** Why it runs at that effort, when the run was told. */
+      effortReason?: string;
       /** So a page that opens mid-run can show how long the model has been working. */
       startedAt: number;
     }

@@ -33,7 +33,7 @@ import {
 } from "../src/orchestrator.ts";
 import type { App, OrchestratorDeps } from "../src/orchestrator.ts";
 import { SessionStore } from "../src/sessions.ts";
-import type { AppsConfig, AutopilotRepo, RoutedInput } from "../src/types.ts";
+import type { AppsConfig, AutopilotRepo, GoalSize, RoutedInput } from "../src/types.ts";
 import { makeBackend, makeConfig, scriptedAdapters } from "./helpers.ts";
 import type { Script } from "./helpers.ts";
 
@@ -310,7 +310,7 @@ function setup(options: Setup = {}) {
   const sessions = new SessionStore(engine, null);
   const git = fakeGit(options.git);
   const builds = [...(options.builds ?? [])];
-  const built: { repo: AutopilotRepo; issue: number }[] = [];
+  const built: { repo: AutopilotRepo; issue: number; size?: GoalSize }[] = [];
   const checks = Object.fromEntries(
     Object.entries(options.checks ?? {}).map(([command, outcomes]) => [command, [...outcomes]]),
   );
@@ -327,8 +327,8 @@ function setup(options: Setup = {}) {
     engine,
     sessions,
     autopilot: {
-      buildIssue: async (repo, issue) => {
-        built.push({ repo, issue });
+      buildIssue: async (repo, issue, options) => {
+        built.push({ repo, issue, ...(options?.size && { size: options.size }) });
         const outcome = builds.length ? builds.shift() : { state: "merged" };
         return outcome ? ({ note: "", handback: null, ...outcome } as Build) : null;
       },
@@ -478,6 +478,22 @@ test("the charter stays in the app's repo, not in the dashboard's saved apps", a
   const saved = readFileSync(file, "utf8");
   assert.doesNotMatch(saved, /A trip planner for two/);
   assert.match(saved, /"step":"done"/);
+});
+
+test("the planner sizes each goal, and its build is told the size", async () => {
+  const sized = JSON.stringify({
+    goals: [{ title: "Fix the stop typo", goal: "Typo fixed.", size: "small" }],
+  });
+  const { asked, built, start } = setup({
+    models: { plans: [sized] },
+    checks: { [ACCEPTANCE]: failing("1 failing: fix the typo") },
+  });
+  const app = await start();
+
+  const planned = asked.find((entry) => entry.kind === "plan")?.text ?? "";
+  assert.match(planned, /"size": "small" \| "medium" \| "large"/);
+  assert.equal(built[0]?.size, "small");
+  assert.equal(app.goals[0]?.size, "small");
 });
 
 test("a goal that comes back to be refined waits for you, and isn't rewritten or built again", async () => {
@@ -1284,6 +1300,19 @@ test("the planner's, rewriter's and judge's replies are read strictly", () => {
   });
   assert.equal(parsePlan('{"title": "T"}'), null, "a title with no goal is no plan");
   assert.equal(parsePlan("no json"), null);
+  assert.deepEqual(
+    parsePlan(
+      '{"goals": [{"title": "A", "goal": "a", "size": " Small "}, {"title": "B", "goal": "b", "size": "huge"}]}',
+    ),
+    {
+      goals: [
+        { title: "A", text: "a", size: "small" },
+        { title: "B", text: "b" },
+      ],
+      questions: [],
+    },
+    "a size it doesn't know is left out",
+  );
 
   // A goal's files: paths of the repo, new ones marked, cut to eight.
   const [planned] =

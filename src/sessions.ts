@@ -37,9 +37,10 @@ export interface StoredMessage {
   attachments?: string[];
   /** User turns: sent as Private, so a rerun stays on trusted backends too. */
   private?: boolean;
-  /** Assistant turns: the backend that answered, and at what effort. */
+  /** Assistant turns: the backend that answered, at what effort, and why, when the run said. */
   label?: string;
   effort?: Effort | null;
+  effortReason?: string;
   images?: { mime: string; data: string }[];
   /** Agent turns: what the agent did on the way, oldest first. Never sent to a model. */
   steps?: { tool: string; summary: string }[];
@@ -447,6 +448,8 @@ export class SessionStore {
           case "attempt":
             reply.label = event.label;
             reply.effort = event.effort;
+            if (event.effortReason) reply.effortReason = event.effortReason;
+            else delete reply.effortReason;
             break;
           case "step":
           case "fallback": {

@@ -29,3 +29,28 @@ export function addToReply(reply, event) {
   }
   return reply;
 }
+
+/** Effort levels as a reply's line names them. */
+export const EFFORT_LABELS = {
+  none: "None",
+  minimal: "Minimal",
+  low: "Low",
+  medium: "Medium",
+  high: "High",
+  xhigh: "Extra high",
+  max: "Max",
+};
+
+/**
+ * The line over a reply: the model that answered, the effort it ran at, and why it ran at that
+ * effort when the run said, such as an autopilot build's "goal sized small".
+ * @param {string | undefined} label
+ * @param {string | null | undefined} effort
+ * @param {string} [reason]
+ */
+export function replyMeta(label, effort, reason) {
+  if (!label) return "";
+  if (!effort) return label;
+  const why = reason ? ` (${reason})` : "";
+  return `${label} · ${EFFORT_LABELS[effort] ?? effort} effort${why}`;
+}
