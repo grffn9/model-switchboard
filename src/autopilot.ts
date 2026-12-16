@@ -900,10 +900,16 @@ function copilotPending(events: TimelineEvent[], sha: string): boolean {
   return pending;
 }
 
-/** Sends the comments Copilot left in its review of the pull request to the agent. */
-export function copilotFixPrompt(comments: CopilotComment[]): string {
+/**
+ * Sends the comments Copilot left in its review of the pull request to the agent, which then
+ * replies as `then` asks: by default, with the full pull request description.
+ */
+export function copilotFixPrompt(
+  comments: CopilotComment[],
+  then = "Then reply again with only the full pull request description, saying which comments you didn't act on and why.",
+): string {
   return [
-    `GitHub Copilot reviewed the pull request and left ${comments.length === 1 ? "this comment" : `these ${comments.length} comments`}. Fix what each correct one points out and commit. Leave the code as it is for any you disagree with. Then reply again with only the full pull request description, saying which comments you didn't act on and why.`,
+    `GitHub Copilot reviewed the pull request and left ${comments.length === 1 ? "this comment" : `these ${comments.length} comments`}. Fix what each correct one points out and commit. Leave the code as it is for any you disagree with. ${then}`,
     ...comments.flatMap((comment, index) => [
       "",
       `Comment ${index + 1}, on \`${comment.path}\`${comment.line === null ? "" : ` line ${comment.line}`}:`,
@@ -2140,7 +2146,13 @@ export class Autopilot {
         );
         if (landed === "review") {
           // Waited for out of turn, so other pull requests in the repo can land meanwhile.
-          const comments = await this.copilotComments(build, info, target, current.sha ?? "", run);
+          const { comments, note } = await this.copilotComments(
+            info,
+            build.prUrl ?? "",
+            target,
+            current.sha ?? "",
+          );
+          run.copilot = note;
           // You may have merged or closed it meanwhile, which settles it.
           if (await this.settledWhileWaiting(build, target)) break;
           // With nothing to fix, what was checked and judged goes on to merge.
@@ -2800,6 +2812,23 @@ export class Autopilot {
   }
 
   /**
+   * Asks Copilot to review commit `sha` of a pull request that merges itself, such as an app's
+   * setup, and waits for its review, as before a goal build's pull request merges: not when the
+   * Copilot credits are used up with extra spending off or the repo is in its quiet spell, once
+   * only, and for up to 15 minutes. Returns the comments it left on the code, none when it wasn't
+   * asked or didn't review in time, and what came of it, in the words of a build's note.
+   */
+  async reviewByCopilot(
+    pr: { repo: string; base: string; url: string; sha: string },
+    cwd: string,
+  ): Promise<{ comments: CopilotComment[]; note: string }> {
+    const info: RepoInfo = { name: pr.repo, base: pr.base };
+    const skipped = await this.askCopilot(info, pr.url, pr.sha, cwd);
+    if (skipped !== null) return { comments: [], note: skipped };
+    return this.copilotComments(info, pr.url, cwd, pr.sha);
+  }
+
+  /**
    * Whether Copilot has reviewed commit `sha` of the pull request, or is asked to review it.
    * GitHub doesn't always list Copilot among the requested reviewers while its review is
    * pending, so the pull request's timeline is read too.
@@ -2863,13 +2892,12 @@ export class Autopilot {
    * Copilot may not review there at all. A failed look is tried again until the time is up.
    */
   private async copilotComments(
-    build: Build,
     info: RepoInfo,
+    prUrl: string,
     cwd: string,
     sha: string,
-    run: Run,
-  ): Promise<CopilotComment[]> {
-    const number = prNumber(build.prUrl ?? "");
+  ): Promise<{ comments: CopilotComment[]; note: string }> {
+    const number = prNumber(prUrl);
     const deadline = this.now() + COPILOT_WAIT_MS;
     for (;;) {
       const comments = await this.copilotReviewComments(info, number, sha, cwd).catch(
@@ -2877,15 +2905,14 @@ export class Autopilot {
       );
       if (comments !== null) {
         const count = comments.length === 1 ? "a comment" : `${comments.length} comments`;
-        run.copilot = comments.length
+        const note = comments.length
           ? `Copilot left ${count} on it, which the agent worked through.`
           : "Copilot reviewed it and left no comments.";
-        return comments;
+        return { comments, note };
       }
       if (this.now() >= deadline) {
         this.copilotQuiet.set(info.name.toLowerCase(), this.now() + COPILOT_QUIET_MS);
-        run.copilot = "Copilot didn't review it within 15 minutes.";
-        return [];
+        return { comments: [], note: "Copilot didn't review it within 15 minutes." };
       }
       await this.sleep(Math.min(COPILOT_POLL_MS, deadline - this.now()));
     }

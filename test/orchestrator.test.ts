@@ -14,7 +14,7 @@ import { after, test } from "node:test";
 import { UsageLedger } from "model-backends";
 import { advicePrompt, parseAdvice } from "../src/advice.ts";
 import { jsonIn } from "../src/agents.ts";
-import type { Build } from "../src/autopilot.ts";
+import type { Build, CopilotComment } from "../src/autopilot.ts";
 import { ExecError } from "../src/commands.ts";
 import type { CheckOutcome, Exec } from "../src/commands.ts";
 import { Engine } from "../src/engine.ts";
@@ -68,6 +68,8 @@ interface Models {
   repairs?: string[];
   /** What a model replies when asked to lay out a question for you as options, in turn. */
   advice?: string[];
+  /** What the setup agent replies to Copilot's comments, in turn. */
+  copilotFixes?: { reply: string; writeAppFile?: boolean }[];
 }
 
 /** One script for every backend, answering by what it is asked. */
@@ -79,6 +81,7 @@ function models(options: Models) {
   const charters = [...(options.charters ?? [])];
   const repairs = [...(options.repairs ?? [])];
   const advice = [...(options.advice ?? [])];
+  const copilotFixes = [...(options.copilotFixes ?? [])];
   const asked: { kind: string; text: string }[] = [];
   /** The prompts that asked for options, kept apart so the steps' own order reads as before. */
   const advised: string[] = [];
@@ -100,6 +103,13 @@ function models(options: Models) {
           path.join(input.folder, ".switchboard", "app.json"),
           JSON.stringify(APP_FILE),
         );
+      }
+      reply = turn.reply;
+    } else if (text.startsWith("GitHub Copilot reviewed")) {
+      asked.push({ kind: "copilot-fix", text });
+      const turn = copilotFixes.shift() ?? { reply: "Fixed what Copilot found." };
+      if (turn.writeAppFile === false && input.folder) {
+        rmSync(path.join(input.folder, ".switchboard", "app.json"), { force: true });
       }
       reply = turn.reply;
     } else if (text.startsWith("Builds of")) {
@@ -290,6 +300,8 @@ interface Setup {
   file?: string | null;
   /** Goals that may be in progress at once. */
   atOnce?: number;
+  /** What came of asking Copilot to review the setup's pull request: no comments, unless given. */
+  copilot?: { comments: CopilotComment[]; note: string };
 }
 
 const clock = { now: 1_800_000_000_000 };
@@ -319,6 +331,8 @@ function setup(options: Setup = {}) {
     Object.entries(options.checks ?? {}).map(([command, outcomes]) => [command, [...outcomes]]),
   );
   const checked: string[] = [];
+  /** The pull requests Copilot was asked to review, at the commit asked about. */
+  const reviewed: { url: string; sha: string; repo: string; base: string }[] = [];
   const config: AppsConfig = {
     folder,
     private: true,
@@ -338,6 +352,12 @@ function setup(options: Setup = {}) {
         built.push({ repo, issue, ...(options?.size && { size: options.size }) });
         const outcome = builds.length ? builds.shift() : { state: "merged" };
         return outcome ? ({ note: "", handback: null, ...outcome } as Build) : null;
+      },
+      reviewByCopilot: async (pr) => {
+        reviewed.push(pr);
+        return (
+          options.copilot ?? { comments: [], note: "Copilot reviewed it and left no comments." }
+        );
       },
     },
     exec: git.exec,
@@ -388,6 +408,7 @@ function setup(options: Setup = {}) {
     ledger,
     built,
     checked,
+    reviewed,
     sessions,
     folder,
     yours,
@@ -1891,7 +1912,7 @@ test("a setup of your repo whose checks fail goes back to the agent with their o
 });
 
 test("a setup's pull request that doesn't merge is tried again without setting up again", async () => {
-  const { git, asked, startInYours, retry } = setup({
+  const { git, asked, reviewed, startInYours, retry } = setup({
     git: { failures: [{ pattern: /^gh pr merge/, times: 1, output: "not mergeable" }] },
   });
   let app = await startInYours();
@@ -1903,7 +1924,142 @@ test("a setup's pull request that doesn't merge is tried again without setting u
   app = await retry();
   assert.equal(app.step, "done", app.note);
   assert.equal(asked.filter((entry) => entry.kind === "setup").length, 1);
+  // Copilot reviewed it before the first try to merge, and isn't asked again.
+  assert.equal(reviewed.length, 1);
   assert.equal(git.ran(/^gh pr create .*--base autopilot-develop/).length, 1);
+});
+
+test("before a setup's pull request merges, Copilot is asked to review the commit its checks passed on", async () => {
+  const { deps, git, asked, reviewed, startInYours } = setup();
+  let mergedBefore = -1;
+  const review = deps.autopilot.reviewByCopilot;
+  deps.autopilot.reviewByCopilot = async (pr, cwd) => {
+    mergedBefore = git.ran(/^gh pr merge/).length;
+    return review(pr, cwd);
+  };
+  const app = await startInYours();
+  assert.equal(app.step, "done", app.note);
+  assert.deepEqual(reviewed, [
+    {
+      repo: "me/trip-planner",
+      base: "autopilot-develop",
+      url: "https://github.com/me/trip-planner/pull/7",
+      sha: "c0ffee",
+    },
+  ]);
+  assert.equal(mergedBefore, 0);
+  // With no comments, what was checked merges, and the agent isn't asked again.
+  assert.equal(asked.filter((entry) => entry.kind === "copilot-fix").length, 0);
+  assert.equal(git.ran(/^gh pr merge .*--match-head-commit c0ffee$/).length, 1);
+});
+
+test("with Copilot's credits used up, or no review in time, the setup merges as it did", async () => {
+  for (const note of [
+    "Copilot wasn't asked to review it, since your Copilot credits are used up and extra spending is off.",
+    "Copilot didn't review it within 15 minutes.",
+  ]) {
+    const { git, asked, startInYours } = setup({ copilot: { comments: [], note } });
+    const app = await startInYours();
+    assert.equal(app.step, "done", app.note);
+    assert.equal(asked.filter((entry) => entry.kind === "copilot-fix").length, 0);
+    assert.equal(git.ran(/^gh pr merge .*--match-head-commit c0ffee$/).length, 1);
+    assert.equal(git.ran(/^git push origin .*-setup$/).length, 0);
+  }
+});
+
+/** Copilot's review of the setup, with a comment on a locked test and one on the app file. */
+const SETUP_REVIEW = {
+  comments: [
+    { path: "acceptance/stops.test.js", line: 3, body: "This test passes before any stop exists." },
+    { path: ".switchboard/app.json", line: null, body: "Lint isn't among the checks." },
+  ],
+  note: "Copilot left 2 comments on it, which the agent worked through.",
+};
+
+test("Copilot's comments on a setup go to its agent, and the fix is checked and pushed before it merges", async () => {
+  const { git, asked, checked, reviewed, sessions, startInYours } = setup({
+    copilot: SETUP_REVIEW,
+    // The commit the first setup's checks pass on, then the one the fix's do.
+    git: { headRevs: ["c0ffee", "c0ffee", "c0ffee", "f1x3d", "f1x3d", "f1x3d"] },
+  });
+  const app = await startInYours();
+  assert.equal(app.step, "done", app.note);
+
+  // The agent that set it up worked on them, in the same session.
+  assert.deepEqual(
+    asked.slice(0, 2).map((entry) => entry.kind),
+    ["setup", "copilot-fix"],
+  );
+  assert.equal(sessions.list().length, 1);
+  const told = sessions
+    .get(sessions.list()[0]!.id)
+    .messages.filter((entry) => entry.role === "user");
+  const fix = told[1]?.content ?? "";
+  assert.match(fix, /^GitHub Copilot reviewed the pull request and left these 2 comments\./);
+  assert.ok(
+    fix.includes(
+      "Comment 1, on `acceptance/stops.test.js` line 3:\n\nThis test passes before any stop exists.",
+    ),
+  );
+  assert.ok(fix.includes("Comment 2, on `.switchboard/app.json`:\n\nLint isn't among the checks."));
+  assert.match(sessions.list()[0]?.held ?? "", /setup of Trip sharing is over/);
+
+  // The fix passed the checks like the first setup, then went to the pull request and merged.
+  assert.deepEqual(checked.slice(0, 4), [...APP_FILE.checks, ...APP_FILE.checks]);
+  assert.equal(
+    git.ran(/^git push origin f1x3d:refs\/heads\/switchboard\/trip-sharing-setup$/).length,
+    1,
+  );
+  const [edited] = git.ran(
+    /^gh pr edit https:\/\/github\.com\/me\/trip-planner\/pull\/7 --body-file -$/,
+  );
+  assert.match(edited?.input ?? "", /- `npm test`/);
+  assert.deepEqual(git.ran(/^gh pr merge/)[0]?.args.slice(2), [
+    "https://github.com/me/trip-planner/pull/7",
+    "--squash",
+    "--match-head-commit",
+    "f1x3d",
+  ]);
+  // Copilot was asked once: its review of the fix isn't waited for.
+  assert.equal(reviewed.length, 1);
+});
+
+test("a Copilot fix of a setup that fails its checks leaves the setup to merge as first checked", async () => {
+  const { git, asked, sessions, startInYours } = setup({
+    copilot: SETUP_REVIEW,
+    checks: {
+      "npm test": [
+        { ok: true, code: 0, output: "passed" },
+        ...failing("the fix broke a test"),
+        ...failing("still broken"),
+      ],
+    },
+    git: { headRevs: ["c0ffee", "c0ffee", "c0ffee", "f1x3d", "f1x3d", "f1x3d"] },
+  });
+  const app = await startInYours();
+  assert.notEqual(app.step, "scaffold", app.note);
+  // The fix got one more turn to pass the checks, like the first setup, then was dropped.
+  assert.equal(asked.filter((entry) => entry.kind === "copilot-fix").length, 1);
+  const told = sessions
+    .get(sessions.list()[0]!.id)
+    .messages.filter((entry) => entry.role === "user");
+  assert.equal(told.length, 3);
+  assert.match(told[2]?.content ?? "", /^`npm test` failed with exit code 1\. Fix it and commit/);
+  assert.match(told[2]?.content ?? "", /the fix broke a test/);
+  assert.equal(git.ran(/^git push origin .*-setup$/).length, 0);
+  assert.equal(git.ran(/^gh pr edit .*--body-file/).length, 0);
+  assert.equal(git.ran(/^gh pr merge .*--match-head-commit c0ffee$/).length, 1);
+});
+
+test("a Copilot fix of a setup that asks a question instead leaves the setup to merge as first checked", async () => {
+  const { git, startInYours } = setup({
+    copilot: SETUP_REVIEW,
+    models: { copilotFixes: [{ reply: "CHARTER QUESTION: Should stops be shared?" }] },
+  });
+  const app = await startInYours();
+  assert.equal(app.step, "done", app.note);
+  assert.deepEqual(app.questions, []);
+  assert.equal(git.ran(/^gh pr merge .*--match-head-commit c0ffee$/).length, 1);
 });
 
 test("a setup you merged yourself counts, and one you closed starts over", async () => {
@@ -2369,6 +2525,7 @@ test("an edit during a build goes in after it, and the acceptance tests follow b
   });
   let during: { pushed: string | null; waiting: boolean | undefined } | null = null;
   deps.autopilot = {
+    ...deps.autopilot,
     buildIssue: async () => {
       const { charter } = await orchestrator.charter("trip-planner");
       const view = await orchestrator.editCharter("trip-planner", {
@@ -2580,6 +2737,7 @@ function heldBuilds(deps: OrchestratorDeps) {
   const ends = new Map<number, (outcome: Partial<Build>) => void>();
   const started: number[] = [];
   deps.autopilot = {
+    ...deps.autopilot,
     buildIssue: (_repo, issue) =>
       new Promise((resolve) => {
         started.push(issue);
@@ -2913,6 +3071,7 @@ test("an edit of the charter has the queue planned again, and the planner may ke
   });
   let edited = false;
   deps.autopilot = {
+    ...deps.autopilot,
     buildIssue: async () => {
       if (!edited) {
         edited = true;

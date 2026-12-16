@@ -18,6 +18,7 @@ import { askModels, jsonIn, message, runAgentTurn } from "./agents.ts";
 import type { Autopilot } from "./autopilot.ts";
 import {
   cleanDraft,
+  copilotFixPrompt,
   goalOf,
   headingLevels,
   replaceGoal,
@@ -146,6 +147,11 @@ export interface AppQuestion {
    */
   advice?: QuestionAdvice | null;
 }
+
+/** What else is wrong with a setup, if anything, with any detail for its agent. */
+type SetupVerify = (checks: string[]) => Promise<{ why: string; detail: string } | null>;
+/** What the setup agent left in its app file and said, or the question it asks you instead. */
+type SetupOutcome = { checks: string[]; acceptance: string; reply: string } | { question: string };
 
 interface SetupPr {
   url: string;
@@ -278,7 +284,7 @@ export interface OrchestratorDeps {
   config: AppsConfig;
   engine: Pick<Engine, "route" | "run" | "status">;
   sessions: Pick<SessionStore, "create" | "send" | "follow" | "get" | "hold" | "seal">;
-  autopilot: Pick<Autopilot, "buildIssue">;
+  autopilot: Pick<Autopilot, "buildIssue" | "reviewByCopilot">;
   /** Runs git and gh. */
   exec: Exec;
   runCheck: RunCheck;
@@ -2146,9 +2152,18 @@ export class Orchestrator {
     app: App,
     folder: string,
     prompt: string,
-    verify: (checks: string[]) => Promise<{ why: string; detail: string } | null> = async () =>
-      null,
-  ): Promise<{ checks: string[]; acceptance: string; reply: string } | { question: string }> {
+    verify?: SetupVerify,
+  ): Promise<SetupOutcome> {
+    const session = this.setupSession(app, folder);
+    try {
+      return await this.setupTurns(app, session, folder, prompt, verify);
+    } finally {
+      this.sealSetup(app, session.id);
+    }
+  }
+
+  /** Starts the setup agent's session in `folder`, with sending held until it's sealed. */
+  private setupSession(app: App, folder: string): { id: string; key: string } {
     const session = this.deps.sessions.create(folder, {
       group: app.folder,
       title: `${app.name}: setup`,
@@ -2158,100 +2173,121 @@ export class Orchestrator {
       `The app orchestrator is setting up ${app.name} here. Sending is off while it works.`,
     );
     this.update(app, { sessionId: session.id });
-    try {
-      let next = prompt;
-      for (let round = 0; ; round += 1) {
-        const run = await runAgentTurn(
-          this.deps.sessions,
-          session.id,
-          key,
-          next,
-          undefined,
-          undefined,
-          {
-            job: appJob(app),
-            stage: "setup",
-          },
-        );
-        this.live();
-        if (run.stopped) throw new Error("the setup agent was stopped");
-        if (run.error) throw new Error(`the setup agent's run failed: ${run.error}`);
-        const question = charterQuestion(run.reply);
-        if (question) return { question };
-        const setup = readAppFile(folder);
-        let wrong: { why: string; detail: string };
-        if (typeof setup === "string") {
-          wrong = { why: `${APP_FILE.replaceAll("\\", "/")} ${setup}`, detail: "" };
-        } else {
-          const found = await verify(setup.checks);
-          if (!found) return { ...setup, reply: run.reply };
-          wrong = found;
-        }
-        if (round >= 1) throw new Error(wrong.why);
-        next = `${wrong.why}. Fix it and commit, then reply again. ${wrong.detail}`.trim();
-      }
-    } finally {
-      this.deps.sessions.seal(
+    return { id: session.id, key };
+  }
+
+  private sealSetup(app: App, sessionId: string): void {
+    this.deps.sessions.seal(
+      sessionId,
+      `The app orchestrator's setup of ${app.name} is over, so this session is read-only.`,
+    );
+  }
+
+  /**
+   * Sends the setup agent `prompt` in its session, then checks what it left as `runSetup` says,
+   * with one more turn to put anything wrong right.
+   */
+  private async setupTurns(
+    app: App,
+    session: { id: string; key: string },
+    folder: string,
+    prompt: string,
+    verify: SetupVerify = async () => null,
+  ): Promise<SetupOutcome> {
+    let next = prompt;
+    for (let round = 0; ; round += 1) {
+      const run = await runAgentTurn(
+        this.deps.sessions,
         session.id,
-        `The app orchestrator's setup of ${app.name} is over, so this session is read-only.`,
+        session.key,
+        next,
+        undefined,
+        undefined,
+        {
+          job: appJob(app),
+          stage: "setup",
+        },
       );
+      this.live();
+      if (run.stopped) throw new Error("the setup agent was stopped");
+      if (run.error) throw new Error(`the setup agent's run failed: ${run.error}`);
+      const question = charterQuestion(run.reply);
+      if (question) return { question };
+      const setup = readAppFile(folder);
+      let wrong: { why: string; detail: string };
+      if (typeof setup === "string") {
+        wrong = { why: `${APP_FILE.replaceAll("\\", "/")} ${setup}`, detail: "" };
+      } else {
+        const found = await verify(setup.checks);
+        if (!found) return { ...setup, reply: run.reply };
+        wrong = found;
+      }
+      if (round >= 1) throw new Error(wrong.why);
+      next = `${wrong.why}. Fix it and commit, then reply again. ${wrong.detail}`.trim();
     }
   }
 
   /**
    * Has an agent set up a repo you already have, in a throwaway checkout of the app's branch, and
-   * merges that into it as a pull request once the checks pass. A try that stops before the pull
-   * request is open starts over from the branch, with any answer you gave in its charter.
+   * merges that into it as a pull request once the checks pass, after Copilot's review when it
+   * gives one. A try that stops before the pull request is open starts over from the branch, with
+   * any answer you gave in its charter.
    */
   private async scaffoldExisting(app: App): Promise<void> {
     if (app.setupPr) return this.mergeSetup(app, app.setupPr);
     const again = app.revise && app.acceptance !== null;
     const repair = !again && this.repairing(app);
     const tree = await this.scratchTree(app, "setup");
+    const session = this.setupSession(app, tree);
     let pr: SetupPr;
     try {
       const from = repair ? (await this.git(["rev-parse", "HEAD"], tree)).trim() : "";
       const locked = this.onlyLocked(tree, from);
-      const setup = await this.runSetup(
+      /** The commit the checks last all passed on. */
+      let checkedAt = "";
+      const verify: SetupVerify = async (checks) => {
+        const outside = repair ? await locked() : null;
+        if (outside) return outside;
+        // Committed first, so files the checks leave behind aren't part of the setup.
+        await this.commitLeftovers(tree, "Finish the setup");
+        const head = async () => (await this.git(["rev-parse", "HEAD"], tree)).trim();
+        const sha = await head();
+        for (const command of checks) {
+          this.live();
+          const outcome = await this.deps.runCheck(command, tree, this.controller.signal);
+          this.live();
+          if (!outcome.ok) {
+            return { why: howFailed(command, outcome), detail: outputEnd(outcome) };
+          }
+          // What merges must be what every check passed on.
+          const now = await head();
+          if (now !== sha) {
+            return {
+              why: `\`${command}\` left another commit checked out`,
+              detail: `It was at ${sha} and is now at ${now}. Checks mustn't commit, check out, reset or rebase.`,
+            };
+          }
+          const changed = await this.git(["status", "--porcelain", "--untracked-files=no"], tree);
+          if (changed.trim()) {
+            return {
+              why: `\`${command}\` changed files that are in the repo`,
+              detail: `Running the checks must leave nothing to commit. It changed:\n\n${changed.trimEnd()}`,
+            };
+          }
+        }
+        checkedAt = sha;
+        return null;
+      };
+      const setup = await this.setupTurns(
         app,
+        session,
         tree,
         again
           ? reviseSetupPrompt(app.name, true)
           : repair
             ? this.repairPrompt(app, true)
             : existingSetupPrompt(app.name),
-        async (checks) => {
-          const outside = repair ? await locked() : null;
-          if (outside) return outside;
-          // Committed first, so files the checks leave behind aren't part of the setup.
-          await this.commitLeftovers(tree, "Finish the setup");
-          const head = async () => (await this.git(["rev-parse", "HEAD"], tree)).trim();
-          const sha = await head();
-          for (const command of checks) {
-            this.live();
-            const outcome = await this.deps.runCheck(command, tree, this.controller.signal);
-            this.live();
-            if (!outcome.ok) {
-              return { why: howFailed(command, outcome), detail: outputEnd(outcome) };
-            }
-            // What merges must be what every check passed on.
-            const now = await head();
-            if (now !== sha) {
-              return {
-                why: `\`${command}\` left another commit checked out`,
-                detail: `It was at ${sha} and is now at ${now}. Checks mustn't commit, check out, reset or rebase.`,
-              };
-            }
-            const changed = await this.git(["status", "--porcelain", "--untracked-files=no"], tree);
-            if (changed.trim()) {
-              return {
-                why: `\`${command}\` changed files that are in the repo`,
-                detail: `Running the checks must leave nothing to commit. It changed:\n\n${changed.trimEnd()}`,
-              };
-            }
-          }
-          return null;
-        },
+        verify,
       );
       if ("question" in setup) {
         return this.ask(app, setup.question, { kind: "charter", blocking: true });
@@ -2283,12 +2319,94 @@ export class Orchestrator {
         acceptance,
         setupPr: pr,
         revise: false,
-        note: "Set up. Merging the setup's pull request",
+        note: "Set up. Asking Copilot to review the setup's pull request, and waiting for its review",
       });
+      pr = await this.copilotFix(app, pr, { tree, branch, fix, session, verify }, () => checkedAt);
     } finally {
+      this.sealSetup(app, session.id);
       await this.dropTree(app, tree);
     }
     await this.mergeSetup(app, pr);
+  }
+
+  /**
+   * Asks Copilot to review the setup's pull request before it merges, as autopilot does a goal's,
+   * and has the setup agent work through any comments it leaves. A fix whose checks pass is pushed
+   * to the pull request, which then merges at that commit. One that doesn't pass, or that asks a
+   * question instead, is dropped, and the setup merges as first checked. Copilot isn't asked to
+   * review the fix. Returns the pull request as it is to merge.
+   */
+  private async copilotFix(
+    app: App,
+    pr: SetupPr,
+    work: {
+      tree: string;
+      branch: string;
+      fix: string | undefined;
+      session: { id: string; key: string };
+      verify: SetupVerify;
+    },
+    checkedAt: () => string,
+  ): Promise<SetupPr> {
+    const { comments, note } = await this.deps.autopilot.reviewByCopilot(
+      { repo: app.repo ?? "", base: app.base, url: pr.url, sha: pr.sha },
+      work.tree,
+    );
+    this.live();
+    if (!comments.length) {
+      this.update(app, { note: `Set up. ${note} Merging the setup's pull request` });
+      return pr;
+    }
+    this.update(app, { note: "The setup agent is working through Copilot's comments" });
+    let fixed: SetupOutcome | null = null;
+    /** Why the fix is dropped, when it is. */
+    let dropped = "";
+    try {
+      fixed = await this.setupTurns(
+        app,
+        work.session,
+        work.tree,
+        copilotFixPrompt(
+          comments,
+          "Then reply again, saying which comments you didn't act on and why.",
+        ),
+        work.verify,
+      );
+    } catch (error) {
+      if (this.stopping) throw error;
+      dropped = `its fix failed: ${message(error)}`;
+    }
+    if (fixed && "question" in fixed) dropped = "its agent asked a question instead of fixing them";
+    const sha = checkedAt();
+    if (!fixed || "question" in fixed || sha === pr.sha) {
+      const why = dropped
+        ? `Copilot left comments on it, but ${dropped}, so it merges as first checked.`
+        : "Copilot left comments on it, and its agent changed nothing for them.";
+      this.update(app, { note: `Set up. ${why} Merging the setup's pull request` });
+      return pr;
+    }
+    // What merges must be what every check passed on, and is saved as soon as it's pushed, so a
+    // later try merges it.
+    await this.git(["push", "origin", `${sha}:refs/heads/${work.branch}`], work.tree);
+    const next = { ...pr, sha };
+    this.update(app, {
+      checks: fixed.checks,
+      acceptance: fixed.acceptance,
+      setupPr: next,
+      note: `Set up. ${note} Merging the setup's pull request`,
+    });
+    // The checks it lists may have changed. A description that can't be updated holds nothing up.
+    try {
+      await this.gh(
+        ["pr", "edit", pr.url, "--body-file", "-"],
+        work.tree,
+        this.setupPrBody(app, fixed, work.fix),
+      );
+    } catch (error) {
+      if (this.stopping) throw error;
+      console.error(`Couldn't update the description of ${pr.url}:`, message(error));
+    }
+    return next;
   }
 
   /** Opens the setup's pull request, or finds the one an earlier try opened, and returns its URL. */
@@ -2301,7 +2419,17 @@ export class Orchestrator {
     /** What an agent fixed in locked tests builds said were wrong, when that's what it's for. */
     fix?: string,
   ): Promise<string> {
-    const body = [
+    const args = ["--repo", app.repo ?? "", "--base", app.base, "--head", branch];
+    return this.createPr([...args, "--title", title], tree, this.setupPrBody(app, setup, fix));
+  }
+
+  /** The description of the setup's pull request. */
+  private setupPrBody(
+    app: App,
+    setup: { checks: string[]; acceptance: string },
+    fix: string | undefined,
+  ): string {
+    return [
       fix === undefined
         ? `Sets this repo up so Model Switchboard can build ${app.name}, the work in \`${CHARTER}\`, goal by goal. It merges itself into \`${app.base}\`, and so does each goal.`
         : `Fixes acceptance tests that builds of ${app.name} said were wrong, after an agent checked them against \`${CHARTER}\`. Builds can't change \`${LOCKED}\`, so this merges itself into \`${app.base}\` and the goals they held go on.\n\n${fix || "The agent didn't summarize the fix."}`,
@@ -2311,8 +2439,6 @@ export class Orchestrator {
       ...setup.checks.map((check) => `  - \`${check}\``),
       "",
     ].join("\n");
-    const args = ["--repo", app.repo ?? "", "--base", app.base, "--head", branch];
-    return this.createPr([...args, "--title", title], tree, body);
   }
 
   /** Opens a pull request, or finds the open one between the same branches, and returns its URL. */
