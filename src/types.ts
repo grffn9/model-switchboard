@@ -53,6 +53,10 @@ export type Priority = (typeof PRIORITIES)[number];
 
 export type Complexity = 1 | 2 | 3;
 
+/** How big a planned goal is, as the app orchestrator's planner sizes it. */
+export const GOAL_SIZES = ["small", "medium", "large"] as const;
+export type GoalSize = (typeof GOAL_SIZES)[number];
+
 /** A backend with the scores the router ranks it by, read from the config's backend extras. */
 export interface RoutedBackend extends Backend {
   trust: "high" | "low";

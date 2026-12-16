@@ -34,7 +34,7 @@ import type { CheckOutcome, Exec } from "../src/commands.ts";
 import { Engine } from "../src/engine.ts";
 import { SessionStore } from "../src/sessions.ts";
 import { BackendError } from "../src/types.ts";
-import type { AutopilotConfig, AutopilotRepo, RoutedInput } from "../src/types.ts";
+import type { AutopilotConfig, AutopilotRepo, Effort, RoutedInput } from "../src/types.ts";
 import { makeBackend, makeConfig, scriptedAdapters } from "./helpers.ts";
 import type { Script } from "./helpers.ts";
 
@@ -301,6 +301,8 @@ interface Setup {
   /** Settings for the one repo autopilot watches, beside its folder and checks. */
   repo?: Partial<AutopilotRepo>;
   file?: string | null;
+  /** The effort levels the builder's model takes; none unless given. */
+  builderEfforts?: Effort[];
 }
 
 /** A clock tests can move on. */
@@ -310,7 +312,12 @@ function setup(options: Setup = {}) {
   const repo = tempDir("autopilot-repo-");
   const worktrees = path.join(tempDir("autopilot-data-"), "worktrees");
   const backends = [
-    makeBackend({ id: "builder", adapter: "claude-cli", model: "claude-opus-5-5" }),
+    makeBackend({
+      id: "builder",
+      adapter: "claude-cli",
+      model: "claude-opus-5-5",
+      efforts: options.builderEfforts ?? [],
+    }),
     // Ranks first for the review, but runs the builder's model on the builder's account.
     makeBackend({ id: "same-model", adapter: "claude-cli", model: "claude-opus-5-5" }),
     ...(options.noOtherJudge
@@ -439,7 +446,8 @@ test("a ready issue with a goal becomes a pull request that meets it, built in i
   ]);
   assert.equal(agentCalls()[0]?.input.folder, path.join(worktrees, WORKTREE));
   const prompt = lastPrompt(agentCalls()[0]!.input);
-  assert.ok(prompt.includes(`Goal:\n\n${GOAL}\n\nIssue #12: Add dark mode\n\nAdd a dark theme.\n`));
+  // The goal and the issue come last, after the instructions, so the router can size them alone.
+  assert.ok(prompt.endsWith(`Goal:\n\n${GOAL}\n\nIssue #12: Add dark mode\n\nAdd a dark theme.`));
   assert.equal(prompt.match(/dark theme toggle/g)?.length, 1, "the goal isn't repeated");
   assert.match(prompt, /made from main\./);
   assert.match(lastPrompt(agentCalls()[0]!.input), /Don't push and don't open a pull request/);
@@ -514,6 +522,72 @@ test("a failed check goes back to the agent, and the fixed build opens a ready P
   assert.match(fix, /`npm test` failed with exit code 1/);
   assert.match(fix, /1 test failed: dark mode toggle/);
   assert.match(github.prs[0]?.body ?? "", /Fixed the failing test\.[\s\S]*using 1 of 2 fix rounds/);
+});
+
+test("a short goal wrapped in the build instructions is sized by the goal, not the instructions", async () => {
+  // With locked acceptance tests, as the app orchestrator's builds have, the rules run longest.
+  const { agentCalls, run } = setup({ repo: { locked: ["test/acceptance/"] } });
+  await run();
+  const first = agentCalls()[0]!.input;
+  assert.ok(lastPrompt(first).split(/\s+/).length > 400, "the instructions alone are long");
+  assert.ok(first.complexity < 3, `sized ${first.complexity}`);
+});
+
+const CLAUDE_EFFORTS: Effort[] = ["low", "medium", "high", "xhigh", "max"];
+
+/** The effort each of the builder's turns ran at, and why, as its session shows them. */
+function turnEfforts(sessions: SessionStore, build: Build | null | undefined) {
+  return sessions
+    .get(build?.sessionId ?? "")
+    .messages.filter((message) => message.role === "assistant")
+    .map((message) => `${message.effort}: ${message.effortReason}`);
+}
+
+test("the planner's size sets the first turn's effort, and each failed round raises it a level", async () => {
+  const failing = { ok: false, code: 1, output: "1 test failed" };
+  const { autopilot, deps, agentCalls, sessions } = setup({
+    builderEfforts: CLAUDE_EFFORTS,
+    config: { fixRounds: 3 },
+    checks: [failing],
+    reviews: ["VERDICT: UNMET\n- No toggle.", "VERDICT: MET\n- The toggle is there."],
+  });
+  const repo = deps.config.repos[0] as AutopilotRepo;
+  const build = await autopilot.buildIssue(repo, 12, { size: "small" });
+  assert.equal(build?.state, "pr-open");
+  assert.equal(build?.size, "small");
+  assert.deepEqual(
+    agentCalls().map((call) => call.input.effort),
+    ["low", "medium", "high"],
+  );
+  assert.deepEqual(turnEfforts(sessions, build), [
+    "low: goal sized small",
+    "medium: raised a level after failed checks",
+    "high: raised a level after the goal was judged unmet",
+  ]);
+});
+
+test("fix rounds stop raising effort at the model's highest level below max", async () => {
+  const failing = { ok: false, code: 1, output: "1 test failed" };
+  const { autopilot, deps, agentCalls } = setup({
+    builderEfforts: ["low", "medium", "high", "max"],
+    config: { fixRounds: 3 },
+    checks: [failing, failing],
+  });
+  const repo = deps.config.repos[0] as AutopilotRepo;
+  await autopilot.buildIssue(repo, 12, { size: "medium" });
+  assert.deepEqual(
+    agentCalls().map((call) => call.input.effort),
+    ["medium", "high", "high"],
+  );
+});
+
+test("a build with no planned size leaves the first turn's effort to the router, and says so", async () => {
+  const { agentCalls, sessions, run } = setup({ builderEfforts: CLAUDE_EFFORTS });
+  const build = await run();
+  // The goal and the issue run to about 30 words, which the router sizes as 2.
+  assert.equal(agentCalls()[0]?.input.complexity, 2);
+  assert.equal(agentCalls()[0]?.input.effort, "medium");
+  assert.deepEqual(turnEfforts(sessions, build), ["medium: matched to the goal's size"]);
 });
 
 test("checks that still fail after every fix round hand the goal back, with no PR", async () => {
@@ -1865,6 +1939,35 @@ test("with no Copilot review in 15 minutes the PR merges, and the repo isn't ask
   github.labels.get(12)?.add(READY);
   await autopilot.buildIssue(repo, 12);
   assert.equal(github.ran(/--add-reviewer/).length, 2);
+});
+
+test("Copilot's comments are worked through at the effort the build is at", async () => {
+  const { autopilot, deps, github, agentCalls, sessions } = setup({
+    ...withCopilot({
+      reviewAfter: 1,
+      comments: [{ path: "src/theme.ts", line: 4, body: "This reads the setting too early." }],
+    }),
+    builderEfforts: CLAUDE_EFFORTS,
+    builder: inTurn(["Closes #12\n\nAdds a dark theme.", "Closes #12\n\nFixed the load order."]),
+  });
+  let diffs = 0;
+  deps.exec = async (file, args, options) => {
+    if (file === "git" && args[0] === "diff" && !args.includes("--name-status")) {
+      return `+dark mode ${(diffs += 1)}\n`;
+    }
+    return github.exec(file, args, options);
+  };
+  const repo = deps.config.repos[0] as AutopilotRepo;
+  const build = await autopilot.buildIssue(repo, 12, { size: "large" });
+  assert.equal(build?.state, "merged");
+  assert.deepEqual(
+    agentCalls().map((call) => call.input.effort),
+    ["high", "high"],
+  );
+  assert.deepEqual(turnEfforts(sessions, build), [
+    "high: goal sized large",
+    "high: kept from the turn before",
+  ]);
 });
 
 test("only Copilot's own app counts as Copilot, as a reviewer or as one already asked", async () => {

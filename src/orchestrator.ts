@@ -31,7 +31,8 @@ import type { Engine } from "./engine.ts";
 import { firstExistingFolder, listFolders } from "./folders.ts";
 import type { FolderEntry } from "./folders.ts";
 import type { SessionStore } from "./sessions.ts";
-import type { AppsConfig, AutopilotRepo } from "./types.ts";
+import { GOAL_SIZES } from "./types.ts";
+import type { AppsConfig, AutopilotRepo, GoalSize } from "./types.ts";
 
 type Env = Record<string, string | undefined>;
 
@@ -60,6 +61,8 @@ export interface AppGoal {
   issue: number;
   title: string;
   url: string;
+  /** How big the planner said it is, which sets the effort its build starts at. */
+  size?: GoalSize;
   /** Builds and rewrites so far, toward the goal tries the config allows. */
   tries: number;
   /** "closed" when its issue was closed without the orchestrator seeing it merge. */
@@ -543,9 +546,10 @@ export function planPrompt(input: {
           "",
         ]
       : []),
-    `Reply with only a JSON object: {"goals": [{"title": "...", "goal": "..."}], "questions": ["..."]}, with ${room > 1 ? "the most useful goal first" : "one goal in the list"}.`,
+    `Reply with only a JSON object: {"goals": [{"title": "...", "goal": "...", "size": "small" | "medium" | "large"}], "questions": ["..."]}, with ${room > 1 ? "the most useful goal first" : "one goal in the list"}.`,
     '- "title": the issue title, in the imperative, under 80 characters.',
     '- "goal": Markdown with one sentence on the end state, then "Done when:" and 2 to 7 points a reviewer can confirm from the diff and the check results, then "Out of scope:".',
+    '- "size": how much work the goal is for the agent that builds it, which sets how hard it thinks: "small" for a change to one or two files with an obvious approach, such as a fix or a small addition; "medium" for a feature across a few files; "large" for work that needs design, such as a new subsystem or a change across many files. Size it by the work, not by how much it matters. A goal sized too small costs a fix round, so size up when unsure.',
     '- "questions": decisions only the author can make that the charter leaves open, one question each. Leave it empty when there are none.',
     ...(building
       ? []
@@ -553,8 +557,15 @@ export function planPrompt(input: {
   ].join("\n");
 }
 
+/** A goal the planner picked: its issue title, its text, and how big it said it is. */
+export interface PlannedGoal {
+  title: string;
+  text: string;
+  size?: GoalSize;
+}
+
 export interface Plan {
-  goals: { title: string; text: string }[];
+  goals: PlannedGoal[];
   questions: string[];
 }
 
@@ -570,9 +581,15 @@ export function parsePlan(text: string): Plan | null {
     : [];
   const listed: unknown[] = Array.isArray(data.goals) ? data.goals : [data];
   const goals = listed.flatMap((entry) => {
-    const { title, goal } = (entry ?? {}) as Record<string, unknown>;
+    const { title, goal, size } = (entry ?? {}) as Record<string, unknown>;
     if (typeof title !== "string" || typeof goal !== "string") return [];
-    const picked = { title: title.replace(/\s+/g, " ").trim().slice(0, 120), text: goal.trim() };
+    const picked: PlannedGoal = {
+      title: title.replace(/\s+/g, " ").trim().slice(0, 120),
+      text: goal.trim(),
+    };
+    // A size it doesn't know is left out, and the build sizes the goal itself.
+    const sized = typeof size === "string" ? size.trim().toLowerCase() : "";
+    if (GOAL_SIZES.includes(sized as GoalSize)) picked.size = sized as GoalSize;
     return picked.title && picked.text ? [picked] : [];
   });
   const none = Array.isArray(data.goals) && !data.goals.length;
@@ -2327,7 +2344,7 @@ export class Orchestrator {
   }
 
   /** Files a planned goal as an issue in the app's repo. */
-  private async file(app: App, goal: { title: string; text: string }): Promise<void> {
+  private async file(app: App, goal: PlannedGoal): Promise<void> {
     const body = [
       `Planned by Model Switchboard toward the charter of ${app.name}, as one goal a single build can meet.`,
       "",
@@ -2347,6 +2364,7 @@ export class Orchestrator {
       issue: Number(url[1]),
       title: goal.title,
       url: url[0],
+      ...(goal.size && { size: goal.size }),
       tries: 0,
       state: "building",
     });
@@ -2395,7 +2413,7 @@ export class Orchestrator {
       autoMerge: true,
       ...(app.mergeInto && { base: app.base }),
     };
-    const build = await this.deps.autopilot.buildIssue(repo, goal.issue);
+    const build = await this.deps.autopilot.buildIssue(repo, goal.issue, { size: goal.size });
     this.live();
     if (!build) {
       goal.retryAt = this.now() + BUSY_WAIT_MS;
