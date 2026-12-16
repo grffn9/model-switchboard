@@ -28,11 +28,12 @@ import {
   parsePlan,
   parseRewrite,
   readAppFile,
+  startFiles,
   withDecisions,
 } from "../src/orchestrator.ts";
 import type { App, OrchestratorDeps } from "../src/orchestrator.ts";
 import { SessionStore } from "../src/sessions.ts";
-import type { AppsConfig, AutopilotRepo, RoutedInput } from "../src/types.ts";
+import type { AppsConfig, AutopilotRepo, GoalSize, RoutedInput } from "../src/types.ts";
 import { makeBackend, makeConfig, scriptedAdapters } from "./helpers.ts";
 import type { Script } from "./helpers.ts";
 
@@ -309,7 +310,7 @@ function setup(options: Setup = {}) {
   const sessions = new SessionStore(engine, null);
   const git = fakeGit(options.git);
   const builds = [...(options.builds ?? [])];
-  const built: { repo: AutopilotRepo; issue: number }[] = [];
+  const built: { repo: AutopilotRepo; issue: number; size?: GoalSize }[] = [];
   const checks = Object.fromEntries(
     Object.entries(options.checks ?? {}).map(([command, outcomes]) => [command, [...outcomes]]),
   );
@@ -326,8 +327,8 @@ function setup(options: Setup = {}) {
     engine,
     sessions,
     autopilot: {
-      buildIssue: async (repo, issue) => {
-        built.push({ repo, issue });
+      buildIssue: async (repo, issue, options) => {
+        built.push({ repo, issue, ...(options?.size && { size: options.size }) });
         const outcome = builds.length ? builds.shift() : { state: "merged" };
         return outcome ? ({ note: "", handback: null, ...outcome } as Build) : null;
       },
@@ -477,6 +478,22 @@ test("the charter stays in the app's repo, not in the dashboard's saved apps", a
   const saved = readFileSync(file, "utf8");
   assert.doesNotMatch(saved, /A trip planner for two/);
   assert.match(saved, /"step":"done"/);
+});
+
+test("the planner sizes each goal, and its build is told the size", async () => {
+  const sized = JSON.stringify({
+    goals: [{ title: "Fix the stop typo", goal: "Typo fixed.", size: "small" }],
+  });
+  const { asked, built, start } = setup({
+    models: { plans: [sized] },
+    checks: { [ACCEPTANCE]: failing("1 failing: fix the typo") },
+  });
+  const app = await start();
+
+  const planned = asked.find((entry) => entry.kind === "plan")?.text ?? "";
+  assert.match(planned, /"size": "small" \| "medium" \| "large"/);
+  assert.equal(built[0]?.size, "small");
+  assert.equal(app.goals[0]?.size, "small");
 });
 
 test("a goal that comes back to be refined waits for you, and isn't rewritten or built again", async () => {
@@ -1283,6 +1300,58 @@ test("the planner's, rewriter's and judge's replies are read strictly", () => {
   });
   assert.equal(parsePlan('{"title": "T"}'), null, "a title with no goal is no plan");
   assert.equal(parsePlan("no json"), null);
+  assert.deepEqual(
+    parsePlan(
+      '{"goals": [{"title": "A", "goal": "a", "size": " Small "}, {"title": "B", "goal": "b", "size": "huge"}]}',
+    ),
+    {
+      goals: [
+        { title: "A", text: "a", size: "small" },
+        { title: "B", text: "b" },
+      ],
+      questions: [],
+    },
+    "a size it doesn't know is left out",
+  );
+
+  // A goal's files: paths of the repo, new ones marked, cut to eight.
+  const [planned] =
+    parsePlan(
+      JSON.stringify({
+        goals: [
+          {
+            title: "T",
+            goal: "G",
+            files: [
+              { path: " ./src\\app.ts " },
+              { path: "src/stops.ts", new: true },
+              "README.md",
+              { path: "src/app.ts" },
+              { path: "/etc/passwd" },
+              { path: "C:/Users/me/app.ts" },
+              { path: "../outside.ts" },
+              { path: "src/../../outside.ts" },
+              { path: "a`b.ts" },
+              { path: "" },
+              { new: true },
+              7,
+              ...["1", "2", "3", "4", "5", "6"].map((name) => `src/${name}.ts`),
+            ],
+          },
+        ],
+      }),
+    )?.goals ?? [];
+  assert.deepEqual(planned?.files, [
+    { path: "src/app.ts", new: false },
+    { path: "src/stops.ts", new: true },
+    { path: "README.md", new: false },
+    ...["1", "2", "3", "4", "5"].map((name) => ({ path: `src/${name}.ts`, new: false })),
+  ]);
+  assert.equal(
+    parsePlan('{"goals": [{"title": "T", "goal": "G", "files": "src/a.ts"}]}')?.goals[0]?.files,
+    undefined,
+    "files that aren't a list are none",
+  );
 
   assert.deepEqual(parseRewrite('{"goal": " G "}'), { goal: "G" });
   assert.deepEqual(parseRewrite('Here: {"question": "Q?"}'), { question: "Q?" });
@@ -1297,6 +1366,85 @@ test("the planner's, rewriter's and judge's replies are read strictly", () => {
 
   assert.deepEqual(jsonIn('Sure.\n```\n{"a": 1}\n```\nDone.'), { a: 1 });
   assert.equal(jsonIn("[1, 2]"), null);
+});
+
+test("a goal's files keep only paths on the base branch and new files a build may add", () => {
+  const tree = "README.md\nsrc/app.ts\nacceptance/stops.test.ts\n";
+  assert.deepEqual(
+    startFiles(
+      [
+        { path: "src/app.ts", new: false },
+        { path: "src/gone.ts", new: false },
+        { path: "src/stops.ts", new: true },
+        { path: "README.md", new: true },
+        { path: "acceptance/stops.test.ts", new: false },
+        { path: "acceptance/costs.test.ts", new: true },
+        { path: ".switchboard/extra.json", new: true },
+      ],
+      tree,
+    ),
+    [
+      { path: "src/app.ts", new: false },
+      { path: "src/stops.ts", new: true },
+      // Marked new, but already there: it's read or changed like any other.
+      { path: "README.md", new: false },
+      // Locked tests may be read, but no build may add one.
+      { path: "acceptance/stops.test.ts", new: false },
+    ],
+  );
+  assert.deepEqual(startFiles([{ path: "src/app.ts", new: false }], ""), []);
+});
+
+test("the planner names the files each goal starts from, and the issue lists the ones that exist", async () => {
+  const { orchestrator, deps, asked, git, settle } = setup({
+    atOnce: 2,
+    git: { files: "CHARTER.md\npackage.json\nsrc/app.ts\n" },
+    models: {
+      plans: [
+        JSON.stringify({
+          goals: [
+            {
+              title: "Add stops",
+              goal: "Stops exist.",
+              files: [
+                { path: "src/app.ts" },
+                { path: "src/stops.ts", new: true },
+                { path: "src/missing.ts" },
+              ],
+            },
+            { title: "Add costs", goal: "Costs exist." },
+          ],
+        }),
+        plans(),
+      ],
+    },
+    checks: { [ACCEPTANCE]: [...failing("a"), ...failing("b")] },
+  });
+  const { going, end } = heldBuilds(deps);
+  orchestrator.create({ name: "Trip planner", charter: CHARTER });
+  await until(() => going().length === 2, "both goals are built");
+
+  const planned = () => asked.filter((entry) => entry.kind === "plan").map((entry) => entry.text);
+  assert.match(planned()[0] ?? "", /"files": \[\{"path": "\.\.\."\}/);
+  assert.match(planned()[0] ?? "", /give each goal's "files" and keep the lists apart/);
+
+  const stops = git.issues.get(1)?.body ?? "";
+  assert.match(
+    stops,
+    /## Goal\n\nStops exist\.\n\n## Start here\n\n.*starting point.*other files may need changing too.*\n\n- `src\/app\.ts`\n- `src\/stops\.ts` \(new\)\n$/,
+  );
+  assert.doesNotMatch(stops, /missing/);
+  assert.doesNotMatch(git.issues.get(2)?.body ?? "", /Start here/, "no files, no section");
+
+  // The next plan sees which files the goal still in progress starts from.
+  end(2);
+  await until(() => planned().length === 2, "the next plan");
+  assert.match(
+    planned()[1] ?? "",
+    /- #1 Add stops \(in progress\), starting from `src\/app\.ts`, `src\/stops\.ts` \(new\)\n- #2 Add costs \(merged\)\n/,
+  );
+  end(1);
+  assert.equal((await settle()).step, "done");
 });
 
 const ADVICE = {

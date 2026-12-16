@@ -15,10 +15,11 @@ import { askable, askModels, backendModels, message, modelMaker, runAgentTurn } 
 import type { AgentRun } from "./agents.ts";
 import type { Alert, Alerts } from "./alerts.ts";
 import type { Exec, RunCheck } from "./commands.ts";
+import { raiseEffort, sizeEffort } from "./effort.ts";
 import type { Engine } from "./engine.ts";
 import { folderName } from "./folders.ts";
 import type { SessionStore } from "./sessions.ts";
-import type { AutopilotConfig, AutopilotRepo } from "./types.ts";
+import type { AutopilotConfig, AutopilotRepo, Effort, GoalSize, RunHints } from "./types.ts";
 
 export { modelMaker };
 
@@ -155,6 +156,8 @@ export interface Build {
   advice?: QuestionAdvice | null;
   /** Started by the app orchestrator, which asks you about the goal itself when it comes back. */
   forApp?: boolean;
+  /** How big the app orchestrator's planner said the goal is, which sets the first turn's effort. */
+  size?: GoalSize;
   startedAt: number;
   updatedAt: number;
 }
@@ -251,6 +254,12 @@ interface Outcome {
   sha: string | null;
 }
 
+/**
+ * What an agent's turn is, which sets its effort: the first of the build, one that keeps the
+ * level the turn before ran at, or a fix round that raises it after a failure.
+ */
+type Turn = { kind: "first" } | { kind: "keep" } | { kind: "raise"; after: string };
+
 /** Where a build's work is at, kept from one stretch of it to the next. */
 interface Run {
   worktree: string;
@@ -262,6 +271,8 @@ interface Run {
   description: string;
   /** The agent's session, once one has been needed. */
   session: { sessionId: string; key: string } | null;
+  /** The backend the agent's last turn ran on and the effort it ran at, when it had one. */
+  effort: { backend: string; effort: Effort } | null;
   /** Fix rounds used so far. */
   round: number;
   /**
@@ -625,8 +636,8 @@ export function needsYouAlert(
   };
 }
 
-/** What the building agent is asked to do. */
-export function buildPrompt(input: {
+/** What a build prompt is made from. */
+export interface BuildPromptInput {
   repo: string;
   issue: Issue;
   goal: string;
@@ -642,14 +653,28 @@ export function buildPrompt(input: {
   resumed?: string | null;
   /** Whether the branch is behind the base, which merging in would conflict with. */
   behind?: boolean;
-}): string {
+}
+
+/** The name the router is given for autopilot's build instructions. */
+export const BUILD_FRAME = "Autopilot's build instructions";
+
+/**
+ * What the building agent is asked to do, in two parts: the fixed instructions that frame every
+ * build, then the goal and the issue. The router sizes the build by the second part alone, so the
+ * instructions don't make every goal look long and hard.
+ */
+export function buildParts(input: BuildPromptInput): { frame: string; request: string } {
   const { repo, issue, goal, branch, base, checks, locked = [], resumed, behind } = input;
   const where =
     typeof resumed === "string"
       ? `You are in a git worktree on branch ${branch}, which already has the commits of an earlier build toward this goal: carry on from them. The goal may have been refined since.`
       : `You are in a git worktree on branch ${branch}, made from ${base}.`;
   const background = withoutGoal(issue.body);
-  return [
+  // The epic planner lists the files a goal starts from under this heading, outside the goal.
+  const startHere = headingLevels(background.split(/\r?\n/)).some(
+    ({ level, title }) => level && /^start here:?$/i.test(title),
+  );
+  const frame = [
     `Work on GitHub issue #${issue.number} in ${repo} until its goal is met. ${where} No one is watching, so make the decisions yourself instead of asking questions.`,
     "",
     ...(resumed ? ["Why the earlier build stopped:", "", resumed.trim(), ""] : []),
@@ -659,18 +684,15 @@ export function buildPrompt(input: {
           "",
         ]
       : []),
-    "The goal is the definition of done, and its author agreed it before this build started. When you finish, the repo's checks run and a model from another company checks your diff against every point of the goal. Anything it finds unmet comes back to you.",
-    "",
-    "Goal:",
-    "",
-    goal,
-    "",
-    `Issue #${issue.number}: ${issue.title}`,
-    "",
-    background || "(The issue says nothing beyond its goal.)",
+    "The goal, which comes after these instructions, is the definition of done, and its author agreed it before this build started. When you finish, the repo's checks run and a model from another company checks your diff against every point of the goal. Anything it finds unmet comes back to you.",
     "",
     "How to work:",
     "- Work only in this folder, and follow the repo's AGENTS.md or CLAUDE.md if it has one.",
+    ...(startHere
+      ? [
+          "- Start with the files under the issue's Start here heading: read them first, and add the ones marked new where they're named. They're a starting point, not a limit: other files may need changing too.",
+        ]
+      : []),
     "- Commit in small, logical steps with clear messages. Don't push and don't open a pull request: Model Switchboard does that once the checks pass and the goal is met.",
     checks.length
       ? `- The checks are ${quoted(checks)}. Run them yourself before you finish.`
@@ -685,6 +707,22 @@ export function buildPrompt(input: {
     "- Do only what the goal asks. If it can't be met as written, because it contradicts itself or the code or needs a decision only its author can make, commit what you have and reply with only a line that starts GOAL QUESTION: and says what in the goal has to change. Never do that because the work is hard or slow.",
     `- When you are done, reply with only the pull request description. Follow the repo's pull request template if it has one (such as .github/pull_request_template.md), and include "Closes #${issue.number}". Refer to files by their path in the repo, such as src/app.ts, never by a path on this machine or a file:// link.`,
   ].join("\n");
+  const request = [
+    "Goal:",
+    "",
+    goal,
+    "",
+    `Issue #${issue.number}: ${issue.title}`,
+    "",
+    background || "(The issue says nothing beyond its goal.)",
+  ].join("\n");
+  return { frame, request };
+}
+
+/** What the building agent is asked to do: its instructions, then the goal and the issue. */
+export function buildPrompt(input: BuildPromptInput): string {
+  const { frame, request } = buildParts(input);
+  return `${frame}\n\n${request}`;
 }
 
 /** Sends a failed check back to the agent. */
@@ -1798,11 +1836,17 @@ export class Autopilot {
    * daily cap, or builds toward it. A build after the goal came back to you carries on from the
    * last build's branch.
    */
-  private launch(info: RepoInfo, repo: AutopilotRepo, issue: Issue, forApp = false): Promise<void> {
+  private launch(
+    info: RepoInfo,
+    repo: AutopilotRepo,
+    issue: Issue,
+    app: { forApp: boolean; size?: GoalSize } = { forApp: false },
+  ): Promise<void> {
     const now = this.now();
     // The branch the last build left is carried on from, even across a new draft.
     const build = this.fresh(info, repo, issue, now);
-    if (forApp) build.forApp = true;
+    if (app.forApp) build.forApp = true;
+    if (app.size) build.size = app.size;
     const goal = goalOf(issue.body);
     if (goal) this.saved.started.push(now);
     else Object.assign(build, { state: "drafting", note: "Drafting a goal from the issue" });
@@ -1824,7 +1868,11 @@ export class Autopilot {
    * with the build once it is over, or null when it can't start now: paused, at a cap, shutting
    * down, already building, or with an issue update GitHub hasn't taken yet.
    */
-  async buildIssue(repo: AutopilotRepo, number: number): Promise<Build | null> {
+  async buildIssue(
+    repo: AutopilotRepo,
+    number: number,
+    options: { size?: GoalSize } = {},
+  ): Promise<Build | null> {
     // A build recovery is still handing back mustn't be confused with a new one.
     await this.recovering;
     if (!this.canLaunch()) return null;
@@ -1844,7 +1892,7 @@ export class Autopilot {
     const held = await this.heldForJudge(id, info, repo, now.issue);
     if (held) return structuredClone(held);
     if (!this.canLaunch() || !this.mayStart(id)) return null;
-    await this.launch(info, repo, now.issue, true);
+    await this.launch(info, repo, now.issue, { forApp: true, size: options.size });
     const build = last();
     // Shutting down mid-build leaves it in progress, for the next start to hand back.
     return build && !ACTIVE.includes(build.state) ? structuredClone(build) : null;
@@ -1982,6 +2030,7 @@ export class Autopilot {
         judgeFirst: judgeFirst && !behind,
         description: pr?.description ?? "",
         session: null,
+        effort: null,
         round: 0,
         met: null,
         last: null,
@@ -2132,6 +2181,38 @@ export class Autopilot {
   }
 
   /**
+   * The effort an agent's turn runs at, and why. The first turn of a goal the planner sized runs at
+   * the effort for its size; without a size, the router matches it to the goal. A fix round after
+   * failed checks or an unmet goal runs a level above the turn before, up to xhigh; other turns,
+   * such as Copilot's comments or catching up, keep the level the turn before ran at.
+   */
+  private turnEffort(
+    build: Build,
+    run: Run,
+    turn: Turn,
+  ): Pick<RunHints, "effort" | "effortReason"> {
+    const last = run.effort;
+    if (last && turn.kind === "keep") {
+      return { effort: last.effort, effortReason: "kept from the turn before" };
+    }
+    if (last && turn.kind === "raise") {
+      const backend = this.deps.engine.status().backends.find((entry) => entry.id === last.backend);
+      const effort = raiseEffort(backend?.efforts ?? [], last.effort);
+      return {
+        effort,
+        effortReason:
+          effort === last.effort
+            ? `kept at the highest level for a fix round, after ${turn.after}`
+            : `raised a level after ${turn.after}`,
+      };
+    }
+    if (build.size) {
+      return { effort: sizeEffort(build.size), effortReason: `goal sized ${build.size}` };
+    }
+    return { effort: "auto", effortReason: "matched to the goal's size" };
+  }
+
+  /**
    * The agent's rounds of work toward the goal. After each, the dashboard commits what the agent
    * left, runs the checks on that commit and, once they pass without changing any file, has a
    * model that didn't build it judge it against the goal. What fails or is unmet goes back to the
@@ -2159,8 +2240,10 @@ export class Autopilot {
         builders: build.builders && add(build.builders, id),
       });
     };
-    const start = (why: string | null) =>
-      buildPrompt({
+    /** The instructions framing the last full build prompt, which the router doesn't size. */
+    let frame = "";
+    const start = (why: string | null) => {
+      const parts = buildParts({
         repo: info.name,
         issue,
         goal,
@@ -2171,12 +2254,17 @@ export class Autopilot {
         resumed: why,
         behind,
       });
+      frame = parts.frame;
+      return `${parts.frame}\n\n${parts.request}`;
+    };
     // Copilot's comments, when it left some, come before anything else.
     let asked = run.ask;
     run.ask = null;
     /** What the agent is asked next; null when there is nothing to ask before judging. */
     let prompt =
       asked ?? (judgeFirst ? null : run.session ? catchUpPrompt(info.base) : start(resumed));
+    /** What the next turn is, which sets its effort: Copilot's comments and catching up keep it. */
+    let turn: Turn = asked || run.session ? { kind: "keep" } : { kind: "first" };
     for (let { round } = run; ; round += 1) {
       run.round = round;
       let agent: AgentRun | null = null;
@@ -2199,7 +2287,15 @@ export class Autopilot {
         asked = null;
         run.session ??= this.openSession(build, issue, worktree);
         const { sessionId, key } = run.session;
-        agent = await runAgentTurn(this.deps.sessions, sessionId, key, prompt, joined);
+        const hints: RunHints = {
+          ...this.turnEffort(build, run, turn),
+          ...(frame && prompt.includes(frame) && { frame: { name: BUILD_FRAME, text: frame } }),
+        };
+        agent = await runAgentTurn(this.deps.sessions, sessionId, key, prompt, joined, hints);
+        if (agent.ran) {
+          const { backend, effort } = agent.ran;
+          run.effort = effort ? { backend, effort } : null;
+        }
       }
       this.live();
       const outcome = (fields: Partial<Outcome>): Outcome => ({
@@ -2246,6 +2342,8 @@ export class Autopilot {
       if (touched.length) {
         if (round < fixRounds) {
           prompt = fixLockedPrompt(touched, info.base);
+          // Putting files back is no harder than the work was.
+          turn = { kind: "keep" };
           continue;
         }
         return outcome({
@@ -2263,6 +2361,7 @@ export class Autopilot {
       if (failed || changed.trim()) {
         if (round < fixRounds) {
           prompt = failed ? fixChecksPrompt(failed) : fixChangedFilesPrompt(changed);
+          turn = { kind: "raise", after: failed ? "failed checks" : "the checks changed files" };
           continue;
         }
         return outcome({
@@ -2282,6 +2381,7 @@ export class Autopilot {
       this.live();
       if (review.verdict === "unmet" && round < fixRounds) {
         prompt = fixGoalPrompt(review);
+        turn = { kind: "raise", after: "the goal was judged unmet" };
         continue;
       }
       const fields = { checks, review, sha };
