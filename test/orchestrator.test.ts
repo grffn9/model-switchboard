@@ -995,6 +995,42 @@ test("a goal that keeps failing to build comes to you, and an answer starts its 
   assert.equal(app.goals[0]?.state, "merged");
 });
 
+test("a build you stopped isn't built again by itself, and waits for you to start it", async () => {
+  const stopped = {
+    state: "needs-you" as const,
+    note: "The build was stopped. Its work so far is on the local branch `switchboard/1-add-stops`.",
+    stopped: true,
+  };
+  const { orchestrator, built, settle, start } = setup({
+    models: { plans: [plan("Add stops")] },
+    checks: { [ACCEPTANCE]: failing("not yet") },
+    builds: [stopped],
+    config: { goalTries: 3 },
+  });
+  let app = await start();
+  assert.equal(built.length, 1);
+  const [question] = app.questions;
+  assert.equal(question?.kind, "retry");
+  assert.equal(question?.blocking, true);
+  assert.equal(question?.issue, 1);
+  assert.match(
+    question?.text ?? "",
+    /#1 Add stops was stopped by hand\. Answer to build it again\./,
+  );
+  assert.equal(app.goals[0]?.tries, 0, "a stop isn't a try");
+  for (let wait = 0; wait < 3; wait += 1) {
+    clock.now += 10 * 60_000;
+    orchestrator.wake();
+    app = await settle();
+  }
+  assert.equal(built.length, 1, "not built again until you answer");
+  orchestrator.answer(app.id, question?.id, "");
+  app = await settle();
+  assert.equal(built.length, 2);
+  assert.equal(app.step, "done");
+  assert.equal(app.goals[0]?.state, "merged");
+});
+
 test("a goal waiting for a model to judge it isn't a try and asks nothing, then builds once one is free", async () => {
   const waiting = {
     state: "needs-you" as const,

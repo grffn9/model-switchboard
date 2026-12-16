@@ -88,6 +88,13 @@ export function startNote(existing) {
  * @property {AppQuestion[]} questions
  * @property {{ issue: number }[]} [repairs] goals whose builds said a locked test is wrong,
  *   waiting for an agent to check the tests
+ * @property {GoalQueue | null} [queue] the goals planned ahead, not filed yet
+ */
+
+/**
+ * @typedef {object} GoalQueue
+ * @property {{ key: string, title: string, needs: string[] }[]} goals in the order they start
+ * @property {string | null} [stale] why it's planned again before more of it starts
  */
 
 /**
@@ -160,6 +167,45 @@ export function goalsText(app) {
   if (!app.goals.length) return "No goals filed yet.";
   const merged = app.goals.filter((goal) => goal.state === "merged").length;
   return `${merged} of ${app.goals.length} goal${app.goals.length === 1 ? "" : "s"} merged.`;
+}
+
+/**
+ * Joins names as "a", "a and b", or "a, b and c".
+ * @param {string[]} names
+ */
+function listOf(names) {
+  return names.length < 2 ? names.join("") : `${names.slice(0, -1).join(", ")} and ${names.at(-1)}`;
+}
+
+/**
+ * The goals the app has planned ahead, in the order they start, each with what it needs merged
+ * first: a filed goal by its issue, one still queued by its title. A need the queue no longer
+ * holds is left out, as the orchestrator does. Titles are planner output: show them as text.
+ * @param {App} app
+ * @returns {{ title: string, needs: string }[]}
+ */
+export function queuedGoals(app) {
+  const goals = app.queue?.goals ?? [];
+  const titles = new Map(goals.map((goal) => [goal.key, goal.title]));
+  return goals.map((goal) => {
+    const names = goal.needs.flatMap((need) =>
+      need.startsWith("#") ? [need] : titles.has(need) ? [titles.get(need) ?? ""] : [],
+    );
+    const needs = names.length
+      ? `After ${listOf(names)} merge${names.length === 1 ? "s" : ""}.`
+      : "Needs nothing merged first.";
+    return { title: goal.title, needs };
+  });
+}
+
+/**
+ * Why the queued goals will be planned again before any more of them start, or nothing.
+ * @param {App} app
+ * @returns {string}
+ */
+export function queueStale(app) {
+  const why = app.queue?.goals.length ? app.queue.stale : null;
+  return why ? `Planned again before any of it starts, since ${why.replaceAll("`", "")}.` : "";
 }
 
 /**
@@ -259,19 +305,34 @@ export function goalLinks(goal, build) {
 const HANDED_BACK = new Set(["needs-you", "refine-goal", "skipped"]);
 
 /**
+ * Whether a question the goal can't go on without waits on you, such as whether to build it again
+ * after you stopped its build or it failed too often.
+ * @param {{ questions: { blocking: boolean, answered: boolean, issue?: number | null }[] }} app
+ * @param {{ issue: number }} goal
+ * @returns {boolean}
+ */
+export function goalAsked(app, goal) {
+  return app.questions.some(
+    (question) => question.blocking && !question.answered && question.issue === goal.issue,
+  );
+}
+
+/**
  * A goal's status word and light: its build's while there is one.
  * @param {{ state: string, handback?: string | null, answered?: boolean }} goal
  * @param {{ state: string }} [build]
  * @param {boolean} [testsChecked] whether it waits for an agent to check a locked test its build
  *   said is wrong, which needs nothing from you
+ * @param {boolean} [asked] whether a question about it waits on you, from `goalAsked`
  * @returns {{ tone: string, text: string }}
  */
-export function goalStatus(goal, build, testsChecked = false) {
+export function goalStatus(goal, build, testsChecked = false, asked = false) {
   if (goal.state === "merged") return { tone: "good", text: "Merged" };
   if (goal.state === "closed") return { tone: "off", text: "Closed" };
   if (testsChecked) return { tone: "running", text: "Checking tests" };
   // Handed back to be refined, it waits for your answer whether or not its build is still listed.
   if (goal.handback && !goal.answered) return { tone: "warning", text: "Needs you" };
+  if (asked) return { tone: "warning", text: "Needs you" };
   if (!build) return { tone: "off", text: "Waiting" };
   if (HANDED_BACK.has(build.state)) return { tone: "off", text: "Came back" };
   return { tone: stateTone(build.state), text: STATE_LABELS[build.state] ?? build.state };

@@ -223,6 +223,7 @@ export interface RunRequest {
    * Agent mode only: no one is reading this run, as in an autopilot build or an orchestrator
    * setup run. Claude Code then runs lean: its default output style, only the folder's own
    * .mcp.json, and a prompt cache shared across worktrees. Hooks and CLAUDE.md still load.
+   * Copilot runs without its built-in MCP servers, and Codex uses cached web search, not live.
    */
   unattended?: boolean;
   /**

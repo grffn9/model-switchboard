@@ -78,6 +78,18 @@ const MODEL_MISSING =
  * model now". Codex uses the name "codex" for the plan's own limit, which covers every model.
  */
 const MODEL_LIMIT = /usage limit for (?!codex\b)(\S+?)[.,]?\s+switch to another model/i;
+/**
+ * A limit that Claude Code words as "You've hit your session limit" or "You've reached your Fable
+ * limit for this week". The claude-cli adapter misses some of these, so they count here.
+ */
+const LIMIT_HIT = /\b(?:hit|reached) your [\w' -]{0,30}?\blimit\b/i;
+/**
+ * The word before "limit" in Claude Code's limit messages, as in "You've hit your Opus limit" or
+ * "Fable limit reached". It names a model family only when it covers the failing model's id;
+ * account-wide limits put words such as session, usage or spend there.
+ */
+const FAMILY_LIMIT =
+  /\b(?:hit|reached) your ([a-z][\w.]*) limit\b|\b([a-z][\w.]*) limit reached\b/gi;
 /** A provider turning down the effort level rather than the prompt. */
 const EFFORT_REJECTED = /\beffort\b|thinking.?level/i;
 const FAILS_OVER: FailureKind[] = ["rate_limit", "auth", "unavailable", "timeout"];
@@ -173,6 +185,30 @@ function countsOf(event: Extract<OutputEvent, { type: "usage" }>): TokenUsage {
   const counts: TokenUsage & { type?: string } = { ...event };
   delete counts.type;
   return counts;
+}
+
+/** Whether a model family's limit, such as Claude's "Opus" weekly limit, covers a model id. */
+function familyCovers(family: string, model: string): boolean {
+  const limit: LimitUsage = {
+    window: "week",
+    metric: "percent",
+    used: 100,
+    limit: 100,
+    remaining: 0,
+    resetsAt: null,
+    model: family,
+    modelFamily: true,
+  };
+  return limitCoversModel(limit, model);
+}
+
+/** The model family a limit error names, as Claude Code words it, if it covers the model. */
+function limitedFamily(message: string, model: string): string | null {
+  for (const match of message.matchAll(FAMILY_LIMIT)) {
+    const family = match[1] ?? match[2];
+    if (family && familyCovers(family, model)) return family;
+  }
+  return null;
 }
 
 const HANDOFF_NOTE =
@@ -893,6 +929,9 @@ export class Engine {
       EFFORT_REJECTED.test(failure.message);
     if (effortRejected)
       result = await this.callOnce(backend, { ...input, effort: undefined }, emit);
+    if (result.failure?.kind === "unavailable" && LIMIT_HIT.test(result.failure.message)) {
+      result = { ...result, failure: new BackendError("rate_limit", result.failure.message) };
+    }
     if (result.failure) this.applyCooldown(backend, result.failure);
     return result;
   }
@@ -982,7 +1021,15 @@ export class Engine {
       const until = this.now() + wait;
       // A limit that names one model stops only that model, whatever the account's scope.
       const limitedModel = MODEL_LIMIT.exec(failure.message)?.[1];
-      if (limitedModel) {
+      const family = limitedFamily(failure.message, backend.model);
+      if (family) {
+        // Claude keeps a weekly limit per model family, so the account's other models carry on.
+        for (const other of this.byId.values()) {
+          if (other.account === backend.account && familyCovers(family, other.model)) {
+            this.deps.ledger.setModelCooldown(other.id, until, `Usage limit for ${family} reached`);
+          }
+        }
+      } else if (limitedModel) {
         this.deps.ledger.setModelCooldown(
           backend.id,
           until,
