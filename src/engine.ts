@@ -925,7 +925,49 @@ export class Engine {
     if (effortRejected)
       result = await this.callOnce(backend, { ...input, effort: undefined }, emit);
     if (result.failure) this.applyCooldown(backend, result.failure);
+    if (result.failure?.kind === "rate_limit") await this.confirmLimit(backend, result.failure);
     return result;
+  }
+
+  /**
+   * Reads a Claude account's live usage again right after a limit error, so the live numbers
+   * agree with the pause the error's text set. A read waits out the provider's 429 backoff. One
+   * that shows the account's 5-hour or weekly limit used up pauses the account until it resets;
+   * one that shows only the model family's limit used up leaves the family pause as it is.
+   */
+  private async confirmLimit(backend: RoutedBackend, failure: BackendError): Promise<void> {
+    const account = this.account(backend);
+    const live = this.deps.liveUsage;
+    if (account.liveUsage?.source !== "claude" || !live) return;
+    if (live.get(account.id).retryAt !== null) return;
+    const asked = this.now();
+    await live.refresh([account], true);
+    const reading = live.get(account.id);
+    if (!reading.limits || reading.checkedAt === null || reading.checkedAt < asked) return;
+    const spent = reading.limits.filter(
+      (limit) =>
+        limit.model === undefined &&
+        (limit.window === "5h" || limit.window === "week") &&
+        limit.remaining <= 0,
+    );
+    if (!spent.length) return;
+    const fallback = this.now() + this.rateLimitWait(backend, failure);
+    const until = Math.max(...spent.map((limit) => limit.resetsAt ?? fallback));
+    const current = this.deps.ledger.headroom(account, this.now()).cooldownUntil;
+    if (current !== null && current >= until) return;
+    const reason =
+      spent.length > 1
+        ? "5-hour and weekly usage limits reached"
+        : spent[0]?.window === "5h"
+          ? "5-hour usage limit reached"
+          : "Weekly usage limit reached";
+    this.deps.ledger.setCooldown(account.id, until, reason);
+  }
+
+  /** How long a limit error pauses a backend when the provider doesn't say. */
+  private rateLimitWait(backend: RoutedBackend, failure: BackendError): number {
+    const isCli = Boolean(backend.command);
+    return failure.retryAfterMs ?? (isCli ? CLI_RATE_LIMIT_COOLDOWN_MS : RATE_LIMIT_COOLDOWN_MS);
   }
 
   /**
@@ -1007,10 +1049,7 @@ export class Engine {
 
   private applyCooldown(backend: RoutedBackend, failure: BackendError): void {
     if (failure.kind === "rate_limit") {
-      const isCli = Boolean(backend.command);
-      const wait =
-        failure.retryAfterMs ?? (isCli ? CLI_RATE_LIMIT_COOLDOWN_MS : RATE_LIMIT_COOLDOWN_MS);
-      const until = this.now() + wait;
+      const until = this.now() + this.rateLimitWait(backend, failure);
       // A limit that names one model stops only that model, whatever the account's scope.
       const limitedModel = MODEL_LIMIT.exec(failure.message)?.[1];
       const family = limitedFamily(failure.message, backend.model);
