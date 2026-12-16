@@ -183,6 +183,15 @@ export interface RunHints {
   library?: { name: string; text: string };
 }
 
+/**
+ * What a run is for, so the ledger can sum what it used: a job, such as one autopilot build, and
+ * the stage of it, such as "goal check". Labels only, never prompt text.
+ */
+export interface CallTag {
+  job: string;
+  stage: string;
+}
+
 export interface RunRequest {
   messages: ChatMessage[];
   attachments?: Attachment[];
@@ -198,6 +207,8 @@ export interface RunRequest {
    * limit instead.
    */
   alone?: boolean;
+  /** What the run is for. Every call it makes, choosing the model included, carries it. */
+  tag?: CallTag;
 }
 
 /** What the engine hands an adapter: the package's input plus what the router knows. */
@@ -206,6 +217,8 @@ export interface RoutedInput extends GenerateInput {
   complexity: Complexity;
   /** Decision models only: the typed questions to answer, in place of messages. */
   decision?: DecisionRequest;
+  /** For the ledger only; adapters ignore it. */
+  tag?: CallTag;
 }
 
 /** A model-backends adapter, called with a routed backend and input. */

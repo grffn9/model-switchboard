@@ -4,7 +4,7 @@
  */
 import type { Engine } from "./engine.ts";
 import type { SessionStore } from "./sessions.ts";
-import type { ChatMessage, Decision, Effort, FailureKind } from "./types.ts";
+import type { CallTag, ChatMessage, Decision, Effort, FailureKind } from "./types.ts";
 
 /** Which company made a model, read from its id, since one maker's models tend to be as slow. */
 const MAKERS: [RegExp, string][] = [
@@ -174,7 +174,7 @@ export async function askable(
  * took and who gave it, or why none did. `live` runs before each model is asked and may throw to
  * stop. A model gets `timeoutMs` to answer; one that takes longer is stopped, and counts as a try.
  * The models after it think less, and its maker's other models go to the back of the line, since
- * they tend to be as slow.
+ * they tend to be as slow. Every model asked is tagged with `tag`, for the ledger.
  */
 export async function askModels<T>(
   engine: Pick<Engine, "route" | "run" | "status">,
@@ -186,6 +186,7 @@ export async function askModels<T>(
     avoid?: Set<string>;
     live?: () => void;
     timeoutMs?: number;
+    tag?: CallTag;
   },
 ): Promise<Answer<T>> {
   const {
@@ -195,6 +196,7 @@ export async function askModels<T>(
     avoid = new Set<string>(),
     live = () => {},
     timeoutMs = ASK_TIMEOUT_MS,
+    tag,
   } = options;
   const messages: ChatMessage[] = [{ role: "user", content: prompt }];
   const hints = ASK_HINTS;
@@ -218,7 +220,7 @@ export async function askModels<T>(
     // The model's own limit, beside the dashboard's: either stops it.
     const limit = AbortSignal.timeout(timeoutMs);
     for await (const event of engine.run(
-      { messages, hints: { ...hints, backend: candidate.id, effort }, alone: true },
+      { messages, hints: { ...hints, backend: candidate.id, effort }, alone: true, tag },
       AbortSignal.any([signal, limit]),
     )) {
       if (event.type === "attempt") started = true;
@@ -250,7 +252,7 @@ export interface AgentRun {
 
 /**
  * Sends one prompt to a held agent-mode session and waits for its reply. `started` is told each
- * backend that takes part, as it starts.
+ * backend that takes part, as it starts. The turn's calls are tagged with `tag`, for the ledger.
  */
 export async function runAgentTurn(
   sessions: Pick<SessionStore, "send" | "follow" | "get">,
@@ -258,8 +260,9 @@ export async function runAgentTurn(
   key: string,
   text: string,
   started: (backend: string) => void = () => {},
+  tag?: CallTag,
 ): Promise<AgentRun> {
-  sessions.send(sessionId, { text }, key);
+  sessions.send(sessionId, { text, tag }, key);
   for await (const event of sessions.follow(sessionId, 0)) {
     if (event.type === "attempt") started(event.backend);
   }

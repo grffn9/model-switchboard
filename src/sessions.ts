@@ -11,7 +11,15 @@ import {
 import path from "node:path";
 import { checkFolder, RequestError } from "./engine.ts";
 import type { Engine } from "./engine.ts";
-import type { Attachment, ChatMessage, Decision, Effort, RunEvent, RunHints } from "./types.ts";
+import type {
+  Attachment,
+  CallTag,
+  ChatMessage,
+  Decision,
+  Effort,
+  RunEvent,
+  RunHints,
+} from "./types.ts";
 
 const TITLE_LENGTH = 60;
 /** The longest title you can give a session yourself. */
@@ -111,6 +119,8 @@ export interface SendInput {
   text: string;
   attachments?: Attachment[];
   hints?: RunHints;
+  /** What the turn is for, for the ledger. Set by autopilot and the orchestrator, not the page. */
+  tag?: CallTag;
 }
 
 interface ActiveRun {
@@ -361,6 +371,7 @@ export class SessionStore {
       attachments,
       hints: input.hints,
       folder: session.folder ?? undefined,
+      ...(input.tag && { tag: input.tag }),
     });
   }
 
