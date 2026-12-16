@@ -2062,6 +2062,117 @@ test("a Copilot fix of a setup that asks a question instead leaves the setup to 
   assert.equal(git.ran(/^gh pr merge .*--match-head-commit c0ffee$/).length, 1);
 });
 
+test("a restart during Copilot's review of a setup waits for it again, and a new agent works through its comments", async () => {
+  const file = path.join(tempDir("apps-state-"), "apps.json");
+  const first = setup({
+    file,
+    copilot: SETUP_REVIEW,
+    // The commit the first setup's checks pass on, then the one the fix's do.
+    git: { headRevs: ["c0ffee", "c0ffee", "c0ffee", "f1x3d", "f1x3d", "f1x3d"] },
+  });
+  const { deps, git, asked, reviewed, sessions } = first;
+  const review = deps.autopilot.reviewByCopilot;
+  // The dashboard shuts down while it waits for Copilot's review.
+  deps.autopilot.reviewByCopilot = async () => {
+    first.orchestrator.stop();
+    throw new Error("The dashboard is shutting down");
+  };
+  await first.startInYours();
+  const saved = JSON.parse(readFileSync(file, "utf8")) as { apps: App[] };
+  assert.equal(saved.apps[0]?.setupPr?.copilot, true);
+  assert.equal(saved.apps[0]?.setupPr?.sha, "c0ffee");
+  assert.equal(git.ran(/^gh pr merge/).length, 0);
+
+  // The fresh checkout of the setup's branch has its app file.
+  deps.autopilot.reviewByCopilot = review;
+  deps.exec = async (command, args, options) => {
+    if (command === "git" && args[0] === "checkout" && args[1] === "--detach") {
+      mkdirSync(path.join(options.cwd, ".switchboard"), { recursive: true });
+      writeFileSync(path.join(options.cwd, ".switchboard", "app.json"), JSON.stringify(APP_FILE));
+    }
+    return git.exec(command, args, options);
+  };
+  const restarted = new Orchestrator({ ...deps, file });
+  restarted.start();
+  await restarted.idle();
+  const app = restarted.view().apps[0] as App;
+  restarted.stop();
+  assert.equal(app.step, "done", app.note);
+
+  // Copilot's review of the commit that was checked was waited for again, and nothing set up again.
+  assert.deepEqual(
+    reviewed.map((pr) => pr.sha),
+    ["c0ffee"],
+  );
+  assert.equal(git.ran(/^gh pr create .*--base autopilot-develop/).length, 1);
+  assert.deepEqual(
+    asked.slice(0, 2).map((entry) => entry.kind),
+    ["setup", "copilot-fix"],
+  );
+  // A new agent, told what the setup is, worked in a fresh checkout of that commit.
+  assert.match(asked[1]?.text ?? "", /^GitHub Copilot reviewed the pull request/);
+  assert.match(asked[1]?.text ?? "", /You're in a worktree of the pull request that sets up/);
+  assert.equal(git.ran(/^git checkout --detach c0ffee$/).length, 1);
+  assert.equal(sessions.list().length, 2);
+  assert.ok(sessions.list().every((session) => /setup of Trip sharing/.test(session.held ?? "")));
+  // Its fix passed the same checks, replaced anything pushed before the restart, and merged.
+  assert.deepEqual(first.checked.slice(0, 4), [...APP_FILE.checks, ...APP_FILE.checks]);
+  assert.equal(
+    git.ran(/^git push --force origin f1x3d:refs\/heads\/switchboard\/trip-sharing-setup$/).length,
+    1,
+  );
+  assert.equal(git.ran(/^gh pr merge .*--match-head-commit f1x3d$/).length, 1);
+  assert.deepEqual(readdirSync(deps.worktrees), []);
+});
+
+test("a setup's pull request saved after Copilot's review, or before that was recorded, merges after a restart", async () => {
+  for (const copilot of [false, undefined]) {
+    const file = path.join(tempDir("apps-state-"), "apps.json");
+    const { deps, git, reviewed, startInYours } = setup({
+      file,
+      git: { failures: [{ pattern: /^gh pr merge/, times: 1 }] },
+    });
+    await startInYours();
+    const saved = JSON.parse(readFileSync(file, "utf8")) as { apps: App[] };
+    const pr = saved.apps[0]?.setupPr;
+    assert.equal(pr?.copilot, false);
+    if (copilot === undefined) delete pr.copilot;
+    Object.assign(saved.apps[0] as App, { retryAt: 0 });
+    writeFileSync(file, JSON.stringify(saved));
+    const restarted = new Orchestrator(deps);
+    restarted.wake();
+    await restarted.idle();
+    const [app] = restarted.view().apps;
+    assert.equal(app?.step, "done", app?.note ?? "");
+    assert.equal(reviewed.length, 1, String(copilot));
+    assert.equal(git.ran(/^gh pr merge .*--match-head-commit c0ffee$/).length, 2);
+  }
+});
+
+test("a setup's pull request closed while Copilot's review waited starts over without waiting again", async () => {
+  const file = path.join(tempDir("apps-state-"), "apps.json");
+  const { deps, reviewed, startInYours } = setup({
+    file,
+    git: { failures: [{ pattern: /^gh pr merge/, times: 1 }] },
+  });
+  await startInYours();
+  const saved = JSON.parse(readFileSync(file, "utf8")) as { apps: App[] };
+  Object.assign(saved.apps[0]?.setupPr ?? {}, { copilot: true });
+  Object.assign(saved.apps[0] as App, { retryAt: 0 });
+  writeFileSync(file, JSON.stringify(saved));
+  const exec = deps.exec;
+  deps.exec = async (command, args, options) =>
+    command === "gh" && args[0] === "pr" && args[1] === "view"
+      ? JSON.stringify({ state: "CLOSED", title: "Set up Trip sharing" })
+      : exec(command, args, options);
+  const restarted = new Orchestrator(deps);
+  restarted.wake();
+  await restarted.idle();
+  const [app] = restarted.view().apps;
+  assert.match(app?.note ?? "", /was closed without merging, so the setup starts over/);
+  assert.equal(reviewed.length, 1);
+});
+
 test("a setup you merged yourself counts, and one you closed starts over", async () => {
   const merged = setup({ git: { prState: "MERGED" } });
   assert.equal((await merged.startInYours()).step, "done");
