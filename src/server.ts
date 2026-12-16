@@ -31,6 +31,7 @@ const STATIC_FILES: Record<string, [string, string]> = {
   "/reply.js": ["reply.js", "text/javascript; charset=utf-8"],
   "/sidebar.js": ["sidebar.js", "text/javascript; charset=utf-8"],
   "/setup.js": ["setup.js", "text/javascript; charset=utf-8"],
+  "/tokens.js": ["tokens.js", "text/javascript; charset=utf-8"],
   "/styles.css": ["styles.css", "text/css; charset=utf-8"],
   "/fonts/ibm-plex-sans-latin-wght.woff2": ["fonts/ibm-plex-sans-latin-wght.woff2", "font/woff2"],
   "/fonts/ibm-plex-mono-latin-400.woff2": ["fonts/ibm-plex-mono-latin-400.woff2", "font/woff2"],

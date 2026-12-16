@@ -20,6 +20,7 @@ import {
   startNote,
   waitingEdit,
 } from "./apps.js";
+import { tokensBlock } from "./tokens.js";
 
 const LEDE =
   "Say what you want built and a model drafts the charter, or write it yourself. Nothing is built until you start.";
@@ -360,6 +361,8 @@ export function createEpics({ api, el, renderMarkdown, sessions, builds, openSes
     actions.append(opener);
     if (!draft) {
       item.append(el("p", "footnote", goalsText(app)));
+      const tokens = tokensBlock(el, app.tokens, false);
+      if (tokens) item.append(tokens);
       if (openQuestions(app).length) item.append(questionList("rail", app));
       actions.append(...finalLink("rail", app), ...appActions("rail", app));
     }
@@ -734,6 +737,9 @@ export function createEpics({ api, el, renderMarkdown, sessions, builds, openSes
     if (openQuestions(app).length) nodes.push(section("Needs you", questionList("page", app)));
 
     const goals = section("Goals", el("p", "footnote", goalsText(app)));
+    // The app's own steps and its goals' builds, by stage.
+    const tokens = tokensBlock(el, app.tokens, true);
+    if (tokens) goals.append(tokens);
     if (app.goals.length) {
       const list = el("ul", "autopilot-builds");
       list.append(...app.goals.toReversed().map((goal) => goalItem(app, goal)));
