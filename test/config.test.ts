@@ -728,9 +728,11 @@ backends:
   assert.equal(parseConfig(shipped, {}).apps.planAhead, 3);
 });
 
-test("the shipped config has autopilot off, set up with each repo's own checks", () => {
+test("the shipped config has autopilot on with its caps, set up with each repo's own checks", () => {
   const { autopilot } = parseConfig(shipped, {});
-  assert.equal(autopilot.enabled, false);
+  assert.equal(autopilot.enabled, true);
+  assert.equal(autopilot.maxRunning, 5);
+  assert.equal(autopilot.maxPerDay, 40);
   assert.deepEqual(autopilot.repos, [
     {
       folder: checkoutRoot(),
