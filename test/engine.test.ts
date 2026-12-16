@@ -1430,6 +1430,119 @@ test("a limit naming a family the failing model isn't in pauses no family", asyn
   );
 });
 
+const FIVE_HOUR_RESET = NOW + 2 * 60 * 60_000;
+
+/**
+ * A Claude subscription with a Fable and an Opus model on it and a model on another account.
+ * Fable's call fails with a Fable limit error. Routing reads the account's usage with room
+ * left; every read after that comes from the given reader. Counts every read.
+ */
+function claudeLiveLimitSetup(after: () => Promise<LimitUsage[]>) {
+  const reads = { count: 0 };
+  const read = async (): Promise<LimitUsage[]> => {
+    reads.count += 1;
+    return reads.count === 1 ? [percent("5h", 30), percent("week", 50)] : after();
+  };
+  const accounts = [makeAccount("claude", { liveUsage: { source: "claude" } }), makeAccount("b")];
+  const backends = [
+    makeBackend({
+      id: "fable",
+      account: "claude",
+      model: "claude-fable-5-2",
+      skills: { code: 10 },
+    }),
+    makeBackend({ id: "opus", account: "claude", model: "claude-opus-5-5", skills: { code: 9 } }),
+    makeBackend({ id: "other", account: "b", skills: { code: 5 } }),
+  ];
+  const made = setup(
+    makeConfig(backends, accounts),
+    {
+      fable: fails(claudeFailure("Fable limit reached")),
+      opus: replies("from opus"),
+      other: replies("from other"),
+    },
+    undefined,
+    live({ claude: read }),
+  );
+  return { ...made, reads };
+}
+
+test("a Claude limit error reads the account's live usage again, and a used-up family keeps its family pause", async () => {
+  const { engine, ledger, reads } = claudeLiveLimitSetup(async () => [
+    percent("5h", 30),
+    percent("week", 50),
+    percent("week", 100, { model: "Fable", modelFamily: true }),
+  ]);
+  await collect(engine, ask("Fix this bug", { backend: "fable" }));
+  // Once to route, then again right after the limit error, inside Claude's 5-minute interval.
+  assert.equal(reads.count, 2);
+  assert.equal(ledger.modelCooldown("fable", NOW)?.reason, "Usage limit for Fable reached");
+  assert.equal(ledger.headroom(makeAccount("claude"), NOW).cooldownUntil, null);
+  assert.equal((await engine.route(ask("Fix this bug"))).backend, "opus");
+});
+
+test("a Claude limit error whose live read shows the account's 5-hour limit used up pauses the account", async () => {
+  const { engine, ledger } = claudeLiveLimitSetup(async () => [
+    percent("5h", 100, { resetsAt: FIVE_HOUR_RESET }),
+    percent("week", 50),
+  ]);
+  await collect(engine, ask("Fix this bug", { backend: "fable" }));
+  const account = ledger.headroom(makeAccount("claude"), NOW);
+  assert.equal(account.cooldownUntil, FIVE_HOUR_RESET);
+  assert.equal(account.cooldownReason, "5-hour usage limit reached");
+  const again = await engine.route(ask("Fix this bug"));
+  assert.equal(again.backend, "other");
+  assert.equal(
+    again.excluded.find((entry) => entry.id === "opus")?.reason,
+    "5-hour usage limit reached",
+  );
+});
+
+test("a Claude limit error whose live read shows the weekly limit used up pauses the account until it resets", async () => {
+  const weekReset = NOW + 3 * 24 * 60 * 60_000;
+  const { engine, ledger } = claudeLiveLimitSetup(async () => [
+    percent("5h", 100, { resetsAt: FIVE_HOUR_RESET }),
+    percent("week", 100, { resetsAt: weekReset }),
+  ]);
+  await collect(engine, ask("Fix this bug", { backend: "fable" }));
+  const account = ledger.headroom(makeAccount("claude"), NOW);
+  assert.equal(account.cooldownUntil, weekReset);
+  assert.equal(account.cooldownReason, "5-hour and weekly usage limits reached");
+});
+
+test("a Claude limit error makes no extra live read while the usage endpoint's 429 backoff lasts", async () => {
+  const accounts = [makeAccount("claude", { liveUsage: { source: "claude" } }), makeAccount("b")];
+  const backends = [
+    makeBackend({
+      id: "fable",
+      account: "claude",
+      model: "claude-fable-5-2",
+      skills: { code: 10 },
+    }),
+    makeBackend({ id: "other", account: "b", skills: { code: 5 } }),
+  ];
+  let reads = 0;
+  const { engine, ledger } = setup(
+    makeConfig(backends, accounts),
+    { fable: fails(claudeFailure("Fable limit reached")), other: replies("from other") },
+    undefined,
+    live({
+      claude: async () => {
+        reads += 1;
+        throw new RateLimitError("Claude's usage endpoint answered 429", 10 * 60_000);
+      },
+    }),
+  );
+  await engine.refreshUsage();
+  assert.equal(reads, 1);
+  assert.ok((engine.status().accounts[0]?.liveRetryAt ?? 0) > NOW);
+  const events = await collect(engine, ask("Fix this bug", { backend: "fable" }));
+  assert.equal(outputOf(events), "from other");
+  assert.equal(reads, 1);
+  assert.equal(ledger.modelCooldown("fable", NOW)?.reason, "Usage limit for Fable reached");
+  assert.equal(ledger.headroom(makeAccount("claude"), NOW).cooldownUntil, null);
+});
+
 const signedOut = () =>
   live({
     copilot: async () => {
