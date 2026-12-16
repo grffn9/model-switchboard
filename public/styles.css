@@ -1548,6 +1548,34 @@ h1::before {
   overflow-wrap: anywhere;
 }
 
+/* The tokens a build or an app's calls reported, opening to a line per stage. */
+.build-tokens {
+  margin-top: var(--space-1);
+  font-family: var(--font-mono);
+  overflow-wrap: anywhere;
+}
+
+.token-details summary {
+  width: fit-content;
+  cursor: pointer;
+}
+
+.token-stages {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.token-stages li,
+.build-tokens .muted {
+  margin-top: var(--space-1);
+}
+
+.token-stage {
+  display: block;
+  color: var(--ink-muted);
+}
+
 /* An issue handed back to you, laid out as options to pick from on GitHub. */
 .build-choice {
   margin-top: var(--space-2);

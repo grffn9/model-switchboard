@@ -11,6 +11,7 @@ import {
 } from "node:fs";
 import path from "node:path";
 import { withoutSecrets } from "model-backends";
+import type { UsageLedger } from "model-backends";
 import { advicePrompt, NO_HARM, parseAdvice } from "./advice.ts";
 import type { QuestionAdvice } from "./advice.ts";
 import { askModels, jsonIn, message, runAgentTurn } from "./agents.ts";
@@ -31,8 +32,12 @@ import type { Engine } from "./engine.ts";
 import { firstExistingFolder, listFolders } from "./folders.ts";
 import type { FolderEntry } from "./folders.ts";
 import type { SessionStore } from "./sessions.ts";
+import { appJob, appTokens } from "./token-usage.ts";
+import type { TokenSummary } from "./token-usage.ts";
 import { GOAL_SIZES } from "./types.ts";
 import type { AppsConfig, AutopilotRepo, GoalSize } from "./types.ts";
+
+export { appJob };
 
 type Env = Record<string, string | undefined>;
 
@@ -235,6 +240,11 @@ export interface App {
 export interface AppEntry extends Omit<App, "charter"> {
   /** Whether an edit of the charter waits to be pushed to the repo. */
   charterWaiting: boolean;
+  /**
+   * The tokens its own calls and its goals' builds reported, from the ledger; null until one of
+   * them has been recorded.
+   */
+  tokens: TokenSummary | null;
 }
 
 export interface AppsView {
@@ -278,6 +288,8 @@ export interface OrchestratorDeps {
   worktrees: string;
   env?: Env;
   now?: () => number;
+  /** Where each app's tokens are read from, for the panel. Without it, none are shown. */
+  ledger?: Pick<UsageLedger, "jobUsage">;
   /** How often waiting apps are looked at again. */
   tickMs?: number;
   /** How long one model may take over a plan, a goal rewrite or a judgement of the app. */
@@ -1078,10 +1090,12 @@ export class Orchestrator {
   }
 
   view(): AppsView {
+    const rows = this.deps.ledger?.jobUsage() ?? [];
     const apps = this.apps.map(({ charter, ...app }) => ({
       ...app,
       // Until the repo has a charter, the one kept here isn't an edit of it.
       charterWaiting: !["draft", "create"].includes(app.step) && typeof charter === "string",
+      tokens: appTokens(rows, app),
     }));
     return { folder: this.deps.config.folder, apps: structuredClone(apps) };
   }
@@ -1304,6 +1318,7 @@ export class Orchestrator {
           signal: this.controller.signal,
           live: () => this.live(),
           timeoutMs: this.deps.askMs,
+          tag: { job: appJob(app), stage: "charter" },
         },
       );
       this.live();
@@ -1581,6 +1596,7 @@ export class Orchestrator {
           signal: this.controller.signal,
           live: () => this.live(),
           timeoutMs: this.deps.askMs,
+          tag: { job: appJob(app), stage: "advice" },
         },
       );
       this.live();
@@ -2145,7 +2161,18 @@ export class Orchestrator {
     try {
       let next = prompt;
       for (let round = 0; ; round += 1) {
-        const run = await runAgentTurn(this.deps.sessions, session.id, key, next);
+        const run = await runAgentTurn(
+          this.deps.sessions,
+          session.id,
+          key,
+          next,
+          undefined,
+          undefined,
+          {
+            job: appJob(app),
+            stage: "setup",
+          },
+        );
         this.live();
         if (run.stopped) throw new Error("the setup agent was stopped");
         if (run.error) throw new Error(`the setup agent's run failed: ${run.error}`);
@@ -2407,6 +2434,7 @@ export class Orchestrator {
           signal: this.controller.signal,
           live: () => this.live(),
           timeoutMs: this.deps.askMs,
+          tag: { job: appJob(app), stage: "app check" },
         },
       );
       this.live();
@@ -2520,6 +2548,7 @@ export class Orchestrator {
         signal: this.controller.signal,
         live: () => this.live(),
         timeoutMs: this.deps.askMs,
+        tag: { job: appJob(app), stage: "plan" },
       },
     );
     this.live();
@@ -2897,6 +2926,7 @@ export class Orchestrator {
         signal: this.controller.signal,
         live: () => this.live(),
         timeoutMs: this.deps.askMs,
+        tag: { job: appJob(app), stage: "rewrite" },
       },
     );
     this.live();

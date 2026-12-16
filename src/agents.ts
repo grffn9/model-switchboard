@@ -4,7 +4,7 @@
  */
 import type { Engine } from "./engine.ts";
 import type { SessionStore } from "./sessions.ts";
-import type { ChatMessage, Decision, Effort, FailureKind, RunHints } from "./types.ts";
+import type { CallTag, ChatMessage, Decision, Effort, FailureKind, RunHints } from "./types.ts";
 
 /** Which company made a model, read from its id, since one maker's models tend to be as slow. */
 const MAKERS: [RegExp, string][] = [
@@ -177,7 +177,8 @@ export async function askable(
  * stop. A model gets `timeoutMs` to answer; one that takes longer is stopped, and counts as a try.
  * The models after it think less, and its maker's other models go to the back of the line, since
  * they tend to be as slow. `prefer` names a backend to ask before the rest, such as the one that
- * answered last time, when it's one that may take the question; otherwise it's left out.
+ * answered last time, when it's one that may take the question; otherwise it's left out. Every
+ * model asked is tagged with `tag`, for the ledger.
  */
 export async function askModels<T>(
   engine: Pick<Engine, "route" | "run" | "status">,
@@ -189,6 +190,7 @@ export async function askModels<T>(
     avoid?: Set<string>;
     live?: () => void;
     timeoutMs?: number;
+    tag?: CallTag;
     prefer?: string;
   },
 ): Promise<Answer<T>> {
@@ -199,6 +201,7 @@ export async function askModels<T>(
     avoid = new Set<string>(),
     live = () => {},
     timeoutMs = ASK_TIMEOUT_MS,
+    tag,
     prefer,
   } = options;
   const messages: ChatMessage[] = [{ role: "user", content: prompt }];
@@ -225,7 +228,7 @@ export async function askModels<T>(
     // The model's own limit, beside the dashboard's: either stops it.
     const limit = AbortSignal.timeout(timeoutMs);
     for await (const event of engine.run(
-      { messages, hints: { ...hints, backend: candidate.id, effort }, alone: true },
+      { messages, hints: { ...hints, backend: candidate.id, effort }, alone: true, tag },
       AbortSignal.any([signal, limit]),
     )) {
       if (event.type === "attempt") started = true;
@@ -261,7 +264,7 @@ export interface AgentRun {
  * Sends one prompt to a held agent-mode session and waits for its reply. After the first turn,
  * each turn carries on where the last left off: the same backend, carrying on its CLI session (see
  * SendInput's carryOn). `started` is told each backend that takes part, as it starts. `hints`
- * steer the run, such as its effort.
+ * steer the run, such as its effort. The turn's calls are tagged with `tag`, for the ledger.
  */
 export async function runAgentTurn(
   sessions: Pick<SessionStore, "send" | "follow" | "get">,
@@ -270,8 +273,13 @@ export async function runAgentTurn(
   text: string,
   started: (backend: string) => void = () => {},
   hints?: RunHints,
+  tag?: CallTag,
 ): Promise<AgentRun> {
-  sessions.send(sessionId, { text, carryOn: true, ...(hints && { hints }) }, key);
+  sessions.send(
+    sessionId,
+    { text, carryOn: true, ...(hints && { hints }), ...(tag && { tag }) },
+    key,
+  );
   let ran: AgentRun["ran"] = null;
   for await (const event of sessions.follow(sessionId, 0)) {
     if (event.type !== "attempt") continue;

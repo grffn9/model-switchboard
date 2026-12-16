@@ -739,6 +739,69 @@ test("usage is recorded with token cost", async () => {
   assert.equal(ledger.recent(1)[0]?.estimated, false);
 });
 
+test("a run's job and stage and the usage details its CLI reported reach the ledger", async () => {
+  const backends = [...twoBackends(), makeBackend({ id: "router", skills: { chat: 1 } })];
+  const { engine, ledger } = setup(makeConfig(backends, undefined, ["router"]), {
+    router: async function* () {
+      yield { type: "text", text: '{"task":"code","complexity":2,"backend":"next","reason":"ok"}' };
+      yield { type: "usage", inputTokens: 40, outputTokens: 4 };
+    },
+    next: async function* () {
+      yield { type: "text", text: "done" };
+      yield {
+        type: "usage",
+        inputTokens: 1000,
+        cachedInputTokens: 600,
+        cacheWriteTokens: 300,
+        outputTokens: 50,
+        reasoningTokens: 10,
+        costUsd: 0.02,
+        credits: 1.5,
+      };
+    },
+  });
+  const tag = { job: "build:a/b#1:5", stage: "fix round 2" };
+  const events = await collect(engine, { ...ask("Fix this bug"), tag });
+  assert.equal(eventOf(events, "done")?.estimated, false);
+  const [run, router] = ledger.recent(2);
+  assert.deepEqual(
+    { ...run, ts: 0, latencyMs: 0 },
+    {
+      ts: 0,
+      account: "main",
+      backend: "next",
+      task: "code",
+      status: "ok",
+      inputTokens: 1000,
+      cachedInputTokens: 600,
+      cacheWriteTokens: 300,
+      outputTokens: 50,
+      reasoningTokens: 10,
+      costUsd: 0.02,
+      credits: 1.5,
+      usd: 0,
+      weight: 1,
+      latencyMs: 0,
+      estimated: false,
+      ...tag,
+    },
+  );
+  // Picking the model was part of the same stage.
+  assert.equal(router?.backend, "router");
+  assert.equal(router?.job, tag.job);
+  assert.equal(router?.stage, tag.stage);
+});
+
+test("a run with no tag, or a malformed one, records no job", async () => {
+  const { engine, ledger } = setup(makeConfig(twoBackends()), { best: replies("hi") });
+  await collect(engine, ask("hello"));
+  await collect(engine, { ...ask("hello"), tag: { job: 5, stage: "x" } as never });
+  await collect(engine, { ...ask("hello"), tag: { job: "j", stage: "s".repeat(500) } });
+  for (const call of ledger.recent(3)) assert.equal(call.job, undefined);
+  // A run whose model reported nothing stays an estimate.
+  assert.equal(ledger.recent(1)[0]?.estimated, true);
+});
+
 const PAID = { input: 1, output: 2 };
 const stopped = () => new BackendError("cancelled", "Request cancelled");
 

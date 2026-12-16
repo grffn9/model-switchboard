@@ -20,6 +20,7 @@ import type { CheckOutcome, Exec } from "../src/commands.ts";
 import { Engine } from "../src/engine.ts";
 import {
   AppError,
+  appJob,
   charterQuestion,
   LOCKED,
   Orchestrator,
@@ -81,8 +82,11 @@ function models(options: Models) {
   const asked: { kind: string; text: string }[] = [];
   /** The prompts that asked for options, kept apart so the steps' own order reads as before. */
   const advised: string[] = [];
+  /** What each call was tagged with, by the first words of its prompt. */
+  const tags: { start: string; job?: string; stage?: string }[] = [];
   const script: Script = async function* (input) {
     const text = prompt(input);
+    tags.push({ start: text.split(/\s+/).slice(0, 3).join(" "), ...input.tag });
     let reply = "";
     if (text.startsWith("Help the author of")) {
       advised.push(text);
@@ -130,7 +134,7 @@ function models(options: Models) {
     }
     yield { type: "text", text: reply };
   };
-  return { script, asked, advised };
+  return { script, asked, advised, tags };
 }
 
 const plan = (title: string, goal = "Stops exist.\n\nDone when:\n- A stop can be added.") =>
@@ -292,7 +296,7 @@ const clock = { now: 1_800_000_000_000 };
 
 function setup(options: Setup = {}) {
   const folder = tempDir("apps-");
-  const { script, asked, advised } = models(options.models ?? {});
+  const { script, asked, advised, tags } = models(options.models ?? {});
   const backends = [
     makeBackend({ id: "builder", adapter: "claude-cli", model: "claude-opus-5-5" }),
     makeBackend({ id: "other", adapter: "openai", model: "gpt-6" }),
@@ -327,6 +331,7 @@ function setup(options: Setup = {}) {
   const deps: OrchestratorDeps = {
     config,
     engine,
+    ledger,
     sessions,
     autopilot: {
       buildIssue: async (repo, issue, options) => {
@@ -369,12 +374,18 @@ function setup(options: Setup = {}) {
     orchestrator.wake();
     return settle();
   };
+  /** The stage of each call whose prompt starts with `start`, in order. */
+  const stages = (start: string) =>
+    tags.filter((tag) => tag.start.startsWith(start)).map((tag) => tag.stage);
   return {
     orchestrator,
     deps,
     git,
     asked,
     advised,
+    tags,
+    stages,
+    ledger,
     built,
     checked,
     sessions,
@@ -390,7 +401,7 @@ function setup(options: Setup = {}) {
 const failing = (output: string): CheckOutcome[] => [{ ok: false, code: 1, output }];
 
 test("an app goes from a charter to a repo, a setup, a merged goal and done", async () => {
-  const { git, asked, built, checked, sessions, folder, start } = setup({
+  const { git, asked, built, checked, sessions, folder, start, tags, stages } = setup({
     models: { plans: [plan("Add stops")] },
     checks: { [ACCEPTANCE]: failing("1 failing: add a stop") },
   });
@@ -471,6 +482,46 @@ test("an app goes from a charter to a repo, a setup, a merged goal and done", as
     "each check's checkout is removed",
   );
   assert.ok(asked.some((entry) => entry.kind === "judge"));
+
+  // Each call is tagged with the app and its step, for the ledger.
+  assert.deepEqual(stages("Set up this"), ["setup"]);
+  assert.deepEqual(stages("You are planning"), ["plan"]);
+  assert.deepEqual(stages("Judge whether an"), ["app check"]);
+  assert.deepEqual([...new Set(tags.map((tag) => tag.job))], [appJob(app)]);
+  assert.equal(appJob(app), `app:${app.id}`);
+});
+
+test("the Apps panel shows each app's total, its goals' builds included, from reported numbers", async () => {
+  const { orchestrator, ledger, tags, start } = setup({
+    models: { plans: [plan("Add stops")] },
+    checks: { [ACCEPTANCE]: failing("1 failing: add a stop") },
+  });
+  const app = await start();
+  const call = (job: string, inputTokens: number) =>
+    ledger.record({
+      ts: clock.now,
+      account: "main",
+      backend: "builder",
+      task: "code",
+      status: "ok",
+      inputTokens,
+      outputTokens: 10,
+      usd: 0,
+      weight: 1,
+      latencyMs: 1,
+      estimated: false,
+      job,
+      stage: "build",
+    });
+  call("build:me/trip-planner#1:123", 5000);
+  call("build:me/trip-planner#99:123", 7000);
+  const tokens = orchestrator.view().apps[0]?.tokens;
+  assert.equal(tokens?.inputTokens, 5000, "goal #1's build, not #99's");
+  assert.equal(tokens?.calls, 1);
+  // The app's own calls reported nothing here, so they're counted rather than guessed.
+  assert.equal(tokens?.unreported, tags.length);
+  assert.ok(tags.length >= 3);
+  assert.equal(app.id, orchestrator.view().apps[0]?.id);
 });
 
 test("the charter stays in the app's repo, not in the dashboard's saved apps", async () => {
@@ -523,7 +574,7 @@ test("a goal that comes back to be refined waits for you, and isn't rewritten or
 });
 
 test("once you answer, a goal that came back is rewritten from the charter and built again", async () => {
-  const { orchestrator, git, asked, built, settle, start } = setup({
+  const { orchestrator, git, asked, built, settle, start, stages } = setup({
     models: {
       plans: [plan("Add stops")],
       rewrites: [JSON.stringify({ goal: "Stops exist, without maps.\n\nDone when:\n- A stop." })],
@@ -540,6 +591,7 @@ test("once you answer, a goal that came back is rewritten from the charter and b
   assert.match(rewrite, /Why it came back: other judged the goal can't be met as written\./);
   assert.match(rewrite, /The goal of #1 Add stops:\n\nStops exist\./);
   assert.match(rewrite, /Leave maps out for now\./, "the rewrite reads your answer");
+  assert.deepEqual(stages("An AI agent"), ["rewrite"]);
   assert.match(git.issues.get(1)?.body ?? "", /## Goal\n\nStops exist, without maps\./);
   assert.equal(app.goals[0]?.tries, 1);
   assert.equal(app.goals[0]?.handback, null);
@@ -1136,7 +1188,7 @@ const currencyPlan = JSON.stringify({
 });
 
 test("a question for you is laid out as options with a recommendation", async () => {
-  const { advised, start } = setup({
+  const { advised, start, stages } = setup({
     models: { plans: [currencyPlan], advice: [JSON.stringify(ADVICE)] },
     checks: { [ACCEPTANCE]: failing("not yet") },
   });
@@ -1148,6 +1200,7 @@ test("a question for you is laid out as options with a recommendation", async ()
   assert.equal(advised.length, 1);
   assert.match(advised[0] ?? "", /The question: Which currency\?/);
   assert.match(advised[0] ?? "", /A trip planner for two\./, "it reads the charter");
+  assert.deepEqual(stages("Help the author"), ["advice"]);
 });
 
 test("an app waiting on you says what you're deciding once the options are in", async () => {
@@ -2189,7 +2242,7 @@ test("drafts can't share a name, and one can be deleted", () => {
 const WRITTEN = "A planner.\n\n## Done when\n- You can add a stop.";
 
 test("a model writes a draft's charter, then changes it as asked", async () => {
-  const { orchestrator, asked, settle } = setup({
+  const { orchestrator, asked, settle, stages } = setup({
     models: {
       charters: [`# Trips\n\n${WRITTEN}`, `${WRITTEN}\n- You can share it.`],
     },
@@ -2212,6 +2265,7 @@ test("a model writes a draft's charter, then changes it as asked", async () => {
   assert.equal(app.step, "draft", "it waits for you to start it");
   assert.match(app.note, /wrote the charter\. Read it through/);
   assert.equal((await orchestrator.charter("trips")).charter, WRITTEN, "with no title");
+  assert.deepEqual(stages("Write the charter"), ["charter"]);
   assert.match(asked[0]?.text ?? "", /an app to be built from scratch/);
   assert.match(asked[0]?.text ?? "", /Plan a trip for two\./);
 

@@ -24,6 +24,7 @@ import {
   thumbnailSource,
 } from "./paste.js";
 import { EFFORT_LABELS, addToReply, emptyReply, replyMeta } from "./reply.js";
+import { tokensBlock } from "./tokens.js";
 import { createSetup, isPickable, modelOptionsKey } from "./setup.js";
 import {
   deleteManyPrompt,
@@ -816,6 +817,8 @@ function buildItem(build) {
   if (advised === "waiting") {
     item.append(el("p", "footnote muted build-note", "Laying out your options…"));
   }
+  const tokens = tokensBlock(el, build.tokens, true);
+  if (tokens) item.append(tokens);
   const actions = el("div", "account-actions");
   if (build.sessionId && state.sessions.some((session) => session.id === build.sessionId)) {
     const open = el("button", "quiet mini", "Open session");

@@ -11,7 +11,7 @@ import {
   providerHeadroom,
   windowStart,
 } from "model-backends";
-import type { CallRecord, LiveUsage, ModelLists, UsageLedger } from "model-backends";
+import type { CallRecord, LiveUsage, ModelLists, TokenUsage, UsageLedger } from "model-backends";
 import { callsSince, costGap, isBilled } from "./costs.ts";
 import type { CostGaps } from "./costs.ts";
 import { chooseEffort } from "./effort.ts";
@@ -44,6 +44,7 @@ import type {
   Account,
   AccountUsage,
   Attachment,
+  CallTag,
   Candidate,
   ChatMessage,
   Complexity,
@@ -131,8 +132,21 @@ interface Prepared {
   unattended: boolean;
   /** A rerun: the model you picked runs with no fallback. */
   alone: boolean;
+  tag?: CallTag;
   /** One agent's turns: see RunRequest's thread. */
   thread?: Thread;
+}
+
+/** The longest job or stage label kept, since a label is never meant to hold text. */
+const MAX_TAG = 200;
+
+/** A run's tag when it is one, or undefined: it comes from the dashboard too, unchecked. */
+function checkTag(value: unknown): CallTag | undefined {
+  if (!value || typeof value !== "object") return undefined;
+  const { job, stage } = value as Record<string, unknown>;
+  const label = (text: unknown) =>
+    typeof text === "string" && text.length > 0 && text.length <= MAX_TAG;
+  return label(job) && label(stage) ? { job: job as string, stage: stage as string } : undefined;
 }
 
 /** An agent may have changed files before it timed out, so it is not restarted elsewhere. */
@@ -153,6 +167,13 @@ export function checkFolder(value: unknown): string {
 }
 
 const estimateTokens = (text: string) => Math.ceil(text.length / 4);
+
+/** A usage event's counts, without its type. */
+function countsOf(event: Extract<OutputEvent, { type: "usage" }>): TokenUsage {
+  const counts: TokenUsage & { type?: string } = { ...event };
+  delete counts.type;
+  return counts;
+}
 
 const HANDOFF_NOTE =
   "Note from Model Switchboard: another agent started this task in this folder and stopped " +
@@ -542,6 +563,7 @@ export class Engine {
       folder,
       unattended: folder !== undefined && request.unattended === true,
       alone: request.alone === true,
+      tag: checkTag(request.tag),
       ...(thread ? { thread: { ...thread } } : {}),
     };
   }
@@ -609,6 +631,7 @@ export class Engine {
     inFolder: boolean,
     signal: AbortSignal,
     has: Lookup,
+    tag: CallTag | undefined,
   ): Promise<{ verdict: Verdict; backend: RoutedBackend } | null> {
     const { decisionBackends, decisionTimeoutMs } = this.deps.config.router;
     const now = this.now();
@@ -643,6 +666,7 @@ export class Engine {
             signal: callSignal,
             maxOutputTokens: 300,
             decision,
+            tag,
           },
           (event) => {
             if (event.type === "text") output += event.text;
@@ -763,6 +787,7 @@ export class Engine {
         inFolder,
         signal,
         has,
+        prepared.tag,
       );
       if (answer) {
         const { verdict, backend: decider } = answer;
@@ -884,7 +909,7 @@ export class Engine {
     const started = this.now();
     let outputText = "";
     let hasOutput = false;
-    let reported: { inputTokens: number; outputTokens: number } | null = null;
+    let reported: TokenUsage | null = null;
     let failure: BackendError | null = null;
     // Stopped before it was sent: it cost nothing, so it must not count as a cost unknown.
     if (input.signal.aborted) {
@@ -897,7 +922,7 @@ export class Engine {
       if (!adapter) throw new BackendError("unavailable", `No adapter named ${backend.adapter}`);
       for await (const event of adapter(backend, input)) {
         if (event.type === "usage") {
-          reported = { inputTokens: event.inputTokens, outputTokens: event.outputTokens };
+          reported = countsOf(event);
           continue;
         }
         // Progress, not output: an agent that fails after some steps can still fail over.
@@ -936,12 +961,15 @@ export class Engine {
       backend: backend.id,
       task: input.task,
       status: failure ? (counts ? "partial" : failure.kind) : "ok",
+      // The details a provider reported, such as cache reads; an estimate has none.
+      ...reported,
       inputTokens: usage.inputTokens,
       outputTokens: usage.outputTokens,
       usd,
       weight: backend.requestWeight,
       latencyMs,
       estimated: reported === null,
+      ...input.tag,
     });
     return { failure, hasOutput, usage, usd, latencyMs, estimated: reported === null };
   }
@@ -1056,6 +1084,7 @@ export class Engine {
         folder: prepared.folder,
         unattended: prepared.unattended || undefined,
         instructions: this.instructions || undefined,
+        tag: prepared.tag,
         ...(thread ? { session: resume ? { id: resume } : {} } : {}),
       };
       const countStep = () => {

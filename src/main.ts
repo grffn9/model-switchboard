@@ -95,6 +95,7 @@ async function main(): Promise<void> {
     config: config.autopilot,
     sessions,
     engine,
+    ledger,
     exec,
     runCheck: shellCheck(process.env),
     file: path.join(REPO_ROOT, "data", "autopilot.json"),
@@ -106,6 +107,7 @@ async function main(): Promise<void> {
   const apps = new Orchestrator({
     config: config.apps,
     engine,
+    ledger,
     sessions,
     autopilot,
     exec,

@@ -6,6 +6,7 @@ import { after, test } from "node:test";
 import { UsageLedger } from "model-backends";
 import {
   Autopilot,
+  buildJob,
   buildPrompt,
   changedFiles,
   cleanDraft,
@@ -278,6 +279,8 @@ const isDraft = (input: RoutedInput) => lastPrompt(input).startsWith("Draft the 
 const isAdvice = (input: RoutedInput) => lastPrompt(input).startsWith("Help the owner of");
 /** Ordinary work: neither a draft nor a hand-back's options. */
 const isWork = (input: RoutedInput) => !isDraft(input) && !isAdvice(input);
+/** The stage each call was tagged with. */
+const stagesOf = (calls: { input: RoutedInput }[]) => calls.map((call) => call.input.tag?.stage);
 
 /** Options a model lays out for a goal handed back to you. */
 const ADVICE = {
@@ -394,6 +397,7 @@ function setup(options: Setup = {}) {
     config,
     sessions,
     engine,
+    ledger,
     exec: github.exec,
     sleep: async (ms) => {
       slept.push(ms);
@@ -544,6 +548,60 @@ test("a failed check goes back to the agent, and the fixed build opens a ready P
   assert.match(fix, /`npm test` failed with exit code 1/);
   assert.match(fix, /1 test failed: dark mode toggle/);
   assert.match(github.prs[0]?.body ?? "", /Fixed the failing test\.[\s\S]*using 1 of 2 fix rounds/);
+});
+
+test("each model call a build makes is tagged with the build and its stage", async () => {
+  const { agentCalls, reviewCalls, run } = setup({
+    builder: inTurn(["First try.", "Fixed the test.", "Closes #12\n\nAdded the toggle."]),
+    checks: [{ ok: false, code: 1, output: "1 test failed" }],
+    reviews: ["VERDICT: UNMET\n- The toggle is missing.", "VERDICT: MET\n- It's there."],
+  });
+  const build = await run();
+  assert.equal(build.state, "pr-open");
+  assert.deepEqual(stagesOf(agentCalls()), ["build", "fix round 1", "fix round 2"]);
+  assert.deepEqual(stagesOf(reviewCalls()), ["goal check", "goal check"]);
+  const jobs = new Set([...agentCalls(), ...reviewCalls()].map((call) => call.input.tag?.job));
+  assert.deepEqual([...jobs], [buildJob(build)]);
+  assert.equal(buildJob(build), `build:me/app#12:${build.startedAt}`);
+});
+
+test("the panel shows a build's tokens by stage, from reported numbers only", async () => {
+  const reported: Script = async function* (input) {
+    yield* inTurn(["Closes #12\n\nAdds a dark theme."])(input);
+    yield { type: "usage", inputTokens: 1000, cachedInputTokens: 800, outputTokens: 50 };
+  };
+  const file = path.join(tempDir("autopilot-state-"), "autopilot.json");
+  const { autopilot, run } = setup({ builder: reported, file });
+  const build = await run();
+  assert.equal(build.state, "pr-open");
+  const { tokens } = autopilot.view().builds[0]!;
+  const none = { cacheWriteTokens: 0, reasoningTokens: 0, costUsd: null, credits: null };
+  assert.deepEqual(tokens?.stages, [
+    {
+      stage: "build",
+      calls: 1,
+      unreported: 0,
+      inputTokens: 1000,
+      cachedInputTokens: 800,
+      outputTokens: 50,
+      ...none,
+    },
+    // The judge's model reported nothing, so it is counted, not guessed at.
+    {
+      stage: "goal check",
+      calls: 0,
+      unreported: 1,
+      inputTokens: 0,
+      cachedInputTokens: 0,
+      outputTokens: 0,
+      ...none,
+    },
+  ]);
+  assert.equal(tokens?.inputTokens, 1000);
+  assert.equal(tokens?.unreported, 1);
+  // The ledger keeps the numbers; the saved build doesn't.
+  const saved = JSON.parse(readFileSync(file, "utf8")) as { builds: Record<string, unknown>[] };
+  assert.equal("tokens" in (saved.builds[0] ?? {}), false);
 });
 
 test("a short goal wrapped in the build instructions is sized by the goal, not the instructions", async () => {
@@ -1431,6 +1489,7 @@ test("an issue without a goal gets one drafted into it and comes back to you to 
 
   assert.equal(build.state, "refine-goal");
   assert.equal(draftCalls().length, 1);
+  assert.deepEqual(stagesOf(draftCalls()), ["goal draft"]);
   const prompt = lastPrompt(draftCalls()[0]!.input);
   assert.match(prompt, /^Draft the goal for GitHub issue #12 in me\/app\./);
   assert.match(prompt, /don't list the repo's checks \(`npm test`\)/);
@@ -1915,6 +1974,7 @@ test("Copilot's comments go to the agent, and its fix is checked, judged and pus
 
   // The agent worked on them in the session it built in.
   assert.equal(agentCalls().length, 2);
+  assert.deepEqual(stagesOf(agentCalls()), ["build", "Copilot fix"]);
   assert.equal(sessions.list().length, 1);
   const fix = lastPrompt(agentCalls()[1]!.input);
   assert.match(fix, /^GitHub Copilot reviewed the pull request and left these 2 comments\./);
@@ -2368,6 +2428,7 @@ test("an agent resolves what conflicts with the new base, in the session it buil
     lastPrompt(agentCalls()[1]!.input),
     /^Other work merged into main while you worked, [^]*Merge origin\/main, resolve the conflicts/,
   );
+  assert.deepEqual(stagesOf(agentCalls()), ["build", "catch-up"]);
 });
 
 test("a base that never stops moving comes to you, and only the judging is done again", async () => {
@@ -3271,6 +3332,7 @@ test("a goal handed back to refine is laid out as options, from its goal and why
   const build = await run();
   assert.equal(build.state, "refine-goal");
   assert.equal(adviceCalls().length, 1);
+  assert.deepEqual(stagesOf(adviceCalls()), ["advice"]);
   const { by, ...laidOut } = build.advice ?? { by: "" };
   assert.deepEqual(laidOut, ADVICE);
   assert.ok(by, "it says which model laid them out");

@@ -13,6 +13,7 @@ import { checkFolder, RequestError } from "./engine.ts";
 import type { Engine } from "./engine.ts";
 import type {
   Attachment,
+  CallTag,
   ChatMessage,
   Decision,
   Effort,
@@ -125,6 +126,8 @@ export interface SendInput {
   text: string;
   attachments?: Attachment[];
   hints?: RunHints;
+  /** What the turn is for, for the ledger. Set by autopilot and the orchestrator, not the page. */
+  tag?: CallTag;
   /**
    * One turn of a held agent's work, such as an autopilot build's fix round: it stays on the
    * backend of the turn before, without the decision model, and that CLI carries on its own
@@ -399,6 +402,7 @@ export class SessionStore {
       attachments,
       hints: input.hints,
       folder: session.folder ?? undefined,
+      ...(input.tag && { tag: input.tag }),
       // A held session is an autopilot build or orchestrator run, which no one is reading.
       unattended: Boolean(session.held),
       ...(input.carryOn ? { thread: { ...this.threads.get(id) } } : {}),
