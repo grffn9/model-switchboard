@@ -1026,6 +1026,8 @@ export class Engine {
           tag: prepared.tag,
         },
         (event) => {
+          // A CLI reports a session only when asked to keep one, which the engine never does.
+          if (event.type === "session") return;
           if (event.type === "step") steps += 1;
           queue.push(event);
           wake?.();
