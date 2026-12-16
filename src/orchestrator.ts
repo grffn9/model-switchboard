@@ -80,6 +80,14 @@ export interface AppGoal {
   failures?: number;
   /** When it may next be worked on, after a failure or while builds are full. */
   retryAt?: number;
+  /** The files the planner said its build starts from, as its issue lists them. */
+  files?: StartFile[];
+}
+
+/** A file a goal's build should read or change first, or add where `path` says when it's new. */
+export interface StartFile {
+  path: string;
+  new: boolean;
 }
 
 /**
@@ -266,6 +274,8 @@ const REPO_NOTES = ["README.md", "AGENTS.md", "CLAUDE.md"];
 const MAX_NOTE = 12_000;
 const MAX_FINDINGS = 6_000;
 const MAX_FILES = 400;
+/** The most files a goal's issue lists for its build to start from. */
+const MAX_START_FILES = 8;
 /** The title of the pull request that brings a repo's tests in line with an edited charter. */
 const reviseTitle = (name: string) => `Bring ${name}'s tests in line`;
 /** The title of the pull request that fixes locked tests builds said were wrong. */
@@ -294,10 +304,22 @@ function fileList(names: string): string {
   return files.length > MAX_FILES ? `${shown}\n… and ${files.length - MAX_FILES} more` : shown;
 }
 
+/** A goal's files as a line of Markdown: each path in code, with the new ones marked. */
+function startLine(files: StartFile[]): string {
+  return files.map((file) => `\`${file.path}\`${file.new ? " (new)" : ""}`).join(", ");
+}
+
+/** The goals so far, with the files each one in progress starts from, to keep new goals apart. */
 function goalLines(goals: AppGoal[]): string {
   if (!goals.length) return "None yet.";
   const states = { merged: "merged", building: "in progress", closed: "closed unmerged" };
-  return goals.map((goal) => `- #${goal.issue} ${goal.title} (${states[goal.state]})`).join("\n");
+  return goals
+    .map((goal) => {
+      const files =
+        isBuilding(goal) && goal.files?.length ? `, starting from ${startLine(goal.files)}` : "";
+      return `- #${goal.issue} ${goal.title} (${states[goal.state]})${files}`;
+    })
+    .join("\n");
 }
 
 /** How a check failed, in a few words. */
@@ -539,13 +561,14 @@ export function planPrompt(input: {
     "",
     ...(beside
       ? [
-          `Each goal you pick is built side by side with ${beside}, by agents that can't see each other's work. So it must be possible in the repo as it is now, needing nothing those goals add, and it shouldn't change the same files as they do. Leave out work that builds on one of them: you'll be asked again once it merges. ${building ? 'If nothing can be built side by side with them, reply with an empty "goals" list.' : "Pick one goal alone while everything else still depends on it, such as the app's foundations."}`,
+          `Each goal you pick is built side by side with ${beside}, by agents that can't see each other's work. So it must be possible in the repo as it is now, needing nothing those goals add, and it shouldn't change the same files as they do: give each goal's "files" and keep the lists apart${building ? ", away from the files the goals in progress start from" : ""}. Leave out work that builds on one of them: you'll be asked again once it merges. ${building ? 'If nothing can be built side by side with them, reply with an empty "goals" list.' : "Pick one goal alone while everything else still depends on it, such as the app's foundations."}`,
           "",
         ]
       : []),
-    `Reply with only a JSON object: {"goals": [{"title": "...", "goal": "..."}], "questions": ["..."]}, with ${room > 1 ? "the most useful goal first" : "one goal in the list"}.`,
+    `Reply with only a JSON object: {"goals": [{"title": "...", "goal": "...", "files": [{"path": "..."}, {"path": "...", "new": true}]}], "questions": ["..."]}, with ${room > 1 ? "the most useful goal first" : "one goal in the list"}.`,
     '- "title": the issue title, in the imperative, under 80 characters.',
     '- "goal": Markdown with one sentence on the end state, then "Done when:" and 2 to 7 points a reviewer can confirm from the diff and the check results, then "Out of scope:".',
+    `- "files": up to ${MAX_START_FILES} paths from the list above that a build of the goal should read or change first, most important first, so it needn't search the repo for them. Name a file the goal should add by the path it should have, with "new": true. It's a starting point for the build, not part of the goal.`,
     '- "questions": decisions only the author can make that the charter leaves open, one question each. Leave it empty when there are none.',
     ...(building
       ? []
@@ -554,8 +577,53 @@ export function planPrompt(input: {
 }
 
 export interface Plan {
-  goals: { title: string; text: string }[];
+  /** Each goal, with the files its build starts from when the planner named any. */
+  goals: { title: string; text: string; files?: StartFile[] }[];
   questions: string[];
+}
+
+/**
+ * A path the planner named, as a path in the repo with forward slashes, or null when it isn't one:
+ * outside the repo, absolute, or with characters that would break the issue's list.
+ */
+function repoPath(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const file = raw
+    .trim()
+    .replaceAll("\\", "/")
+    .replace(/^(\.\/)+/, "");
+  if (!file || file.includes("`") || [...file].some((char) => char < " ")) return null;
+  if (/^([a-z]:)?\//i.test(file)) return null;
+  return file.split("/").includes("..") ? null : file;
+}
+
+/** The files a goal in the planner's reply starts from: repo paths, each once, at most eight. */
+function plannedFiles(listed: unknown): StartFile[] {
+  if (!Array.isArray(listed)) return [];
+  const files: StartFile[] = [];
+  for (const entry of listed) {
+    const named =
+      typeof entry === "string" ? { path: entry } : ((entry ?? {}) as Record<string, unknown>);
+    const file = repoPath(named.path);
+    if (!file || files.some((seen) => seen.path === file)) continue;
+    files.push({ path: file, new: named.new === true });
+    if (files.length === MAX_START_FILES) break;
+  }
+  return files;
+}
+
+/**
+ * The files a goal's issue lists: those on the base branch, whose files `tree` names one per line,
+ * and new ones a build may add, outside the locked folders. One marked new that is there already
+ * is listed as it is.
+ */
+export function startFiles(files: StartFile[], tree: string): StartFile[] {
+  const there = new Set(tree.split(/\r?\n/).filter(Boolean));
+  return files.flatMap((file) => {
+    if (there.has(file.path)) return [{ path: file.path, new: false }];
+    const locked = [LOCKED, LOCKED_SETUP].some((folder) => file.path.startsWith(folder));
+    return file.new && !locked ? [file] : [];
+  });
 }
 
 /**
@@ -570,10 +638,12 @@ export function parsePlan(text: string): Plan | null {
     : [];
   const listed: unknown[] = Array.isArray(data.goals) ? data.goals : [data];
   const goals = listed.flatMap((entry) => {
-    const { title, goal } = (entry ?? {}) as Record<string, unknown>;
+    const { title, goal, files } = (entry ?? {}) as Record<string, unknown>;
     if (typeof title !== "string" || typeof goal !== "string") return [];
     const picked = { title: title.replace(/\s+/g, " ").trim().slice(0, 120), text: goal.trim() };
-    return picked.title && picked.text ? [picked] : [];
+    if (!picked.title || !picked.text) return [];
+    const start = plannedFiles(files);
+    return [start.length ? { ...picked, files: start } : picked];
   });
   const none = Array.isArray(data.goals) && !data.goals.length;
   if (!goals.length && !questions.length && !none) return null;
@@ -2302,7 +2372,11 @@ export class Orchestrator {
     if ("why" in answer) throw new Error(answer.why);
     const { questions } = answer.result;
     const goals = answer.result.goals
-      .map((goal) => ({ ...goal, text: cleanDraft(goal.text) }))
+      .map((goal) => ({
+        title: goal.title,
+        text: cleanDraft(goal.text),
+        files: startFiles(goal.files ?? [], files),
+      }))
       .filter((goal) => goal.text)
       .slice(0, room);
     // Goals that were in progress may have merged meanwhile, which leaves something to check.
@@ -2326,8 +2400,14 @@ export class Orchestrator {
     this.planned(app);
   }
 
-  /** Files a planned goal as an issue in the app's repo. */
-  private async file(app: App, goal: { title: string; text: string }): Promise<void> {
+  /**
+   * Files a planned goal as an issue in the app's repo, with the files its build starts from under
+   * a heading of their own, outside the goal, so they're background and never a point to meet.
+   */
+  private async file(
+    app: App,
+    goal: { title: string; text: string; files: StartFile[] },
+  ): Promise<void> {
     const body = [
       `Planned by Model Switchboard toward the charter of ${app.name}, as one goal a single build can meet.`,
       "",
@@ -2335,6 +2415,16 @@ export class Orchestrator {
       "",
       goal.text,
       "",
+      ...(goal.files.length
+        ? [
+            "## Start here",
+            "",
+            "The planner expects a build of this goal to read or change these files first, and to add the ones marked new. They're a starting point, not a requirement: other files may need changing too.",
+            "",
+            ...goal.files.map((file) => `- \`${file.path}\`${file.new ? " (new)" : ""}`),
+            "",
+          ]
+        : []),
     ].join("\n");
     const created = await this.gh(
       ["issue", "create", "--repo", app.repo ?? "", "--title", goal.title, "--body-file", "-"],
@@ -2349,6 +2439,7 @@ export class Orchestrator {
       url: url[0],
       tries: 0,
       state: "building",
+      ...(goal.files.length > 0 && { files: goal.files }),
     });
     this.save();
   }
