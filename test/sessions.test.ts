@@ -754,6 +754,39 @@ test("Claude Code runs lean for autopilot and with your full setup in your own s
   assert.equal(setupArgs?.[setupArgs.indexOf("--mcp-config") + 1], path.join(repo, ".mcp.json"));
 });
 
+test("Copilot and Codex run lean for autopilot and with your full setup in your own session", async () => {
+  for (const adapter of ["copilot", "codex"] as const) {
+    const args: string[][] = [];
+    const spawn: SpawnFn = (_command, argv, options) => {
+      args.push(argv);
+      return nodeSpawn(process.execPath, ["-e", ""], options);
+    };
+    const engine = new Engine({
+      config: makeConfig([makeBackend({ id: "cli", adapter })]),
+      ledger: new UsageLedger(":memory:"),
+      adapters: { [adapter]: createCliAdapter(spawn) as RoutedAdapter },
+      env: {},
+    });
+    const store = new SessionStore(engine, null);
+    store.send(store.create(tempDir("switchboard-repo-")).id, { text: "yours" });
+    await store.idle();
+    const build = store.create(tempDir("switchboard-tree-"));
+    store.send(build.id, { text: "autopilot's" }, store.hold(build.id, "Autopilot is building."));
+    await store.idle();
+
+    const [yours = [], autopilot = []] = args;
+    if (adapter === "copilot") {
+      // Autopilot pushes and opens PRs itself, so GitHub's MCP tools would go unused.
+      assert.ok(!yours.includes("--disable-builtin-mcps"));
+      assert.ok(autopilot.includes("--disable-builtin-mcps"));
+    } else {
+      const settings = (argv: string[]) => argv.filter((_, i) => argv[i - 1] === "-c");
+      assert.ok(!settings(yours).some((setting) => setting.startsWith("web_search=")));
+      assert.ok(settings(autopilot).includes("web_search=cached"));
+    }
+  }
+});
+
 test("a hold is saved, so a session held when the server stopped stays shut", () => {
   const dir = tempDir("switchboard-sessions-");
   const folder = tempDir("switchboard-repo-");
