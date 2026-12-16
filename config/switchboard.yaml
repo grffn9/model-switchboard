@@ -43,7 +43,8 @@ autopilot:
   # An issue with no "## Goal" section gets one drafted into it for you to refine, then you label
   # it ready again. An agent works in a new worktree, the checks below run, and a model that didn't
   # build it judges the diff against the goal until it's met. Then the dashboard opens the PR
-  # with your gh sign-in. It never merges. Needs the gh CLI, signed in.
+  # with your gh sign-in. It never merges unless a repo below sets autoMerge. Needs the gh CLI,
+  # signed in. Set enabled to false to turn it off.
   enabled: true
   # A relative folder resolves from this repo's main checkout, like workspaces.roots. A repo can
   # also list `locked` paths no build may change (a file, or a folder ending in "/"), and set
