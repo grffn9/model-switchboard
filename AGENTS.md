@@ -12,6 +12,7 @@ A local dashboard that routes each prompt to the best available AI model, using 
 - Run locally: `npm start`
 - Test: `npm test`
 - Lint / typecheck: `npm run lint` and `npm run typecheck`
+- CI: [`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs install, test, lint and typecheck on Windows, macOS and Linux for every PR. Its checks must be green before a merge.
 
 ## Workflow
 
