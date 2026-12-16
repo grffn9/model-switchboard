@@ -1410,6 +1410,13 @@ test("a Claude limit error for the account's own limits still pauses the whole a
   }
 });
 
+test("a Claude monthly spend limit pauses the account until the next month", async () => {
+  const failure = classifyFailure("You've hit your monthly spend limit", "claude", 1, NOW);
+  const { engine, ledger } = claudeFamilySetup("opus", failure);
+  await collect(engine, ask("Fix this bug", { backend: "opus" }));
+  assert.equal(ledger.headroom(makeAccount("claude"), NOW).cooldownUntil, Date.UTC(2026, 11, 1));
+});
+
 test("a limit naming a family the failing model isn't in pauses no family", async () => {
   const { engine, ledger } = claudeFamilySetup(
     "opus",
