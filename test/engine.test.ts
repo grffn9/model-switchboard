@@ -1303,6 +1303,24 @@ test("a usage limit error that names a model pauses only that model, not the acc
   );
 });
 
+test("a Codex limit pauses until the local time its error gives, not the fixed cooldown", async () => {
+  const failure = classifyFailure(
+    "ERROR: You’ve hit your usage limit for gpt-5.3-codex-spark. Switch to another model now, or try again at 3:04 PM.",
+    "codex",
+    1,
+    NOW,
+  );
+  const { engine, ledger } = codexModelSetup(10, {
+    spark: fails(failure),
+    other: replies("from other"),
+  });
+  await collect(engine, ask("Fix this bug"));
+  const resetAt = new Date(NOW);
+  resetAt.setHours(15, 4, 0, 0);
+  if (resetAt.getTime() <= NOW) resetAt.setDate(resetAt.getDate() + 1);
+  assert.equal(ledger.modelCooldown("spark", NOW)?.until, resetAt.getTime());
+});
+
 test("a usage limit error that names no model still pauses the whole account", async () => {
   for (const message of [
     "codex exited with 1: ERROR: You’ve hit your usage limit. Try again at 3:04 PM.",
