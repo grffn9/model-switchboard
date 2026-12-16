@@ -4,7 +4,7 @@
  */
 import type { Engine } from "./engine.ts";
 import type { SessionStore } from "./sessions.ts";
-import type { ChatMessage, Decision, Effort, FailureKind } from "./types.ts";
+import type { ChatMessage, Decision, Effort, FailureKind, RunHints } from "./types.ts";
 
 /** Which company made a model, read from its id, since one maker's models tend to be as slow. */
 const MAKERS: [RegExp, string][] = [
@@ -246,12 +246,15 @@ export interface AgentRun {
   reply: string;
   error: string | null;
   stopped: boolean;
+  /** The backend that ran last, and the effort it ran at, or null when none started. */
+  ran: { backend: string; effort: Effort | null } | null;
 }
 
 /**
  * Sends one prompt to a held agent-mode session and waits for its reply. After the first turn,
  * each turn carries on where the last left off: the same backend, carrying on its CLI session (see
- * SendInput's carryOn). `started` is told each backend that takes part, as it starts.
+ * SendInput's carryOn). `started` is told each backend that takes part, as it starts. `hints`
+ * steer the run, such as its effort.
  */
 export async function runAgentTurn(
   sessions: Pick<SessionStore, "send" | "follow" | "get">,
@@ -259,19 +262,24 @@ export async function runAgentTurn(
   key: string,
   text: string,
   started: (backend: string) => void = () => {},
+  hints?: RunHints,
 ): Promise<AgentRun> {
-  sessions.send(sessionId, { text, carryOn: true }, key);
+  sessions.send(sessionId, { text, carryOn: true, ...(hints && { hints }) }, key);
+  let ran: AgentRun["ran"] = null;
   for await (const event of sessions.follow(sessionId, 0)) {
-    if (event.type === "attempt") started(event.backend);
+    if (event.type !== "attempt") continue;
+    ran = { backend: event.backend, effort: event.effort };
+    started(event.backend);
   }
   const last = sessions.get(sessionId).messages.at(-1);
   if (last?.role !== "assistant") {
-    return { reply: "", error: "The run ended early", stopped: true };
+    return { reply: "", error: "The run ended early", stopped: true, ran };
   }
   return {
     reply: last.content,
     error: last.error ?? null,
     stopped: last.stopped === true,
+    ran,
   };
 }
 

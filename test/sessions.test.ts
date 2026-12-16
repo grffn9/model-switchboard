@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawn as nodeSpawn } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -6,8 +7,9 @@ import { after, test } from "node:test";
 import { Engine, RequestError } from "../src/engine.ts";
 import { SessionError, SessionStore } from "../src/sessions.ts";
 import { BackendError } from "../src/types.ts";
-import type { RunEvent } from "../src/types.ts";
-import { UsageLedger } from "model-backends";
+import type { RoutedAdapter, RunEvent } from "../src/types.ts";
+import { createCliAdapter, UsageLedger } from "model-backends";
+import type { SpawnFn } from "model-backends";
 import {
   fails,
   makeAccount,
@@ -690,6 +692,66 @@ test("a held session takes prompts only with its key, can't be deleted, and stay
   assert.throws(() => store.send(session.id, { text: "x" }, key), /The build is over\./);
   store.remove(session.id);
   assert.equal(store.list().length, 0);
+});
+
+test("a held session's runs are unattended; a folder session you start is not", async () => {
+  const folder = tempDir("switchboard-repo-");
+  const { store, calls } = setup({ cli: replies("Done.") });
+  const yours = store.create(folder);
+  store.send(yours.id, { text: "yours" });
+  await store.idle();
+
+  const tree = tempDir("switchboard-tree-");
+  const build = store.create(tree);
+  const key = store.hold(build.id, "Autopilot is building here.");
+  store.send(build.id, { text: "autopilot's" }, key);
+  await store.idle();
+
+  assert.equal(calls[0]?.input.folder, folder);
+  assert.ok(!calls[0]?.input.unattended);
+  assert.equal(calls[1]?.input.folder, tree);
+  assert.equal(calls[1]?.input.unattended, true);
+});
+
+test("Claude Code runs lean for autopilot and with your full setup in your own session", async () => {
+  const args: string[][] = [];
+  const result = JSON.stringify({ type: "result", subtype: "success", result: "Done." });
+  const spawn: SpawnFn = (_command, argv, options) => {
+    args.push(argv);
+    return nodeSpawn(process.execPath, ["-e", `console.log(${JSON.stringify(result)})`], options);
+  };
+  const engine = new Engine({
+    config: makeConfig([makeBackend({ id: "cli", adapter: "claude-cli" })]),
+    ledger: new UsageLedger(":memory:"),
+    adapters: { "claude-cli": createCliAdapter(spawn) as RoutedAdapter },
+    env: {},
+  });
+  const store = new SessionStore(engine, null);
+  const repo = tempDir("switchboard-repo-");
+  writeFileSync(path.join(repo, ".mcp.json"), JSON.stringify({ mcpServers: {} }));
+
+  store.send(store.create(repo).id, { text: "yours" });
+  await store.idle();
+  const build = store.create(tempDir("switchboard-tree-"));
+  store.send(build.id, { text: "autopilot's" }, store.hold(build.id, "Autopilot is building."));
+  await store.idle();
+  const setupRun = store.create(repo);
+  store.send(setupRun.id, { text: "setup" }, store.hold(setupRun.id, "Setting up."));
+  await store.idle();
+
+  const [yours, autopilot, setupArgs] = args;
+  for (const flag of ["--exclude-dynamic-system-prompt-sections", "--strict-mcp-config"]) {
+    assert.ok(!yours?.includes(flag), flag);
+    assert.ok(autopilot?.includes(flag), flag);
+    assert.ok(setupArgs?.includes(flag), flag);
+  }
+  assert.ok(!yours?.includes("--settings"));
+  assert.deepEqual(JSON.parse(autopilot?.[autopilot.indexOf("--settings") + 1] ?? "{}"), {
+    outputStyle: "default",
+  });
+  // Only the repo's own MCP servers: the worktree has no .mcp.json, the repo does.
+  assert.ok(!autopilot?.includes("--mcp-config"));
+  assert.equal(setupArgs?.[setupArgs.indexOf("--mcp-config") + 1], path.join(repo, ".mcp.json"));
 });
 
 test("a hold is saved, so a session held when the server stopped stays shut", () => {
