@@ -198,6 +198,12 @@ export interface RunRequest {
    */
   folder?: string;
   /**
+   * Agent mode only: no one is reading this run, as in an autopilot build or an orchestrator
+   * setup run. Claude Code then runs lean: its default output style, only the folder's own
+   * .mcp.json, and a prompt cache shared across worktrees. Hooks and CLAUDE.md still load.
+   */
+  unattended?: boolean;
+  /**
    * Runs only the model in hints.backend, with no fallback even on a limit, as a rerun does: you
    * asked for that model's answer to compare. A model picked in the Model menu falls back on a
    * limit instead.
