@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
@@ -1336,6 +1336,91 @@ test("a usage limit error that names no model still pauses the whole account", a
     assert.equal(account.cooldownReason, "Provider limit reached", message);
     assert.equal(ledger.modelCooldown("spark", NOW), null, message);
   }
+});
+
+/** Claude Code's limit messages, as its program words them. */
+const claudeLimits = JSON.parse(
+  readFileSync(path.join(import.meta.dirname, "fixtures", "claude-limit-errors.json"), "utf8"),
+) as { modelScoped: { family: string; text: string }[]; accountWide: string[] };
+
+/** The failure the claude-cli adapter reports for a message, classified the way it does. */
+const claudeFailure = (text: string) => classifyFailure(text, "claude", 1);
+
+/**
+ * A Claude subscription with two Opus models, a Fable and a Sonnet model, plus an Opus model on
+ * a second Claude account, all on a model whose first call fails with the given error.
+ */
+function claudeFamilySetup(failing: string, failure: BackendError) {
+  const accounts = [makeAccount("claude"), makeAccount("work")];
+  const backends = [
+    ["fable", "claude", "claude-fable-5-2", 10],
+    ["opus", "claude", "claude-opus-5-5", 9],
+    ["opus-old", "claude", "claude-opus-4-7", 8],
+    ["sonnet", "claude", "claude-sonnet-5-5", 7],
+    ["work-opus", "work", "claude-opus-5-5", 6],
+  ] as const;
+  return setup(
+    makeConfig(
+      backends.map(([id, account, model, code]) =>
+        makeBackend({ id, account, model, skills: { code } }),
+      ),
+      accounts,
+    ),
+    Object.fromEntries(
+      backends.map(([id]) => [id, id === failing ? fails(failure) : replies(`from ${id}`)]),
+    ),
+  );
+}
+
+const FAMILY_BACKENDS: Record<string, string[]> = {
+  Fable: ["fable"],
+  Opus: ["opus", "opus-old"],
+  Sonnet: ["sonnet"],
+};
+
+test("a Claude limit error for one model family pauses only that family on the account", async () => {
+  for (const { family, text } of claudeLimits.modelScoped) {
+    const failing = FAMILY_BACKENDS[family]?.[0] as string;
+    const { engine, ledger } = claudeFamilySetup(failing, claudeFailure(text));
+    const events = await collect(engine, ask("Fix this bug", { backend: failing }));
+    assert.equal(eventOf(events, "fallback")?.from, failing, text);
+    assert.ok(eventOf(events, "done"), text);
+    assert.equal(ledger.headroom(makeAccount("claude"), NOW).cooldownUntil, null, text);
+    for (const id of ["fable", "opus", "opus-old", "sonnet", "work-opus"]) {
+      const paused = FAMILY_BACKENDS[family]?.includes(id);
+      assert.equal(
+        ledger.modelCooldown(id, NOW)?.reason,
+        paused ? `Usage limit for ${family} reached` : undefined,
+        `${text}: ${id}`,
+      );
+    }
+    const again = await engine.route(ask("Fix this bug"));
+    assert.ok(!FAMILY_BACKENDS[family]?.includes(again.backend), text);
+  }
+});
+
+test("a Claude limit error for the account's own limits still pauses the whole account", async () => {
+  for (const text of claudeLimits.accountWide) {
+    const { engine, ledger } = claudeFamilySetup("opus", claudeFailure(text));
+    await collect(engine, ask("Fix this bug", { backend: "opus" }));
+    const account = ledger.headroom(makeAccount("claude"), NOW);
+    assert.equal(account.cooldownReason, "Provider limit reached", text);
+    assert.equal(ledger.modelCooldown("opus", NOW), null, text);
+    assert.equal(ledger.headroom(makeAccount("work"), NOW).cooldownUntil, null, text);
+  }
+});
+
+test("a limit naming a family the failing model isn't in pauses no family", async () => {
+  const { engine, ledger } = claudeFamilySetup(
+    "opus",
+    new BackendError("rate_limit", "claude exited with 1: Fable limit reached"),
+  );
+  await collect(engine, ask("Fix this bug", { backend: "opus" }));
+  assert.equal(ledger.modelCooldown("fable", NOW), null);
+  assert.equal(
+    ledger.headroom(makeAccount("claude"), NOW).cooldownReason,
+    "Provider limit reached",
+  );
 });
 
 const signedOut = () =>

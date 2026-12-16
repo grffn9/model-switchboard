@@ -97,6 +97,8 @@ interface CopilotOptions {
   comments?: { path: string; line: number | null; body: string }[];
   /** Who is already asked to review, such as Copilot by a repo that asks on every pull request. */
   requested?: { login: string; type: string }[];
+  /** The pull request's timeline events, oldest first, such as a repo's rule asking Copilot. */
+  timeline?: Record<string, unknown>[];
   /** Who the review comes from: Copilot's app, unless given. */
   reviewer?: { login: string; type: string };
 }
@@ -170,6 +172,9 @@ function fakeGitHub(options: GitHubOptions = {}) {
       if (first === "api" && endpoint?.endsWith("/requested_reviewers")) {
         const users = copilot.requested ?? [];
         return JSON.stringify({ users, teams: [] });
+      }
+      if (first === "api" && endpoint?.endsWith("/timeline")) {
+        return JSON.stringify([copilot.timeline ?? []]);
       }
       if (first === "api" && /\/reviews\/\d+\/comments$/.test(endpoint ?? "")) {
         const comments = (copilot.comments ?? []).map((comment, index) => ({
@@ -960,6 +965,7 @@ test("stopping the build's session hands the issue back and keeps the branch", a
 
   const build = autopilot.view().builds[0] as Build;
   assert.equal(build.state, "needs-you");
+  assert.equal(build.stopped, true, "it says it was stopped by hand");
   assert.equal(github.prs.length, 0);
   assert.equal(github.ran(/^git push/).length, 0);
   assert.deepEqual(
@@ -985,6 +991,7 @@ test("a failed agent run with no commits hands the issue back with the error", a
   const build = await run();
   assert.equal(build.state, "needs-you");
   assert.match(build.note, /The agent's run failed: .*The model refused/);
+  assert.ok(!build.stopped, "a failed run wasn't stopped by hand");
   assert.equal(github.prs.length, 0);
 });
 
@@ -1134,6 +1141,7 @@ test("a build the dashboard stopped in the middle of goes back to you after a re
   const [build] = restarted.view().builds;
   assert.equal(build?.state, "needs-you");
   assert.match(build?.note ?? "", /stopped while this build was running/);
+  assert.ok(!build?.stopped, "a restart isn't a stop by hand");
   assert.equal(raised[0]?.key, "autopilot:me/app#7:1");
   assert.match(raised[0]?.alert.message ?? "", /^The dashboard restarted while it was building\./);
   assert.equal(github.ran(/^git worktree remove/)[0]?.args.at(-1), worktree);
@@ -2116,6 +2124,75 @@ test("with no Copilot review in 15 minutes the PR merges, and the repo isn't ask
   assert.equal(github.ran(/--add-reviewer/).length, 2);
 });
 
+/** An app's setup pull request, as the app orchestrator asks Copilot to review it. */
+const SETUP_PR = {
+  repo: "me/app",
+  base: "main",
+  url: "https://github.com/me/app/pull/7",
+  sha: "5e7up",
+};
+
+/** Pushes the setup's commit to the pretend GitHub, which is what Copilot reviews. */
+async function pushSetup(exec: Exec, cwd: string): Promise<void> {
+  await exec("git", ["push", "origin", `${SETUP_PR.sha}:refs/heads/switchboard/app-setup`], {
+    cwd,
+  });
+}
+
+test("another pull request that merges itself, such as an app's setup, is reviewed by Copilot the same way", async () => {
+  const { autopilot, deps, github, repo, slept } = setup(
+    withCopilot({
+      reviewAfter: 2,
+      comments: [{ path: "acceptance/stops.test.js", line: 3, body: "This test can't fail." }],
+    }),
+  );
+  await pushSetup(deps.exec, repo);
+  const review = await autopilot.reviewByCopilot(SETUP_PR, repo);
+  assert.deepEqual(review.comments, [
+    { path: "acceptance/stops.test.js", line: 3, body: "This test can't fail." },
+  ]);
+  assert.equal(review.note, "Copilot left a comment on it, which the agent worked through.");
+  assert.equal(github.ran(/^gh pr edit 7 --repo me\/app --add-reviewer @copilot$/).length, 1);
+  // It looked for the review again 30 seconds after asking.
+  assert.deepEqual(slept, [30_000]);
+});
+
+test("Copilot isn't asked to review another pull request on used-up credits, or twice", async () => {
+  const used = setup({ repo: { autoMerge: true } });
+  const skipped = await used.autopilot.reviewByCopilot(SETUP_PR, used.repo);
+  assert.deepEqual(skipped, {
+    comments: [],
+    note: "Copilot wasn't asked to review it, since your Copilot credits are used up and extra spending is off.",
+  });
+  assert.equal(used.github.ran(/--add-reviewer/).length, 0);
+  assert.deepEqual(used.slept, []);
+
+  const asked = setup(
+    withCopilot({ requested: [{ login: "Copilot", type: "Bot" }], reviewAfter: 0 }),
+  );
+  await pushSetup(asked.deps.exec, asked.repo);
+  const review = await asked.autopilot.reviewByCopilot(SETUP_PR, asked.repo);
+  assert.equal(review.note, "Copilot reviewed it and left no comments.");
+  assert.equal(asked.github.ran(/--add-reviewer/).length, 0);
+});
+
+test("with no Copilot review of another pull request in 15 minutes, the repo's goals aren't asked for a while either", async () => {
+  const { autopilot, deps, github, repo, slept, run } = setup({
+    ...withCopilot(),
+    github: { openUntilMerged: true, copilot: { credits: credits({ unlimited: true }) } },
+  });
+  await pushSetup(deps.exec, repo);
+  const review = await autopilot.reviewByCopilot(SETUP_PR, repo);
+  assert.deepEqual(review, { comments: [], note: "Copilot didn't review it within 15 minutes." });
+  assert.equal(
+    slept.reduce((total, ms) => total + ms, 0),
+    15 * 60_000,
+  );
+  const build = await run();
+  assert.match(build.note, /didn't review an earlier pull request here in time\.$/);
+  assert.equal(github.ran(/--add-reviewer/).length, 1);
+});
+
 test("Copilot's comments are worked through at the effort the build is at", async () => {
   const { autopilot, deps, github, agentCalls, sessions } = setup({
     ...withCopilot({
@@ -2143,6 +2220,46 @@ test("Copilot's comments are worked through at the effort the build is at", asyn
     "high: goal sized large",
     "high: kept from the turn before",
   ]);
+});
+
+/** Copilot's bot account as a pull request's timeline names it. */
+const COPILOT_BOT = { login: "Copilot", type: "Bot" };
+/** Timeline events: the commit being merged pushed, and Copilot asked or no longer asked. */
+const pushedEvent = (sha = SHA) => ({ event: "committed", sha });
+const askedEvent = (reviewer = COPILOT_BOT) => ({
+  event: "review_requested",
+  requested_reviewer: reviewer,
+});
+const unaskedEvent = { event: "review_request_removed", requested_reviewer: COPILOT_BOT };
+
+test("Copilot asked by the repo's own rule, pending on the timeline, isn't asked again", async () => {
+  const { github, run } = setup(
+    withCopilot({ timeline: [pushedEvent(), askedEvent()], reviewAfter: 2 }),
+  );
+  const build = await run();
+  assert.equal(build.state, "merged");
+  assert.equal(github.ran(/--add-reviewer/).length, 0);
+  assert.equal(
+    github.ran(/^gh api --paginate --slurp repos\/me\/app\/issues\/99\/timeline/).length,
+    1,
+  );
+  assert.match(build.note, /Copilot reviewed it and left no comments\.$/);
+});
+
+test("a Copilot request that was removed, already answered or made before the push doesn't count", async () => {
+  const timelines = [
+    [pushedEvent(), askedEvent(), unaskedEvent],
+    [pushedEvent(), askedEvent(), { event: "reviewed", user: COPILOT_BOT, commit_id: "earlier" }],
+    [pushedEvent("earlier"), askedEvent(), pushedEvent()],
+    [pushedEvent(), askedEvent({ login: "Copilot", type: "User" })],
+    [],
+  ];
+  for (const timeline of timelines) {
+    const { github, run } = setup(withCopilot({ timeline, reviewAfter: 2 }));
+    const build = await run();
+    assert.equal(build.state, "merged");
+    assert.equal(github.ran(/--add-reviewer @copilot/).length, 1, JSON.stringify(timeline));
+  }
 });
 
 test("only Copilot's own app counts as Copilot, as a reviewer or as one already asked", async () => {

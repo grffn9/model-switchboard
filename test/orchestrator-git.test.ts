@@ -131,6 +131,7 @@ test("against real git, only main's own commits and your answers reach main, onc
     engine,
     sessions: new SessionStore(engine, null),
     autopilot: {
+      reviewByCopilot: async () => ({ comments: [], note: "Copilot wasn't asked." }),
       // The build "merges" a commit into main, while you look at a branch in the app's checkout
       // and answer the planner's question.
       buildIssue: async () => {
@@ -251,7 +252,10 @@ test("shutting down mid-check leaves no checkout behind", async () => {
     config: { folder: base, private: true, maxGoals: 40, goalTries: 3, planAhead: 0 },
     engine,
     sessions: new SessionStore(engine, null),
-    autopilot: { buildIssue: async () => null },
+    autopilot: {
+      buildIssue: async () => null,
+      reviewByCopilot: async () => ({ comments: [], note: "Copilot wasn't asked." }),
+    },
     exec: (file, args, options) => execText(file, args, { ...options, env }),
     // A check that runs until the dashboard stops it.
     runCheck: (_command, _cwd, signal) =>
@@ -361,7 +365,10 @@ test("against real git, an epic in a repo of yours leaves your checkout exactly 
     },
     engine,
     sessions: new SessionStore(engine, null),
-    autopilot: { buildIssue: async () => null },
+    autopilot: {
+      buildIssue: async () => null,
+      reviewByCopilot: async () => ({ comments: [], note: "Copilot wasn't asked." }),
+    },
     exec: (file, args, options) =>
       file === "git" ? execText(file, args, { ...options, env }) : gh(file, args, options),
     // A check that leaves a file behind, which isn't part of the setup.
