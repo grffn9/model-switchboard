@@ -10,6 +10,7 @@ import {
   buildOf,
   CHARTER_HINT,
   EXISTING_HINT,
+  goalAsked,
   goalLinks,
   goalsText,
   goalStatus,
@@ -664,7 +665,7 @@ export function createEpics({ api, el, renderMarkdown, sessions, builds, openSes
     const item = el("li", "autopilot-build");
     const build = buildOf(app, goal, builds());
     const checked = (app.repairs ?? []).some((entry) => entry.issue === goal.issue);
-    const { tone, text } = goalStatus(goal, build, checked);
+    const { tone, text } = goalStatus(goal, build, checked, goalAsked(app, goal));
     const head = el("div", "build-head");
     const title = el("span", "build-title");
     const issue = link(
