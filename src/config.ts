@@ -234,6 +234,7 @@ function parseApps(value: unknown, base: string): AppsConfig {
     private: raw.private !== false,
     maxGoals: count(raw.maxGoals, "apps.maxGoals", 40, 1, 500),
     goalTries: count(raw.goalTries, "apps.goalTries", 3, 1, 10),
+    planAhead: count(raw.planAhead, "apps.planAhead", 3, 0, 20),
   };
 }
 

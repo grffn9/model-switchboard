@@ -226,7 +226,7 @@ test("three goals built at once all merge, the two that conflict included", asyn
     env,
   });
   const orchestrator = new Orchestrator({
-    config: { folder: apps, private: true, maxGoals: 40, goalTries: 3 },
+    config: { folder: apps, private: true, maxGoals: 40, goalTries: 3, planAhead: 0 },
     engine,
     sessions,
     autopilot,

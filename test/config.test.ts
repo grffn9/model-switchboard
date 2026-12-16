@@ -700,23 +700,32 @@ backends:
     private: true,
     maxGoals: 40,
     goalTries: 3,
+    planAhead: 3,
   });
   assert.deepEqual(
     parseConfig(
-      source("apps: { folder: ~/apps, private: false, maxGoals: 5, goalTries: 1 }\n"),
+      source("apps: { folder: ~/apps, private: false, maxGoals: 5, goalTries: 1, planAhead: 0 }\n"),
       {},
       checkout,
     ).apps,
-    { folder: path.join(os.homedir(), "apps"), private: false, maxGoals: 5, goalTries: 1 },
+    {
+      folder: path.join(os.homedir(), "apps"),
+      private: false,
+      maxGoals: 5,
+      goalTries: 1,
+      planAhead: 0,
+    },
   );
   for (const [bad, message] of [
     ["{ private: maybe }", /apps.private must be true or false/],
     ["{ maxGoals: 0 }", /apps.maxGoals must be a whole number from 1 to 500/],
     ["{ goalTries: 11 }", /apps.goalTries must be a whole number from 1 to 10/],
+    ["{ planAhead: -1 }", /apps.planAhead must be a whole number from 0 to 20/],
   ] as const) {
     assert.throws(() => parseConfig(source(`apps: ${bad}\n`), {}, checkout), message, bad);
   }
   assert.deepEqual(parseConfig(shipped, {}).apps.maxGoals, 40);
+  assert.equal(parseConfig(shipped, {}).apps.planAhead, 3);
 });
 
 test("the shipped config has autopilot off, set up with each repo's own checks", () => {
