@@ -31,7 +31,7 @@ import {
   startFiles,
   withDecisions,
 } from "../src/orchestrator.ts";
-import type { App, OrchestratorDeps } from "../src/orchestrator.ts";
+import type { App, OrchestratorDeps, PlanGoal } from "../src/orchestrator.ts";
 import { SessionStore } from "../src/sessions.ts";
 import type { AppsConfig, AutopilotRepo, GoalSize, RoutedInput } from "../src/types.ts";
 import { makeBackend, makeConfig, scriptedAdapters } from "./helpers.ts";
@@ -320,6 +320,8 @@ function setup(options: Setup = {}) {
     private: true,
     maxGoals: 40,
     goalTries: 3,
+    // Today's behavior, planning after every merge, unless a test plans ahead.
+    planAhead: 0,
     ...options.config,
   };
   const deps: OrchestratorDeps = {
@@ -1315,6 +1317,8 @@ test("the planner's, rewriter's and judge's replies are read strictly", () => {
   );
 
   // A goal's files: paths of the repo, new ones marked, cut to eight.
+  const filesOf = (goal: PlanGoal | undefined) =>
+    goal && "files" in goal ? goal.files : undefined;
   const [planned] =
     parsePlan(
       JSON.stringify({
@@ -1341,14 +1345,14 @@ test("the planner's, rewriter's and judge's replies are read strictly", () => {
         ],
       }),
     )?.goals ?? [];
-  assert.deepEqual(planned?.files, [
+  assert.deepEqual(filesOf(planned), [
     { path: "src/app.ts", new: false },
     { path: "src/stops.ts", new: true },
     { path: "README.md", new: false },
     ...["1", "2", "3", "4", "5"].map((name) => ({ path: `src/${name}.ts`, new: false })),
   ]);
   assert.equal(
-    parsePlan('{"goals": [{"title": "T", "goal": "G", "files": "src/a.ts"}]}')?.goals[0]?.files,
+    filesOf(parsePlan('{"goals": [{"title": "T", "goal": "G", "files": "src/a.ts"}]}')?.goals[0]),
     undefined,
     "files that aren't a list are none",
   );
@@ -2725,4 +2729,220 @@ test("a new app's charter can be edited before its repo is made", async () => {
   const app = await retry();
   assert.equal(app.step, "done");
   assert.equal(git.ran(/^git commit -m Update the charter$/).length, 0);
+});
+
+/** A plan that starts some goals and queues more, each queued one with the goals it needs. */
+const ahead = (
+  now: string[],
+  queue: { title: string; needs?: (string | number)[]; files?: string[]; size?: string }[],
+  questions: string[] = [],
+) =>
+  JSON.stringify({
+    goals: now.map((title) => ({ title, goal: `${title}.` })),
+    queue: queue.map(({ title, needs = [], files = [], size }) => ({
+      title,
+      goal: `${title}.`,
+      needs,
+      files,
+      size,
+    })),
+    questions,
+  });
+
+test("a merge starts the next queued goal without asking the planner again", async () => {
+  const file = path.join(tempDir("apps-state-"), "apps.json");
+  const { orchestrator, deps, asked, git, settle } = setup({
+    file,
+    config: { planAhead: 3 },
+    models: {
+      plans: [
+        ahead(
+          ["Add stops"],
+          [
+            { title: "Add costs", needs: [1], files: ["package.json"], size: "small" },
+            { title: "Share trips", needs: ["2"] },
+          ],
+        ),
+      ],
+    },
+    checks: { [ACCEPTANCE]: [...failing("a"), ...failing("b"), ...failing("c")] },
+  });
+  const { going, end } = heldBuilds(deps);
+  const now = () => orchestrator.view().apps[0] as App;
+  orchestrator.create({ name: "Trip planner", charter: CHARTER });
+
+  await until(() => going().length === 1, "the first goal is built");
+  assert.equal(git.issues.size, 1, "queued goals aren't filed until they start");
+  const queue = now().queue?.goals ?? [];
+  assert.deepEqual(
+    queue.map((goal) => goal.title),
+    ["Add costs", "Share trips"],
+  );
+  assert.deepEqual(queue[0]?.needs, ["#1"]);
+  assert.deepEqual(queue[1]?.needs, [queue[0]?.key]);
+  const saved = readFileSync(file, "utf8");
+  assert.match(saved, /"title":"Add costs"/, "the queue is kept with the app");
+  assert.doesNotMatch(saved, /A trip planner for two/, "without the charter");
+  const planned = () => asked.filter((entry) => entry.kind === "plan").map((entry) => entry.text);
+  assert.match(planned()[0] ?? "", /Then queue up to 3 more goals/);
+
+  end(1);
+  await until(() => going().includes(2), "the next queued goal is built");
+  assert.equal(git.issues.get(2)?.title, "Add costs");
+  assert.match(git.issues.get(2)?.body ?? "", /## Goal\n\nAdd costs\./);
+  assert.match(git.issues.get(2)?.body ?? "", /## Start here\n\n.*\n\n- `package\.json`\n/);
+  assert.equal(now().goals[1]?.size, "small", "with the size the planner gave it");
+  assert.deepEqual(
+    now().queue?.goals.map((goal) => goal.needs),
+    [["#2"]],
+    "a queued goal names a goal by its issue once it's filed",
+  );
+  end(2);
+  await until(() => going().includes(3), "and the one after it");
+  end(3);
+  const app = await settle();
+  assert.equal(app.step, "done");
+  assert.equal(planned().length, 1, "the planner was asked once");
+  assert.deepEqual(
+    app.goals.map((goal) => goal.title),
+    ["Add stops", "Add costs", "Share trips"],
+  );
+  assert.equal(app.queue, null);
+});
+
+test("an edit of the charter has the queue planned again, and the planner may keep a goal of it", async () => {
+  const { orchestrator, deps, asked, git, start } = setup({
+    config: { planAhead: 3 },
+    models: {
+      plans: [
+        ahead(["Add stops"], [{ title: "Add costs", needs: [1] }]),
+        JSON.stringify({ goals: [{ queued: 1 }], queue: [], questions: [] }),
+      ],
+    },
+    checks: { [ACCEPTANCE]: [...failing("a"), ...failing("b")] },
+  });
+  let edited = false;
+  deps.autopilot = {
+    buildIssue: async () => {
+      if (!edited) {
+        edited = true;
+        const { charter } = await orchestrator.charter("trip-planner");
+        await orchestrator.editCharter("trip-planner", { charter: EDITED, was: charter });
+      }
+      return { state: "merged", note: "", handback: null } as unknown as Build;
+    },
+  };
+  const app = await start();
+  assert.equal(app.step, "done");
+  const planned = asked.filter((entry) => entry.kind === "plan").map((entry) => entry.text);
+  assert.equal(planned.length, 2, "planned again after the edit");
+  assert.match(planned[1] ?? "", /Goals you queued when last asked, not started yet:/);
+  assert.match(planned[1] ?? "", /Q1\. Add costs \(needs #1\)\n\nAdd costs\./);
+  assert.match(planned[1] ?? "", /You're asked again because the charter changed\./);
+  assert.match(planned[1] ?? "", /For three\./, "from the edited charter");
+  assert.equal(git.issues.get(2)?.title, "Add costs", "the kept goal is filed");
+});
+
+test("a goal handed back has the queue planned again before more of it starts", async () => {
+  const { orchestrator, deps, asked, git, settle } = setup({
+    atOnce: 2,
+    config: { planAhead: 3 },
+    models: {
+      plans: [
+        ahead(["Add stops", "Add costs"], [{ title: "Share trips", needs: [1] }]),
+        ahead(["Add maps"], []),
+        JSON.stringify({ goals: [], questions: [] }),
+      ],
+    },
+    checks: { [ACCEPTANCE]: [...failing("a"), ...failing("b"), ...failing("c")] },
+  });
+  const { going, end } = heldBuilds(deps);
+  const now = () => orchestrator.view().apps[0] as App;
+  orchestrator.create({ name: "Trip planner", charter: CHARTER });
+  await until(() => going().length === 2, "both goals are built");
+
+  end(2, { state: "refine-goal", handback: "The goal contradicts itself." });
+  await until(() => now().questions.length === 1, "it asks you about #2");
+  end(1);
+  await until(() => going().includes(3), "a goal is built beside the one waiting on you");
+  const planned = asked.filter((entry) => entry.kind === "plan").map((entry) => entry.text);
+  assert.equal(planned.length, 2, "the planner was asked again rather than the queue going on");
+  assert.match(planned[1] ?? "", /Q1\. Share trips \(needs #1\)/);
+  assert.match(
+    planned[1] ?? "",
+    /You're asked again because #2 Add costs came back to be refined\./,
+  );
+  assert.equal(git.issues.get(3)?.title, "Add maps", "the queue was dropped for a new goal");
+  assert.equal(now().queue?.goals.length, 0);
+  end(3);
+  await settle();
+});
+
+test("an app check that fails a different command has the queue planned again", async () => {
+  const { asked, git, start } = setup({
+    config: { planAhead: 3 },
+    models: {
+      plans: [
+        ahead(["Add stops"], [{ title: "Add costs", needs: [1] }]),
+        JSON.stringify({ goals: [{ queued: 1 }], queue: [] }),
+      ],
+    },
+    checks: {
+      "npm test": [{ ok: true, code: 0, output: "ok" }, ...failing("3 failing")],
+      [ACCEPTANCE]: failing("a"),
+    },
+  });
+  const app = await start();
+  assert.equal(app.step, "done");
+  const planned = asked.filter((entry) => entry.kind === "plan").map((entry) => entry.text);
+  assert.equal(planned.length, 2);
+  assert.match(planned[1] ?? "", /You're asked again because the app check now fails `npm test`\./);
+  assert.equal(git.issues.get(2)?.title, "Add costs");
+});
+
+test("with planAhead 0 nothing is queued, and the planner is asked after every merge", async () => {
+  const { asked, git, start } = setup({
+    models: {
+      plans: [ahead(["Add stops"], [{ title: "Add costs", needs: [1] }]), plans("Add costs")],
+    },
+    checks: { [ACCEPTANCE]: [...failing("a"), ...failing("b")] },
+  });
+  const app = await start();
+  assert.equal(app.step, "done");
+  const planned = asked.filter((entry) => entry.kind === "plan").map((entry) => entry.text);
+  assert.equal(planned.length, 2);
+  assert.doesNotMatch(planned[0] ?? "", /queue/i);
+  assert.equal(app.queue ?? null, null);
+  assert.equal(git.issues.size, 2);
+});
+
+test("a plan's queue is read with what each goal needs", () => {
+  assert.deepEqual(
+    parsePlan(
+      JSON.stringify({
+        goals: [{ title: "Add stops", goal: "Stops." }, { queued: 1 }],
+        queue: [
+          { title: "Share trips", goal: "Share.", needs: [1, "#4", "Q1", "2", "x", 9] },
+          { queued: 3 },
+        ],
+      }),
+    ),
+    {
+      goals: [{ title: "Add stops", text: "Stops." }, { queued: 1 }],
+      queue: [
+        {
+          title: "Share trips",
+          text: "Share.",
+          needs: [{ goal: 1 }, { issue: 4 }, { queued: 1 }, { goal: 2 }, { goal: 9 }],
+        },
+        { queued: 3 },
+      ],
+      questions: [],
+    },
+  );
+  assert.deepEqual(parsePlan('{"goals": [], "queue": [{"title": "T", "goal": "G"}]}'), {
+    goals: [],
+    queue: [{ title: "T", text: "G" }],
+    questions: [],
+  });
 });

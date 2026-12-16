@@ -159,6 +159,11 @@ export interface AppsConfig {
   maxGoals: number;
   /** Builds and rewrites a goal gets before it comes to you. */
   goalTries: number;
+  /**
+   * Goals a plan queues beyond the ones it starts, each started as what it needs merges, with no
+   * plan in between. 0 plans again after every merge.
+   */
+  planAhead: number;
 }
 
 export interface Config {

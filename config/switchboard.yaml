@@ -81,6 +81,10 @@ apps:
   # Builds and rewrites a goal gets before it comes to you. A goal handed back to be refined
   # comes to you at once, and isn't built again until you answer.
   goalTries: 3
+  # Goals each plan queues beyond the ones it starts. A queued goal is filed and built once the
+  # goals it needs have merged, without asking the planner again, unless the charter changed, a
+  # goal came back or failed, or the app check fails a different command. 0 plans after every merge.
+  planAhead: 3
 
 accounts:
   ghcp-pro:
