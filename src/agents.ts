@@ -258,8 +258,10 @@ export interface AgentRun {
 }
 
 /**
- * Sends one prompt to a held agent-mode session and waits for its reply. `started` is told each
- * backend that takes part, as it starts. `hints` steer the run, such as its effort.
+ * Sends one prompt to a held agent-mode session and waits for its reply. After the first turn,
+ * each turn carries on where the last left off: the same backend, carrying on its CLI session (see
+ * SendInput's carryOn). `started` is told each backend that takes part, as it starts. `hints`
+ * steer the run, such as its effort.
  */
 export async function runAgentTurn(
   sessions: Pick<SessionStore, "send" | "follow" | "get">,
@@ -269,7 +271,7 @@ export async function runAgentTurn(
   started: (backend: string) => void = () => {},
   hints?: RunHints,
 ): Promise<AgentRun> {
-  sessions.send(sessionId, { text, ...(hints && { hints }) }, key);
+  sessions.send(sessionId, { text, carryOn: true, ...(hints && { hints }) }, key);
   let ran: AgentRun["ran"] = null;
   for await (const event of sessions.follow(sessionId, 0)) {
     if (event.type !== "attempt") continue;

@@ -11,7 +11,15 @@ import {
 import path from "node:path";
 import { checkFolder, RequestError } from "./engine.ts";
 import type { Engine } from "./engine.ts";
-import type { Attachment, ChatMessage, Decision, Effort, RunEvent, RunHints } from "./types.ts";
+import type {
+  Attachment,
+  ChatMessage,
+  Decision,
+  Effort,
+  RunEvent,
+  RunHints,
+  Thread,
+} from "./types.ts";
 
 const TITLE_LENGTH = 60;
 /** The longest title you can give a session yourself. */
@@ -88,6 +96,11 @@ export interface Session extends SessionSummary {
   renamed?: boolean;
   /** Its hold is over for good. Until then its folder is reserved for whoever holds it. */
   sealed?: boolean;
+  /**
+   * The CLI sessions its turns kept to carry on from (see SendInput's carryOn), by backend. They
+   * are deleted when its hold is sealed, so they don't stay in your own resume lists.
+   */
+  cliSessions?: { backend: string; id: string }[];
 }
 
 /** A folder as the file system knows it, so two spellings of one folder compare equal. */
@@ -112,6 +125,13 @@ export interface SendInput {
   text: string;
   attachments?: Attachment[];
   hints?: RunHints;
+  /**
+   * One turn of a held agent's work, such as an autopilot build's fix round: it stays on the
+   * backend of the turn before, without the decision model, and that CLI carries on its own
+   * session, so the agent keeps what it read and did. Where it left off is kept in memory only,
+   * so after a restart the next turn starts a fresh CLI, told the whole conversation.
+   */
+  carryOn?: boolean;
 }
 
 interface ActiveRun {
@@ -169,16 +189,24 @@ function history(messages: StoredMessage[]): ChatMessage[] {
  * that started it closes, and any page can follow it. Each session is saved as one JSON file.
  */
 export class SessionStore {
-  private readonly engine: Pick<Engine, "run">;
+  private readonly engine: Pick<Engine, "run"> & Partial<Pick<Engine, "forgetCliSession">>;
   private readonly dir: string | null;
   private readonly now: () => number;
   private readonly sessions = new Map<string, Session>();
   private readonly runs = new Map<string, ActiveRun>();
   /** The keys of sessions held for a build in progress. A restart forgets them. */
   private readonly keys = new Map<string, string>();
+  /** Where each session's carried-on turns left off. A restart forgets them. */
+  private readonly threads = new Map<string, Thread>();
+  /** CLI sessions being deleted, so idle() waits for them. */
+  private readonly forgetting = new Set<Promise<void>>();
 
   /** With no folder, sessions live only in memory. */
-  constructor(engine: Pick<Engine, "run">, dir: string | null, now: () => number = Date.now) {
+  constructor(
+    engine: Pick<Engine, "run"> & Partial<Pick<Engine, "forgetCliSession">>,
+    dir: string | null,
+    now: () => number = Date.now,
+  ) {
     this.engine = engine;
     this.dir = dir;
     this.now = now;
@@ -315,9 +343,18 @@ export class SessionStore {
     const session = this.sessions.get(id);
     if (!session) return;
     this.keys.delete(id);
+    this.threads.delete(id);
     session.held = reason;
     session.sealed = true;
+    const kept = session.cliSessions ?? [];
+    delete session.cliSessions;
     this.save(session);
+    for (const { backend, id: cliSession } of kept) {
+      const forgot = (this.engine.forgetCliSession?.(backend, cliSession) ?? Promise.resolve())
+        .catch(() => {})
+        .finally(() => this.forgetting.delete(forgot));
+      this.forgetting.add(forgot);
+    }
   }
 
   /**
@@ -364,6 +401,7 @@ export class SessionStore {
       folder: session.folder ?? undefined,
       // A held session is an autopilot build or orchestrator run, which no one is reading.
       unattended: Boolean(session.held),
+      ...(input.carryOn ? { thread: { ...this.threads.get(id) } } : {}),
     });
   }
 
@@ -450,7 +488,20 @@ export class SessionStore {
             reply.effort = event.effort;
             if (event.effortReason) reply.effortReason = event.effortReason;
             else delete reply.effortReason;
+            // The next turn carries on from the last backend to take this one.
+            if (request.thread) this.threads.set(session.id, { backend: event.backend });
             break;
+          case "session": {
+            if (request.thread) {
+              this.threads.set(session.id, { backend: event.backend, session: event.id });
+            }
+            const kept = (session.cliSessions ??= []);
+            if (!kept.some((entry) => entry.backend === event.backend && entry.id === event.id)) {
+              kept.push({ backend: event.backend, id: event.id });
+              this.save(session);
+            }
+            break;
+          }
           case "step":
           case "fallback": {
             // A limit cut the reply off, and the next model answers in full.
@@ -617,8 +668,13 @@ export class SessionStore {
     }
   }
 
-  /** Resolves once no session is running. */
+  /** Resolves once no session is running and no kept CLI session is still being deleted. */
   async idle(): Promise<void> {
-    while (this.runs.size) await Promise.all([...this.runs.values()].map((run) => run.finished));
+    while (this.runs.size || this.forgetting.size) {
+      await Promise.all([
+        ...[...this.runs.values()].map((run) => run.finished),
+        ...this.forgetting,
+      ]);
+    }
   }
 }
