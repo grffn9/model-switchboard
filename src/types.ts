@@ -198,6 +198,19 @@ export interface RunRequest {
    * limit instead.
    */
   alone?: boolean;
+  /**
+   * Set on every turn of one agent's work, such as an autopilot build's rounds, so each turn can
+   * carry on from the last. Each CLI keeps its own session and reports it in a `session` event.
+   * With a backend, from the turn before, the turn stays on it without asking the decision model,
+   * carries on its session, and moves to another backend only on a limit or a failed sign-in.
+   */
+  thread?: Thread;
+}
+
+/** Where one agent's work left off: the backend of its last turn, and that CLI's session. */
+export interface Thread {
+  backend?: string;
+  session?: string;
 }
 
 /** What the engine hands an adapter: the package's input plus what the router knows. */
@@ -291,6 +304,8 @@ export type RunEvent =
       restart?: boolean;
     }
   | StepEvent
+  /** The CLI session a backend kept for a thread, so the next turn can carry it on. */
+  | { type: "session"; backend: string; id: string }
   | { type: "text"; text: string }
   | { type: "image"; mime: string; data: string }
   | {
