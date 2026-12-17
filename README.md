@@ -1,5 +1,8 @@
 # Model Switchboard
 
+[![CI](https://github.com/grffn9/model-switchboard/actions/workflows/ci.yml/badge.svg)](https://github.com/grffn9/model-switchboard/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
 A local dashboard that sends each prompt to the best AI model you have access to. A small decision model reads the prompt, weighs each model's strengths, cost and remaining quota, and picks one. If that model fails or hits a limit, the prompt moves to the next best.
 
 - **Routes across subscriptions and APIs:** GitHub Copilot, ChatGPT Pro (through Codex), Gemini, two Claude accounts, the Claude, OpenAI, Gemini, xAI, Mistral, Groq and DeepSeek APIs, and cheap open models through OpenRouter. Every model each subscription offers is configured, at every effort level it accepts.
@@ -13,9 +16,11 @@ A local dashboard that sends each prompt to the best AI model you have access to
 - **Routes on measured benchmarks:** with a free [Artificial Analysis](https://artificialanalysis.ai) key, the decision model reads each model's Intelligence Index, and the score uses its measured output speed in place of the config's estimate.
 - **Protects private prompts:** text that looks like a key, password or ID stays on backends marked `trust: high`.
 
+**Contents:** [Install](#install) · [Use](#use) · [Autopilot](#autopilot) · [Apps](#apps) · [Configure](#configure) · [How routing works](#how-routing-works) · [Run on a server](#run-on-a-server) · [Security](#security) · [How it was built](#how-it-was-built) · [Develop](#develop)
+
 ## Install
 
-Requires Node.js 24 or later, and git access to the private [`grffn9/model-backends`](https://github.com/grffn9/model-backends) repository, which `npm ci` installs over SSH.
+Requires Node.js 24 or later. `npm ci` also installs [model-backends](https://github.com/grffn9/model-backends), the connection layer this app shares with its sibling projects, straight from GitHub.
 
 npm 12 blocks Git dependencies by default (`EALLOWGIT`). The project's `.npmrc` sets `allow-git=root` to permit Git dependencies declared in `package.json`, while still blocking transitive Git dependencies. No global npm configuration change is needed.
 
@@ -206,7 +211,7 @@ A refusal is shown rather than retried on another provider. A reply that a limit
 
 The dashboard can run around the clock on a Linux server, such as a VPS, so autopilot keeps building issues while your computer is off. It needs no changes for that: it opens no browser where there is no screen, and it still listens only on `127.0.0.1`, so you reach it through an SSH tunnel. [`deploy/systemd`](deploy/systemd) has a service for the dashboard and a timer that keeps it up to date, written as systemd user services so nothing runs as root.
 
-1. **Prepare the server.** Install Node.js 24 or later, git and the [GitHub CLI](https://cli.github.com). Give the dashboard a user of its own, since its agents run with approvals skipped and can read anything that user can, and about 4 GB of memory or more, since an agent and the checks' `npm ci` and tests run side by side. The user needs an SSH key with no passphrase that can read `grffn9/model-backends`, such as a deploy key on that repo, and a git identity, since the agents and autopilot commit:
+1. **Prepare the server.** Install Node.js 24 or later, git and the [GitHub CLI](https://cli.github.com). Give the dashboard a user of its own, since its agents run with approvals skipped and can read anything that user can, and about 4 GB of memory or more, since an agent and the checks' `npm ci` and tests run side by side. The user needs a git identity, since the agents and autopilot commit:
 
    ```bash
    git config --global user.name "Your Name"
@@ -271,6 +276,10 @@ ssh -L 4319:localhost:4319 your-vps
 
 In a chat, CLI backends run with tools disabled in an empty folder, so a routed prompt can only produce text. In a session with a folder they run there with tools on and approvals skipped, so pick only folders you would let Claude Code or Copilot change on their own. A session you start there gets your full Claude Code setup. Autopilot builds, their fix rounds and the orchestrator's setup run use Claude Code's default output style rather than yours, load MCP servers only from the repo's own `.mcp.json`, and keep per-folder details out of the system prompt so runs in different worktrees share a prompt cache; your hooks and the repo's CLAUDE.md and AGENTS.md still apply. Copilot runs them without its built-in MCP servers, such as GitHub's, and Codex searches the web from OpenAI's cache rather than fetching live pages, which it otherwise does when approvals and the sandbox are off. An agent that times out (after two hours) is not restarted on another backend, since it may have changed files. API keys are removed from their environment in both cases, which also stops a subscription CLI from silently billing an API key. Prompt text is not stored in the usage database: each call keeps its backend, counts, timing and, for autopilot and the orchestrator, a label naming the build or app and its stage, such as `build:owner/repo#12:<start time>` and `fix round 2`. Sessions, prompts included, are saved as JSON under `data/sessions` on this machine (`SWITCHBOARD_SESSIONS` moves them), and deleting a session removes its file. Live usage checks send the GitHub token only to `api.github.com`, the Claude Code sign-in only to `api.anthropic.com` and the Codex sign-in only to `chatgpt.com`, and none appears in the dashboard's API. Autopilot builds only issues labelled ready by the GitHub accounts you list or issues the app orchestrator filed from your charter, merges only in repos marked `autoMerge` and never in this one, before which it reads your Copilot credits from `api.github.com` and passes only Copilot's own review comments to the agent, pushes and opens PRs itself with your `gh` sign-in rather than leaving that to the agent, and runs check commands without API keys or GitHub tokens. Its state, with issue titles but no issue text, is in `data/autopilot.json`. Alerts go only to the URL in `SWITCHBOARD_ALERT_URL`, which no CLI, MCP server or check can see, and carry no prompt or issue text. The goal stays in the issue on GitHub, and the only issue edit autopilot makes is adding a drafted goal to the end of the body. The app orchestrator makes repos only from the Apps panel, under `apps.folder`, with names it takes from your app's name, and keeps its state without your charter in `data/apps.json`; the charter lives in the app's repo. Its setup agent runs in the new repo with tools on and approvals skipped, like an agent session, and pushes straight to that repo's main branch. In a chat, Codex runs with every tool feature off, web search off and a read-only sandbox, and ignores your Codex config and rules, so it can't load your MCP servers or plugins.
 
+## How it was built
+
+Nearly all of the 110-plus merged pull requests here were written by Claude Code working from GitHub issues, under the rules in [AGENTS.md](AGENTS.md) and the UI rules in [DESIGN.md](DESIGN.md), with CI on all three operating systems. Autopilot may not merge in this repo, so nothing here merged itself. Elsewhere it builds on its own: the Apps orchestrator built the multi-user web apps in [outfit-agent](https://github.com/grffn9/outfit-agent) and [fitness-diet-coach](https://github.com/grffn9/fitness-diet-coach) from their charters, goal by goal.
+
 ## Develop
 
 ```bash
@@ -282,4 +291,8 @@ npm run format
 
 The connection layer (the adapters, availability checks, live usage, the usage ledger, provider setup and keeping API keys out of CLI environments) comes from [`model-backends`](https://github.com/grffn9/model-backends), pinned to a tag in `package.json`, and its tests live there. This repo keeps the router, the engine, the Decisions API adapter and the dashboard. To change the connection layer, change `model-backends`, tag a release and bump the pin here.
 
-GitHub Actions runs `npm ci`, `npm test`, `npm run lint` and `npm run typecheck` on Windows, macOS and Linux with Node 24, for every pull request and every push to `main` ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)). Each OS shows as its own check on the PR. Since `npm ci` installs the private `model-backends`, the workflow needs a repository secret named `MODEL_BACKENDS_TOKEN`: a fine-grained token with read-only Contents access to `grffn9/model-backends`. Add it under Settings, Secrets and variables, Actions. Without it, every run fails at its first step and says so. The token is used only by `npm ci`, never by the tests.
+GitHub Actions runs `npm ci`, `npm test`, `npm run lint` and `npm run typecheck` on Windows, macOS and Linux with Node 24, for every pull request and every push to `main` ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)). Each OS shows as its own check on the PR. It needs no secrets.
+
+## License
+
+[MIT](LICENSE)

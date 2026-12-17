@@ -2,6 +2,11 @@
   "name": "model-switchboard",
   "version": "0.1.0",
   "description": "Local dashboard that routes each prompt to the best AI model you have access to, within your usage limits.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/grffn9/model-switchboard.git"
+  },
   "private": true,
   "type": "module",
   "engines": {
