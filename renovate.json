@@ -1,0 +1,17 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": ["config:recommended"],
+  "dependencyDashboard": { "enabled": false },
+  "packageRules": [
+    {
+      "description": "Leave every other dependency alone: only model-backends is tracked for now.",
+      "matchPackageNames": ["*"],
+      "enabled": false
+    },
+    {
+      "description": "package.json pins model-backends to a commit, so Renovate follows its main branch and opens a PR when main moves. Pin a release tag instead and it follows releases. The repo's .npmrc (allow-git=root) lets Renovate update the lockfile.",
+      "matchDepNames": ["model-backends"],
+      "enabled": true
+    }
+  ]
+}
