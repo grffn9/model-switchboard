@@ -9,7 +9,7 @@
       "enabled": false
     },
     {
-      "description": "Open a PR for each model-backends release, so a fix there reaches this app once CI passes. The repo's .npmrc (allow-git=root) lets Renovate update the lockfile.",
+      "description": "package.json pins model-backends to a commit, so Renovate follows its main branch and opens a PR when main moves. Pin a release tag instead and it follows releases. The repo's .npmrc (allow-git=root) lets Renovate update the lockfile.",
       "matchDepNames": ["model-backends"],
       "enabled": true
     }
