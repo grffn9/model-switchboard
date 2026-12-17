@@ -24,7 +24,7 @@
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "1.32.2",
-    "model-backends": "github:grffn9/model-backends#4dca80d33b74680efd6915862fc6f529aa85de4d"
+    "model-backends": "github:grffn9/model-backends#d354a0226b9d8144328e223710f9a754d669f245"
   },
   "devDependencies": {
     "@eslint/js": "10.0.1",
