@@ -14,6 +14,7 @@ import { after, test } from "node:test";
 import { UsageLedger } from "model-backends";
 import { advicePrompt, parseAdvice } from "../src/advice.ts";
 import { jsonIn } from "../src/agents.ts";
+import type { Alert } from "../src/alerts.ts";
 import type { Build, CopilotComment } from "../src/autopilot.ts";
 import { ExecError } from "../src/commands.ts";
 import type { CheckOutcome, Exec } from "../src/commands.ts";
@@ -592,6 +593,107 @@ test("a goal that comes back to be refined waits for you, and isn't rewritten or
   assert.doesNotMatch(question?.text ?? "", /contradicts itself/);
   assert.match(app.note, /#1.*The last build said: The agent says the goal contradicts itself\./);
   assert.equal(app.goals[0]?.handback, "The agent says the goal contradicts itself.");
+});
+
+/** Records the alerts apps raise, as a channel that is set would get them. */
+function recordAlerts(deps: OrchestratorDeps) {
+  const raised: { key: string; alert: Alert }[] = [];
+  deps.alerts = {
+    enabled: true,
+    raise: async (key, alert) => {
+      raised.push({ key, alert });
+      return true;
+    },
+  };
+  return raised;
+}
+
+test("a goal that waits for your answer alerts you once, with no charter or question text", async () => {
+  const file = path.join(tempDir("apps-state-"), "apps.json");
+  const { orchestrator, deps, settle, start } = setup({
+    file,
+    models: { plans: [plan("Add stops")] },
+    builds: [{ state: "refine-goal", handback: "The agent says the goal contradicts itself." }],
+    checks: { [ACCEPTANCE]: failing("not yet") },
+  });
+  const raised = recordAlerts(deps);
+  const app = await start();
+  assert.deepEqual(raised, [
+    {
+      key: `app:${app.id}:${app.questions[0]?.id}`,
+      alert: {
+        title: `${app.repo} needs you`,
+        message:
+          "A question waits for your answer, and #1 can't go on until then. Answer in the dashboard's Apps panel.",
+        link: `${app.url}/issues/1`,
+      },
+    },
+  ]);
+  const text = JSON.stringify(raised);
+  for (const words of ["Add stops", "contradicts", "How should"]) {
+    assert.ok(!text.includes(words), words);
+  }
+
+  orchestrator.wake();
+  await settle();
+  const restarted = new Orchestrator(deps);
+  restarted.start();
+  await restarted.idle();
+  restarted.stop();
+  assert.equal(raised.length, 1, "neither the next look nor a restart alerts again");
+});
+
+test("questions asked together that hold up the whole app send one alert", async () => {
+  const { deps, start } = setup({
+    models: { plans: [JSON.stringify({ questions: ["Which currency?", "Which maps?"] })] },
+    checks: { [ACCEPTANCE]: failing("not yet") },
+  });
+  const raised = recordAlerts(deps);
+  const app = await start();
+  assert.deepEqual(
+    app.questions.map((question) => question.blocking),
+    [true, true],
+  );
+  assert.deepEqual(
+    raised.map(({ alert }) => [alert.message, alert.link]),
+    [
+      [
+        "2 questions wait for your answer, and it can't go on until then. Answer in the dashboard's Apps panel.",
+        app.url,
+      ],
+    ],
+  );
+});
+
+test("a question the app can work around doesn't alert", async () => {
+  const { deps, start } = setup({
+    models: {
+      plans: [JSON.stringify({ title: "Add stops", goal: "G.", questions: ["Which currency?"] })],
+    },
+    checks: { [ACCEPTANCE]: failing("not yet") },
+  });
+  const raised = recordAlerts(deps);
+  const app = await start();
+  assert.equal(app.questions[0]?.blocking, false);
+  assert.deepEqual(raised, []);
+});
+
+test("a question asked while alerts were off, or the app was paused, alerts once it can", async () => {
+  const { orchestrator, deps, settle, start } = setup({
+    models: { plans: [plan("Add stops")] },
+    builds: [{ state: "refine-goal", handback: "It needs a decision." }],
+    checks: { [ACCEPTANCE]: failing("not yet") },
+  });
+  const app = await start();
+  assert.equal(app.questions[0]?.blocking, true);
+  orchestrator.setPaused(app.id, true);
+  const raised = recordAlerts(deps);
+  orchestrator.wake();
+  await settle();
+  assert.equal(raised.length, 0, "you paused it, so it isn't waiting for you");
+  orchestrator.setPaused(app.id, false);
+  await settle();
+  assert.equal(raised.length, 1);
 });
 
 test("once you answer, a goal that came back is rewritten from the charter and built again", async () => {

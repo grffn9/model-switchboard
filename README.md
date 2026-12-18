@@ -255,12 +255,13 @@ Set `SWITCHBOARD_ALERT_URL` in `.env` and the dashboard tells you when it needs 
 
 Each event alerts once:
 
-- **Autopilot needs you:** an issue it handed back as `autopilot: needs-you`, linked. The issue's comment says why.
+- **Autopilot needs you:** an issue it handed back as `autopilot: needs-you` or `autopilot: refine-goal`, linked. The issue's comment says why.
+- **An app needs you:** questions that an app, or one of its goals, can't go on without. Questions asked together send one alert; ones the app can work around don't alert. A paused app alerts once you resume it.
 - **A sign-in expired or was revoked:** an account's Claude, Codex or GitHub sign-in is missing, expired or rejected, so its usage can't be read. While alerts are on, the dashboard reads usage every 5 minutes, even with no one using it. You hear again only after a reading has worked in between.
 - **The dashboard crashed:** `model-switchboard.service` runs `model-switchboard-alert@.service` through `OnFailure=` each time it fails. A crash loop sends one alert, then none until the dashboard has stayed up for 10 minutes.
 - **A deploy failed or was rolled back:** once per distinct failure, so an update refused every 15 minutes for the same reason alerts once. A deploy that works, or finds nothing to do, clears them.
 
-An alert never carries prompt or issue text; one from autopilot names the repo and issue number instead. Values of environment variables that look secret, and the alert URL, are taken out of every alert, and the URL is removed from the environment the dashboard's CLIs, MCP servers and checks inherit. An alert that can't be sent is tried again for a day, and what was sent is kept in `data/alerts.json`, so a restart doesn't send it twice.
+An alert never carries prompt or issue text; one from autopilot or an app names the repo and issue numbers instead. Values of environment variables that look secret, and the alert URL, are taken out of every alert, and the URL is removed from the environment the dashboard's CLIs, MCP servers and checks inherit. An alert that can't be sent is tried again for a day, and what was sent is kept in `data/alerts.json`, so a restart doesn't send it twice.
 
 ### What still needs you
 
