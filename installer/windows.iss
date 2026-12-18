@@ -1,0 +1,73 @@
+; Builds the Windows installer with Inno Setup 6, from what installer/archive.ts put in dist/:
+;   iscc /DVersion=1.2.3 installer\windows.iss
+; It installs for the signed-in user only, so it never asks for an administrator.
+
+#ifndef Version
+  #error Pass the version: iscc /DVersion=1.2.3 installer\windows.iss
+#endif
+
+[Setup]
+AppId=io.github.grffn9.model-switchboard
+AppName=Model Switchboard
+AppVersion={#Version}
+AppPublisher=grffn9
+AppPublisherURL=https://github.com/grffn9/model-switchboard
+PrivilegesRequired=lowest
+ArchitecturesAllowed=x64compatible
+ArchitecturesInstallIn64BitMode=x64compatible
+MinVersion=10.0.18362
+DefaultDirName={localappdata}\ModelSwitchboard
+; The dashboard's data, updates and uninstall all expect this folder.
+DisableDirPage=yes
+DisableProgramGroupPage=yes
+DisableReadyPage=yes
+OutputDir=..\dist
+OutputBaseFilename=ModelSwitchboard-Setup
+Compression=lzma2
+SolidCompression=yes
+WizardStyle=modern
+UninstallDisplayName=Model Switchboard
+; The supervisor is stopped below, the way that lets it finish saving.
+CloseApplications=no
+
+[Files]
+Source: "..\dist\model-switchboard\*"; DestDir: "{app}\versions\{#Version}"; Flags: recursesubdirs createallsubdirs ignoreversion
+
+[Icons]
+Name: "{autoprograms}\Model Switchboard"; Filename: "{sys}\conhost.exe"; Parameters: "--headless ""{app}\node.exe"" ""{app}\supervisor.mts"" open"; IconFilename: "{app}\node.exe"
+
+[Registry]
+; Node is a console program, so Windows would show it in a window. A headless console host gives it
+; a console no one sees.
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "ModelSwitchboard"; ValueData: """{sys}\conhost.exe"" --headless ""{app}\node.exe"" ""{app}\supervisor.mts"" run"; Flags: uninsdeletevalue
+
+[Run]
+Filename: "{app}\versions\{#Version}\node.exe"; Parameters: "src\installed\install.ts install --no-open --root ""{app}"""; WorkingDir: "{app}\versions\{#Version}"; StatusMsg: "Setting up Model Switchboard..."; Flags: runhidden
+Filename: "{app}\node.exe"; Parameters: """{app}\supervisor.mts"" open"; StatusMsg: "Starting Model Switchboard..."; Flags: runhidden
+
+[UninstallRun]
+Filename: "{app}\node.exe"; Parameters: """{app}\supervisor.mts"" stop"; Flags: runhidden; RunOnceId: "stop"
+
+[UninstallDelete]
+; Everything but {app}\user, which has the person's keys, sessions and settings. Updates add
+; versions Setup doesn't know of.
+Type: filesandordirs; Name: "{app}\versions"
+Type: filesandordirs; Name: "{app}\downloads"
+Type: files; Name: "{app}\node.exe"
+Type: files; Name: "{app}\supervisor.mts"
+Type: files; Name: "{app}\current.json"
+Type: dirifempty; Name: "{app}"
+
+[Code]
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  Code: Integer;
+begin
+  Result := '';
+  if not FileExists(ExpandConstant('{app}\supervisor.mts')) then
+    exit;
+  { Windows can't replace a program that is running. }
+  if not Exec(ExpandConstant('{app}\node.exe'), ExpandConstant('"{app}\supervisor.mts" stop'), '',
+    SW_HIDE, ewWaitUntilTerminated, Code) or (Code <> 0) then
+    Result := 'Model Switchboard is still running. Restart your computer, then run this again.';
+end;

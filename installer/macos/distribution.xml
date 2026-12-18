@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<installer-gui-script minSpecVersion="2">
+  <title>Model Switchboard</title>
+  <!-- For the signed-in user only, so it never asks for a password. -->
+  <domains enable_anywhere="false" enable_currentUserHome="true" enable_localSystem="false"/>
+  <options customize="never" require-scripts="false" hostArchitectures="arm64,x86_64"/>
+  <volume-check>
+    <allowed-os-versions><os-version min="13.5"/></allowed-os-versions>
+  </volume-check>
+  <choices-outline><line choice="app"/></choices-outline>
+  <choice id="app" title="Model Switchboard"><pkg-ref id="io.github.grffn9.model-switchboard"/></choice>
+  <pkg-ref id="io.github.grffn9.model-switchboard" version="@VERSION@">app.pkg</pkg-ref>
+</installer-gui-script>

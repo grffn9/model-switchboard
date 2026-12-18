@@ -1,0 +1,10 @@
+#!/bin/bash
+# Run by the macOS installer as the signed-in user, from a folder with both archives beside it.
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+# Asks the chip, since uname says x86_64 under Rosetta.
+if [ "$(sysctl -n hw.optional.arm64 2>/dev/null || echo 0)" = 1 ]; then arch=arm64; else arch=x64; fi
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+tar -xzf "$here/model-switchboard-darwin-$arch.tar.gz" -C "$work"
+"$work/model-switchboard/install"
