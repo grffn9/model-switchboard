@@ -20,7 +20,8 @@ import {
   rankCandidates,
 } from "../src/router.ts";
 import type { OptionGuide } from "../src/router.ts";
-import type { RoutedBackend, Candidate } from "../src/types.ts";
+import type { Effort } from "model-backends";
+import type { Account, Candidate, Priority, RoutedBackend } from "../src/types.ts";
 import { makeAccount, makeBackend } from "./helpers.ts";
 
 test("classify recognizes common task types", () => {
@@ -154,6 +155,7 @@ test("fallbacks try each other account's best first, and accounts under the rese
     quotaKnown: true,
     costClass: "subscription" as const,
     listPrice: null,
+    effort: null,
     benchmark: null,
   });
   const ranked = [
@@ -479,6 +481,7 @@ function candidate(id: string, score: number, listPrice: Candidate["listPrice"])
     quotaKnown: true,
     costClass: "subscription",
     listPrice,
+    effort: null,
     benchmark: null,
   };
 }
@@ -676,4 +679,128 @@ test("a cheaper model that measures weaker does not outclass a stronger one", ()
   assert.doesNotMatch(weaker.get("strong")?.not_for ?? "", /as strong on every task/);
   const asStrong = optionGuides([withIndex("strong", 10, 62), withIndex("cheap", 1, 62)], backends);
   assert.match(asStrong.get("strong")?.not_for ?? "", /Label cheap is as strong/);
+});
+
+/** Ranks two equally skilled, equally priced models: one takes low effort, one only high. */
+function rankByEffort(priority: Priority, requested?: Effort | "auto", kind?: Account["kind"]) {
+  const account = makeAccount("main", kind && { kind });
+  const price = { input: 2, output: 10 };
+  // Listed first, so it would win a tie.
+  const deep = makeBackend({ id: "deep", efforts: ["high", "xhigh"], price });
+  const light = makeBackend({ id: "light", efforts: ["low", "medium"], price });
+  return rankCandidates(
+    [deep, light].map((backend) => ({ backend, account, headroom: 1, listPrice: price })),
+    "chat",
+    priority,
+    1,
+    0.05,
+    false,
+    requested,
+  );
+}
+
+test("of two equally skilled models, the one that runs at lower effort wins on speed and cost", () => {
+  for (const kind of ["subscription", "api"] as const) {
+    for (const priority of ["fast", "cheap"] as const) {
+      const ranked = rankByEffort(priority, "auto", kind);
+      assert.deepEqual(
+        ranked.map((candidate) => [candidate.id, candidate.effort]),
+        [
+          ["light", "low"],
+          ["deep", "high"],
+        ],
+        `${priority} on ${kind}`,
+      );
+      assert.ok((ranked[0]?.score ?? 0) > (ranked[1]?.score ?? 0));
+    }
+  }
+});
+
+test("a chosen effort is what candidates are scored at, clamped to each model's levels", () => {
+  const efforts = Object.fromEntries(
+    rankByEffort("fast", "xhigh").map((candidate) => [candidate.id, candidate.effort]),
+  );
+  assert.deepEqual(efforts, { light: "medium", deep: "xhigh" });
+});
+
+test("effort costs a model with no known price too, and never one on a free account", () => {
+  const deep = makeBackend({ id: "deep", efforts: ["high"], speed: 0 });
+  const light = makeBackend({ id: "light", efforts: ["low"], speed: 0 });
+  const scores = (kind: Account["kind"]) =>
+    rankCandidates(
+      [deep, light].map((backend) => ({
+        backend,
+        account: makeAccount("main", { kind }),
+        headroom: 1,
+      })),
+      "chat",
+      "cheap",
+      1,
+      0.05,
+    );
+  const [first, second] = scores("subscription");
+  assert.equal(first?.id, "light");
+  assert.ok((first?.score ?? 0) > (second?.score ?? 0));
+  const free = scores("free");
+  assert.equal(free[0]?.score, free[1]?.score);
+});
+
+test("a model with no effort setting scores like one at the level the prompt calls for", () => {
+  const account = makeAccount("main");
+  const plain = makeBackend({ id: "plain" });
+  const levels = makeBackend({ id: "levels", efforts: ["low", "medium", "high"] });
+  for (const complexity of [1, 2, 3] as const) {
+    const [a, b] = rankCandidates(
+      [plain, levels].map((backend) => ({ backend, account, headroom: 1 })),
+      "chat",
+      "balanced",
+      complexity,
+      0.05,
+    );
+    assert.equal(a?.score, b?.score);
+    assert.equal(a?.effort, null);
+  }
+});
+
+test("both decision prompts show the effort each candidate would run at", () => {
+  const account = makeAccount("main");
+  const a = makeBackend({ id: "a", efforts: ["high"] });
+  const b = makeBackend({ id: "b" });
+  const ranked = rankCandidates(
+    [a, b].map((backend) => ({ backend, account, headroom: 1 })),
+    "chat",
+    "balanced",
+    1,
+    0.05,
+  );
+  const backends = new Map([a, b].map((backend) => [backend.id, backend]));
+  const prompt = buildDecisionPrompt({ request: "hi" }, ranked, backends, "balanced");
+  assert.match(prompt, /\(id \|.*\| effort it would run at \|/);
+  assert.match(prompt, /- a \|.*\| high effort \|/);
+  assert.match(prompt, /- b \|.*\| no effort setting \|/);
+
+  const guides = optionGuides(ranked, backends);
+  assert.equal(guides.get("a")?.effort, "would run at high effort");
+  assert.equal(guides.get("b")?.effort, undefined);
+});
+
+test("stopping short of the effort called for is a saving only under Fastest and Save quota", () => {
+  const account = makeAccount("main");
+  const capped = makeBackend({ id: "capped", efforts: ["low"] });
+  const full = makeBackend({ id: "full", efforts: ["low", "medium", "high", "xhigh"] });
+  const lead = (priority: Priority) => {
+    const ranked = rankCandidates(
+      [full, capped].map((backend) => ({ backend, account, headroom: 1 })),
+      "chat",
+      priority,
+      3,
+      0.05,
+    );
+    const score = (id: string) => ranked.find((candidate) => candidate.id === id)?.score ?? 0;
+    return score("capped") - score("full");
+  };
+  assert.ok(lead("fast") > 0);
+  assert.ok(lead("cheap") > 0);
+  assert.equal(lead("balanced"), 0);
+  assert.equal(lead("quality"), 0);
 });
