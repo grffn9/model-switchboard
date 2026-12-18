@@ -380,6 +380,7 @@ export class Engine {
       checkedAt: live?.checkedAt ?? null,
       liveError: live?.error ?? null,
       liveRetryAt: live?.retryAt ?? null,
+      plan: live?.plan ?? null,
     };
     if (!live?.limits) return { ...ledger, ...base, source: "config" };
     return {

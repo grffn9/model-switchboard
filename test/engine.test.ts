@@ -1215,6 +1215,15 @@ test("provider usage replaces limits set in the config", async () => {
   assert.equal(usage?.liveRetryAt, null);
 });
 
+test("the plan the provider reports goes with its usage, and there is none before a read", async () => {
+  const account = makeAccount("main", { liveUsage: { source: "codex" } });
+  const liveUsage = live({ codex: async () => ({ limits: creditsUsed(30), plan: "pro" }) });
+  const { engine } = setup(makeConfig(twoBackends(), [account]), {}, undefined, liveUsage);
+  assert.equal(engine.status().accounts[0]?.plan, null);
+  await engine.refreshUsage();
+  assert.equal(engine.status().accounts[0]?.plan, "pro");
+});
+
 test("an account the provider reports exhausted is not routed to or shown as ready", async () => {
   const accounts = [makeAccount("a", { liveUsage: { source: "copilot" } }), makeAccount("b")];
   const backends = [
