@@ -4,6 +4,7 @@ import path from "node:path";
 import { test } from "node:test";
 
 const LOCKFILE = path.resolve(import.meta.dirname, "../package-lock.json");
+const MANIFEST = path.resolve(import.meta.dirname, "../package.json");
 
 interface LockedPackage {
   version?: string;
@@ -43,4 +44,15 @@ test("every locked copy of cross-spawn is past the Windows command injection adv
       `${where} is cross-spawn ${version}, needs 7.1.2 or later`,
     );
   }
+});
+
+// A commit pin hides which release this is, and makes Renovate open a PR for every merge there.
+test("model-backends is pinned to a release tag, and the lockfile has that release", () => {
+  const { dependencies } = JSON.parse(readFileSync(MANIFEST, "utf8")) as {
+    dependencies: Record<string, string>;
+  };
+  const pin = dependencies["model-backends"] ?? "";
+  const release = /^github:grffn9\/model-backends#v(\d+\.\d+\.\d+)$/.exec(pin)?.[1];
+  assert.ok(release, `pin a model-backends release tag (#vX.Y.Z), not ${pin}`);
+  assert.deepEqual([...lockedVersions("model-backends").values()], [release]);
 });
