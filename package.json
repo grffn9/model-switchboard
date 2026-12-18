@@ -24,12 +24,13 @@
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "1.32.2",
-    "model-backends": "github:grffn9/model-backends#9b5f9fa1cb29aa952ecee1ff09214b68757e78f6"
+    "model-backends": "github:grffn9/model-backends#2b8e333ce7da105dc5d2edea97f05cd973b4aa94"
   },
   "devDependencies": {
     "@eslint/js": "10.0.1",
     "@types/node": "26.6.6",
     "eslint": "10.15.0",
+    "happy-dom": "21.0.4",
     "prettier": "3.10.1",
     "typescript": "5.9.3",
     "typescript-eslint": "8.74.0"

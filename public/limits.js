@@ -35,6 +35,18 @@ export function costGapNote(gaps) {
   return `${parts.join(" ")} You may have spent more than shown.`;
 }
 
+/**
+ * Names what a Claude API backend bills: the variable its key is in, or its sign-in's profile.
+ * Null for a backend that reports neither.
+ * @param {{ type: "api-key", env: string } | { type: "sign-in", profile: string } | null} credential
+ */
+export function credentialNote(credential) {
+  if (!credential) return null;
+  return credential.type === "api-key"
+    ? `API key: ${credential.env}`
+    : `ant sign-in: ${credential.profile}`;
+}
+
 /** True when the account has a backend set up here. */
 export function isSetUp(account, backends) {
   return backends.some((backend) => backend.account === account.id && backend.available);
