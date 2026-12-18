@@ -1,11 +1,14 @@
 import assert from "node:assert/strict";
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
+import { once } from "node:events";
 import {
   chmodSync,
+  copyFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   rmSync,
@@ -598,6 +601,55 @@ test("an update found while the last one is on trial goes back to the version be
   writeCurrent(it.file, trial);
   await it.updater.check();
   assert.deepEqual(readCurrent(it.file), { ...trial, version: "2.0.0" });
+});
+
+test("an update found during a trial that has since passed goes back to the version that passed", async (t) => {
+  const it = withUpdate(t);
+  const trial = { version: "1.0.0", previous: "0.9.0", pending: true, failed: null };
+  writeCurrent(it.file, trial);
+  it.setBusy(true);
+  const checking = it.updater.check();
+  await until(() => it.log.some((line) => line.includes("once nothing is running")), "it waits");
+  writeCurrent(it.file, { ...trial, pending: false });
+  it.setBusy(false);
+  await checking;
+  assert.deepEqual(readCurrent(it.file), { ...trial, version: "2.0.0", previous: "1.0.0" });
+});
+
+/** Runs a copy of this Node from `file`, which Windows then doesn't replace or remove. */
+async function hold(root: string, file: string): Promise<() => Promise<void>> {
+  mkdirSync(path.dirname(file), { recursive: true });
+  if (!existsSync(file)) copyFileSync(process.execPath, file);
+  const child = spawn(file, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+  await once(child, "spawn");
+  const end = async () => {
+    if (child.exitCode !== null || child.signalCode !== null) return;
+    child.kill("SIGKILL");
+    await once(child, "exit");
+  };
+  stops.set(root, end);
+  return end;
+}
+
+test("a version that can't be fully removed yet isn't left in part under its own name", async (t) => {
+  const it = withUpdate(t);
+  const paths = installPaths(it.root);
+  const folder = path.join(paths.versions, "2.0.0");
+  // It was undone without being to blame, and something it started still runs its Node.
+  const end = await hold(path.dirname(it.root), path.join(folder, nodeName()));
+  writeFileSync(path.join(folder, "config"), "");
+  it.updater.start();
+  it.updater.stop();
+  assert.equal(
+    existsSync(folder) && !existsSync(path.join(folder, "config")),
+    false,
+    "the next check would start what is left of it",
+  );
+  await end();
+  // The next start removes what was left.
+  it.updater.start();
+  it.updater.stop();
+  assert.deepEqual(readdirSync(paths.versions), ["1.0.0"]);
 });
 
 test("starting removes versions that are neither running nor the one to go back to", (t) => {
