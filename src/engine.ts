@@ -5,6 +5,7 @@ import {
   EFFORT_SLOT,
   findCommand,
   forgetCliSession,
+  isLocalBackend,
   limitCoversModel,
   lookupOnce,
   modelHeadroom,
@@ -18,6 +19,7 @@ import { credentialInUse } from "./claude-credentials.ts";
 import { callsSince, costGap, isBilled } from "./costs.ts";
 import type { CostGaps } from "./costs.ts";
 import { chooseEffort } from "./effort.ts";
+import { LOCAL_MODEL_RECHECK_MS, missingLocalModel } from "./local-models.ts";
 import type { McpHub } from "./mcp.ts";
 import { applyModelLists } from "./model-lists.ts";
 import type { ModelListSource } from "./model-lists.ts";
@@ -247,8 +249,10 @@ export class Engine {
   private byId = new Map<string, RoutedBackend>();
   /** Config backends whose provider no longer lists their model, with why. */
   private unlisted = new Map<string, string>();
-  /** Backends whose model the provider says this account cannot use. */
-  private readonly modelBlocks = new Map<string, number>();
+  /** Backends whose model the provider said it doesn't have, skipped until then, with why. */
+  private readonly modelBlocks = new Map<string, { until: number; reason: string }>();
+  /** When each local server's model list was last read, so a pulled model shows up soon. */
+  private readonly localListedAt = new Map<string, number>();
   /** Your custom instructions from setup, sent with every prompt. */
   private instructions = "";
 
@@ -307,9 +311,8 @@ export class Engine {
     backend: RoutedBackend,
     has: Lookup,
   ): { available: boolean; reason?: string } {
-    if ((this.modelBlocks.get(backend.id) ?? 0) > this.now()) {
-      return { available: false, reason: "Model not available on this account" };
-    }
+    const block = this.modelBlocks.get(backend.id);
+    if (block && block.until > this.now()) return { available: false, reason: block.reason };
     const unlisted = this.unlisted.get(backend.id);
     if (unlisted) return { available: false, reason: unlisted };
     return this.checkSetup(backend, has);
@@ -421,10 +424,50 @@ export class Engine {
   private async refreshModelLists(has: Lookup): Promise<void> {
     const lists = this.deps.modelLists;
     if (!lists) return;
-    await lists.refresh(
-      this.deps.config.backends.filter((backend) => this.checkSetup(backend, has).available),
+    const setUp = this.deps.config.backends.filter(
+      (backend) => this.checkSetup(backend, has).available,
+    );
+    // A local server lists a model once it's pulled, so its list is read each minute, not hourly.
+    const now = this.now();
+    const local = setUp.filter(
+      (backend) =>
+        isLocalBackend(backend) &&
+        now - (this.localListedAt.get(backend.account) ?? -Infinity) >= LOCAL_MODEL_RECHECK_MS,
+    );
+    await Promise.all([this.listLocal(local), lists.refresh(setUp)]);
+    this.mergeModelLists();
+  }
+
+  /** Reads these local backends' model lists now. */
+  private async listLocal(backends: RoutedBackend[]): Promise<void> {
+    if (!this.deps.modelLists || !backends.length) return;
+    for (const backend of backends) this.localListedAt.set(backend.account, this.now());
+    await this.deps.modelLists.refresh(backends, true);
+  }
+
+  /**
+   * Looks again at the models local servers have, so a model pulled since it was found missing
+   * is used at once rather than after its skip ends.
+   */
+  async recheckLocal(): Promise<void> {
+    for (const backend of this.all) {
+      if (isLocalBackend(backend)) this.modelBlocks.delete(backend.id);
+    }
+    await this.deps.localServers?.refresh(this.deps.config.backends, true);
+    const has = this.lookup();
+    await this.listLocal(
+      this.deps.config.backends.filter(
+        (backend) => isLocalBackend(backend) && this.checkSetup(backend, has).available,
+      ),
     );
     this.mergeModelLists();
+  }
+
+  /** Whether a local backend is skipped because its server doesn't have the model. */
+  private localModelMissing(backend: RoutedBackend): boolean {
+    if (!isLocalBackend(backend)) return false;
+    const block = this.modelBlocks.get(backend.id);
+    return (block !== undefined && block.until > this.now()) || this.unlisted.has(backend.id);
   }
 
   private async refreshLiveUsage(has: Lookup): Promise<void> {
@@ -495,6 +538,8 @@ export class Engine {
         benchmark: this.deps.benchmarks?.get(backend) ?? null,
         /** When a pause of this model alone ends, for accounts with per-model limits. */
         pausedUntil: this.deps.ledger.modelCooldown(backend.id, now)?.until ?? null,
+        /** A local server doesn't have its model, so Check again can look once it's pulled. */
+        localModelMissing: this.localModelMissing(backend),
       };
     });
     return {
@@ -1156,8 +1201,14 @@ export class Engine {
         "Sign-in or API key rejected",
       );
     } else if (failure.kind === "unavailable" && MODEL_MISSING.test(failure.message)) {
-      // Only this model is affected, so the rest of the account stays routable.
-      this.modelBlocks.set(backend.id, this.now() + MODEL_BLOCK_MS);
+      // Only this model is affected, so the rest of the account stays routable. A local server
+      // has the model as soon as it's pulled, so it's tried again within a minute.
+      this.modelBlocks.set(
+        backend.id,
+        isLocalBackend(backend)
+          ? { until: this.now() + LOCAL_MODEL_RECHECK_MS, reason: missingLocalModel(backend) }
+          : { until: this.now() + MODEL_BLOCK_MS, reason: "Model not available on this account" },
+      );
     }
   }
 

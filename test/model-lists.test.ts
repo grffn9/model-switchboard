@@ -382,3 +382,20 @@ test("models pulled into or removed from a local server show up without a restar
   await engine.refreshUsage();
   assert.deepEqual(ollamaIds(), ["ollama", "ollama/mistral"]);
 });
+
+test("a local server that doesn't list a model says it doesn't have it", () => {
+  const local = makeBackend({
+    id: "ollama-qwen",
+    account: "ollama",
+    model: "qwen3",
+    label: "Ollama · Qwen 3",
+    baseUrl: "http://localhost:11434/v1",
+  });
+  const { unlisted } = applyModelLists(
+    [local],
+    new Map([["ollama", makeAccount("ollama")]]),
+    () => [{ id: "llama4", label: "Llama 4", efforts: [], chat: true }],
+    () => true,
+  );
+  assert.equal(unlisted.get("ollama-qwen"), "Ollama doesn't have qwen3");
+});
