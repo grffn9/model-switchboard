@@ -18,7 +18,7 @@ import {
   processStat,
   shellCheck,
 } from "../src/commands.ts";
-import type { KillTree } from "../src/commands.ts";
+import type { CheckOutcome, KillTree } from "../src/commands.ts";
 
 // A real path, since macOS reports its temp folder's /private path as the cwd.
 const dir = realpathSync(mkdtempSync(path.join(os.tmpdir(), "switchboard-commands-")));
@@ -112,7 +112,9 @@ test("checks run without API keys or GitHub tokens, since they run the agent's c
  */
 const GRACE_MS = 2_000;
 
-const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+// Taken before any test puts setTimeout on a mock clock, so waiting always takes real time.
+const realSetTimeout = globalThis.setTimeout;
+const sleep = (ms: number) => new Promise((resolve) => realSetTimeout(resolve, ms));
 
 /**
  * Whether a process is still running. Signal 0 only asks, on every OS. On Linux it also finds a
@@ -238,10 +240,23 @@ function waiterCommand(file: string): string {
 }
 
 test("a check that times out is ended along with everything it started", async () => {
-  const { command, files } = treeCheck("timeout");
+  // The limit runs on a mock clock, which moves on once the whole tree is up: a busy machine can
+  // take longer to start it than any real limit short enough for a test.
+  const { command, files, grandchild } = treeCheck("timeout");
   await killingAfter(files, async () => {
-    // Long enough for the grandchild to start first, even on a busy machine.
-    const result = await shellCheck(baseEnv, 5_000, GRACE_MS)(command, dir, signal);
+    const check = shellCheck(baseEnv, 5_000, GRACE_MS);
+    let running: Promise<CheckOutcome>;
+    mock.timers.enable({ apis: ["setTimeout"] });
+    try {
+      running = check(command, dir, signal);
+      await until(() => pidsIn([grandchild]).length > 0, 30_000, "the grandchild started");
+    } finally {
+      // Timed out even if the tree didn't start, so the check can't hold this file open. Ending
+      // the tree then goes on the real clock.
+      mock.timers.tick(5_000);
+      mock.timers.reset();
+    }
+    const result = await running;
     assert.equal(result.ok, false);
     assert.equal(result.code, null);
     assert.match(result.output, /Timed out after 5 seconds\.$/);
