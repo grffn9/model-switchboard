@@ -20,6 +20,33 @@ A local dashboard that sends each prompt to the best AI model you have access to
 
 ## Install
 
+### With an installer
+
+This needs no git, Node or terminal on Windows and macOS. Download the one for your computer from the [latest release](https://github.com/grffn9/model-switchboard/releases/latest), once there is one, and run it:
+
+- **Windows 10 or 11:** `ModelSwitchboard-Setup.exe`. It isn't signed yet, so Windows may say it protected your PC: choose **More info**, then **Run anyway**.
+- **macOS 13.5 or later:** `ModelSwitchboard.pkg`, for Apple silicon and Intel. It isn't signed yet either, so macOS blocks it the first time: open **System Settings > Privacy & Security**, choose **Open Anyway** and enter your Mac password when it asks.
+- **Linux:** run this, with `arm64` in place of `x64` on an Arm computer:
+
+  ```bash
+  curl -fsSL https://github.com/grffn9/model-switchboard/releases/latest/download/model-switchboard-linux-x64.tar.gz | tar -xz && ./model-switchboard/install
+  ```
+
+The installer itself needs no administrator password. It installs for you alone, opens setup in your browser, and from then on runs in the background from each login. Open it at <http://localhost:4319>, or as **Model Switchboard** in the Start menu on Windows, in Spotlight or the Applications folder inside your home folder on a Mac, or in your app menu on Linux. Everything runs on your computer with your own accounts. API keys work as soon as you paste them; a Claude, ChatGPT, Copilot or Antigravity plan also needs that provider's own CLI. The `npm install` commands setup shows for those need [Node.js](https://nodejs.org); without it, follow the link beside the command to the provider's own installer.
+
+An installed copy starts from [`config/starter.yaml`](config/starter.yaml): every model in the shipped config, with autopilot off, no MCP servers and no budgets. To change it, write a config of your own that starts with `extends: starter` and has just the sections you want to replace, and set `SWITCHBOARD_CONFIG` to its full path in your `.env`. Changes to either file apply once you restart your computer. An account you list there changes only the fields you give it.
+
+It checks this repo's published releases every six hours. A newer one is downloaded, checked against the SHA-256 GitHub gives for it, and started once no session or build is running. Until it has run for 5 minutes without ending it's on trial. If it fails three times in that time, the version before it comes back and that release is skipped. That takes about 30 seconds when it crashes as it starts, and about 4 minutes when it never gets ready. Leave your computer on meanwhile, since a restart starts the count again. If the version before it doesn't start either, such as after a mistake in your config, the release is tried again later instead. To stay on the version you have, set `SWITCHBOARD_UPDATES=false` in `.env` and restart your computer.
+
+|                  | Windows                           | macOS                                            | Linux                              |
+| ---------------- | --------------------------------- | ------------------------------------------------ | ---------------------------------- |
+| **Installed in** | `%LOCALAPPDATA%\ModelSwitchboard` | `~/Library/Application Support/ModelSwitchboard` | `~/.local/share/model-switchboard` |
+| **Uninstall**    | Settings > Apps                   | run `uninstall` in that folder                   | run `uninstall` in that folder     |
+
+Your `.env`, sessions, usage and settings are in the `user` folder there, with the log in `user/logs`. Updating, reinstalling and uninstalling all leave it alone, so delete it yourself if you want everything gone.
+
+### From source
+
 Requires Node.js 24 or later. `npm ci` also installs [model-backends](https://github.com/grffn9/model-backends), the connection layer this app shares with its sibling projects, straight from GitHub.
 
 npm 12 blocks Git dependencies by default (`EALLOWGIT`). The project's `.npmrc` sets `allow-git=root` to permit Git dependencies declared in `package.json`, while still blocking transitive Git dependencies. No global npm configuration change is needed.
@@ -282,6 +309,8 @@ The server binds to `127.0.0.1` and rejects other hosts and cross-site requests,
 ssh -L 4319:localhost:4319 your-vps
 ```
 
+An installed copy listens and checks requests the same way, and runs as you, not as an administrator. It updates only from this repo's releases over HTTPS, checking each download against the SHA-256 GitHub lists for it. That catches a damaged download, not a bad release: whoever can publish a release here can run code on every installed copy, as with any app that updates itself.
+
 In a chat, CLI backends run with tools disabled in an empty folder, so a routed prompt can only produce text. In a session with a folder they run there with tools on and approvals skipped, so pick only folders you would let Claude Code or Copilot change on their own. A session you start there gets your full Claude Code setup. Autopilot builds, their fix rounds and the orchestrator's setup run use Claude Code's default output style rather than yours, load MCP servers only from the repo's own `.mcp.json`, and keep per-folder details out of the system prompt so runs in different worktrees share a prompt cache; your hooks and the repo's CLAUDE.md and AGENTS.md still apply. Copilot runs them without its built-in MCP servers, such as GitHub's, and Codex searches the web from OpenAI's cache rather than fetching live pages, which it otherwise does when approvals and the sandbox are off. An agent that times out (after two hours) is not restarted on another backend, since it may have changed files. API keys are removed from their environment in both cases, which also stops a subscription CLI from silently billing an API key. Prompt text is not stored in the usage database: each call keeps its backend, counts, timing and, for autopilot and the orchestrator, a label naming the build or app and its stage, such as `build:owner/repo#12:<start time>` and `fix round 2`. Sessions, prompts included, are saved as JSON under `data/sessions` on this machine (`SWITCHBOARD_SESSIONS` moves them), and deleting a session removes its file. Live usage checks send the GitHub token only to `api.github.com`, the Claude Code sign-in only to `api.anthropic.com` and the Codex sign-in only to `chatgpt.com`, and none appears in the dashboard's API. Autopilot builds only issues labelled ready by the GitHub accounts you list or issues the app orchestrator filed from your charter, merges only in repos marked `autoMerge` and never in this one, before which it reads your Copilot credits from `api.github.com` and passes only Copilot's own review comments to the agent, pushes and opens PRs itself with your `gh` sign-in rather than leaving that to the agent, and runs check commands without API keys or GitHub tokens. Its state, with issue titles but no issue text, is in `data/autopilot.json`. Alerts go only to the URL in `SWITCHBOARD_ALERT_URL`, which no CLI, MCP server or check can see, and carry no prompt or issue text. The goal stays in the issue on GitHub, and the only issue edit autopilot makes is adding a drafted goal to the end of the body. The app orchestrator makes repos only from the Apps panel, under `apps.folder`, with names it takes from your app's name, and keeps its state without your charter in `data/apps.json`; the charter lives in the app's repo. Its setup agent runs in the new repo with tools on and approvals skipped, like an agent session, and pushes straight to that repo's main branch. In a chat, Codex runs with every tool feature off, web search off and a read-only sandbox, and ignores your Codex config and rules, so it can't load your MCP servers or plugins.
 
 ## How it was built
@@ -300,6 +329,16 @@ npm run format
 The connection layer (the adapters, availability checks, live usage, the usage ledger, provider setup and keeping API keys out of CLI environments) comes from [`model-backends`](https://github.com/grffn9/model-backends), pinned to a tag in `package.json`, and its tests live there. This repo keeps the router, the engine, the Decisions API adapter and the dashboard. To change the connection layer, change `model-backends`, tag a release and bump the pin here.
 
 GitHub Actions runs `npm ci`, `npm test`, `npm run lint` and `npm run typecheck` on Windows, macOS and Linux with Node 24, for every pull request and every push to `main` ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)). Each OS shows as its own check on the PR. It needs no secrets.
+
+### Releasing the installers
+
+Installed copies update to whatever is published as the latest release here, so publishing one puts code on other people's computers. Only a person does it:
+
+1. Raise `version` in `package.json` through a pull request, as `x.y.z`.
+2. Tag the merge `v` plus that version and push the tag: `git tag v0.2.0 && git push origin v0.2.0`. [`.github/workflows/installers.yml`](.github/workflows/installers.yml) builds every installer, installs and runs each one on its own system, and makes a draft release with them.
+3. Try the installer from the draft, then publish it on GitHub.
+
+The same workflow runs, without the release, on pull requests that change the installers or what they depend on. `node installer/archive.ts` builds the archive for the system you are on into `dist/`.
 
 ## License
 

@@ -14,12 +14,15 @@ import { Autopilot } from "./autopilot.ts";
 import { CallEfforts } from "./call-efforts.ts";
 import { credentialLine } from "./claude-credentials.ts";
 import { execText, gitInTurn, shellCheck } from "./commands.ts";
-import { checkoutRoot, ConfigError, loadConfig, REPO_ROOT } from "./config.ts";
+import { checkoutRoot, ConfigError, loadConfig, REPO_ROOT, USER_ROOT } from "./config.ts";
 import { Engine } from "./engine.ts";
 import { EnvFile } from "./env-file.ts";
 import { PriceList } from "./pricing.ts";
 import { Benchmarks } from "./benchmarks.ts";
 import { Orchestrator } from "./orchestrator.ts";
+import { INSTALL_ROOT } from "./installed/root.ts";
+import { updatesOn, Updater } from "./installed/update.ts";
+import { pathRefresher } from "./installed/user-path.ts";
 import { McpHub } from "./mcp.ts";
 import { openBrowser, shouldOpenBrowser } from "./open-browser.ts";
 import { createServer } from "./server.ts";
@@ -29,25 +32,32 @@ import { SetupService } from "./setup.ts";
 
 const HOST = "127.0.0.1"; // The API can spend quota, so it is never exposed to the network.
 
+/** A copy started at login never sees a PATH change made since, so it asks for the current one. */
+const refreshPath = pathRefresher();
+
+/** The longest an installed copy waits for what it stopped to end. The supervisor allows 30 s. */
+const END_MS = 10_000;
+
 async function main(): Promise<void> {
   // First, so no MCP server, CLI or check started from here can see where alerts go.
   const alerts = new Alerts({
     channel: takeAlertChannel(process.env),
-    file: path.join(REPO_ROOT, "data", "alerts.json"),
+    file: path.join(USER_ROOT, "data", "alerts.json"),
   });
+  if (INSTALL_ROOT) await refreshPath();
   const config = loadConfig();
   const port = Number(process.env.SWITCHBOARD_PORT || 4319);
   if (!Number.isInteger(port) || port < 1 || port > 65535) {
     throw new ConfigError("SWITCHBOARD_PORT must be a port number");
   }
 
-  const usageDb = path.resolve(REPO_ROOT, process.env.SWITCHBOARD_DB || "data/usage.sqlite");
+  const usageDb = path.resolve(USER_ROOT, process.env.SWITCHBOARD_DB || "data/usage.sqlite");
   const ledger = new UsageLedger(usageDb);
   // The effort each call ran at, in a table of its own beside the ledger's.
   const callEfforts = new CallEfforts(usageDb);
   // What setup saved: whether it is done, your instructions and the MCP servers you added.
   const settings = new SettingsStore(
-    path.resolve(REPO_ROOT, process.env.SWITCHBOARD_SETTINGS || "data/settings.json"),
+    path.resolve(USER_ROOT, process.env.SWITCHBOARD_SETTINGS || "data/settings.json"),
   );
   const saved = settings.get();
   // Relative MCP script paths resolve from the main checkout, also when run from a worktree.
@@ -80,7 +90,7 @@ async function main(): Promise<void> {
     mcp,
     settings,
     envFile: new EnvFile(
-      path.join(REPO_ROOT, ".env"),
+      path.join(USER_ROOT, ".env"),
       process.env,
       path.join(REPO_ROOT, ".env.example"),
     ),
@@ -89,13 +99,14 @@ async function main(): Promise<void> {
     hasCommand: (command) => findCommand(command) !== null,
     platform: process.platform,
     localServers,
+    refreshPath: INSTALL_ROOT ? refreshPath : undefined,
   });
   // Read provider usage and model lists now, so the first page load does not wait on them.
   void engine.refreshUsage();
   // Sessions, prompts included, are kept here on this machine, apart from the usage database.
   const sessions = new SessionStore(
     engine,
-    path.resolve(REPO_ROOT, process.env.SWITCHBOARD_SESSIONS || "data/sessions"),
+    path.resolve(USER_ROOT, process.env.SWITCHBOARD_SESSIONS || "data/sessions"),
   );
   // Shared, since builds and apps work on the same repos at the same time.
   const exec = gitInTurn(execText);
@@ -107,8 +118,8 @@ async function main(): Promise<void> {
     ledger,
     exec,
     runCheck: shellCheck(process.env),
-    file: path.join(REPO_ROOT, "data", "autopilot.json"),
-    worktrees: path.join(REPO_ROOT, "data", "worktrees"),
+    file: path.join(USER_ROOT, "data", "autopilot.json"),
+    worktrees: path.join(USER_ROOT, "data", "worktrees"),
     ownFolder: checkoutRoot(),
     alerts,
   });
@@ -121,8 +132,8 @@ async function main(): Promise<void> {
     autopilot,
     exec,
     runCheck: shellCheck(process.env),
-    file: path.join(REPO_ROOT, "data", "apps.json"),
-    worktrees: path.join(REPO_ROOT, "data", "worktrees"),
+    file: path.join(USER_ROOT, "data", "apps.json"),
+    worktrees: path.join(USER_ROOT, "data", "worktrees"),
     ownFolder: checkoutRoot(),
     askMs: config.autopilot.askMinutes * 60_000,
     atOnce: config.autopilot.maxRunning,
@@ -132,6 +143,18 @@ async function main(): Promise<void> {
   sessions.sealOrphans((id) => autopilot.holds(id) || apps.holds(id));
   // Only with somewhere to send alerts: it reads provider usage on a timer to spot expired sign-ins.
   const watch = alerts.enabled ? new AlertWatch({ alerts, engine }) : null;
+  // Only an installed copy: a checkout is updated with git, as src/deploy.ts does.
+  const updater =
+    INSTALL_ROOT && updatesOn(process.env)
+      ? new Updater({
+          root: INSTALL_ROOT,
+          idle: () =>
+            autopilot.view().running === 0 &&
+            !apps.view().apps.some((app) => app.writing) &&
+            !sessions.list().some((session) => session.status === "running"),
+          restart: () => shutdown(),
+        })
+      : null;
   const server = createServer(engine, mcp, path.join(REPO_ROOT, "public"), {
     sessions,
     workspaceRoots: config.workspaces.roots,
@@ -170,6 +193,9 @@ async function main(): Promise<void> {
       alerts.enabled ? "Alerts: on" : `Alerts: off. Set ${ALERT_URL} in .env to get them.`,
     );
     watch?.start();
+    updater?.start();
+    // The supervisor opens the browser itself, and takes this as the sign that the version works.
+    if (INSTALL_ROOT) process.send?.({ ready: url });
     if (shouldOpenBrowser(process.argv, process.env, process.platform)) openBrowser(url);
   });
   // Apps go on once autopilot has handed back the builds a restart cut short.
@@ -184,13 +210,22 @@ async function main(): Promise<void> {
   const shutdown = () => {
     if (stopping) return;
     stopping = true;
+    updater?.stop();
     watch?.stop();
     apps.stop();
     autopilot.stop();
     sessions.stopAll();
     server.closeAllConnections();
     server.close();
-    void mcp.close().finally(() => {
+    // On Windows another program, taskkill, ends an agent and what it started. Exiting before it has
+    // would leave the agent changing files after an uninstall, with nothing to stop it.
+    const ended = INSTALL_ROOT
+      ? Promise.race([
+          Promise.allSettled([sessions.idle(), autopilot.idle(), apps.idle()]),
+          new Promise((resolve) => setTimeout(resolve, END_MS)),
+        ])
+      : null;
+    void Promise.allSettled([mcp.close(), ended]).then(() => {
       ledger.close();
       callEfforts.close();
       process.exit(0);
@@ -198,6 +233,13 @@ async function main(): Promise<void> {
   };
   process.on("SIGINT", shutdown);
   process.on("SIGTERM", shutdown);
+  if (INSTALL_ROOT) {
+    // How the supervisor stops it: Windows has no signal a program can act on.
+    process.on("message", (message) => {
+      if (message === "stop") shutdown();
+    });
+    process.on("disconnect", shutdown);
+  }
 }
 
 main().catch((error: unknown) => {

@@ -313,3 +313,34 @@ backends: [{ id: l, account: local, adapter: openai, model: m, baseUrl: "http://
     await new Promise((resolve) => app.close(resolve));
   }
 });
+
+test("opening setup looks for CLIs where a new terminal would, so one just installed is found", async () => {
+  const config = parseConfig(CONFIG.replace(/mcpServers:\n.*\n/, ""), {});
+  const place = tempFolder();
+  const engine = new Engine({ config, ledger, adapters: {}, env: {} });
+  const hub = new McpHub([], root);
+  let refreshed = 0;
+  const setup = new SetupService(config, {
+    engine,
+    mcp: hub,
+    settings: new SettingsStore(path.join(place, "settings.json")),
+    envFile: new EnvFile(path.join(place, ".env"), {}, path.join(place, ".env.example")),
+    loadConfig: () => config,
+    env: {},
+    hasCommand: () => false,
+    platform: "linux",
+    refreshPath: async () => {
+      refreshed += 1;
+    },
+  });
+  const app = createServer(engine, hub, path.join(root, "public"), { setup });
+  await new Promise<void>((resolve) => app.listen(0, "127.0.0.1", resolve));
+  try {
+    const { port: at } = app.address() as AddressInfo;
+    assert.equal((await fetch(`http://127.0.0.1:${at}/api/setup`)).status, 200);
+    assert.equal(refreshed, 1);
+  } finally {
+    app.closeAllConnections();
+    await new Promise((resolve) => app.close(resolve));
+  }
+});

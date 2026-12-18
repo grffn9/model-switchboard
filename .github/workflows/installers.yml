@@ -1,0 +1,154 @@
+# Builds the installers, then installs, runs and uninstalls each one on its own system.
+# Pushing a version tag, such as v0.2.0, also makes a draft release with them. Installed copies
+# update to a release only once a person publishes that draft.
+name: Installers
+
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+    paths:
+      - ".github/workflows/installers.yml"
+      - "installer/**"
+      - "src/installed/**"
+      - "src/main.ts"
+      - "src/config.ts"
+      - "config/starter.yaml"
+      - "package.json"
+      - "package-lock.json"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: installers-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  archive:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest, macos-15-intel, ubuntu-latest, ubuntu-24.04-arm]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          # The Node this sets up goes into the archive.
+          node-version: 24
+          cache: npm
+      - run: node installer/archive.ts
+
+      - name: Install, reinstall, run and uninstall from the archive
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/unpacked"
+          tar -xzf dist/model-switchboard-*.tar.gz -C "$RUNNER_TEMP/unpacked"
+          app="$RUNNER_TEMP/unpacked/model-switchboard"
+          "$app/install"
+          node installer/smoke.ts installed
+          # Again over the running copy. On macOS with Node signed anew, as a later release's is:
+          # macOS can refuse a program whose signature changed in place.
+          if [ "$RUNNER_OS" = macOS ]; then
+            codesign --force --sign - --identifier reinstall "$app/node"
+          fi
+          "$app/install"
+          node installer/smoke.ts installed
+          "$(node -p 'process.platform === "darwin" ? process.env.HOME + "/Library/Application Support/ModelSwitchboard" : process.env.HOME + "/.local/share/model-switchboard"')/uninstall"
+          node installer/smoke.ts removed
+
+      - name: Build the Windows installer
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $version = (Get-Content package.json | ConvertFrom-Json).version
+          $iscc = (Get-Command iscc -ErrorAction SilentlyContinue).Source
+          if (-not $iscc) { $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" }
+          & $iscc /Qp "/DVersion=$version" installer\windows.iss
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Install, reinstall, run and uninstall on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $quiet = "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"
+          $log = "$env:RUNNER_TEMP\setup.log"
+          # The second time is over the running copy.
+          foreach ($time in 1, 2) {
+            $setup = Start-Process dist\ModelSwitchboard-Setup.exe ($quiet + "/LOG=$log") -PassThru
+            if (-not $setup.WaitForExit(240000) -or $setup.ExitCode) { Get-Content $log -Tail 60; exit 1 }
+            node installer/smoke.ts installed
+            if ($LASTEXITCODE) { exit 1 }
+          }
+          $run = (Get-ItemProperty HKCU:\Software\Microsoft\Windows\CurrentVersion\Run).ModelSwitchboard
+          if ($run -notlike "*supervisor.mts*") { throw "It isn't set to start at login" }
+          Start-Process "$env:LOCALAPPDATA\ModelSwitchboard\unins000.exe" $quiet -Wait
+          node installer/smoke.ts removed
+          if ($LASTEXITCODE) { exit 1 }
+
+      - name: Show the dashboard's log
+        if: failure()
+        shell: bash
+        run: find "$HOME" -path "*user/logs/dashboard.log" -exec tail -n 60 {} + 2>/dev/null || true
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.os }}
+          path: |
+            dist/*.tar.gz
+            dist/*.exe
+          if-no-files-found: error
+
+  macos:
+    name: macOS installer
+    needs: archive
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: macos-*
+          merge-multiple: true
+          path: dist
+      - run: bash installer/macos/build.sh "$(jq -r .version package.json)"
+      - name: Install, run and uninstall
+        run: |
+          installer -verbose -pkg dist/ModelSwitchboard.pkg -target CurrentUserHomeDirectory
+          node installer/smoke.ts installed
+          "$HOME/Library/Application Support/ModelSwitchboard/uninstall"
+          node installer/smoke.ts removed
+      - name: Show the installer's log
+        if: failure()
+        run: |
+          tail -n 60 /var/log/install.log || true
+          tail -n 60 "$HOME/Library/Application Support/ModelSwitchboard/user/logs/dashboard.log" || true
+      - uses: actions/upload-artifact@v7
+        with:
+          name: installer-macos
+          path: dist/ModelSwitchboard.pkg
+          if-no-files-found: error
+
+  release:
+    name: Draft release
+    needs: [archive, macos]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@v5
+      - name: Check that the tag is the version in package.json
+        run: test "$TAG" = "v$(jq -r .version package.json)"
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - run: gh release create "$TAG" --draft --verify-tag --generate-notes --title "Model Switchboard ${TAG#v}" dist/*

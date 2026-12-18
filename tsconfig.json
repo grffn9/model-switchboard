@@ -14,5 +14,5 @@
     "allowJs": true,
     "types": ["node"]
   },
-  "include": ["src", "test", ".claude/hooks"]
+  "include": ["src", "test", "installer", ".claude/hooks"]
 }
