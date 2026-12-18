@@ -13,6 +13,7 @@ import {
 import { ARTIFICIAL_ANALYSIS_SITE, benchmarkNote, benchmarkSummary } from "./benchmarks.js";
 import { createEpics } from "./epics.js";
 import {
+  accountName,
   costGapNote,
   credentialNote,
   hasPausedModel,
@@ -32,7 +33,7 @@ import {
   pastedImages,
   thumbnailSource,
 } from "./paste.js";
-import { EFFORT_LABELS, addToReply, emptyReply, replyMeta } from "./reply.js";
+import { EFFORT_LABELS, addToReply, callEffortText, emptyReply, replyMeta } from "./reply.js";
 import { tokensBlock } from "./tokens.js";
 import { createSetup, isPickable, modelOptionsKey } from "./setup.js";
 import {
@@ -373,7 +374,7 @@ function accountRow(account, status) {
   const [tone, label] = accountStatus(account, usable);
   const row = el("div", "account");
   const head = el("div", "account-head");
-  head.append(el("span", "label", account.label), el("span", `status ${tone}`, label));
+  head.append(el("span", "label", accountName(account)), el("span", `status ${tone}`, label));
 
   if (usable) {
     // With only some models paused, the account can still be paused as a whole.
@@ -658,6 +659,7 @@ function renderRecent(status) {
       el("td", "", call.backend),
       el("td", "", call.task),
       el("td", "", call.status),
+      recentEffortCell(call),
       el(
         "td",
         "num",
@@ -666,6 +668,14 @@ function renderRecent(status) {
     );
     body.append(row);
   }
+}
+
+/** The effort a recent call ran at, and why there is none when there isn't. */
+function recentEffortCell(call) {
+  const { text, title } = callEffortText(call);
+  const cell = el("td", "", text);
+  if (title) cell.title = title;
+  return cell;
 }
 
 /** The credit Artificial Analysis's terms ask for wherever its numbers show. */

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { addToReply, emptyReply, replyMeta } from "../public/reply.js";
+import { addToReply, callEffortText, emptyReply, replyMeta } from "../public/reply.js";
 import { SessionStore } from "../src/sessions.ts";
 import { Engine } from "../src/engine.ts";
 import type { RunEvent } from "../src/types.ts";
@@ -95,4 +95,17 @@ test("a reply's line names its model and effort, and why it ran at that effort w
   // With no effort setting there's no level to explain.
   assert.equal(replyMeta("Opus", null, "goal sized small"), "Opus");
   assert.equal(replyMeta("", "high"), "");
+});
+
+test("a recent call's effort reads as its level, or says plainly why there is none", () => {
+  assert.deepEqual(callEffortText({ effort: "xhigh", effortKnown: true }), {
+    text: "Extra high",
+    title: "",
+  });
+  assert.equal(callEffortText({ effort: "default", effortKnown: true }).text, "Default");
+  assert.equal(callEffortText({ effort: null, effortKnown: true }).text, "No setting");
+  assert.deepEqual(callEffortText({ effort: null, effortKnown: false }), {
+    text: "Unknown",
+    title: "Not recorded: made before efforts were kept",
+  });
 });

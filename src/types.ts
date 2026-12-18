@@ -283,6 +283,11 @@ export interface AccountUsage extends AccountHeadroom {
   liveError: string | null;
   /** While the provider is rate-limiting usage reads, when it will next be asked. */
   liveRetryAt: number | null;
+  /**
+   * The plan the provider says the account is on, as it names it, such as Codex's "pro". Null
+   * when it hasn't said, or there is no recent reading.
+   */
+  plan: string | null;
 }
 
 export interface Candidate {

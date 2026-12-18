@@ -19,6 +19,8 @@ import type {
   TokenUsage,
   UsageLedger,
 } from "model-backends";
+import { CallEfforts } from "./call-efforts.ts";
+import type { CallEffort } from "./call-efforts.ts";
 import { credentialInUse } from "./claude-credentials.ts";
 import { callsSince, costGap, isBilled } from "./costs.ts";
 import type { CostGaps } from "./costs.ts";
@@ -95,6 +97,15 @@ const FAMILY_LIMIT =
   /\b(?:hit|reached) your ([a-z][\w.]*) limit\b|\b([a-z][\w.]*) limit reached\b/gi;
 /** A provider turning down the effort level rather than the prompt. */
 const EFFORT_REJECTED = /\beffort\b|thinking.?level/i;
+
+/**
+ * The effort a call ran at: the level sent, "default" when a model with levels was sent none
+ * (it turned the level down, so it ran at its own), or null for a model with no effort setting.
+ */
+function callEffort(backend: RoutedBackend, effort: Effort | undefined): CallEffort {
+  if (effort) return effort;
+  return backend.efforts.length ? "default" : null;
+}
 const FAILS_OVER: FailureKind[] = ["rate_limit", "auth", "unavailable", "timeout"];
 /** A turn carrying on earlier work leaves its backend only when it can't take prompts at all. */
 const CARRY_ON_FAILS_OVER: FailureKind[] = ["rate_limit", "auth"];
@@ -121,6 +132,8 @@ export interface EngineDeps {
   now?: () => number;
   /** Deletes a CLI session a thread kept; model-backends' forgetCliSession without it. */
   forgetSession?: (backend: RoutedBackend, id: string) => Promise<void>;
+  /** The effort each call ran at, beside the ledger. Kept in memory only without it. */
+  callEfforts?: CallEfforts;
 }
 
 /** What one call to a backend came to. */
@@ -234,6 +247,7 @@ type Emit = (event: Exclude<OutputEvent, { type: "usage" }>) => void;
 
 export class Engine {
   private readonly deps: EngineDeps;
+  private readonly callEfforts: CallEfforts;
   /** The config's backends plus the models providers list that the config doesn't have. */
   private all: RoutedBackend[] = [];
   private byId = new Map<string, RoutedBackend>();
@@ -246,6 +260,7 @@ export class Engine {
 
   constructor(deps: EngineDeps) {
     this.deps = deps;
+    this.callEfforts = deps.callEfforts ?? new CallEfforts(":memory:");
     this.mergeModelLists();
   }
 
@@ -365,6 +380,7 @@ export class Engine {
       checkedAt: live?.checkedAt ?? null,
       liveError: live?.error ?? null,
       liveRetryAt: live?.retryAt ?? null,
+      plan: live?.plan ?? null,
     };
     if (!live?.limits) return { ...ledger, ...base, source: "config" };
     return {
@@ -493,12 +509,26 @@ export class Engine {
       backends,
       benchmarks: this.deps.benchmarks?.status() ?? null,
       mcp: this.deps.mcp?.status() ?? [],
-      recent: this.deps.ledger.recent(12).map((call) => ({
+      recent: this.recentCalls(12),
+    };
+  }
+
+  /** The latest calls, newest first, with the effort each ran at where it was kept. */
+  private recentCalls(limit: number) {
+    const calls = this.deps.ledger.recent(limit);
+    const efforts = this.callEfforts.of(calls);
+    return calls.map((call, index) => {
+      const effort = efforts[index];
+      return {
         ...call,
         /** The provider may have billed it, but never said for how much. */
         usageUnknown: this.unreported(call) === "unknown",
-      })),
-    };
+        /** Null when the model has no effort setting; "default" when it ran at its own. */
+        effort: effort ?? null,
+        /** False for a call made before efforts were kept, whose effort isn't known. */
+        effortKnown: effort !== undefined,
+      };
+    });
   }
 
   /** What the ledger lacks for a billed call; see costGap. Null for calls that cost nothing. */
@@ -1079,8 +1109,9 @@ export class Engine {
       (usage.inputTokens * backend.price.input + usage.outputTokens * backend.price.output) /
       1_000_000;
     const latencyMs = this.now() - started;
+    const ts = this.now();
     this.deps.ledger.record({
-      ts: this.now(),
+      ts,
       account: backend.account,
       backend: backend.id,
       task: input.task,
@@ -1095,6 +1126,7 @@ export class Engine {
       estimated: reported === null,
       ...input.tag,
     });
+    this.callEfforts.record(ts, backend.id, callEffort(backend, input.effort));
     return { failure, hasOutput, usage, usd, latencyMs, estimated: reported === null };
   }
 

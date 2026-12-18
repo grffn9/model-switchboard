@@ -539,9 +539,10 @@ test("the shipped config guesses no provider limits, only sets dollar budgets", 
   }
 });
 
-test("the Codex account is named for the ChatGPT Pro plan it signs in with", () => {
+// The card adds the plan OpenAI reports, so the label itself names none the account may not be on.
+test("the shipped Codex account names no ChatGPT plan of its own", () => {
   const codex = parseConfig(shipped, {}).accounts.get("codex");
-  assert.equal(codex?.label, "ChatGPT Pro (Codex)");
+  assert.equal(codex?.label, "ChatGPT (Codex)");
   assert.equal(codex?.kind, "subscription");
 });
 
