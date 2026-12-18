@@ -146,6 +146,8 @@ export interface SetupDeps {
   platform: NodeJS.Platform;
   /** Shared with the engine, so setup and routing agree on which local servers run. */
   localServers?: LocalServers;
+  /** Looks up PATH again, so a CLI installed since the dashboard started is found. */
+  refreshPath?: () => Promise<void>;
 }
 
 /**
@@ -167,9 +169,12 @@ export class SetupService {
     return [...this.config.mcpServers, ...this.deps.settings.get().mcpServers];
   }
 
-  /** The setup screens' data, after asking each local server again whether it's running. */
+  /** The setup screens' data, after looking again for local servers and newly installed CLIs. */
   async load(): Promise<SetupView> {
-    await this.deps.localServers?.refresh(this.config.backends, true);
+    await Promise.all([
+      this.deps.localServers?.refresh(this.config.backends, true),
+      this.deps.refreshPath?.(),
+    ]);
     return this.view();
   }
 
