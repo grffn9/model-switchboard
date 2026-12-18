@@ -195,6 +195,11 @@ export async function run(root: string, options: RunOptions = {}): Promise<void>
   let tries = { version: "", failed: 0, since: 0 };
   /** Whether an update was just undone and the version before it hasn't been started yet. */
   let wentBack = false;
+  /** Whether the mark of an undone update has to come off, since it wasn't to blame. */
+  let unmark = false;
+  const takeMarkOff = (now: Current) => {
+    if (unmark && save({ ...now, failed: null })) unmark = false;
+  };
   try {
     while (!stopping) {
       const current = readCurrent(paths.current);
@@ -207,6 +212,7 @@ export async function run(root: string, options: RunOptions = {}): Promise<void>
         await pause(MAX_RETRY_MS);
         continue;
       }
+      takeMarkOff(current);
       const started = Date.now();
       let clock: NodeJS.Timeout | undefined;
       let hung = false;
@@ -264,8 +270,9 @@ export async function run(root: string, options: RunOptions = {}): Promise<void>
       if (now.version !== current.version) continue;
       // The version before the update doesn't start either, so something else is wrong, such as a
       // mistake in your config. The update can be tried again.
-      if (wentBack && !wasReady) save({ ...now, failed: null });
+      if (wentBack && !wasReady) unmark = true;
       wentBack = false;
+      takeMarkOff(now);
       if (now.pending && now.previous) {
         // One failure can have nothing to do with the update, such as when the computer shuts down
         // or a virus scanner has its files open.
@@ -280,6 +287,7 @@ export async function run(root: string, options: RunOptions = {}): Promise<void>
           // If it can't be saved, this version gets another try and is undone after that.
           if (save({ ...back, failed: now.version })) {
             wentBack = true;
+            unmark = false;
             tries.version = "";
             retry = retryMs;
             continue;
@@ -524,18 +532,24 @@ export async function open(root: string, timeoutMs?: number): Promise<boolean> {
     show(url);
     return true;
   }
-  const text = (value: string) => value.replace(/&/g, "&amp;").replace(/</g, "&lt;");
   mkdirSync(path.dirname(paths.problem), { recursive: true });
-  writeFileSync(
-    paths.problem,
-    `<!doctype html><meta charset="utf-8"><title>Model Switchboard didn't start</title>
-<h1>Model Switchboard didn't start</h1>
-<p>Restart your computer and open it again. If it still doesn't start, this file says why:</p>
-<p><code>${text(paths.log)}</code></p>
-`,
-  );
+  writeFileSync(paths.problem, problemPage(paths));
   show(paths.problem);
   return false;
+}
+
+/** What someone sees when the dashboard doesn't start. */
+export function problemPage(paths: Paths): string {
+  const text = (value: string) => value.replace(/&/g, "&amp;").replace(/</g, "&lt;");
+  // A restart starts the count of an update's failed tries again, so it would only take longer.
+  const advice = readCurrent(paths.current)?.pending
+    ? "It was just updated. Leave your computer on and open it again in 5 minutes. If the new version doesn't work here, the one before it is back by then."
+    : "Restart your computer and open it again.";
+  return `<!doctype html><meta charset="utf-8"><title>Model Switchboard didn't start</title>
+<h1>Model Switchboard didn't start</h1>
+<p>${advice} If it still doesn't start, this file says why:</p>
+<p><code>${text(paths.log)}</code></p>
+`;
 }
 
 if (import.meta.main) {

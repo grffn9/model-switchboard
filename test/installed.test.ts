@@ -25,6 +25,7 @@ import { takeInstallRoot } from "../src/installed/root.ts";
 import {
   installPaths,
   nodeName,
+  problemPage,
   readCurrent,
   run,
   stop,
@@ -183,7 +184,7 @@ function addCounted(root: string, version: string, script: string): () => number
   const folder = addVersion(
     root,
     version,
-    `import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+    `import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 appendFileSync("starts", "x");
 const starts = readFileSync("starts", "utf8").length;
 ${script}`,
@@ -332,6 +333,39 @@ process.exit(0);`,
   await until(() => readCurrent(file)?.pending === false, "2.0.0 is kept");
   assert.equal(readCurrent(file)?.version, "2.0.0");
   assert.equal(readFileSync(log, "utf8").split("Going back to").length - 1, 1);
+});
+
+test("an update that isn't to blame loses its mark later when that can't be saved at first", async (t) => {
+  const root = tempRoot(t);
+  const { current: file, log } = installPaths(root);
+  // A folder where the file is written first, standing in for a program that has the file open.
+  const inTheWay = `${file}.${process.pid}.tmp`;
+  addCounted(
+    root,
+    "1.0.0",
+    `if (starts === 1) mkdirSync(${JSON.stringify(inTheWay)});
+if (JSON.parse(readFileSync(${JSON.stringify(file)}, "utf8")).failed) process.exit(1);
+${READY}`,
+  );
+  addVersion(root, "2.0.0", "process.exit(1);");
+  writeCurrent(file, onTrial);
+  supervise(root);
+  const logged = () => (existsSync(log) ? readFileSync(log, "utf8") : "");
+  await until(() => logged().includes("Couldn't save"), "it can't be saved");
+  assert.equal(readCurrent(file)?.failed, "2.0.0");
+  rmSync(inTheWay, { recursive: true });
+  assert.equal(await whenReady(root, 20_000), "http://localhost:5");
+  assert.deepEqual(readCurrent(file), current("1.0.0"));
+});
+
+test("when it doesn't start, a restart isn't advised while an update is on trial", (t) => {
+  const paths = installPaths(tempRoot(t));
+  assert.match(problemPage(paths), /Restart your computer/);
+  writeCurrent(paths.current, onTrial);
+  assert.match(problemPage(paths), /Leave your computer on and open it again in 5 minutes/);
+  assert.doesNotMatch(problemPage(paths), /Restart/);
+  writeCurrent(paths.current, { ...current("1.0.0"), failed: "2.0.0" });
+  assert.match(problemPage(paths), /Restart your computer/);
 });
 
 test("a version file that can't be read for now is read again, and only a missing one ends it", async (t) => {
