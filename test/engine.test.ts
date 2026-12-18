@@ -370,7 +370,87 @@ test("other failures still stop after the configured number of fallbacks", async
   const events = await collect(engine, ask("Fix this bug"));
   // One try plus maxFallbacks (3).
   assert.equal(calls.length, 4);
-  assert.match(eventOf(events, "error")?.message ?? "", /Last error: d crashed/);
+  assert.equal(
+    eventOf(events, "error")?.message,
+    "All backends failed:\n- a: a crashed\n- b: b crashed\n- c: c crashed\n- d: d crashed",
+  );
+});
+
+/** Backends A, B, C… on accounts of their own, failing as given, in that order of preference. */
+function failingBackends(failures: BackendError[]) {
+  const ids = failures.map((_, index) => String.fromCharCode(97 + index));
+  const accounts = ids.map((id) => makeAccount(id));
+  const backends = ids.map((id, index) =>
+    makeBackend({
+      id,
+      label: `Model ${id.toUpperCase()}`,
+      account: id,
+      skills: { code: 30 - index },
+    }),
+  );
+  const scripts: Record<string, Script> = Object.fromEntries(
+    ids.map((id, index) => [id, fails(failures[index]!)]),
+  );
+  return setup(makeConfig(backends, accounts), scripts);
+}
+
+test("when every backend fails, the error names each one tried and groups identical failures", async () => {
+  const tooLong = () => new BackendError("unavailable", "Prompt is too long");
+  const { engine, calls } = failingBackends([
+    tooLong(),
+    new BackendError("rate_limit", "Out of quota"),
+    tooLong(),
+    new BackendError("auth", "API key rejected"),
+    tooLong(),
+  ]);
+  const events = await collect(engine, ask("Fix this bug"));
+  assert.equal(calls.length, 5);
+  const error = eventOf(events, "error");
+  assert.equal(
+    error?.message,
+    [
+      "All backends failed:",
+      "- Model A, Model C and Model E: Prompt is too long",
+      "- Model B: Out of quota",
+      "- Model D: API key rejected",
+    ].join("\n"),
+  );
+  // The kind is still the last failure's.
+  assert.equal(error?.kind, "unavailable");
+});
+
+test("when every backend fails the same way, the error says so on one line, in full", async () => {
+  const why = "Prompt is too long:\n  212,000 tokens > 200,000 maximum";
+  const { engine } = failingBackends([1, 2, 3, 4].map(() => new BackendError("unavailable", why)));
+  const events = await collect(engine, ask("Fix this bug"));
+  assert.equal(
+    eventOf(events, "error")?.message,
+    `All backends failed. Model A, Model B, Model C and Model D: ${why}`,
+  );
+});
+
+test("an all-backends-failed error stays short when many backends were tried", async () => {
+  const many = Array.from(
+    { length: 12 },
+    (_, index) =>
+      new BackendError(
+        "rate_limit",
+        index < 6 ? "Quota reached" : `Limit ${index}:\n${"x".repeat(400)}`,
+      ),
+  );
+  const { engine, calls } = failingBackends(many);
+  const events = await collect(engine, ask("Fix this bug"));
+  assert.equal(calls.length, 12);
+  const lines = (eventOf(events, "error")?.message ?? "").split("\n");
+  assert.equal(lines.length, 6);
+  assert.equal(lines[0], "All backends failed:");
+  // A long group names a few backends and counts the rest.
+  assert.equal(lines[1], "- Model A, Model B, Model C and 3 more: Quota reached");
+  // Each failure is put on one line and cut short.
+  assert.match(lines[2] ?? "", /^- Model G: Limit 6: x+…$/);
+  assert.ok((lines[2] ?? "").length <= 320);
+  // Past a few failures, the rest are counted.
+  assert.equal(lines[5], "- 3 more backends failed in other ways");
 });
 
 test("on a per-model account, a limit pauses only the model that hit it, until its reset", async () => {

@@ -225,6 +225,53 @@ function limitedFamily(message: string, model: string): string | null {
   return null;
 }
 
+/** At most this many lines list the failures in an all-backends-failed error. */
+const MAX_FAILURE_LINES = 5;
+/** How many backends a line names before it counts the rest. */
+const MAX_NAMED = 3;
+/** How long one listed failure may be. */
+const MAX_FAILURE_CHARS = 300;
+
+/** Names, as in "A, B and C", naming at most MAX_NAMED and counting the rest, two or more. */
+function nameList(names: string[]): string {
+  if (names.length > MAX_NAMED + 1) {
+    return `${names.slice(0, MAX_NAMED).join(", ")} and ${names.length - MAX_NAMED} more`;
+  }
+  return names.length > 1 ? `${names.slice(0, -1).join(", ")} and ${names.at(-1)}` : names.join("");
+}
+
+/**
+ * The error for a run where every backend tried failed: each backend and its failure, with
+ * backends that failed the same way together. One shared failure is given in full; a list of them
+ * is kept short, one line each, so the reply's error block stays readable.
+ */
+function allFailedMessage(failures: { label: string; message: string }[]): string {
+  // Keyed on the failure on one line, so failures that differ only in spacing go together.
+  const groups = new Map<string, { message: string; names: string[] }>();
+  for (const { label, message } of failures) {
+    const key = message.replace(/\s+/g, " ").trim();
+    const group = groups.get(key) ?? { message, names: [] };
+    group.names.push(label);
+    groups.set(key, group);
+  }
+  const entries = [...groups];
+  if (entries.length === 1) {
+    const [, { message, names }] = entries[0]!;
+    return `All backends failed. ${nameList(names)}: ${message}`;
+  }
+  const shown =
+    entries.length > MAX_FAILURE_LINES ? entries.slice(0, MAX_FAILURE_LINES - 1) : entries;
+  const lines = shown.map(([line, { names }]) => {
+    const clipped =
+      line.length > MAX_FAILURE_CHARS ? `${line.slice(0, MAX_FAILURE_CHARS - 1).trimEnd()}…` : line;
+    return `- ${nameList(names)}: ${clipped}`;
+  });
+  // Only ever two or more, since a single one left over is listed in place of this line.
+  const rest = entries.slice(shown.length).reduce((sum, [, { names }]) => sum + names.length, 0);
+  if (rest) lines.push(`- ${rest} more backends failed in other ways`);
+  return ["All backends failed:", ...lines].join("\n");
+}
+
 const HANDOFF_NOTE =
   "Note from Model Switchboard: another agent started this task in this folder and stopped " +
   "partway through, so some of the work may already be done. Check the folder's current state " +
@@ -1247,6 +1294,7 @@ export class Engine {
     // Each CLI keeps its session for the thread's next turn; only its own backend carries one on.
     const thread = prepared.folder ? prepared.thread : undefined;
     let lastFailure: BackendError | null = null;
+    const failures: { label: string; message: string }[] = [];
     let attempt = 0;
     let counted = 0;
     let messages = prepared.messages;
@@ -1323,6 +1371,7 @@ export class Engine {
       }
 
       lastFailure = result.failure;
+      failures.push({ label: backend.label, message: result.failure.message });
       // Never shop a refusal around other providers. A reply cut off by a limit is dropped and
       // answered again in full by the next model, never spliced with it; one cut off by anything
       // else stops, since that failure could repeat partway through the next reply too.
@@ -1347,9 +1396,7 @@ export class Engine {
 
     yield {
       type: "error",
-      message: lastFailure
-        ? `All backends failed. Last error: ${lastFailure.message}`
-        : "No backend could take this prompt",
+      message: lastFailure ? allFailedMessage(failures) : "No backend could take this prompt",
       kind: lastFailure?.kind,
     };
   }

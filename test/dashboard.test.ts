@@ -284,6 +284,29 @@ test("the routing decision shows as it is made, and the reply as it streams", as
   assert.equal(page.get("#send").textContent, "Send");
 });
 
+test("an all-backends-failed error shows each failure on its own line, live and reopened", async (t) => {
+  const { page, run, session } = await openToSend(t);
+  promptBox(page).value = "Sort a list";
+  page.get("#send").click();
+  await page.settled();
+  const message = "All backends failed:\n- Opus: Prompt is too long\n- GPT: Out of quota";
+  run.send({ type: "error", message, kind: "rate_limit" });
+  await page.settled();
+  const shown = () => {
+    const reply = page.get("#thread .message.assistant.error");
+    assert.equal(page.get(".meta", reply).textContent, "Not completed");
+    // One paragraph, whose line breaks the page keeps, so the list reads as a list.
+    return page.all(".body p", reply).map((paragraph) => paragraph.textContent);
+  };
+  assert.deepEqual(shown(), [message]);
+
+  Object.assign(session, { status: "idle", updatedAt: 2 });
+  session.messages.push({ role: "assistant", content: "", error: message, failed: true });
+  run.end();
+  await page.settled();
+  assert.deepEqual(shown(), [message]);
+});
+
 test("Disagree? Rerun on is hidden while a prompt runs, and shown once it has an answer", async (t) => {
   const run = new RunStream();
   // Routed before, so only the run itself keeps the form away.
