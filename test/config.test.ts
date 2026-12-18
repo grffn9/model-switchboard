@@ -319,6 +319,20 @@ test("Codex is the only CLI that takes images, and takes no other files", () => 
   }
 });
 
+test("OpenAI API models take images, scored for vision as the same model on Codex", () => {
+  const { backends } = parseConfig(shipped, {});
+  const api = backends.filter((backend) => backend.account === "openai-api");
+  assert.ok(api.length > 0);
+  for (const backend of api) {
+    const codex = backends.find(
+      (entry) => entry.adapter === "codex" && entry.model === backend.model,
+    );
+    assert.ok(codex, `${backend.id} has no Codex twin`);
+    assert.ok((backend.skills.vision ?? 0) > 0, backend.id);
+    assert.equal(backend.skills.vision, codex.skills.vision, backend.id);
+  }
+});
+
 test("an older GPT model never out-rates the one that replaced it", () => {
   for (const [older, newer] of SUCCESSORS) {
     const low = gptRating(older).skills;
