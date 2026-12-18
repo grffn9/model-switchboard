@@ -1836,6 +1836,15 @@ h1::before {
   text-align: right;
 }
 
+/* Under the model's name, so a long variable or profile name doesn't squeeze its status. */
+.row .credential {
+  display: block;
+  color: var(--ink-muted);
+  font-family: var(--font-mono);
+  font-size: var(--text-label);
+  overflow-wrap: anywhere;
+}
+
 .backend-group {
   padding: var(--space-1) 0;
   border-top: 1px solid var(--line);
