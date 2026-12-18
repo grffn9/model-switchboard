@@ -607,6 +607,7 @@ export class Engine {
     isPrivate: boolean,
     inFolder: boolean,
     has: Lookup,
+    effort: Prepared["hints"]["effort"],
     picked: string | null = null,
   ): { ranked: Candidate[]; excluded: Decision["excluded"] } {
     const now = this.now();
@@ -650,6 +651,7 @@ export class Engine {
       complexity,
       this.deps.config.router.reserve,
       inFolder,
+      effort,
     );
     return { ranked, excluded };
   }
@@ -738,6 +740,7 @@ export class Engine {
       isPrivate,
       inFolder,
       has,
+      hints.effort,
       forced ?? carried,
     );
 
@@ -831,6 +834,7 @@ export class Engine {
           isPrivate,
           inFolder,
           has,
+          hints.effort,
         );
         if (next.ranked.length) {
           task = nextTask;
