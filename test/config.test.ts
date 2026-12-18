@@ -546,6 +546,14 @@ test("the shipped Codex account names no ChatGPT plan of its own", () => {
   assert.equal(codex?.kind, "subscription");
 });
 
+// Their cards add the plan GitHub or Claude reports, so the labels name none of their own.
+test("the shipped Copilot and Claude accounts name no plan of their own", () => {
+  const accounts = parseConfig(shipped, {}).accounts;
+  assert.equal(accounts.get("ghcp-pro")?.label, "GitHub Copilot");
+  assert.equal(accounts.get("claude-max")?.label, "Claude");
+  assert.equal(accounts.get("claude-pro")?.label, "Claude (second sign-in)");
+});
+
 test("the shipped config reads live usage for every subscription", () => {
   const accounts = parseConfig(shipped, { CLAUDE_PRO_CONFIG_DIR: "profiles/pro" }).accounts;
   assert.deepEqual(accounts.get("codex")?.liveUsage, { source: "codex" });
