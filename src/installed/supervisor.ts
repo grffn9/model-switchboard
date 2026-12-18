@@ -34,9 +34,15 @@ export const LAUNCH_AGENT = "io.github.grffn9.model-switchboard";
 const READY_MS = 2 * 60_000;
 /** An update is on trial until it has run this long, well past its own first look for a newer one. */
 const TRIAL_MS = 5 * 60_000;
+/** An update on trial is undone after this many failed tries, over at least this long. */
+const TRIES = 3;
+const UNDO_MS = 30_000;
+/** How often the time an update has been running is counted. */
+const TICK_MS = 5_000;
 const STOP_MS = 30_000;
 const FIRST_RETRY_MS = 2_000;
 const MAX_RETRY_MS = 60_000;
+const MAX_TRIAL_RETRY_MS = 8_000;
 /** A run this long means the crash before it is over, so the next one is retried quickly. */
 const STEADY_MS = 5 * 60_000;
 const MAX_LOG_BYTES = 5 * 1024 * 1024;
@@ -104,6 +110,8 @@ export function writeCurrent(file: string, current: Current): void {
 export interface RunOptions {
   readyMs?: number;
   trialMs?: number;
+  undoMs?: number;
+  tickMs?: number;
   stopMs?: number;
   retryMs?: number;
   /** Ends the run, as `stop` does. */
@@ -115,6 +123,8 @@ export async function run(root: string, options: RunOptions = {}): Promise<void>
   const {
     readyMs = READY_MS,
     trialMs = TRIAL_MS,
+    undoMs = UNDO_MS,
+    tickMs = TICK_MS,
     stopMs = STOP_MS,
     retryMs = FIRST_RETRY_MS,
     signal,
@@ -168,15 +178,38 @@ export async function run(root: string, options: RunOptions = {}): Promise<void>
   };
 
   let retry = retryMs;
-  /** The update on trial that has ended by itself once after it was ready. */
-  let endedOnce: string | null = null;
+  /** Waits before the next start, longer each time. */
+  const pause = async (max: number) => {
+    const wait = Math.min(retry, max);
+    retry = Math.min(retry * 2, MAX_RETRY_MS);
+    await new Promise<void>((resolve) => {
+      const timer = setTimeout(resolve, wait);
+      wake = () => {
+        clearTimeout(timer);
+        resolve();
+      };
+    });
+  };
+
+  /** The failed tries of the update on trial, and when the first was. */
+  let tries = { version: "", failed: 0, since: 0 };
+  /** Whether an update was just undone and the version before it hasn't been started yet. */
+  let wentBack = false;
   try {
     while (!stopping) {
       const current = readCurrent(paths.current);
-      if (!current) throw new Error(`${paths.current} is missing or damaged. Install again.`);
+      if (!current) {
+        if (!existsSync(paths.current)) {
+          throw new Error(`${paths.current} is missing. Install again.`);
+        }
+        // Another program can have it open on Windows, which is over soon.
+        note(paths, `Couldn't read ${paths.current}. Trying again.`);
+        await pause(MAX_RETRY_MS);
+        continue;
+      }
       const started = Date.now();
-      let late: NodeJS.Timeout | undefined;
-      let trial: NodeJS.Timeout | undefined;
+      let clock: NodeJS.Timeout | undefined;
+      let hung = false;
       await new Promise<void>((resolve) => {
         let running: ChildProcess;
         try {
@@ -188,19 +221,14 @@ export async function run(root: string, options: RunOptions = {}): Promise<void>
           return resolve();
         }
         child = running;
+        // Counted in ticks, since a timer also runs while the computer sleeps. After that, only
+        // one tick is due.
+        let awake = 0;
         running.on("message", (message) => {
           const ready = (message as { ready?: unknown } | null)?.ready;
           if (typeof ready !== "string") return;
-          clearTimeout(late);
           url = ready;
-          if (current.pending) {
-            trial = setTimeout(() => {
-              // Unless a newer update was put in place meanwhile, which has a trial of its own.
-              if (readCurrent(paths.current)?.version !== current.version) return;
-              // If it can't be saved, it's on trial again the next time it starts.
-              save({ ...current, pending: false });
-            }, trialMs);
-          }
+          awake = 0;
           for (const socket of waiting) socket.end(`${url}\n`);
         });
         running.on("error", (error) => {
@@ -208,38 +236,58 @@ export async function run(root: string, options: RunOptions = {}): Promise<void>
           resolve();
         });
         running.on("exit", () => resolve());
-        if (current.pending) late = setTimeout(() => running.kill("SIGKILL"), readyMs);
+        if (!current.pending) return;
+        clock = setInterval(() => {
+          awake += tickMs;
+          if (awake < (url === null ? readyMs : trialMs)) return;
+          if (url === null) {
+            hung = true;
+            running.kill("SIGKILL");
+            return;
+          }
+          // It works. If the file can't be read or saved now, the next tick tries again. A newer
+          // update put in place meanwhile has a trial of its own.
+          const now = readCurrent(paths.current);
+          if (!now || (now.version === current.version && !save({ ...now, pending: false })))
+            return;
+          current.pending = false;
+          clearInterval(clock);
+        }, tickMs);
       });
-      clearTimeout(late);
-      clearTimeout(trial);
+      clearInterval(clock);
       const wasReady = url !== null;
       child = null;
       url = null;
       if (stopping) break;
-      const now = readCurrent(paths.current);
+      const now = readCurrent(paths.current) ?? current;
       // It put an update in place before it ended.
-      if (now && now.version !== current.version) continue;
-      if (now?.pending && now.previous) {
-        // Once it was ready, ending a single time may have nothing to do with the update, such as
-        // when the computer shuts down and ends the dashboard before this.
-        if (!wasReady || endedOnce === now.version) {
+      if (now.version !== current.version) continue;
+      // The version before the update doesn't start either, so something else is wrong, such as a
+      // mistake in your config. The update can be tried again.
+      if (wentBack && !wasReady) save({ ...now, failed: null });
+      wentBack = false;
+      if (now.pending && now.previous) {
+        // One failure can have nothing to do with the update, such as when the computer shuts down
+        // or a virus scanner has its files open.
+        if (tries.version !== now.version) {
+          tries = { version: now.version, failed: 0, since: performance.now() };
+          retry = retryMs;
+        }
+        tries.failed += hung ? 2 : 1;
+        if (tries.failed >= TRIES && performance.now() - tries.since >= undoMs) {
           note(paths, `Version ${now.version} doesn't work here. Going back to ${now.previous}.`);
           const back = { version: now.previous, previous: null, pending: false };
           // If it can't be saved, this version gets another try and is undone after that.
-          if (save({ ...back, failed: now.version })) continue;
+          if (save({ ...back, failed: now.version })) {
+            wentBack = true;
+            tries.version = "";
+            retry = retryMs;
+            continue;
+          }
         }
-        endedOnce = now.version;
       }
       if (Date.now() - started >= STEADY_MS) retry = retryMs;
-      const wait = retry;
-      retry = Math.min(retry * 2, MAX_RETRY_MS);
-      await new Promise<void>((resolve) => {
-        const timer = setTimeout(resolve, wait);
-        wake = () => {
-          clearTimeout(timer);
-          resolve();
-        };
-      });
+      await pause(now.pending ? MAX_TRIAL_RETRY_MS : MAX_RETRY_MS);
     }
   } finally {
     process.off("SIGINT", stop);
