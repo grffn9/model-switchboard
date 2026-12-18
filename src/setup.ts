@@ -171,8 +171,10 @@ export class SetupService {
 
   /** The setup screens' data, after looking again for local servers and newly installed CLIs. */
   async load(): Promise<SetupView> {
+    // The engine asks the same servers, so they're asked once, and finds a model pulled since.
     await Promise.all([
       this.deps.localServers?.refresh(this.config.backends, true),
+      this.deps.engine.recheckLocal(),
       this.deps.refreshPath?.(),
     ]);
     return this.view();

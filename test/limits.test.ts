@@ -114,6 +114,14 @@ test("a group whose only model is paused stays listed, so the model can be resum
   assert.deepEqual(readyGroups(groups), [groups[0]]);
 });
 
+test("a group whose only model its local server lacks stays listed, so it can be checked again", () => {
+  const groups = [
+    { account: open, backends: [{ ready: false, localModelMissing: true }] },
+    { account: open, backends: [{ ready: false, localModelMissing: false }] },
+  ];
+  assert.deepEqual(readyGroups(groups), [groups[0]]);
+});
+
 test("a budget says how many calls it can't give the full cost of", () => {
   assert.equal(costGapNote({ unknown: 0, partial: 0 }), null);
   assert.equal(costGapNote(undefined), null);

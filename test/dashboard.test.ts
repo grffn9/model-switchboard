@@ -30,6 +30,7 @@ function backend(id: string, label: string, account: string, efforts: StatusBack
     benchmark: null,
     credential: null,
     pausedUntil: null,
+    localModelMissing: false,
   } satisfies StatusBackend;
 }
 
@@ -494,4 +495,32 @@ test("Resume clears one model's pause, or all of an account's, and keeps keyboar
   assert.deepEqual(page.posted("/api/accounts/claude/cooldown"), [{ minutes: null }]);
   assert.equal(page.all('[aria-label^="Resume"]', page.get("#backends")).length, 0);
   assert.equal(page.all(resumeAll).length, 0);
+});
+
+test("Check again looks again for a model a local server didn't have", async (t) => {
+  const [opus, haiku, gpt] = status.backends as [StatusBackend, StatusBackend, StatusBackend];
+  const missing = {
+    ...gpt,
+    ready: false,
+    reason: "Ollama doesn't have qwen3",
+    localModelMissing: true,
+  };
+  const live = { ...status, backends: [opus, haiku, missing] };
+  const page = await openDashboard(t, {
+    status: live,
+    routes: {
+      "POST /api/local/recheck": () => {
+        live.backends = [opus, haiku, gpt];
+        return live;
+      },
+    },
+  });
+  const group = `#backends details[data-account="${gpt.account}"]`;
+  page.get<HTMLDetailsElement>(group).open = true;
+  const button = `#backends [aria-label="Check again for ${gpt.label}"]`;
+  assert.match(page.get(group).textContent ?? "", /Ollama doesn't have qwen3/);
+  page.get(button).click();
+  await page.settled();
+  assert.deepEqual(page.posted("/api/local/recheck"), [{}]);
+  assert.equal(page.all(button).length, 0);
 });
