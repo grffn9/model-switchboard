@@ -10,6 +10,7 @@ import {
   modelOptionsKey,
   providerState,
   serverState,
+  unlinkedReason,
 } from "../public/setup.js";
 
 function provider(account: string, kind: string, ready: number, models: number, reason = "") {
@@ -114,4 +115,18 @@ test("a model only its provider lists can be picked, though it has no tasks", ()
 test("a file is named by its last path segment on any OS", () => {
   assert.equal(baseName("C:\\dev\\model-switchboard\\.env"), ".env");
   assert.equal(baseName("/home/me/model-switchboard/.env"), ".env");
+});
+
+test("a provider says why it isn't linked unless its own fields already do", () => {
+  const down = "Ollama isn't running on port 11434";
+  const fields = { linked: false, reason: down, keys: [], folders: [], cli: null };
+  assert.equal(unlinkedReason(fields), down);
+  assert.equal(unlinkedReason({ ...fields, linked: true }), null);
+  assert.equal(unlinkedReason({ ...fields, reason: null }), null);
+  // A key still to paste, a sign-in folder or a CLI's steps explain themselves.
+  assert.equal(unlinkedReason({ ...fields, keys: [{ set: false }] }), null);
+  assert.equal(unlinkedReason({ ...fields, folders: [{}] }), null);
+  assert.equal(unlinkedReason({ ...fields, cli: {} }), null);
+  // A saved key doesn't say why a local server with one is still not linked.
+  assert.equal(unlinkedReason({ ...fields, keys: [{ set: true }] }), down);
 });

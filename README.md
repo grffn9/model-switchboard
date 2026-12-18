@@ -177,7 +177,11 @@ Everything else personal is in [`config/switchboard.yaml`](config/switchboard.ya
 
 Relative paths in the config, such as `..` and `../prompt-library-mcp/server.js`, resolve from the main checkout. So run from a git worktree, such as one under `.claude/worktrees`, they still point at your other repos rather than at the other worktrees. Without git, or outside a git repo, they resolve from the folder the app runs from. The usage database, settings and sessions under `data/` stay per checkout, so worktrees don't share them.
 
-To add a model from an OpenAI-compatible host, add a backend with `adapter: openai`, a `baseUrl` and an `apiKeyEnv`; its account then shows in setup with a field for that key. To add another decision model, add a backend with `adapter: decisions`, `baseUrl: https://openrouter.ai/api/alpha`, an `apiKeyEnv` and empty `skills`. On either adapter, `extraBody` adds request fields the host understands, such as OpenRouter's `provider` settings.
+To add a model from an OpenAI-compatible host, add a backend with `adapter: openai`, a `baseUrl` and an `apiKeyEnv`; its account then shows in setup with a field for that key.
+
+To use a model on your own computer, run it with [Ollama](https://ollama.com) or [LM Studio](https://lmstudio.ai). For Ollama, uncomment the `ollama` account and backend in the config, set `OLLAMA_MODEL` in `.env` to a model you have pulled, and restart. For LM Studio, do the same with an account of its own and `baseUrl: http://localhost:1234/v1`. An `openai` backend whose `baseUrl` is a loopback address (`localhost`, `127.0.0.1` or `[::1]`) needs no `apiKeyEnv`. It's used only while its server answers: setup shows it as linked or says why not, such as "Ollama isn't running on port 11434", and routing checks again before each prompt, at most every 15 seconds. Local models can be `trust: high`, since prompts stay on your computer. An Ollama cloud model (a `-cloud` name) runs on Ollama's servers, so give it `trust: low`.
+
+To add another decision model, add a backend with `adapter: decisions`, `baseUrl: https://openrouter.ai/api/alpha`, an `apiKeyEnv` and empty `skills`. On either adapter, `extraBody` adds request fields the host understands, such as OpenRouter's `provider` settings.
 
 ### What the limits can and cannot see
 

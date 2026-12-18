@@ -10,6 +10,7 @@ import {
   createCliAdapter,
   LiveUsage,
   LiveUsageError,
+  LocalServers,
   RateLimitError,
 } from "model-backends";
 import type { SpawnFn } from "model-backends";
@@ -2220,4 +2221,54 @@ test("a kept CLI session is forgotten through its backend, and an unknown backen
   await engine.forgetCliSession("claude", "s1");
   await engine.forgetCliSession("gone", "s2");
   assert.deepEqual(forgotten, [["claude", "s1"]]);
+});
+
+function localSetup() {
+  const server = { up: false };
+  const localServers = new LocalServers({
+    ttlMs: 0,
+    fetch: (async () => {
+      if (!server.up) throw new TypeError("fetch failed");
+      return new Response("{}");
+    }) as typeof fetch,
+  });
+  const config = makeConfig(
+    [
+      makeBackend({
+        id: "local",
+        account: "ollama",
+        baseUrl: "http://localhost:11434/v1",
+        skills: { chat: 9 },
+      }),
+      makeBackend({ id: "cloud", skills: { chat: 5 }, trust: "low" }),
+    ],
+    [makeAccount("ollama", { kind: "free" }), makeAccount("main")],
+  );
+  const { adapters, calls } = scriptedAdapters({ local: replies("home"), cloud: replies("away") });
+  const ledger = new UsageLedger(":memory:");
+  const engine = new Engine({ config, ledger, adapters, localServers, env: {}, now: () => NOW });
+  const view = () => engine.status().backends.find((backend) => backend.id === "local");
+  return { engine, calls, server, view };
+}
+
+test("a local backend is routed to only while its server answers", async () => {
+  const { engine, server, view } = localSetup();
+  assert.equal(outputOf(await collect(engine, ask("hi"))), "away");
+  assert.equal(view()?.available, false);
+  assert.equal(view()?.reason, "Ollama isn't running on port 11434");
+
+  server.up = true;
+  assert.equal(outputOf(await collect(engine, ask("hi"))), "home");
+  assert.equal(view()?.available, true);
+  assert.equal(view()?.reason, null);
+});
+
+test("a trusted local backend takes private prompts", async () => {
+  const { engine, server, calls } = localSetup();
+  server.up = true;
+  assert.equal(outputOf(await collect(engine, ask("hi", { private: true }))), "home");
+  assert.deepEqual(
+    calls.map((call) => call.backend),
+    ["local"],
+  );
 });
