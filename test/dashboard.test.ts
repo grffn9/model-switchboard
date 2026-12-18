@@ -28,6 +28,7 @@ function backend(id: string, label: string, account: string, efforts: StatusBack
     ready: true,
     reason: null,
     benchmark: null,
+    credential: null,
     pausedUntil: null,
   } satisfies StatusBackend;
 }
@@ -75,6 +76,7 @@ function candidate(id: string, label: string, owner: string, score: number): Can
     quotaKnown: false,
     costClass: "subscription",
     listPrice: null,
+    effort: null,
     benchmark: null,
   };
 }
