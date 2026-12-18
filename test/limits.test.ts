@@ -1,6 +1,12 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { costGapNote, limitModelName, readyGroups, usageGroups } from "../public/limits.js";
+import {
+  costGapNote,
+  credentialNote,
+  limitModelName,
+  readyGroups,
+  usageGroups,
+} from "../public/limits.js";
 
 const backends = [
   { account: "codex", model: "gpt-5.3-codex-spark", label: "Codex · GPT-5.3-Codex-Spark" },
@@ -91,4 +97,16 @@ test("a budget says how many calls it can't give the full cost of", () => {
     costGapNote({ unknown: 1, partial: 2 }) ?? "",
     /^1 call with unknown cost.* 2 calls counted in part/,
   );
+});
+
+test("a Claude API backend's credential is named by its key's variable or its profile", () => {
+  assert.equal(
+    credentialNote({ type: "api-key", env: "ANTHROPIC_API_KEY" }),
+    "API key: ANTHROPIC_API_KEY",
+  );
+  assert.equal(credentialNote({ type: "sign-in", profile: "work" }), "ant sign-in: work");
+});
+
+test("a backend with no credential to name gets no note", () => {
+  assert.equal(credentialNote(null), null);
 });

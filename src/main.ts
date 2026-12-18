@@ -10,6 +10,7 @@ import {
 import { appAdapters } from "./adapters/index.ts";
 import { Alerts, AlertWatch, takeAlertChannel } from "./alerts.ts";
 import { Autopilot } from "./autopilot.ts";
+import { credentialLine } from "./claude-credentials.ts";
 import { execText, gitInTurn, shellCheck } from "./commands.ts";
 import { checkoutRoot, ConfigError, loadConfig, REPO_ROOT } from "./config.ts";
 import { Engine } from "./engine.ts";
@@ -144,6 +145,8 @@ async function main(): Promise<void> {
     const url = `http://localhost:${port}`;
     console.log(`Model Switchboard: ${url}`);
     console.log(`Backends set up: ${ready}/${status.backends.length}`);
+    const credential = credentialLine(status.backends);
+    if (credential) console.log(credential);
     if (!saved.setupComplete) console.log("First run: the dashboard opens on account setup.");
     for (const entry of status.mcp) {
       console.log(

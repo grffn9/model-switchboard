@@ -12,6 +12,7 @@ import {
   windowStart,
 } from "model-backends";
 import type { CallRecord, LiveUsage, ModelLists, TokenUsage, UsageLedger } from "model-backends";
+import { credentialInUse } from "./claude-credentials.ts";
 import { callsSince, costGap, isBilled } from "./costs.ts";
 import type { CostGaps } from "./costs.ts";
 import { chooseEffort } from "./effort.ts";
@@ -430,6 +431,10 @@ export class Engine {
         agent: canWorkInFolder(backend),
         /** Set up: its key, sign-in or CLI is present. */
         available: availability.available,
+        /** What an available Claude API backend bills: its key's variable or its sign-in. */
+        credential: availability.available
+          ? credentialInUse(backend, this.deps.env ?? process.env)
+          : null,
         /** Set up and its account can take a prompt right now. */
         ready: blocked === null,
         reason: blocked,
@@ -607,6 +612,7 @@ export class Engine {
     isPrivate: boolean,
     inFolder: boolean,
     has: Lookup,
+    effort: Prepared["hints"]["effort"],
     picked: string | null = null,
   ): { ranked: Candidate[]; excluded: Decision["excluded"] } {
     const now = this.now();
@@ -650,6 +656,7 @@ export class Engine {
       complexity,
       this.deps.config.router.reserve,
       inFolder,
+      effort,
     );
     return { ranked, excluded };
   }
@@ -738,6 +745,7 @@ export class Engine {
       isPrivate,
       inFolder,
       has,
+      hints.effort,
       forced ?? carried,
     );
 
@@ -831,6 +839,7 @@ export class Engine {
           isPrivate,
           inFolder,
           has,
+          hints.effort,
         );
         if (next.ranked.length) {
           task = nextTask;
