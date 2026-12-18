@@ -1,5 +1,11 @@
-import { EFFORT_SLOT } from "model-backends";
-import type { Account, ListedModel } from "model-backends";
+import {
+  EFFORT_SLOT,
+  isLocalBackend,
+  ModelListError,
+  ModelLists,
+  parseOpenAiModels,
+} from "model-backends";
+import type { Account, Backend, ListedModel, ModelList, ModelLister } from "model-backends";
 import type { Price } from "./pricing.ts";
 import type { RoutedBackend } from "./types.ts";
 
@@ -11,15 +17,20 @@ export interface ListedBackends {
   unlisted: Map<string, string>;
 }
 
+/** Ollama's default tag, which a model named without a tag gets: llama3.2 is llama3.2:latest. */
+const LATEST = /:latest$/;
+
 /**
  * The ids a model goes by: its own, and one per effort level when it has an {effort} slot, so
- * a backend fixed at "gpt-oss-120b-medium" matches a listed "gpt-oss-120b-{effort}". A listed
- * model's id is its model; a backend's is its own name, so its model is used instead.
+ * a backend fixed at "gpt-oss-120b-medium" matches a listed "gpt-oss-120b-{effort}". An id
+ * ending in Ollama's ":latest" tag also goes by the name without it. A listed model's id is its
+ * model; a backend's is its own name, so its model is used instead.
  */
 function requestIds(entry: RoutedBackend | ListedModel): string[] {
   const name = "model" in entry ? entry.model : entry.id;
-  if (!name.includes(EFFORT_SLOT)) return [name];
-  return [name, ...entry.efforts.map((level) => name.replaceAll(EFFORT_SLOT, level))];
+  const untagged = LATEST.test(name) ? [name.replace(LATEST, "")] : [];
+  if (!name.includes(EFFORT_SLOT)) return [name, ...untagged];
+  return [name, ...untagged, ...entry.efforts.map((level) => name.replaceAll(EFFORT_SLOT, level))];
 }
 
 const idsOf = (entries: (RoutedBackend | ListedModel)[]) => new Set(entries.flatMap(requestIds));
@@ -87,7 +98,8 @@ export function applyModelLists(
     for (const model of models) {
       const runs = requestIds(model);
       if (!model.chat || runs.some((id) => configured.has(id) || elsewhere.has(id))) continue;
-      const id = `${account.id}/${model.id.replace(`-${EFFORT_SLOT}`, "").replace(EFFORT_SLOT, "")}`;
+      const name = model.id.replace(`-${EFFORT_SLOT}`, "").replace(EFFORT_SLOT, "");
+      const id = `${account.id}/${name.replace(LATEST, "")}`;
       if (ids.has(id)) continue;
       ids.add(id);
       const price = account.kind === "api" ? priceOf(model.id) : null;
@@ -104,4 +116,93 @@ export function applyModelLists(
     }
   }
   return { backends: [...backends, ...added], unlisted };
+}
+
+/** How often a server on this computer is asked for its models, as often as whether it runs. */
+const LOCAL_LIST_TTL_MS = 15_000;
+/** A server on this computer answers at once or not at all, so a decision never waits long. */
+const LOCAL_LIST_TIMEOUT_MS = 5_000;
+
+/**
+ * Lists what a model server on this computer, such as Ollama or LM Studio, has at its
+ * OpenAI-compatible /models. It needs no key, so a key is sent only when the backend has one.
+ * Ollama's ":latest" tag is left out of the names shown.
+ */
+export function localModelLister(
+  deps: { fetch?: typeof fetch; env?: Record<string, string | undefined> } = {},
+): ModelLister {
+  const fetchFn = deps.fetch ?? ((...args: Parameters<typeof fetch>) => fetch(...args));
+  const env = deps.env ?? process.env;
+  return async (backend, signal) => {
+    if (!backend.baseUrl) throw new ModelListError("No baseUrl to list models from");
+    const url = `${backend.baseUrl.replace(/\/+$/, "")}/models`;
+    const host = new URL(url).host;
+    const key = (
+      backend.apiKey ?? (backend.apiKeyEnv ? env[backend.apiKeyEnv] : undefined)
+    )?.trim();
+    const headers: Record<string, string> = key ? { authorization: `Bearer ${key}` } : {};
+    let response: Response;
+    try {
+      response = await fetchFn(url, { headers, signal, redirect: "manual" });
+    } catch {
+      throw new ModelListError(`Could not reach ${host}`);
+    }
+    if (!response.ok) {
+      await response.body?.cancel();
+      throw new ModelListError(`${host} returned HTTP ${response.status} for its model list`);
+    }
+    const body: unknown = await response.json().catch(() => {
+      throw new ModelListError(`${host} sent a model list that isn't JSON`);
+    });
+    return parseOpenAiModels(body).map((model) => ({
+      ...model,
+      label: model.label.replace(LATEST, ""),
+    }));
+  };
+}
+
+/** What the engine reads of the providers' model lists. */
+export type ModelListSource = Pick<ModelLists, "canList" | "refresh" | "get">;
+
+/**
+ * Each account's model list, from its provider hourly, and from a server on this computer every
+ * 15 seconds, so a model you pull or remove there shows up or goes without a restart.
+ */
+export class ProviderModelLists implements ModelListSource {
+  private readonly remote: ModelLists;
+  private readonly local: ModelLists;
+  /** Accounts listed through a server on this computer. */
+  private readonly localAccounts = new Set<string>();
+
+  constructor(remote: ModelLists, local?: ModelLists) {
+    this.remote = remote;
+    this.local =
+      local ??
+      new ModelLists(
+        { openai: localModelLister() },
+        { ttlMs: LOCAL_LIST_TTL_MS, timeoutMs: LOCAL_LIST_TIMEOUT_MS },
+      );
+  }
+
+  canList(backend: Backend): boolean {
+    return isLocalBackend(backend) ? this.local.canList(backend) : this.remote.canList(backend);
+  }
+
+  async refresh(backends: Backend[], force = false): Promise<void> {
+    const local = backends.filter(isLocalBackend);
+    for (const backend of local) this.localAccounts.add(backend.account);
+    await Promise.all([
+      this.remote.refresh(
+        backends.filter((backend) => !isLocalBackend(backend)),
+        force,
+      ),
+      this.local.refresh(local, force),
+    ]);
+  }
+
+  get(accountId: string): ModelList {
+    return this.localAccounts.has(accountId)
+      ? this.local.get(accountId)
+      : this.remote.get(accountId);
+  }
 }
