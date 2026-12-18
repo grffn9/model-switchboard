@@ -7,6 +7,8 @@ import { afterEach, test } from "node:test";
 import { checkBackend } from "model-backends";
 import { mainCheckoutRoot } from "../src/checkout.ts";
 import { checkoutRoot, ConfigError, parseConfig } from "../src/config.ts";
+import { canWorkInFolder } from "../src/router.ts";
+import type { RoutedBackend } from "../src/types.ts";
 import { antFolder, removeAntFolders } from "./helpers.ts";
 
 afterEach(removeAntFolders);
@@ -230,6 +232,13 @@ test("Claude backends offer the effort levels each Claude model accepts", () => 
   }
 });
 
+/** A backend's scores apart from vision, which depends on whether its adapter can send images. */
+function textSkills(backend?: RoutedBackend) {
+  const skills = { ...backend?.skills };
+  delete skills.vision;
+  return skills;
+}
+
 test("Codex models run at every effort level Codex accepts, rated as on Copilot", () => {
   const backends = parseConfig(shipped, {}).backends;
   const codex = backends.filter((backend) => backend.account === "codex");
@@ -239,7 +248,7 @@ test("Codex models run at every effort level Codex accepts, rated as on Copilot"
     const copilot = backends.find(
       (entry) => entry.adapter === "copilot" && entry.model === backend.model,
     );
-    assert.deepEqual(backend.skills, copilot?.skills, backend.id);
+    assert.deepEqual(textSkills(backend), textSkills(copilot), backend.id);
     assert.equal(backend.speed, copilot?.speed, backend.id);
   }
 });
@@ -250,10 +259,10 @@ function gptRating(model: string) {
   assert.ok(backends.length > 0, model);
   const [first] = backends;
   for (const backend of backends) {
-    assert.deepEqual(backend.skills, first?.skills, backend.id);
+    assert.deepEqual(textSkills(backend), textSkills(first), backend.id);
     assert.equal(backend.speed, first?.speed, backend.id);
   }
-  return { skills: first?.skills ?? {}, speed: first?.speed ?? 0 };
+  return { skills: textSkills(first), speed: first?.speed ?? 0 };
 }
 
 /** Every skill of `lower` is at most `higher`'s, and at least one is below it. */
@@ -280,16 +289,32 @@ test("Astra out-rates Sol and Sol runs faster, as OpenAI describes them", () => 
   }
 });
 
+/** Codex's catalog calls these "previous generation" or "legacy" next to their successors. */
+const SUCCESSORS = [
+  ["gpt-6.1-sol", "gpt-6.2-sol"],
+  ["gpt-6-sol", "gpt-6.1-sol"],
+  ["gpt-5.6-sol", "gpt-6-sol"],
+  ["gpt-6-astra", "gpt-6.2-astra"],
+  ["gpt-5.6-terra", "gpt-6.1-terra"],
+  ["gpt-5.6-luna", "gpt-6-luna"],
+] as const;
+
+test("Codex is the only CLI that takes images, and takes no other files", () => {
+  const { backends } = parseConfig(shipped, {});
+  for (const backend of backends.filter(canWorkInFolder)) {
+    const { vision = 0, document, audio } = backend.skills;
+    assert.equal(vision > 0, backend.adapter === "codex", backend.id);
+    assert.deepEqual([document, audio], [undefined, undefined], backend.id);
+  }
+  const vision = (model: string) =>
+    backends.find((backend) => backend.id === `codex-${model}`)?.skills.vision ?? 0;
+  for (const [older, newer] of SUCCESSORS) {
+    assert.ok(vision(older) <= vision(newer), `${older} vision > ${newer}`);
+  }
+});
+
 test("an older GPT model never out-rates the one that replaced it", () => {
-  // Codex's catalog calls these "previous generation" or "legacy" next to their successors.
-  for (const [older, newer] of [
-    ["gpt-6.1-sol", "gpt-6.2-sol"],
-    ["gpt-6-sol", "gpt-6.1-sol"],
-    ["gpt-5.6-sol", "gpt-6-sol"],
-    ["gpt-6-astra", "gpt-6.2-astra"],
-    ["gpt-5.6-terra", "gpt-6.1-terra"],
-    ["gpt-5.6-luna", "gpt-6-luna"],
-  ] as const) {
+  for (const [older, newer] of SUCCESSORS) {
     const low = gptRating(older).skills;
     const high = gptRating(newer).skills;
     for (const [task, score] of Object.entries(low)) {
