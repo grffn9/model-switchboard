@@ -84,7 +84,16 @@ function replaceProgram(from: string, to: string): void {
   copyFileSync(from, temp);
   chmodSync(temp, 0o755);
   try {
-    renameSync(temp, to);
+    renameOver(temp, to);
+  } catch (error) {
+    rmSync(temp, { force: true });
+    throw error;
+  }
+}
+
+function renameOver(from: string, to: string): void {
+  try {
+    renameSync(from, to);
   } catch (error) {
     if (process.platform !== "win32" || !existsSync(to)) throw error;
     // Windows doesn't replace a program that is running, such as one still waiting to open the
@@ -93,7 +102,7 @@ function replaceProgram(from: string, to: string): void {
     rmSync(old, { force: true });
     renameSync(to, old);
     try {
-      renameSync(temp, to);
+      renameSync(from, to);
     } catch (again) {
       renameSync(old, to);
       throw again;

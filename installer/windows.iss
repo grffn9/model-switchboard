@@ -64,7 +64,9 @@ var
   Code: Integer;
 begin
   Result := '';
-  if not FileExists(ExpandConstant('{app}\supervisor.mts')) then
+  { Without its Node there is nothing to ask, and nothing that could be running. }
+  if not FileExists(ExpandConstant('{app}\supervisor.mts')) or
+    not FileExists(ExpandConstant('{app}\node.exe')) then
     exit;
   { Windows can't replace a program that is running. }
   if not Exec(ExpandConstant('{app}\node.exe'), ExpandConstant('"{app}\supervisor.mts" stop'), '',
@@ -72,13 +74,12 @@ begin
     Result := 'Model Switchboard is still running. Restart your computer, then run this again.';
 end;
 
-function RunHidden(Filename, Params, Status: String): Boolean;
+function RunHidden(Filename, Params, Folder, Status: String): Boolean;
 var
   Code: Integer;
 begin
   WizardForm.StatusLabel.Caption := Status;
-  Result := Exec(Filename, Params, ExpandConstant('{app}\versions\{#Version}'), SW_HIDE,
-    ewWaitUntilTerminated, Code) and (Code = 0);
+  Result := Exec(Filename, Params, Folder, SW_HIDE, ewWaitUntilTerminated, Code) and (Code = 0);
 end;
 
 { Not in a [Run] section, which doesn't look at how a program ended. }
@@ -88,22 +89,23 @@ begin
     exit;
   Failed := not RunHidden(ExpandConstant('{app}\versions\{#Version}\node.exe'),
     ExpandConstant('src\installed\install.ts install --no-open --root "{app}"'),
-    'Setting up Model Switchboard...');
+    ExpandConstant('{app}\versions\{#Version}'), 'Setting up Model Switchboard...');
   if Failed then
     SuppressibleMsgBox('Model Switchboard couldn''t be set up, most likely because Windows is ' +
       'still using one of its files. Run this again in a few minutes. Your keys and sessions ' +
-      'are still there.', mbCriticalError, MB_OK, IDOK)
-  else
-    { It opens the dashboard, or a page that says why it can't. }
+      'are still there.', mbCriticalError, MB_OK, IDOK);
+  { It opens the dashboard, or a page that says why it can't. If this failed, that's the version
+    there was before, which was stopped above, or nothing when there was none. }
+  if FileExists(ExpandConstant('{app}\current.json')) then
     RunHidden(ExpandConstant('{app}\node.exe'), ExpandConstant('"{app}\supervisor.mts" open'),
-      'Starting Model Switchboard...');
+      ExpandConstant('{app}'), 'Starting Model Switchboard...');
 end;
 
 procedure CurPageChanged(CurPageID: Integer);
 begin
   if Failed and (CurPageID = wpFinished) then
     WizardForm.FinishedLabel.Caption :=
-      'Model Switchboard isn''t set up yet. Run this again in a few minutes.';
+      'This version of Model Switchboard isn''t set up yet. Run this again in a few minutes.';
 end;
 
 { What Setup ends with, for a script that runs it: 4 is its own code for failing partway. }

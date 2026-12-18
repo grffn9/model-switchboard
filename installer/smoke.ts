@@ -49,7 +49,8 @@ async function setupInUse(): Promise<void> {
   assert.ok(await whenReady(root), "the dashboard didn't start after that");
   // Now the one moved aside is in use too, so there's nowhere to put this one.
   const second = await holdNode();
-  assert.notEqual(run(), 0, "Setup didn't say that it failed");
+  assert.equal(run(), 4, "Setup didn't say that it failed");
+  assert.ok(await whenReady(root), "the version there was isn't running again");
   await Promise.all([first(), second()]);
   assert.equal(run(), 0, "Setup failed once nothing was in use");
   assert.ok(await whenReady(root), "the dashboard didn't start in the end");
