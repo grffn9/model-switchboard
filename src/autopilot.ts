@@ -3039,13 +3039,22 @@ export class Autopilot {
         comment: `Autopilot needs you: ${reason}\n\nAdd the \`${LABELS.ready.name}\` label again ${again}.`,
       },
     });
+    this.alert(build, summary);
+    await this.deliver(build);
+    this.advise(build);
+  }
+
+  /**
+   * Alerts you that an issue is back with you. A build of an app's goal is left alone: the app
+   * tries it again or asks you about it, and alerts you when it does.
+   */
+  private alert(build: Build, summary: string): void {
+    if (build.forApp) return;
     const { key, alert } = needsYouAlert(build, summary);
     // The alert doesn't wait for GitHub, and a channel that is down doesn't hold up the build.
     void this.deps.alerts?.raise(key, alert).catch((error: unknown) => {
       console.error("Could not send the autopilot alert:", message(error));
     });
-    await this.deliver(build);
-    this.advise(build);
   }
 
   /**
@@ -3063,6 +3072,7 @@ export class Autopilot {
       lockedTest: input.lockedTest ?? null,
       pending: { label: LABELS.refineGoal.name, comment: input.comment },
     });
+    this.alert(build, "Its goal is back with you to refine");
     await this.deliver(build);
     this.advise(build);
   }
