@@ -458,6 +458,11 @@ export function createServer(
       );
       return sendJson(res, 200, { ok: true });
     }
+    // The id goes in the body: a model its provider listed has a slash in its id.
+    if (key === "POST /api/backends/resume") {
+      engine.resumeBackend(String((await readJson(req)).backend));
+      return sendJson(res, 200, { ok: true });
+    }
     const usage = url.match(/^\/api\/accounts\/([\w-]+)\/usage$/);
     if (usage && req.method === "POST") {
       await engine.checkUsageNow(usage[1] as string);

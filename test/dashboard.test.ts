@@ -2,7 +2,7 @@
 // Logic that needs no page is tested in the module it lives in.
 
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import { mock, test } from "node:test";
 import type { Session, StoredMessage } from "../src/sessions.ts";
 import type { Candidate, Decision } from "../src/types.ts";
 import {
@@ -415,4 +415,54 @@ test("the Antigravity card shows each group's own numbers, or why there are none
   assert.match(numbers ?? "", /From Antigravity, checked just now\./);
   assert.match(none ?? "", /No usage numbers from Antigravity: No Antigravity sign-in\./);
   assert.doesNotMatch(none ?? "", /%/);
+});
+
+test("Resume clears one model's pause, or all of an account's, and keeps keyboard focus", async (t) => {
+  const paused = {
+    ready: false,
+    reason: "Provider limit reached",
+    pausedUntil: Date.now() + 3_600_000,
+  };
+  const [opus, haiku, gpt] = status.backends as [StatusBackend, StatusBackend, StatusBackend];
+  const live = { ...status, backends: [{ ...opus, ...paused }, { ...haiku, ...paused }, gpt] };
+  const page = await openDashboard(t, {
+    status: live,
+    routes: {
+      "POST /api/backends/resume": () => {
+        live.backends = [opus, { ...haiku, ...paused }, gpt];
+        return { ok: true };
+      },
+      "POST /api/accounts/claude/cooldown": () => {
+        live.backends = [opus, haiku, gpt];
+        return { ok: true };
+      },
+    },
+  });
+  const resumeAll = '#usage [aria-label="Resume all paused models on Claude Max"]';
+  page.get(resumeAll);
+  page.get('#usage [aria-label="Pause Claude Max"]');
+  assert.equal(page.all('#usage [aria-label*="Resume"]').length, 1);
+
+  const group = '#backends details[data-account="claude"]';
+  page.get<HTMLDetailsElement>(group).open = true;
+  const drawn = page.get('#backends [aria-label="Resume Opus"]');
+  drawn.focus();
+  mock.timers.tick(10_000);
+  await page.settled();
+  const redrawn = page.get('#backends [aria-label="Resume Opus"]');
+  assert.notEqual(redrawn, drawn);
+  assert.equal(page.document.activeElement, redrawn);
+
+  redrawn.click();
+  await page.settled();
+  assert.deepEqual(page.posted("/api/backends/resume"), [{ backend: "opus" }]);
+  assert.equal(page.all('#backends [aria-label="Resume Opus"]').length, 0);
+  page.get('#backends [aria-label="Resume Haiku"]');
+  assert.equal(page.document.activeElement, page.get(`${group} > summary`));
+
+  page.get(resumeAll).click();
+  await page.settled();
+  assert.deepEqual(page.posted("/api/accounts/claude/cooldown"), [{ minutes: null }]);
+  assert.equal(page.all('[aria-label^="Resume"]', page.get("#backends")).length, 0);
+  assert.equal(page.all(resumeAll).length, 0);
 });

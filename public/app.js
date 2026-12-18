@@ -15,6 +15,8 @@ import { createEpics } from "./epics.js";
 import {
   costGapNote,
   credentialNote,
+  hasPausedModel,
+  isModelPaused,
   isSetUp,
   limitModelName,
   readyGroups,
@@ -374,19 +376,16 @@ function accountRow(account, status) {
   head.append(el("span", "label", account.label), el("span", `status ${tone}`, label));
 
   if (usable) {
-    const toggle = el("button", "quiet mini", account.cooldownUntil ? "Resume" : "Pause");
-    toggle.type = "button";
-    toggle.setAttribute(
-      "aria-label",
-      `${account.cooldownUntil ? "Resume" : "Pause"} ${account.label}`,
-    );
-    toggle.addEventListener("click", async () => {
-      await api(`/api/accounts/${account.id}/cooldown`, {
-        minutes: account.cooldownUntil ? null : 60,
-      }).catch(showStatusError);
-      refresh();
-    });
-    head.append(toggle);
+    // With only some models paused, the account can still be paused as a whole.
+    if (account.cooldownUntil) {
+      head.append(cooldownButton(account, "Resume", `Resume ${account.label}`, null));
+    } else {
+      if (hasPausedModel(account, status.backends)) {
+        const label = `Resume all paused models on ${account.label}`;
+        head.append(cooldownButton(account, "Resume", label, null));
+      }
+      head.append(cooldownButton(account, "Pause", `Pause ${account.label}`, 60));
+    }
   }
   row.append(head);
 
@@ -430,6 +429,18 @@ function accountRow(account, status) {
   if (source) row.append(el("div", "cooldown", source));
   if (usable && account.liveSource) row.append(...usageActions(account));
   return row;
+}
+
+/** Pauses an account for some minutes, or with null, clears its pause and its models' pauses. */
+function cooldownButton(account, text, label, minutes) {
+  const button = el("button", "quiet mini", text);
+  button.type = "button";
+  button.setAttribute("aria-label", label);
+  button.addEventListener("click", async () => {
+    await api(`/api/accounts/${account.id}/cooldown`, { minutes }).catch(showStatusError);
+    refresh();
+  });
+  return button;
 }
 
 /** GitHub's Copilot settings, where "Usage billed to" picks which billing source pays. */
@@ -502,8 +513,24 @@ function byAccount(status, backends) {
     .filter((group) => group.backends.length);
 }
 
+/** Clears one model's pause, leaving its account's other models as they are. */
+function resumeModelButton(backend) {
+  const button = el("button", "quiet mini", "Resume");
+  button.type = "button";
+  button.dataset.focus = `resume:${backend.id}`;
+  button.setAttribute("aria-label", `Resume ${backend.label}`);
+  button.addEventListener("click", async () => {
+    await api("/api/backends/resume", { backend: backend.id }).catch(showStatusError);
+    refresh();
+  });
+  return button;
+}
+
 function renderBackends(status) {
   const container = $("backends");
+  const active = container.contains(document.activeElement) ? document.activeElement : null;
+  const focused = active?.dataset.focus;
+  const focusedAccount = active?.closest("details")?.dataset.account;
   const open = new Set(
     [...container.querySelectorAll("details[open]")].map((node) => node.dataset.account),
   );
@@ -515,13 +542,17 @@ function renderBackends(status) {
     const details = el("details", "backend-group");
     details.dataset.account = group.account.id;
     details.open = open.has(group.account.id);
-    details.append(
-      el("summary", "", `${group.account.label}: ${ready} of ${group.backends.length} ready`),
+    const summary = el(
+      "summary",
+      "",
+      `${group.account.label}: ${ready} of ${group.backends.length} ready`,
     );
+    details.append(summary);
     const ordered = [...group.backends].sort((a, b) => Number(b.ready) - Number(a.ready));
     for (const backend of ordered) {
       const row = el("div", "row");
-      const why = backend.pausedUntil
+      const paused = isModelPaused(backend, group.account);
+      const why = paused
         ? `${backend.reason}. Back in ${formatTime(backend.pausedUntil)}`
         : backend.reason || "Unavailable";
       const name = el("span", "", backend.label);
@@ -530,9 +561,17 @@ function renderBackends(status) {
       row.append(name, backend.ready ? el("span", "status good", "Ready") : el("span", "why", why));
       const measured = benchmarkSummary(backend.benchmark);
       if (measured) row.title = `Artificial Analysis: ${measured}`;
+      if (paused) row.append(resumeModelButton(backend));
       details.append(row);
     }
     container.append(details);
+    // Focus stays put across a redraw, or moves to the group once a model's Resume is gone.
+    if (focusedAccount === group.account.id) {
+      const same = [...details.querySelectorAll("[data-focus]")].find(
+        (node) => node.dataset.focus === focused,
+      );
+      (same ?? summary).focus({ preventScroll: true });
+    }
   }
   const note = benchmarkNote(status.benchmarks);
   if (note) {
