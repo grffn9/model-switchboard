@@ -13,6 +13,7 @@ import { createServer } from "../src/server.ts";
 import { SettingsStore } from "../src/settings.ts";
 import { mcpServerFromLocation, SetupService } from "../src/setup.ts";
 import type { SetupView } from "../src/setup.ts";
+import type { Config } from "../src/types.ts";
 import { LocalServers, UsageLedger } from "model-backends";
 import { replies, scriptedAdapters } from "./helpers.ts";
 
@@ -343,4 +344,41 @@ test("opening setup looks for CLIs where a new terminal would, so one just insta
     app.closeAllConnections();
     await new Promise((resolve) => app.close(resolve));
   }
+});
+
+test("a config read again for a key saved earlier never replaces one read for a later key", async () => {
+  const place = tempFolder();
+  // No MCP servers, which a reload would start.
+  const source = CONFIG.replace(/mcpServers:\n.*\n/, "");
+  const config = parseConfig(source, {});
+  const reads: Array<(config: Config) => void> = [];
+  const applied: Config[] = [];
+  const engine = new Engine({ config, ledger, adapters: {}, env: {} });
+  const setConfig = engine.setConfig.bind(engine);
+  engine.setConfig = (next: Config) => {
+    applied.push(next);
+    setConfig(next);
+  };
+  const hub = new McpHub([], root);
+  const setup = new SetupService(config, {
+    engine,
+    mcp: hub,
+    settings: new SettingsStore(path.join(place, "settings.json")),
+    envFile: new EnvFile(path.join(place, ".env"), {}, path.join(place, ".env.example")),
+    // Git looks at autopilot's repos as the config is read, so a read can take a while.
+    loadConfig: () => new Promise((resolve) => reads.push(resolve)),
+    env: {},
+    hasCommand: () => false,
+    platform: "linux",
+  });
+  const first = setup.setEnv("TEST_OPENAI_KEY", "first");
+  const second = setup.setEnv("TEST_OPENAI_KEY", "second");
+  const [older, newer] = [parseConfig(source, {}), parseConfig(source, {})];
+  reads[1]?.(newer);
+  await second;
+  reads[0]?.(older);
+  await first;
+  await hub.close();
+  assert.deepEqual(applied, [newer]);
+  assert.equal(applied[0], newer);
 });

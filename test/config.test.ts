@@ -5,7 +5,14 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, test } from "node:test";
 import { checkBackend } from "model-backends";
-import { checkoutRoot, ConfigError, parseConfig, readConfigSource } from "../src/config.ts";
+import {
+  checkoutRoot,
+  ConfigError,
+  onceFound,
+  parseConfig,
+  parseConfigAsync,
+  readConfigSource,
+} from "../src/config.ts";
 import { canWorkInFolder } from "../src/router.ts";
 import type { RoutedBackend } from "../src/types.ts";
 import { antFolder, removeAntFolders } from "./helpers.ts";
@@ -598,6 +605,19 @@ test("by default, relative paths resolve from the main checkout, even in a workt
   assert.deepEqual(parseConfig(shipped, {}).workspaces.roots, [path.dirname(main)]);
 });
 
+test("the main checkout is looked up again after a failed lookup, and kept once found", () => {
+  let calls = 0;
+  const root = onceFound(() => {
+    calls += 1;
+    if (calls === 1) throw new Error("git didn't answer in time");
+    return "/repos/model-switchboard";
+  });
+  assert.throws(root, /didn't answer in time/);
+  assert.equal(root(), "/repos/model-switchboard");
+  assert.equal(root(), "/repos/model-switchboard");
+  assert.equal(calls, 2);
+});
+
 test("a backend can name the model to look up in the benchmark list", () => {
   const source = (extra: string) => `
 accounts: { a: { kind: api } }
@@ -695,7 +715,7 @@ backends:
   }
 });
 
-test("autoMerge is refused for a worktree of Model Switchboard's own repo too", () => {
+test("autoMerge is refused for a worktree of Model Switchboard's own repo too", async () => {
   const base = realpathSync(mkdtempSync(path.join(os.tmpdir(), "own-repo-")));
   const main = path.join(base, "model-switchboard");
   const worktree = path.join(base, "another-worktree");
@@ -717,6 +737,16 @@ backends:
       () => parseConfig(source, {}, main),
       /can't be on for Model Switchboard's own repo/,
     );
+    // The same check when the config is read again for a request, without blocking the others.
+    await assert.rejects(
+      parseConfigAsync(source, {}, main),
+      /autopilot.repos\[0\].autoMerge can't be on for Model Switchboard's own repo/,
+    );
+    const other = path.join(base, "other");
+    mkdirSync(other);
+    git(other, "init", "--quiet");
+    const allowed = source.replace(JSON.stringify(worktree), JSON.stringify(other));
+    assert.equal((await parseConfigAsync(allowed, {}, main)).autopilot.repos[0]?.autoMerge, true);
   } finally {
     rmSync(base, { recursive: true, force: true });
   }

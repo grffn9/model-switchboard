@@ -5,7 +5,7 @@ import { ConfigError, parseConnections } from "model-backends";
 import { parse, stringify } from "yaml";
 import { APP_ADAPTERS } from "./adapters/index.ts";
 import { lockedEntry, MAX_PER_DAY, sameFolder } from "./autopilot.ts";
-import { mainCheckoutRoot } from "./checkout.ts";
+import { findMainCheckoutRoot, mainCheckoutRoot } from "./checkout.ts";
 import { INSTALL_ROOT } from "./installed/root.ts";
 import { TASKS } from "./types.ts";
 import type { Backend } from "model-backends";
@@ -26,16 +26,24 @@ export const REPO_ROOT = path.resolve(import.meta.dirname, "..");
 /** Where .env and data/ are: the checkout, or the folder an installed copy never replaces. */
 export const USER_ROOT = INSTALL_ROOT ? path.join(INSTALL_ROOT, "user") : REPO_ROOT;
 
-let mainCheckout: string | undefined;
+/**
+ * `find`, asked once it has an answer. A lookup that throws isn't kept, so the next call asks
+ * again rather than failing for good.
+ */
+export function onceFound(find: () => string): () => string {
+  let found: string | undefined;
+  return () => (found ??= find());
+}
+
 /**
  * Where relative paths in the config resolve from: the main checkout, also when this runs from
  * a git worktree, so ".." is the folder your repos are in and not .claude/worktrees. An installed
- * copy has no checkout, so they resolve from your own folder there.
+ * copy has no checkout, so they resolve from your own folder there. Worked out at startup, when
+ * the config is first read, so a request never waits on git for it.
  */
-export function checkoutRoot(): string {
-  mainCheckout ??= INSTALL_ROOT ? USER_ROOT : mainCheckoutRoot(REPO_ROOT);
-  return mainCheckout;
-}
+export const checkoutRoot = onceFound(() =>
+  INSTALL_ROOT ? USER_ROOT : mainCheckoutRoot(REPO_ROOT),
+);
 
 type Env = Record<string, string | undefined>;
 type Raw = Record<string, unknown>;
@@ -123,6 +131,42 @@ export function parseConfig(
   env: Env = process.env,
   base: string = checkoutRoot(),
 ): Config {
+  const config = parseWithoutGit(source, env, base);
+  config.autopilot.repos.forEach((repo, index) => {
+    if (repo.autoMerge && sameFolder(mainCheckoutRoot(repo.folder), base)) ownRepoMerge(index);
+  });
+  return config;
+}
+
+/** parseConfig, without blocking anything else while git looks at the repos. */
+export async function parseConfigAsync(
+  source: string,
+  env: Env = process.env,
+  base: string = checkoutRoot(),
+): Promise<Config> {
+  const config = parseWithoutGit(source, env, base);
+  const roots = await Promise.all(
+    config.autopilot.repos.map((repo) =>
+      repo.autoMerge ? findMainCheckoutRoot(repo.folder) : undefined,
+    ),
+  );
+  roots.forEach((root, index) => {
+    if (root !== undefined && sameFolder(root, base)) ownRepoMerge(index);
+  });
+  return config;
+}
+
+/**
+ * A merge in Model Switchboard's own repo could change the rules autopilot runs by, so it always
+ * waits for you. A worktree of it counts as it, since it shares its history.
+ */
+function ownRepoMerge(index: number): never {
+  throw new ConfigError(
+    `autopilot.repos[${index}].autoMerge can't be on for Model Switchboard's own repo`,
+  );
+}
+
+function parseWithoutGit(source: string, env: Env, base: string): Config {
   const { accounts, backends, extras, root } = parseConnections(source, env, {
     adapters: APP_ADAPTERS,
     httpAdapters: APP_ADAPTERS,
@@ -184,14 +228,8 @@ function parseAutopilot(value: unknown, base: string): AutopilotConfig {
     if (repo.autoMerge !== undefined && typeof repo.autoMerge !== "boolean") {
       throw new ConfigError(`${where}.autoMerge must be true or false`);
     }
-    const folder = resolveRoot(text(repo.folder, `${where}.folder`), base);
-    // A merge here could change the rules autopilot runs by, so it always waits for you.
-    // A worktree of it counts as it, since it shares its history.
-    if (repo.autoMerge === true && sameFolder(mainCheckoutRoot(folder), base)) {
-      throw new ConfigError(`${where}.autoMerge can't be on for Model Switchboard's own repo`);
-    }
     return {
-      folder,
+      folder: resolveRoot(text(repo.folder, `${where}.folder`), base),
       checks: asList(repo.checks, `${where}.checks`).map((check) =>
         text(check, `${where}.checks[]`),
       ),
@@ -282,9 +320,17 @@ export function readConfigSource(file: string, seen: string[] = []): string {
   return stringify(merged, { aliasDuplicateObjects: false });
 }
 
-export function loadConfig(env: Env = process.env): Config {
-  const file = env.SWITCHBOARD_CONFIG
+function configFile(env: Env): string {
+  return env.SWITCHBOARD_CONFIG
     ? path.resolve(USER_ROOT, env.SWITCHBOARD_CONFIG)
     : path.join(REPO_ROOT, "config", INSTALL_ROOT ? "starter.yaml" : "switchboard.yaml");
-  return parseConfig(readConfigSource(file), env);
+}
+
+export function loadConfig(env: Env = process.env): Config {
+  return parseConfig(readConfigSource(configFile(env)), env);
+}
+
+/** loadConfig for a request, which mustn't hold up the others while git answers. */
+export function loadConfigAsync(env: Env = process.env): Promise<Config> {
+  return parseConfigAsync(readConfigSource(configFile(env)), env);
 }
