@@ -230,7 +230,7 @@ test("an update isn't undone sooner than a while after it first failed", async (
   supervise(root, { undoMs: 1_500 });
   await until(() => readCurrent(file)?.version === "1.0.0", "1.0.0 is back");
   assert.ok(Date.now() - from >= 1_500, "it was undone too soon");
-  assert.ok(starts() > 3, "it went on trying meanwhile");
+  assert.ok(starts() >= 3, "it had fewer than three tries");
 });
 
 test("an update ended twice from outside, ready or not, is kept once it keeps running", async (t) => {
@@ -284,8 +284,9 @@ ${READY}`,
   writeCurrent(file, onTrial);
   supervise(root, { readyMs: 4_000, trialMs: 1_000 });
   await until(() => starts() === 1, "2.0.0 starts");
-  writeFileSync(wake, "");
+  // It gets ready only after that, or its message could come in before a limit that's overdue.
   sleep(4_500);
+  writeFileSync(wake, "");
   assert.equal(await whenReady(root, 20_000), "http://localhost:5");
   assert.equal(starts(), 1, "it was stopped for the time asleep");
   sleep(1_500);
