@@ -9,7 +9,7 @@ import {
 } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { after, test } from "node:test";
+import { after, mock, test } from "node:test";
 import {
   ExecError,
   execText,
@@ -228,19 +228,32 @@ test("stopping a check ends everything it started", async () => {
 
 test("the time a stopped check's processes get counts from when the stop was sent", async () => {
   // On Windows the stop is sent by taskkill, which on a busy machine can take longer than three
-  // grace periods to start and walk the tree. That is no sign the processes won't end.
-  const graceMs = 300;
+  // grace periods to start and walk the tree. That is no sign the processes won't end. Here the
+  // stop is held back for five, on a mock clock: on a real one, the time the real taskkill then
+  // takes would count too, and how long that is depends on what else the machine is doing.
+  const { promise: heldBack, resolve: send } = Promise.withResolvers<void>();
   const slowKill: KillTree = async (child, kind) => {
-    await sleep(graceMs * 5);
+    await heldBack;
     await killTree(child, kind);
   };
   const { command, files, grandchild } = treeCheck("slow-stop");
   await killingAfter(files, async () => {
     const controller = new AbortController();
-    const check = shellCheck(baseEnv, 60_000, graceMs, slowKill);
-    const running = check(command, dir, controller.signal);
+    const check = shellCheck(baseEnv, 60_000, GRACE_MS, slowKill);
+    let resolved = false;
+    const running = check(command, dir, controller.signal).finally(() => (resolved = true));
     await until(() => pidsIn([grandchild]).length > 0, 30_000, "the grandchild started");
-    controller.abort();
+    mock.timers.enable({ apis: ["setTimeout"] });
+    try {
+      controller.abort();
+      // One at a time, since a timer that another one sets counts from the end of the tick.
+      for (let period = 1; period <= 5; period++) mock.timers.tick(GRACE_MS);
+    } finally {
+      mock.timers.reset();
+    }
+    send();
+    // The check's own limit went with the mock clock, so this is the only one left.
+    await until(() => resolved, 30_000, "the check resolved");
     const result = await running;
     assert.match(result.output, /Stopped\.$/);
     await assertEnded(files, "the check's node processes");
