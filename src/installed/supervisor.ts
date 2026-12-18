@@ -374,10 +374,37 @@ async function listen(
       });
     });
   if (await tryListen()) return { server, sockets };
+  const left = inode(paths.control);
   if (await connect(paths)) return null;
-  // A socket file nothing answers on was left by a supervisor that was killed.
-  if (process.platform !== "win32") rmSync(paths.control, { force: true });
-  return (await tryListen()) ? { server, sockets } : null;
+  // One that is just starting may not answer at once.
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  if (await connect(paths)) return null;
+  // On macOS and Linux a supervisor that was killed leaves its socket file behind. Another one
+  // starting now may have cleared it already and put its own there, which must stay. So the file is
+  // moved aside, and put back if it isn't the one that didn't answer.
+  const aside = `${paths.control}.${process.pid}`;
+  try {
+    if (left !== null && inode(paths.control) === left) {
+      renameSync(paths.control, aside);
+      if (inode(aside) !== left) {
+        renameSync(aside, paths.control);
+        return null;
+      }
+    }
+  } catch {
+    // The other one was quicker. Only one of them gets to listen.
+  }
+  const listening = await tryListen();
+  // Not before, or a new file could get the old one's number.
+  rmSync(aside, { force: true });
+  return listening ? { server, sockets } : null;
+}
+
+/** The number that tells a file from another one with the same name, or null if there is none. */
+function inode(file: string): number | null {
+  return process.platform === "win32"
+    ? null
+    : (statSync(file, { throwIfNoEntry: false })?.ino ?? null);
 }
 
 async function connect(paths: Paths): Promise<boolean> {
