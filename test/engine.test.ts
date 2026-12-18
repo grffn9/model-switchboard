@@ -393,6 +393,36 @@ test("on a per-model account, a limit pauses only the model that hit it, until i
   assert.equal((await engine.route(ask("Fix this bug"))).backend, "flash");
 });
 
+test("resuming one paused model leaves the account's other pauses alone", async () => {
+  const accounts = [makeAccount("agy", { limitScope: "model" })];
+  const backends = [
+    makeBackend({ id: "flash", account: "agy", skills: { code: 10 } }),
+    makeBackend({ id: "opus", account: "agy", skills: { code: 9 } }),
+  ];
+  const { engine, ledger } = setup(makeConfig(backends, accounts), {});
+  ledger.setModelCooldown("flash", NOW + 60_000, "Provider limit reached");
+  ledger.setModelCooldown("opus", NOW + 60_000, "Provider limit reached");
+
+  engine.resumeBackend("flash");
+  const [flash, opus] = engine.status().backends;
+  assert.equal(flash?.ready, true);
+  assert.equal(flash?.pausedUntil, null);
+  assert.equal(opus?.ready, false);
+  assert.equal(opus?.pausedUntil, NOW + 60_000);
+  assert.equal((await engine.route(ask("Fix this bug"))).backend, "flash");
+});
+
+test("resuming a model does not lift a pause of its whole account", () => {
+  const { engine, ledger } = setup(
+    makeConfig([makeBackend({ id: "flash", account: "agy" })], [makeAccount("agy")]),
+    {},
+  );
+  ledger.setModelCooldown("flash", NOW + 60_000, "Provider limit reached");
+  engine.setCooldown("agy", 60);
+  engine.resumeBackend("flash");
+  assert.equal(engine.status().backends[0]?.reason, "Paused by you");
+});
+
 test("an exhausted account is not routed to", async () => {
   const accounts = [
     makeAccount("a", { limits: [{ window: "day", requests: 1 }] }),

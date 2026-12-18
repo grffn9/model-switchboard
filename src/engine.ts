@@ -1300,4 +1300,10 @@ export class Engine {
     }
     this.deps.ledger.setCooldown(accountId, this.now() + minutes * 60_000, "Paused by you");
   }
+
+  /** Clears one backend's own pause. Its account's pause and its other models' pauses stay. */
+  resumeBackend(backendId: string): void {
+    if (!this.byId.has(backendId)) throw new RequestError(`Unknown backend: ${backendId}`);
+    this.deps.ledger.clearModelCooldowns([backendId]);
+  }
 }

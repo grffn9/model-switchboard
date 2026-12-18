@@ -197,6 +197,49 @@ test("status reads live usage before answering", async () => {
   }
 });
 
+test("resuming a backend clears only that backend's pause", async () => {
+  const pauseLedger = new UsageLedger(":memory:");
+  // A model the provider listed has a slash in its id.
+  const ids = ["main/flash-3.5", "opus"];
+  const engine = new Engine({
+    config: makeConfig(ids.map((id) => makeBackend({ id, skills: { chat: 8 } }))),
+    ledger: pauseLedger,
+    adapters: scriptedAdapters({}).adapters,
+    env: {},
+  });
+  const until = Date.now() + 3_600_000;
+  for (const id of ids) pauseLedger.setModelCooldown(id, until, "Provider limit reached");
+  const pauseServer = createServer(
+    engine,
+    undefined,
+    path.resolve(import.meta.dirname, "..", "public"),
+  );
+  await new Promise<void>((resolve) => pauseServer.listen(0, "127.0.0.1", resolve));
+  try {
+    const { port: pausePort } = pauseServer.address() as AddressInfo;
+    const resume = (backend?: string) =>
+      fetch(`http://localhost:${pausePort}/api/backends/resume`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ backend }),
+      });
+    const res = await resume("main/flash-3.5");
+    assert.equal(res.status, 200);
+    assert.deepEqual(await res.json(), { ok: true });
+    assert.equal(pauseLedger.modelCooldown("main/flash-3.5"), null);
+    assert.equal(pauseLedger.modelCooldown("opus")?.until, until);
+
+    const unknown = await resume("nope");
+    assert.equal(unknown.status, 400);
+    assert.match(((await unknown.json()) as { error: string }).error, /Unknown backend: nope/);
+    assert.equal((await resume()).status, 400);
+    assert.equal(pauseLedger.modelCooldown("opus")?.until, until);
+  } finally {
+    await new Promise((resolve) => pauseServer.close(resolve));
+    pauseLedger.close();
+  }
+});
+
 test("Check now re-reads an account's usage at once", async () => {
   const liveLedger = new UsageLedger(":memory:");
   let reads = 0;
