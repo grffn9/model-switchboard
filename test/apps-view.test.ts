@@ -13,6 +13,7 @@ import {
   goalAsked,
   goalLinks,
   goalStatus,
+  noteRepeatsDecision,
   openQuestions,
   queuedGoals,
   queueStale,
@@ -128,6 +129,57 @@ test("picking an option answers with what it means, and anything you add", () =>
   assert.equal(adviceAnswer(advice, "own", " Dollars. "), "Dollars.", "or your own answer");
   assert.equal(adviceAnswer(advice, "own", ""), "", "which the server asks you to write");
   assert.equal(adviceAnswer(advice, 7, "x"), "x", "an option that isn't there is your own");
+});
+
+test("an app's note is left out when it only repeats the decision of a question shown below", () => {
+  const laidOut = { ...question("a", true), advice };
+  const waiting = { ...app, note: `Waiting for you: ${advice.decision}`, questions: [laidOut] };
+  assert.equal(noteRepeatsDecision(waiting), true);
+  assert.equal(
+    noteRepeatsDecision({
+      ...waiting,
+      note: "Waiting for you: `Which currency trip costs are shown in` ",
+    }),
+    true,
+    "the way the note is shown, without backticks or stray spaces",
+  );
+  assert.equal(
+    noteRepeatsDecision({ ...waiting, questions: [question("b", false), laidOut] }),
+    true,
+    "whichever open question it repeats",
+  );
+});
+
+test("an app's note that says anything else still shows", () => {
+  const laidOut = { ...question("a", true), advice };
+  const waiting = { ...app, note: `Waiting for you: ${advice.decision}`, questions: [laidOut] };
+  assert.equal(noteRepeatsDecision({ ...waiting, note: null }), false, "no note");
+  assert.equal(noteRepeatsDecision({ ...waiting, note: "Building #3." }), false);
+  assert.equal(
+    noteRepeatsDecision({ ...waiting, note: `Waiting for you: ${advice.decision}, and #4 failed` }),
+    false,
+    "a note that adds to the decision",
+  );
+  assert.equal(
+    noteRepeatsDecision({ ...waiting, questions: [{ ...laidOut, answered: true }] }),
+    false,
+    "the question was answered, so it isn't shown",
+  );
+  assert.equal(
+    noteRepeatsDecision({ ...waiting, questions: [{ ...laidOut, advice: null }] }),
+    false,
+    "no options were laid out, so there's no decision line",
+  );
+  assert.equal(
+    noteRepeatsDecision({ ...waiting, questions: [question("a", true)] }),
+    false,
+    "options still being laid out",
+  );
+  assert.equal(
+    noteRepeatsDecision({ ...waiting, step: "draft" }),
+    false,
+    "a draft shows no questions",
+  );
 });
 
 test("the charter hints name the parts the orchestrator plans from", () => {

@@ -81,6 +81,7 @@ export function startNote(existing) {
  * @property {boolean} paused
  * @property {boolean} [existing]
  * @property {boolean} [writing] whether a model is writing a draft's charter
+ * @property {string | null} [note] what the app is doing or waiting on, in a line
  * @property {boolean} [charterWaiting] whether an edit of the charter waits to go into the repo
  * @property {string | null} [repo]
  * @property {string | null} [finalPr] the pull request for you to merge a finished app with
@@ -229,6 +230,28 @@ export function adviceState(question) {
   if (question.kind !== "charter") return null;
   if (question.advice === undefined) return "waiting";
   return question.advice ? "ready" : "none";
+}
+
+/**
+ * Text as a note shows it, for comparing: no backticks, and spaces run together.
+ * @param {string} text
+ */
+const flat = (text) => text.replaceAll("`", "").replace(/\s+/g, " ").trim();
+
+/**
+ * Whether the app's note only repeats what you're deciding in an open question shown below it,
+ * as the orchestrator's "Waiting for you: <decision>" does once options are laid out, so it can
+ * be left out. A note that says anything else isn't. Drafts show no questions.
+ * @param {App} app
+ * @returns {boolean}
+ */
+export function noteRepeatsDecision(app) {
+  if (!app.note || app.step === "draft") return false;
+  const said = flat(app.note.replace(/^\s*Waiting for you:/, ""));
+  return openQuestions(app).some(
+    (question) =>
+      adviceState(question) === "ready" && flat(question.advice?.decision ?? "") === said,
+  );
 }
 
 /**
