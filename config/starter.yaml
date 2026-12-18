@@ -1,0 +1,28 @@
+# What an installed copy starts from (see "Install" in README.md). It is config/switchboard.yaml
+# without what belongs to that setup: no repos for autopilot, no MCP servers, no monthly budgets and
+# no plan names, since none of those are yours yet.
+extends: switchboard
+
+mcpServers: []
+
+workspaces:
+  # Pick any folder with Browse in the folder menu.
+  roots: []
+
+autopilot:
+  enabled: false
+  repos: []
+
+apps:
+  folder: "~/switchboard-apps"
+
+accounts:
+  ghcp-pro: { label: GitHub Copilot }
+  gemini-pro: { label: Gemini (Antigravity) }
+  claude-max: { label: Claude plan }
+  claude-pro: { label: Second Claude plan }
+  codex: { label: ChatGPT (Codex) }
+  claude-api: { limits: [] }
+  gemini-api-paid: { limits: [] }
+  deepseek-api: { limits: [] }
+  openrouter: { limits: [] }

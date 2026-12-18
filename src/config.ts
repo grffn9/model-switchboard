@@ -2,9 +2,11 @@ import { readFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { ConfigError, parseConnections } from "model-backends";
+import { parse, stringify } from "yaml";
 import { APP_ADAPTERS } from "./adapters/index.ts";
 import { lockedEntry, MAX_PER_DAY, sameFolder } from "./autopilot.ts";
 import { mainCheckoutRoot } from "./checkout.ts";
+import { INSTALL_ROOT } from "./installed/root.ts";
 import { TASKS } from "./types.ts";
 import type { Backend } from "model-backends";
 import type {
@@ -19,15 +21,19 @@ import type {
 
 export { ConfigError };
 
+/** The app's own files. An update of an installed copy replaces them. */
 export const REPO_ROOT = path.resolve(import.meta.dirname, "..");
+/** Where .env and data/ are: the checkout, or the folder an installed copy never replaces. */
+export const USER_ROOT = INSTALL_ROOT ? path.join(INSTALL_ROOT, "user") : REPO_ROOT;
 
 let mainCheckout: string | undefined;
 /**
  * Where relative paths in the config resolve from: the main checkout, also when this runs from
- * a git worktree, so ".." is the folder your repos are in and not .claude/worktrees.
+ * a git worktree, so ".." is the folder your repos are in and not .claude/worktrees. An installed
+ * copy has no checkout, so they resolve from your own folder there.
  */
 export function checkoutRoot(): string {
-  mainCheckout ??= mainCheckoutRoot(REPO_ROOT);
+  mainCheckout ??= INSTALL_ROOT ? USER_ROOT : mainCheckoutRoot(REPO_ROOT);
   return mainCheckout;
 }
 
@@ -238,13 +244,46 @@ function parseApps(value: unknown, base: string): AppsConfig {
   };
 }
 
-export function loadConfig(env: Env = process.env): Config {
-  const file = path.resolve(REPO_ROOT, env.SWITCHBOARD_CONFIG || "config/switchboard.yaml");
+/**
+ * Reads a config file. One with `extends: <name>` starts from config/<name>.yaml in this app and
+ * replaces the sections it has itself, except that each account it lists only changes the fields
+ * it gives. So a config of your own keeps getting new models from updates.
+ */
+export function readConfigSource(file: string, seen: string[] = []): string {
   let source: string;
   try {
     source = readFileSync(file, "utf8");
   } catch {
     throw new ConfigError(`cannot read ${file}`);
   }
-  return parseConfig(source, env);
+  // The merge keys and aliases model-backends allows, which the shipped config uses.
+  const read = (yaml: string) =>
+    asRecord(parse(yaml, { merge: true, maxAliasCount: 1000 }) ?? {}, "config");
+  if (!/^extends\s*:/m.test(source)) return source;
+  const { extends: name, ...own } = read(source);
+  if (typeof name !== "string" || !/^[\w-]+$/.test(name)) {
+    throw new ConfigError(`extends in ${file} must name a file in config/, such as starter`);
+  }
+  const parent = path.join(REPO_ROOT, "config", `${name}.yaml`);
+  if (seen.includes(parent)) throw new ConfigError(`${file} extends itself`);
+  const base = read(readConfigSource(parent, [...seen, parent]));
+  const merged: Raw = { ...base, ...own };
+  if (own.accounts !== undefined) {
+    const accounts = { ...asRecord(base.accounts ?? {}, "accounts") };
+    for (const [id, fields] of Object.entries(asRecord(own.accounts, "accounts"))) {
+      accounts[id] = {
+        ...asRecord(accounts[id] ?? {}, `accounts.${id}`),
+        ...asRecord(fields, `accounts.${id}`),
+      };
+    }
+    merged.accounts = accounts;
+  }
+  return stringify(merged, { aliasDuplicateObjects: false });
+}
+
+export function loadConfig(env: Env = process.env): Config {
+  const file = env.SWITCHBOARD_CONFIG
+    ? path.resolve(USER_ROOT, env.SWITCHBOARD_CONFIG)
+    : path.join(REPO_ROOT, "config", INSTALL_ROOT ? "starter.yaml" : "switchboard.yaml");
+  return parseConfig(readConfigSource(file), env);
 }

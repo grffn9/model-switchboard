@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, test } from "node:test";
 import { checkBackend } from "model-backends";
 import { mainCheckoutRoot } from "../src/checkout.ts";
-import { checkoutRoot, ConfigError, parseConfig } from "../src/config.ts";
+import { checkoutRoot, ConfigError, parseConfig, readConfigSource } from "../src/config.ts";
 import { canWorkInFolder } from "../src/router.ts";
 import type { RoutedBackend } from "../src/types.ts";
 import { antFolder, removeAntFolders } from "./helpers.ts";
@@ -803,4 +803,42 @@ test("the shipped Ollama example works once uncommented, with its model from OLL
   const unset = find(withOllama());
   assert.ok(unset);
   assert.equal(checkBackend(unset, {}).reason, "No model configured");
+});
+
+const configFolder = path.join(import.meta.dirname, "..", "config");
+
+test("the starter config has every shipped model and nothing that belongs to another setup", () => {
+  const starter = parseConfig(readConfigSource(path.join(configFolder, "starter.yaml")), {});
+  const full = parseConfig(readConfigSource(path.join(configFolder, "switchboard.yaml")), {});
+  assert.deepEqual(starter.backends, full.backends);
+  assert.deepEqual(starter.router, full.router);
+  assert.deepEqual([...starter.accounts.keys()], [...full.accounts.keys()]);
+  assert.equal(starter.autopilot.enabled, false);
+  assert.deepEqual(starter.autopilot.repos, []);
+  assert.deepEqual(starter.mcpServers, []);
+  assert.deepEqual(starter.workspaces.roots, []);
+  // A budget here would show as a cap you set, when you never did.
+  for (const [id, account] of starter.accounts) {
+    assert.deepEqual(account.limits ?? [], [], `${id} has a limit`);
+  }
+});
+
+test("a config that extends another replaces its sections and only the account fields it gives", (t) => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "switchboard-config-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, "mine.yaml");
+  writeFileSync(
+    file,
+    "extends: starter\nautopilot:\n  enabled: true\naccounts:\n  claude-api:\n    label: Work key\n",
+  );
+  const mine = parseConfig(readConfigSource(file), {});
+  assert.equal(mine.autopilot.enabled, true);
+  assert.equal(mine.accounts.get("claude-api")?.label, "Work key");
+  assert.equal(mine.accounts.get("claude-api")?.kind, "api");
+  assert.ok(mine.backends.length > 0);
+
+  writeFileSync(file, "extends: ../../secrets\n");
+  assert.throws(() => readConfigSource(file), ConfigError);
+  writeFileSync(file, "extends: nothing-here\n");
+  assert.throws(() => readConfigSource(file), /cannot read/);
 });
