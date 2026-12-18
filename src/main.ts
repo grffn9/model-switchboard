@@ -14,7 +14,14 @@ import { Autopilot } from "./autopilot.ts";
 import { CallEfforts } from "./call-efforts.ts";
 import { credentialLine } from "./claude-credentials.ts";
 import { execText, gitInTurn, shellCheck } from "./commands.ts";
-import { checkoutRoot, ConfigError, loadConfig, REPO_ROOT, USER_ROOT } from "./config.ts";
+import {
+  checkoutRoot,
+  ConfigError,
+  loadConfig,
+  loadConfigAsync,
+  REPO_ROOT,
+  USER_ROOT,
+} from "./config.ts";
 import { Engine } from "./engine.ts";
 import { EnvFile } from "./env-file.ts";
 import { PriceList } from "./pricing.ts";
@@ -96,7 +103,7 @@ async function main(): Promise<void> {
       process.env,
       path.join(REPO_ROOT, ".env.example"),
     ),
-    loadConfig: () => loadConfig(),
+    loadConfig: () => loadConfigAsync(),
     env: process.env,
     hasCommand: (command) => findCommand(command) !== null,
     platform: process.platform,

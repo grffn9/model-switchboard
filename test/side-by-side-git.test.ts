@@ -237,7 +237,7 @@ test("three goals built at once all merge, the two that conflict included", asyn
     env,
     atOnce: 3,
   });
-  orchestrator.create({
+  await orchestrator.create({
     name: "Trip planner",
     charter: "A trip.\n\n## Done when\n- It's planned.",
   });

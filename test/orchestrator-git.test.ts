@@ -163,7 +163,7 @@ test("against real git, only main's own commits and your answers reach main, onc
     env,
   };
   const orchestrator = new Orchestrator(deps);
-  orchestrator.create({
+  await orchestrator.create({
     name: "Trip planner",
     charter: "A trip planner.\n\n## Done when\n- Stops.",
   });
@@ -380,7 +380,7 @@ test("against real git, an epic in a repo of yours leaves your checkout exactly 
     worktrees,
     env,
   });
-  orchestrator.create({ name: "Share", charter: "Share a trip.", folder });
+  await orchestrator.create({ name: "Share", charter: "Share a trip.", folder });
   await orchestrator.idle();
   const app = orchestrator.view().apps[0] as App;
   assert.equal(app.step, "done", app.note);

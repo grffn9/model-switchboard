@@ -140,7 +140,7 @@ export interface SetupDeps {
   settings: SettingsStore;
   envFile: EnvFile;
   /** Reads the config again, so saved values expand into it. */
-  loadConfig: () => Config;
+  loadConfig: () => Config | Promise<Config>;
   env: Env;
   hasCommand: (command: string) => boolean;
   platform: NodeJS.Platform;
@@ -157,6 +157,8 @@ export interface SetupDeps {
  */
 export class SetupService {
   private config: Config;
+  /** Counts config reloads, so one that finishes after a newer one isn't applied over it. */
+  private reloads = 0;
   private readonly deps: SetupDeps;
 
   constructor(config: Config, deps: SetupDeps) {
@@ -233,7 +235,10 @@ export class SetupService {
       throw new RequestError(error instanceof Error ? error.message : "Could not save");
     }
     // Values such as a sign-in folder expand into the config, so it is read again.
-    this.config = this.deps.loadConfig();
+    const reload = ++this.reloads;
+    const config = await this.deps.loadConfig();
+    if (reload !== this.reloads) return this.view();
+    this.config = config;
     this.deps.engine.setConfig(this.config);
     await this.deps.mcp.setServers(this.servers());
     return this.view();

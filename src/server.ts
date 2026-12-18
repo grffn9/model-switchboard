@@ -221,7 +221,11 @@ export function createServer(
     }
     if (key === "POST /api/apps") {
       const { name, charter, folder, draft } = await readJson(req);
-      return sendJson(res, 200, apps.create({ name, charter, folder, draft: draft === true }));
+      return sendJson(
+        res,
+        200,
+        await apps.create({ name, charter, folder, draft: draft === true }),
+      );
     }
     const match = url.match(
       /^\/api\/apps\/([a-z0-9-]+)\/(answer|charter|pause|recheck|remove|save|start|write)$/,
@@ -234,10 +238,10 @@ export function createServer(
     const body = await readJson(req);
     if (action === "save") {
       const { name, charter, folder, was } = body;
-      return sendJson(res, 200, apps.saveDraft(id, { name, charter, folder, was }));
+      return sendJson(res, 200, await apps.saveDraft(id, { name, charter, folder, was }));
     }
     if (action === "write") return sendJson(res, 200, apps.writeCharter(id, body.idea));
-    if (action === "start") return sendJson(res, 200, apps.startDraft(id));
+    if (action === "start") return sendJson(res, 200, await apps.startDraft(id));
     if (action === "charter") {
       const { charter, was } = body;
       return sendJson(res, 200, await apps.editCharter(id, { charter, was }));
