@@ -1,10 +1,18 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { Engine, RequestError } from "../src/engine.ts";
-import { classifyFailure, LiveUsage, LiveUsageError, RateLimitError } from "model-backends";
+import {
+  classifyFailure,
+  createCliAdapter,
+  LiveUsage,
+  LiveUsageError,
+  RateLimitError,
+} from "model-backends";
+import type { SpawnFn } from "model-backends";
 import type { McpHub } from "../src/mcp.ts";
 import { PriceList } from "../src/pricing.ts";
 import { BackendError } from "../src/types.ts";
@@ -577,6 +585,42 @@ test("attachments only route to backends that can read them", async () => {
     attachments: [{ name: "a.png", mime: "image/png", data: "AA==" }],
   });
   assert.equal(decision.backend, "eyes");
+});
+
+test("Codex gets images it can read, and any other file ends up with a backend that reads it", async () => {
+  // The real CLI adapter decides what Codex can read; a fake CLI answers in Codex's JSON.
+  const answer = JSON.stringify({
+    type: "item.completed",
+    item: { type: "agent_message", text: "from codex" },
+  });
+  const spawnFn = ((_command, _args, options) =>
+    spawn(process.execPath, ["-e", `console.log(${JSON.stringify(answer)})`], options)) as SpawnFn;
+  const codex = makeBackend({ id: "codex", adapter: "codex", skills: { chat: 10, vision: 9 } });
+  const api = makeBackend({
+    id: "api",
+    account: "api",
+    skills: { chat: 5, vision: 6, document: 6 },
+  });
+  const send = async (name: string, mime: string) => {
+    const { engine, calls } = setup(
+      makeConfig([codex, api], [makeAccount("main"), makeAccount("api")]),
+      {
+        codex: (input) => createCliAdapter(spawnFn)(codex, input),
+        api: replies("from api"),
+      },
+    );
+    const events = await collect(engine, {
+      messages: [{ role: "user", content: "what is this?" }],
+      attachments: [{ name, mime, data: "AA==" }],
+    });
+    return { tried: calls.map((call) => call.backend), output: outputOf(events) };
+  };
+  assert.deepEqual(await send("a.png", "image/png"), { tried: ["codex"], output: "from codex" });
+  assert.deepEqual(await send("a.heic", "image/heic"), {
+    tried: ["codex", "api"],
+    output: "from api",
+  });
+  assert.deepEqual(await send("a.pdf", "application/pdf"), { tried: ["api"], output: "from api" });
 });
 
 test("a slash prompt from MCP is injected before routing", async () => {
