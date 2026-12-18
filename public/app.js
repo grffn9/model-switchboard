@@ -32,7 +32,7 @@ import {
   pastedImages,
   thumbnailSource,
 } from "./paste.js";
-import { EFFORT_LABELS, addToReply, emptyReply, replyMeta } from "./reply.js";
+import { EFFORT_LABELS, addToReply, callEffortText, emptyReply, replyMeta } from "./reply.js";
 import { tokensBlock } from "./tokens.js";
 import { createSetup, isPickable, modelOptionsKey } from "./setup.js";
 import {
@@ -658,6 +658,7 @@ function renderRecent(status) {
       el("td", "", call.backend),
       el("td", "", call.task),
       el("td", "", call.status),
+      recentEffortCell(call),
       el(
         "td",
         "num",
@@ -666,6 +667,14 @@ function renderRecent(status) {
     );
     body.append(row);
   }
+}
+
+/** The effort a recent call ran at, and why there is none when there isn't. */
+function recentEffortCell(call) {
+  const { text, title } = callEffortText(call);
+  const cell = el("td", "", text);
+  if (title) cell.title = title;
+  return cell;
 }
 
 /** The credit Artificial Analysis's terms ask for wherever its numbers show. */
