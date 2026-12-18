@@ -627,7 +627,11 @@ async function hold(root: string, file: string): Promise<() => Promise<void>> {
     child.kill("SIGKILL");
     await once(child, "exit");
   };
-  stops.set(root, end);
+  const others = stops.get(root);
+  stops.set(root, async () => {
+    await end();
+    await others?.();
+  });
   return end;
 }
 
@@ -646,10 +650,12 @@ test("a version that can't be fully removed yet isn't left in part under its own
     "the next check would start what is left of it",
   );
   await end();
-  // The next start removes what was left.
-  it.updater.start();
-  it.updater.stop();
-  assert.deepEqual(readdirSync(paths.versions), ["1.0.0"]);
+  // A later start removes what was left. Windows can need a moment to let go of it.
+  await until(() => {
+    it.updater.start();
+    it.updater.stop();
+    return readdirSync(paths.versions).join() === "1.0.0";
+  }, "the rest is removed");
 });
 
 test("starting removes versions that are neither running nor the one to go back to", (t) => {
@@ -697,6 +703,25 @@ test("installing again works while something still runs the Node it replaces", a
   assert.equal(readFileSync(paths.node, "utf8"), "node");
   assert.deepEqual(readCurrent(paths.current), current("1.2.3"));
 });
+
+test(
+  "a reinstall that can't replace the Node leaves the version there was in place",
+  {
+    skip: process.platform !== "win32" && "only Windows holds on to a program in use",
+  },
+  async (t) => {
+    const root = tempRoot(t);
+    const source = unpacked(tempRoot(t));
+    const paths = installPaths(root);
+    writeCurrent(paths.current, current("1.0.0"));
+    await hold(root, paths.node);
+    await hold(root, `${paths.node}.old`);
+    assert.throws(() => placeFiles(root, source), /EPERM|EBUSY|EACCES/);
+    assert.equal(statSync(paths.node).size, statSync(process.execPath).size);
+    assert.equal(existsSync(`${paths.node}.new`), false);
+    assert.deepEqual(readCurrent(paths.current), current("1.0.0"));
+  },
+);
 
 test("what Setup unpacked in place stays there, also through a link to another drive", (t) => {
   const real = tempRoot(t);
@@ -843,14 +868,18 @@ for (const how of ["a session", "POST /api/run"]) {
     const folder = path.join(root, "project");
     mkdirSync(folder);
     mkdirSync(paths.user);
-    // An agent that works without a word, behind the kind of script npm installs a CLI as.
+    // An agent behind the kind of script npm installs a CLI as. One works without a word. The other
+    // says what it does all the while, also as it's being ended.
+    const step = { id: "1", type: "command_execution", command: "x" };
+    const says = `console.log(${JSON.stringify(JSON.stringify({ type: "item.started", item: step }))})`;
     const pidFile = path.join(folder, "agent.pid");
     const agent = path.join(root, "agent.mjs");
     writeFileSync(
       agent,
       `import { writeFileSync } from "node:fs";
 writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));
-setInterval(() => {}, 1000);`,
+process.stdout.on("error", () => {});
+setInterval(() => ${how === "a session" ? "{}" : says}, 20);`,
     );
     const cli = path.join(root, process.platform === "win32" ? "agent.cmd" : "agent.sh");
     writeFileSync(
@@ -903,7 +932,10 @@ backends:
     }
     await until(() => existsSync(pidFile) && readFileSync(pidFile, "utf8") !== "", "it works");
     const pid = Number(readFileSync(pidFile, "utf8"));
-    t.after(() => {
+    // If it's still there, it goes before its folder does.
+    const others = stops.get(root);
+    stops.set(root, async () => {
+      await others?.();
       if (!runs(pid)) return;
       if (process.platform === "win32") spawnSync("taskkill", ["/pid", String(pid), "/T", "/F"]);
       else process.kill(pid, "SIGKILL");

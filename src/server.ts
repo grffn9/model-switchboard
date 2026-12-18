@@ -117,7 +117,8 @@ async function streamRun(engine: Engine, body: unknown, res: ServerResponse): Pr
     ...SECURITY_HEADERS,
   });
   for await (const event of engine.run(body as RunRequest, controller.signal)) {
-    if (res.destroyed) break;
+    // Read on to the end, which comes once the agent has ended. Leaving here wouldn't wait for it.
+    if (res.destroyed) continue;
     res.write(`${JSON.stringify(event)}\n`);
   }
   res.end();
