@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { once } from "node:events";
 import { existsSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -22,6 +23,36 @@ async function answers(url: string): Promise<boolean> {
     (response) => response.ok,
     () => false,
   );
+}
+
+/** Runs something with the installed Node, as a click in the Start menu does while it waits. */
+async function holdNode(): Promise<() => Promise<void>> {
+  const child = spawn(paths.node, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+  await once(child, "spawn");
+  return async () => {
+    child.kill();
+    await once(child, "exit");
+  };
+}
+
+/** Runs the Windows Setup program again while the Node it has to replace is in use. */
+async function setupInUse(): Promise<void> {
+  const setup = path.join(import.meta.dirname, "..", "dist", "ModelSwitchboard-Setup.exe");
+  const run = () =>
+    spawnSync(setup, ["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"], {
+      stdio: "ignore",
+      timeout: 240_000,
+    }).status;
+  const first = await holdNode();
+  assert.equal(run(), 0, "Setup failed while its Node was in use");
+  assert.ok(existsSync(`${paths.node}.old`), "the Node in use wasn't moved aside");
+  assert.ok(await whenReady(root), "the dashboard didn't start after that");
+  // Now the one moved aside is in use too, so there's nowhere to put this one.
+  const second = await holdNode();
+  assert.notEqual(run(), 0, "Setup didn't say that it failed");
+  await Promise.all([first(), second()]);
+  assert.equal(run(), 0, "Setup failed once nothing was in use");
+  assert.ok(await whenReady(root), "the dashboard didn't start in the end");
 }
 
 const what = process.argv[2];
@@ -48,10 +79,12 @@ if (what === "installed") {
     startInBackground(root);
   }
   assert.equal(await whenReady(root), url, "it didn't start again");
+  if (process.platform === "win32") await setupInUse();
   console.log(`Installed in ${root} and running at ${url}`);
 } else if (what === "removed") {
   assert.equal(await answers("http://localhost:4319/"), false, "the dashboard still runs");
-  for (const gone of [paths.versions, paths.node, paths.supervisor, paths.current]) {
+  const old = `${paths.node}.old`;
+  for (const gone of [paths.versions, paths.node, old, paths.supervisor, paths.current]) {
     assert.equal(existsSync(gone), false, `${gone} is still there`);
   }
   for (const { file } of systemEntries(root)) {

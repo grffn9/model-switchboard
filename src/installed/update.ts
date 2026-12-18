@@ -237,7 +237,7 @@ export class Updater {
     }
   }
 
-  /** Removes versions that are neither running nor the one to go back to. */
+  /** Removes versions that are neither running nor the one to go back to, and a replaced Node. */
   private prune(): void {
     const current = readCurrent(this.paths.current);
     if (!current) return;
@@ -255,6 +255,11 @@ export class Updater {
       } catch {
         // Still in use, as Windows does with a program that just ended. The next start tries again.
       }
+    }
+    try {
+      rmSync(`${this.paths.node}.old`, { force: true });
+    } catch {
+      // The same.
     }
   }
 }

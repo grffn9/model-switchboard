@@ -687,6 +687,17 @@ test("installing again replaces the app and leaves your files alone", (t) => {
   assert.deepEqual(readCurrent(paths.current), current("1.2.3"));
 });
 
+test("installing again works while something still runs the Node it replaces", async (t) => {
+  const root = tempRoot(t);
+  const source = unpacked(tempRoot(t));
+  const paths = installPaths(root);
+  // As a click in the Start menu does for up to 2 minutes when the dashboard doesn't start.
+  await hold(root, paths.node);
+  assert.equal(placeFiles(root, source), "1.2.3");
+  assert.equal(readFileSync(paths.node, "utf8"), "node");
+  assert.deepEqual(readCurrent(paths.current), current("1.2.3"));
+});
+
 test("what Setup unpacked in place stays there, also through a link to another drive", (t) => {
   const real = tempRoot(t);
   const root = path.join(tempRoot(t), "AppData");
