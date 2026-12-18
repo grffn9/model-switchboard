@@ -9,7 +9,7 @@
       "enabled": false
     },
     {
-      "description": "package.json pins model-backends to a release tag, so Renovate opens a PR when a newer vX.Y.Z tag is pushed there. The repo's .npmrc (allow-git=root) lets Renovate update the lockfile.",
+      "description": "package.json pins model-backends to a release tag, so Renovate opens a PR for each new release. Pin a commit instead and it follows the main branch. The repo's .npmrc (allow-git=root) lets Renovate update the lockfile.",
       "matchDepNames": ["model-backends"],
       "enabled": true
     }
