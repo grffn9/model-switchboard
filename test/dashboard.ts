@@ -1,0 +1,220 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import path from "node:path";
+import { mock, type TestContext } from "node:test";
+import { setImmediate as nextTurn } from "node:timers/promises";
+import { Window } from "happy-dom";
+import type { AutopilotView } from "../src/autopilot.ts";
+import type { Engine } from "../src/engine.ts";
+import type { AppsView } from "../src/orchestrator.ts";
+import type { Session } from "../src/sessions.ts";
+import type { SetupView } from "../src/setup.ts";
+import type { RunEvent } from "../src/types.ts";
+
+const PAGE = path.resolve(import.meta.dirname, "../public/index.html");
+
+export type Status = ReturnType<Engine["status"]>;
+export type StatusBackend = Status["backends"][number];
+
+/** Answers one request: JSON to send back, or a Response for anything else. */
+type Route = (body: unknown, signal: AbortSignal | undefined) => unknown;
+
+interface SentRequest {
+  /** Method and path, without the query, such as "POST /api/sessions". */
+  key: string;
+  body: unknown;
+}
+
+const IDLE_AUTOPILOT: AutopilotView = {
+  enabled: false,
+  paused: false,
+  checking: false,
+  lastPollAt: null,
+  error: null,
+  repos: [],
+  running: 0,
+  maxRunning: 1,
+  startedToday: 0,
+  maxPerDay: 5,
+  builds: [],
+};
+const NO_APPS: AppsView = { folder: "", apps: [] };
+const SETUP_DONE: SetupView = {
+  complete: true,
+  instructions: "",
+  envFile: ".env",
+  providers: [],
+  mcpServers: [],
+};
+
+/** A run's events, which the test sends one at a time as the server would stream them. */
+export class RunStream {
+  private controller!: ReadableStreamDefaultController<Uint8Array>;
+  private readonly body = new ReadableStream<Uint8Array>({
+    start: (controller) => {
+      this.controller = controller;
+    },
+  });
+
+  /** The route for GET /api/sessions/:id/events. */
+  readonly route: Route = (_body, signal) => {
+    signal?.addEventListener("abort", () => this.controller.error(signal.reason));
+    return new Response(this.body);
+  };
+
+  send(event: RunEvent): void {
+    this.controller.enqueue(new TextEncoder().encode(`${JSON.stringify(event)}\n`));
+  }
+
+  end(): void {
+    this.controller.close();
+  }
+}
+
+export interface DashboardOptions {
+  status: Status;
+  /** What the server has saved. Change a session here to change what the next load returns. */
+  sessions?: Session[];
+  /** The address's hash: the id of the session to open. */
+  hash?: string;
+  /** Extra routes by "METHOD /path", over the ones that only load the page. */
+  routes?: Record<string, Route>;
+}
+
+export class Dashboard {
+  readonly document: Document;
+  readonly window: Window;
+  private readonly requests: SentRequest[] = [];
+  private readonly unstubbed: string[] = [];
+  private readonly options: DashboardOptions;
+
+  constructor(window: Window, options: DashboardOptions) {
+    this.window = window;
+    // Typed as the browser's own document, which is what app.js is written against.
+    this.document = window.document as unknown as Document;
+    this.options = options;
+  }
+
+  /** Stands in for the browser's fetch. A request no route answers fails the test. */
+  readonly fetch = async (url: string, init: RequestInit = {}): Promise<Response> => {
+    const { pathname } = new URL(url, this.window.location.href);
+    const key = `${init.method ?? "GET"} ${pathname}`;
+    const body: unknown = typeof init.body === "string" ? JSON.parse(init.body) : undefined;
+    this.requests.push({ key, body });
+    const route = this.options.routes?.[key] ?? this.pageRoute(key);
+    if (!route) {
+      this.unstubbed.push(key);
+      return Response.json({ error: `No route for ${key}` }, { status: 404 });
+    }
+    const reply = route(body, init.signal ?? undefined);
+    return reply instanceof Response ? reply : Response.json(reply);
+  };
+
+  private pageRoute(key: string): Route | undefined {
+    const { status, sessions = [] } = this.options;
+    const session = sessions.find(({ id }) => key === `GET /api/sessions/${id}`);
+    if (session) return () => session;
+    const routes: Record<string, Route> = {
+      "GET /api/status": () => status,
+      "GET /api/autopilot": () => IDLE_AUTOPILOT,
+      "GET /api/apps": () => NO_APPS,
+      "GET /api/setup": () => SETUP_DONE,
+      "GET /api/sessions": () => ({ sessions }),
+    };
+    return routes[key];
+  }
+
+  /** The bodies posted to a path, oldest first. */
+  posted(pathname: string): unknown[] {
+    return this.requests.filter(({ key }) => key === `POST ${pathname}`).map(({ body }) => body);
+  }
+
+  /**
+   * Waits until the page has handled every answer. The stubbed server answers from memory, so
+   * the page is done once a turn of the event loop passes without it asking for anything more.
+   */
+  async settled(): Promise<void> {
+    let seen: number;
+    do {
+      seen = this.requests.length;
+      await nextTurn();
+    } while (this.requests.length !== seen);
+    assert.deepEqual(this.unstubbed, [], "every request the page makes has a route");
+  }
+
+  /** The one element that matches, so a missing or repeated one fails the test. */
+  get<T extends Element = HTMLElement>(selector: string, within: ParentNode = this.document): T {
+    const found = this.all<T>(selector, within);
+    assert.equal(found.length, 1, `one element matches ${selector}`);
+    return found[0] as T;
+  }
+
+  /** Every element that matches, in page order. */
+  all<T extends Element = HTMLElement>(selector: string, within: ParentNode = this.document): T[] {
+    return Array.from(within.querySelectorAll<T>(selector));
+  }
+
+  /** Picks an option the way you would, so the page hears about it. */
+  pick(select: HTMLSelectElement, value: string): void {
+    const option = Array.from(select.options).find((entry) => entry.value === value);
+    assert.ok(option && !option.disabled && !select.disabled, `${value} can be picked`);
+    select.value = value;
+    const change = new this.window.Event("change", { bubbles: true });
+    select.dispatchEvent(change as unknown as Event);
+  }
+
+  press(target: HTMLElement, key: string, options: { shiftKey?: boolean } = {}): void {
+    const event = new this.window.KeyboardEvent("keydown", {
+      key,
+      bubbles: true,
+      cancelable: true,
+      ...options,
+    });
+    target.dispatchEvent(event as unknown as Event);
+  }
+}
+
+let opened = 0;
+
+/**
+ * Loads public/index.html and runs public/app.js on it, against a stubbed server. The page is
+ * closed when the test ends. Only one can be open at a time, since app.js uses the globals a
+ * browser gives it.
+ */
+export async function openDashboard(t: TestContext, options: DashboardOptions): Promise<Dashboard> {
+  const hash = options.hash ? `#${options.hash}` : "";
+  const window = new Window({ url: `http://localhost/${hash}` });
+  const page = new Dashboard(window, options);
+  const globals: Record<string, unknown> = {
+    window,
+    document: window.document,
+    location: window.location,
+    history: window.history,
+    localStorage: window.localStorage,
+    fetch: page.fetch,
+  };
+  const before = Object.keys(globals).map(
+    (name) => [name, Object.getOwnPropertyDescriptor(globalThis, name)] as const,
+  );
+  // app.js polls from the moment it loads. Mocked, the polls never fire or keep the test alive.
+  mock.timers.enable({ apis: ["setInterval"] });
+  t.after(async () => {
+    // Whatever the page is still doing needs the globals, so it finishes before they go.
+    await page.settled().finally(async () => {
+      mock.timers.reset();
+      for (const [name, descriptor] of before) {
+        if (descriptor) Object.defineProperty(globalThis, name, descriptor);
+        else Reflect.deleteProperty(globalThis, name);
+      }
+      await window.happyDOM.close();
+    });
+  });
+  for (const [name, value] of Object.entries(globals)) {
+    Object.defineProperty(globalThis, name, { value, configurable: true, writable: true });
+  }
+  window.document.write(readFileSync(PAGE, "utf8"));
+  // app.js sets the page up as it is imported, so each page needs its own copy of the module.
+  await import(`../public/app.js?page=${++opened}`);
+  await page.settled();
+  return page;
+}

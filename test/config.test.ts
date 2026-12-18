@@ -7,6 +7,8 @@ import { afterEach, test } from "node:test";
 import { checkBackend } from "model-backends";
 import { mainCheckoutRoot } from "../src/checkout.ts";
 import { checkoutRoot, ConfigError, parseConfig } from "../src/config.ts";
+import { canWorkInFolder } from "../src/router.ts";
+import type { RoutedBackend } from "../src/types.ts";
 import { antFolder, removeAntFolders } from "./helpers.ts";
 
 afterEach(removeAntFolders);
@@ -230,6 +232,13 @@ test("Claude backends offer the effort levels each Claude model accepts", () => 
   }
 });
 
+/** A backend's scores apart from vision, which depends on whether its adapter can send images. */
+function textSkills(backend?: RoutedBackend) {
+  const skills = { ...backend?.skills };
+  delete skills.vision;
+  return skills;
+}
+
 test("Codex models run at every effort level Codex accepts, rated as on Copilot", () => {
   const backends = parseConfig(shipped, {}).backends;
   const codex = backends.filter((backend) => backend.account === "codex");
@@ -239,7 +248,7 @@ test("Codex models run at every effort level Codex accepts, rated as on Copilot"
     const copilot = backends.find(
       (entry) => entry.adapter === "copilot" && entry.model === backend.model,
     );
-    assert.deepEqual(backend.skills, copilot?.skills, backend.id);
+    assert.deepEqual(textSkills(backend), textSkills(copilot), backend.id);
     assert.equal(backend.speed, copilot?.speed, backend.id);
   }
 });
@@ -250,10 +259,10 @@ function gptRating(model: string) {
   assert.ok(backends.length > 0, model);
   const [first] = backends;
   for (const backend of backends) {
-    assert.deepEqual(backend.skills, first?.skills, backend.id);
+    assert.deepEqual(textSkills(backend), textSkills(first), backend.id);
     assert.equal(backend.speed, first?.speed, backend.id);
   }
-  return { skills: first?.skills ?? {}, speed: first?.speed ?? 0 };
+  return { skills: textSkills(first), speed: first?.speed ?? 0 };
 }
 
 /** Every skill of `lower` is at most `higher`'s, and at least one is below it. */
@@ -280,16 +289,32 @@ test("Astra out-rates Sol and Sol runs faster, as OpenAI describes them", () => 
   }
 });
 
+/** Codex's catalog calls these "previous generation" or "legacy" next to their successors. */
+const SUCCESSORS = [
+  ["gpt-6.1-sol", "gpt-6.2-sol"],
+  ["gpt-6-sol", "gpt-6.1-sol"],
+  ["gpt-5.6-sol", "gpt-6-sol"],
+  ["gpt-6-astra", "gpt-6.2-astra"],
+  ["gpt-5.6-terra", "gpt-6.1-terra"],
+  ["gpt-5.6-luna", "gpt-6-luna"],
+] as const;
+
+test("Codex is the only CLI that takes images, and takes no other files", () => {
+  const { backends } = parseConfig(shipped, {});
+  for (const backend of backends.filter(canWorkInFolder)) {
+    const { vision = 0, document, audio } = backend.skills;
+    assert.equal(vision > 0, backend.adapter === "codex", backend.id);
+    assert.deepEqual([document, audio], [undefined, undefined], backend.id);
+  }
+  const vision = (model: string) =>
+    backends.find((backend) => backend.id === `codex-${model}`)?.skills.vision ?? 0;
+  for (const [older, newer] of SUCCESSORS) {
+    assert.ok(vision(older) <= vision(newer), `${older} vision > ${newer}`);
+  }
+});
+
 test("an older GPT model never out-rates the one that replaced it", () => {
-  // Codex's catalog calls these "previous generation" or "legacy" next to their successors.
-  for (const [older, newer] of [
-    ["gpt-6.1-sol", "gpt-6.2-sol"],
-    ["gpt-6-sol", "gpt-6.1-sol"],
-    ["gpt-5.6-sol", "gpt-6-sol"],
-    ["gpt-6-astra", "gpt-6.2-astra"],
-    ["gpt-5.6-terra", "gpt-6.1-terra"],
-    ["gpt-5.6-luna", "gpt-6-luna"],
-  ] as const) {
+  for (const [older, newer] of SUCCESSORS) {
     const low = gptRating(older).skills;
     const high = gptRating(newer).skills;
     for (const [task, score] of Object.entries(low)) {
@@ -486,9 +511,10 @@ test("accounts can read live usage from their provider", () => {
   });
   assert.deepEqual(usage('{ source: claude, configDir: "${DIR}" }'), { source: "claude" });
   assert.deepEqual(usage('{ source: codex, configDir: "${CODEX_HOME}" }'), { source: "codex" });
+  assert.deepEqual(usage("{ source: antigravity }"), { source: "antigravity" });
   assert.throws(
     () => usage("{ source: openai }"),
-    /liveUsage.source must be copilot, claude or codex/,
+    /liveUsage.source must be copilot, claude, codex or antigravity/,
   );
 });
 
@@ -520,7 +546,7 @@ test("the Codex account is named for the ChatGPT Pro plan it signs in with", () 
   assert.equal(codex?.kind, "subscription");
 });
 
-test("the shipped config reads live usage for Copilot, Codex and the Claude subscriptions", () => {
+test("the shipped config reads live usage for every subscription", () => {
   const accounts = parseConfig(shipped, { CLAUDE_PRO_CONFIG_DIR: "profiles/pro" }).accounts;
   assert.deepEqual(accounts.get("codex")?.liveUsage, { source: "codex" });
   assert.deepEqual(parseConfig(shipped, { CODEX_HOME: "c" }).accounts.get("codex")?.liveUsage, {
@@ -528,6 +554,7 @@ test("the shipped config reads live usage for Copilot, Codex and the Claude subs
     configDir: "c",
   });
   assert.deepEqual(accounts.get("ghcp-pro")?.liveUsage, { source: "copilot" });
+  assert.deepEqual(accounts.get("gemini-pro")?.liveUsage, { source: "antigravity" });
   assert.deepEqual(accounts.get("claude-max")?.liveUsage, { source: "claude" });
   assert.deepEqual(accounts.get("claude-pro")?.liveUsage, {
     source: "claude",
@@ -747,4 +774,33 @@ test("the shipped config has autopilot on with its caps, set up with each repo's
       autoMerge: false,
     },
   ]);
+});
+
+/** The shipped config with its commented-out Ollama account and backend turned on. */
+function withOllama(): string {
+  const lines = shipped.split(/\r?\n/);
+  for (const first of ["  # ollama:", "  # - id: ollama"]) {
+    const start = lines.indexOf(first);
+    assert.ok(start >= 0, first);
+    for (let at = start; lines[at]?.startsWith("  # "); at++) {
+      lines[at] = `  ${lines[at]?.slice(4)}`;
+    }
+  }
+  return lines.join("\n");
+}
+
+test("the shipped Ollama example works once uncommented, with its model from OLLAMA_MODEL", () => {
+  const find = (source: string, env = {}) =>
+    parseConfig(source, env).backends.find((backend) => backend.id === "ollama");
+  assert.equal(find(shipped), undefined, "commented out as shipped");
+  const ollama = find(withOllama(), { OLLAMA_MODEL: "my-model" });
+  assert.equal(ollama?.adapter, "openai");
+  assert.equal(ollama?.baseUrl, "http://localhost:11434/v1");
+  assert.equal(ollama?.apiKeyEnv, undefined);
+  assert.equal(ollama?.model, "my-model");
+  assert.equal(ollama?.trust, "high");
+  // No default, since nothing says which models are pulled.
+  const unset = find(withOllama());
+  assert.ok(unset);
+  assert.equal(checkBackend(unset, {}).reason, "No model configured");
 });

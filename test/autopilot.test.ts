@@ -1051,6 +1051,25 @@ test("a draft PR's alert links the PR, and a ready PR doesn't alert", async () =
   assert.deepEqual(readies, []);
 });
 
+test("a goal handed back to refine alerts you, with no build output", async () => {
+  const failing = { ok: false, code: 2, output: "Error: broken" };
+  const { deps, run } = setup({ checks: [failing, failing, failing] });
+  const raised = recordAlerts(deps);
+  const build = await run();
+  assert.equal(build.state, "refine-goal");
+  assert.equal(raised.length, 1);
+  assert.match(raised[0]?.alert.message ?? "", /^Its goal is back with you to refine\. The issue/);
+  assert.ok(!JSON.stringify(raised).includes("broken"));
+});
+
+test("a build of an app's goal doesn't alert, since the app asks you itself", async () => {
+  const { autopilot, deps } = setup({ github: { commits: 0 } });
+  const raised = recordAlerts(deps);
+  const build = await autopilot.buildIssue(deps.config.repos[0] as AutopilotRepo, 12);
+  assert.equal(build?.state, "needs-you");
+  assert.deepEqual(raised, []);
+});
+
 test("an alert channel that is down doesn't hold up handing the issue back", async () => {
   const { deps, github, run } = setup({ github: { commits: 0 } });
   deps.alerts = { raise: () => Promise.reject(new Error("ntfy.sh answered HTTP 503")) };

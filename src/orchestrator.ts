@@ -15,6 +15,7 @@ import type { UsageLedger } from "model-backends";
 import { advicePrompt, NO_HARM, parseAdvice } from "./advice.ts";
 import type { QuestionAdvice } from "./advice.ts";
 import { askModels, jsonIn, message, runAgentTurn } from "./agents.ts";
+import type { Alert, Alerts } from "./alerts.ts";
 import type { Autopilot, CopilotComment } from "./autopilot.ts";
 import {
   cleanDraft,
@@ -141,6 +142,8 @@ export interface AppQuestion {
   issue: number | null;
   answered: boolean;
   askedAt: number;
+  /** Whether you were sent an alert that it holds the app or its goal up. */
+  alerted?: boolean;
   /**
    * A charter question laid out as options with a recommendation, once a model has. Null when no
    * model could, so it isn't asked again and you answer in your own words.
@@ -301,6 +304,8 @@ export interface OrchestratorDeps {
   now?: () => number;
   /** Where each app's tokens are read from, for the panel. Without it, none are shown. */
   ledger?: Pick<UsageLedger, "jobUsage">;
+  /** Tells you when an app can't go on without your answer. Without it, only the panel says so. */
+  alerts?: Pick<Alerts, "enabled" | "raise">;
   /** How often waiting apps are looked at again. */
   tickMs?: number;
   /** How long one model may take over a plan, a goal rewrite or a judgement of the app. */
@@ -312,6 +317,32 @@ export interface OrchestratorDeps {
    * merge there could change the rules autopilot runs by.
    */
   ownFolder?: string;
+}
+
+/**
+ * What questions an app waits on you for send: how many there are and which issues they hold, but
+ * never their text, which a model wrote from your charter.
+ */
+export function appNeedsYouAlert(
+  app: Pick<App, "id" | "repo" | "url">,
+  questions: Pick<AppQuestion, "id" | "issue">[],
+): { key: string; alert: Alert } {
+  const issues = [...new Set(questions.flatMap(({ issue }) => (issue === null ? [] : [issue])))];
+  const many = questions.length > 1;
+  // A question about the app itself holds all of it, not only some goals.
+  const held = questions.some(({ issue }) => issue === null)
+    ? "it can't go on"
+    : `${issues.map((issue) => `#${issue}`).join(", ")} can't go on`;
+  const [only] = issues;
+  const link = app.url && issues.length === 1 ? `${app.url}/issues/${only}` : app.url;
+  return {
+    key: `app:${app.id}:${questions[0]?.id}`,
+    alert: {
+      title: `${app.repo ?? "An app"} needs you`,
+      message: `${many ? `${questions.length} questions wait` : "A question waits"} for your answer, and ${held} until then. Answer in the dashboard's Apps panel.`,
+      ...(link ? { link } : {}),
+    },
+  };
 }
 
 /** The folder builds may never change: the acceptance tests the setup wrote from the charter. */
@@ -1576,7 +1607,28 @@ export class Orchestrator {
           this.track(key, this.advise(app, question));
         }
       }
+      this.alertWaiting(app);
     }
+  }
+
+  /**
+   * Alerts you, once, to the questions an app or its goals can't go on without. Questions asked
+   * together make one alert, and ones asked while alerts were off are sent once they're on.
+   */
+  private alertWaiting(app: App): void {
+    const { alerts } = this.deps;
+    if (!alerts?.enabled || app.paused) return;
+    const waiting = app.questions.filter(
+      (question) => question.blocking && !question.answered && !question.alerted,
+    );
+    if (!waiting.length) return;
+    for (const question of waiting) question.alerted = true;
+    this.save();
+    const { key, alert } = appNeedsYouAlert(app, waiting);
+    // A channel that is down holds nothing up: the alert is kept and tried again.
+    void alerts.raise(key, alert).catch((error: unknown) => {
+      console.error("Could not send the app alert:", message(error));
+    });
   }
 
   /**

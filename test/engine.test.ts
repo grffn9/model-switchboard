@@ -1,10 +1,19 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { test } from "node:test";
+import { after, test } from "node:test";
 import { Engine, RequestError } from "../src/engine.ts";
-import { classifyFailure, LiveUsage, LiveUsageError, RateLimitError } from "model-backends";
+import {
+  classifyFailure,
+  createCliAdapter,
+  LiveUsage,
+  LiveUsageError,
+  LocalServers,
+  RateLimitError,
+} from "model-backends";
+import type { SpawnFn } from "model-backends";
 import type { McpHub } from "../src/mcp.ts";
 import { PriceList } from "../src/pricing.ts";
 import { BackendError } from "../src/types.ts";
@@ -18,14 +27,18 @@ import type {
 } from "../src/types.ts";
 import { UsageLedger } from "model-backends";
 import {
+  antFolder,
   fails,
   makeAccount,
   makeBackend,
   makeConfig,
+  removeAntFolders,
   replies,
   scriptedAdapters,
 } from "./helpers.ts";
 import type { Script } from "./helpers.ts";
+
+after(removeAntFolders);
 
 const NOW = Date.UTC(2026, 10, 23, 12);
 const ask = (content: string, hints: RunRequest["hints"] = {}): RunRequest => ({
@@ -609,6 +622,42 @@ test("attachments only route to backends that can read them", async () => {
   assert.equal(decision.backend, "eyes");
 });
 
+test("Codex gets images it can read, and any other file ends up with a backend that reads it", async () => {
+  // The real CLI adapter decides what Codex can read; a fake CLI answers in Codex's JSON.
+  const answer = JSON.stringify({
+    type: "item.completed",
+    item: { type: "agent_message", text: "from codex" },
+  });
+  const spawnFn = ((_command, _args, options) =>
+    spawn(process.execPath, ["-e", `console.log(${JSON.stringify(answer)})`], options)) as SpawnFn;
+  const codex = makeBackend({ id: "codex", adapter: "codex", skills: { chat: 10, vision: 9 } });
+  const api = makeBackend({
+    id: "api",
+    account: "api",
+    skills: { chat: 5, vision: 6, document: 6 },
+  });
+  const send = async (name: string, mime: string) => {
+    const { engine, calls } = setup(
+      makeConfig([codex, api], [makeAccount("main"), makeAccount("api")]),
+      {
+        codex: (input) => createCliAdapter(spawnFn)(codex, input),
+        api: replies("from api"),
+      },
+    );
+    const events = await collect(engine, {
+      messages: [{ role: "user", content: "what is this?" }],
+      attachments: [{ name, mime, data: "AA==" }],
+    });
+    return { tried: calls.map((call) => call.backend), output: outputOf(events) };
+  };
+  assert.deepEqual(await send("a.png", "image/png"), { tried: ["codex"], output: "from codex" });
+  assert.deepEqual(await send("a.heic", "image/heic"), {
+    tried: ["codex", "api"],
+    output: "from api",
+  });
+  assert.deepEqual(await send("a.pdf", "application/pdf"), { tried: ["api"], output: "from api" });
+});
+
 test("a slash prompt from MCP is injected before routing", async () => {
   const mcp = {
     expand: async (text: string) =>
@@ -1030,6 +1079,31 @@ test("a chosen effort is clamped to what each backend accepts, fallbacks include
   );
 });
 
+test("routing scores each backend at the effort it would run at, your choice included", async () => {
+  // Alike but for their levels, with the high-only one listed first, so it wins a tie.
+  const backends = [
+    makeBackend({ id: "deep", efforts: ["high"] }),
+    makeBackend({ id: "light", efforts: ["low", "high"] }),
+  ];
+  const { engine } = setup(makeConfig(backends), {});
+  for (const priority of ["fast", "cheap"] as const) {
+    const auto = await engine.route(ask("hi", { priority }));
+    assert.equal(auto.backend, "light");
+    assert.equal(auto.effort, "low");
+    assert.deepEqual(
+      auto.candidates.map((candidate) => [candidate.id, candidate.effort]),
+      [
+        ["light", "low"],
+        ["deep", "high"],
+      ],
+    );
+    // Asked for high effort, both run at it, so neither is ahead.
+    const chosen = await engine.route(ask("hi", { priority, effort: "high" }));
+    assert.equal(chosen.backend, "deep");
+    assert.equal(chosen.candidates[0]?.score, chosen.candidates[1]?.score);
+  }
+});
+
 test("decision models run at their lowest effort", async () => {
   const backends = [
     ...twoBackends(),
@@ -1306,6 +1380,93 @@ test("Claude's scoped limits for models no backend there uses, or with no usage,
       limits.flatMap((limit) => (limit.model ? [limit.model] : [])),
       models,
     );
+  }
+});
+
+/**
+ * An Antigravity subscription with a model in each of two quota groups, the weekly share each
+ * group has used, and a weaker model on another account. Antigravity reports no group for its
+ * third model unless `gpt` is given. The usage is read before the test starts.
+ */
+async function antigravitySetup(used: { gemini: number; claude: number; gpt?: number }) {
+  const accounts = [
+    makeAccount("agy", { liveUsage: { source: "antigravity" }, limitScope: "model" }),
+    makeAccount("b"),
+  ];
+  const backends = [
+    makeBackend({
+      id: "hydrogen",
+      account: "agy",
+      model: "gemini-4-hydrogen-{effort}",
+      skills: { code: 10 },
+    }),
+    makeBackend({
+      id: "opus",
+      account: "agy",
+      model: "claude-opus-4-6-thinking",
+      skills: { code: 9 },
+    }),
+    makeBackend({ id: "oss", account: "agy", model: "gpt-oss-120b-medium", skills: { code: 3 } }),
+    makeBackend({ id: "other", account: "b", skills: { code: 5 } }),
+  ];
+  const usage = async (): Promise<LimitUsage[]> => [
+    percent("5h", 0, { model: "Gemini", modelFamily: true }),
+    percent("week", used.gemini, { model: "Gemini", modelFamily: true }),
+    percent("week", used.claude, { model: "Claude", modelFamily: true }),
+    ...(used.gpt === undefined
+      ? []
+      : [percent("week", used.gpt, { model: "GPT", modelFamily: true })]),
+  ];
+  const { engine } = setup(
+    makeConfig(backends, accounts),
+    {},
+    undefined,
+    live({ antigravity: usage }),
+  );
+  await engine.checkUsageNow("agy");
+  return engine;
+}
+
+test("an Antigravity model is ranked by what its own quota group has left", async () => {
+  const engine = await antigravitySetup({ gemini: 60, claude: 10 });
+  const decision = await engine.route(ask("Fix this bug"));
+  const headroom = Object.fromEntries(
+    decision.candidates.map((candidate) => [candidate.id, candidate.headroom]),
+  );
+  assert.equal(headroom.hydrogen, 0.4);
+  assert.equal(headroom.opus, 0.9);
+});
+
+test("a model no provider limit covers has an unknown quota, not a full one", async () => {
+  const engine = await antigravitySetup({ gemini: 60, claude: 10 });
+  const decision = await engine.route(ask("Fix this bug"));
+  const known = Object.fromEntries(
+    decision.candidates.map((candidate) => [candidate.id, candidate.quotaKnown]),
+  );
+  assert.deepEqual(known, { hydrogen: true, opus: true, oss: false, other: false });
+});
+
+test("a prompt goes elsewhere before an Antigravity group runs out, and its other group stays in use", async () => {
+  // 1% left is under the reserve, so the group's models are kept for when nothing else is left.
+  const low = await antigravitySetup({ gemini: 99, claude: 10 });
+  assert.equal((await low.route(ask("Fix this bug"))).backend, "opus");
+
+  const spent = await antigravitySetup({ gemini: 100, claude: 10 });
+  const decision = await spent.route(ask("Fix this bug"));
+  assert.equal(decision.backend, "opus");
+  assert.equal(
+    decision.excluded.find((entry) => entry.id === "hydrogen")?.reason,
+    "Usage limit for Gemini reached",
+  );
+});
+
+test("an account with only per-model limits shows what its best model has left", async () => {
+  for (const [used, left] of [
+    [{ gemini: 99, claude: 60, gpt: 60 }, 0.4],
+    [{ gemini: 100, claude: 100, gpt: 100 }, 0],
+  ] as const) {
+    const engine = await antigravitySetup(used);
+    assert.equal(engine.status().accounts[0]?.headroom, left);
   }
 });
 
@@ -1771,6 +1932,43 @@ test("status says which backends can work in a folder", () => {
   assert.deepEqual(agents, ["claude", "copilot"]);
 });
 
+/** The status of a Claude API backend and an OpenAI one, as the environment sets them up. */
+function claudeApiStatus(env: Record<string, string>) {
+  const backends = [
+    makeBackend({ id: "opus", adapter: "anthropic", apiKeyEnv: "ANTHROPIC_API_KEY" }),
+    makeBackend({ id: "gpt", adapter: "openai", apiKeyEnv: "OPENAI_API_KEY" }),
+  ];
+  const ledger = new UsageLedger(":memory:");
+  const { adapters } = scriptedAdapters({});
+  const status = new Engine({ config: makeConfig(backends), ledger, adapters, env }).status();
+  ledger.close();
+  const credentialOf = (id: string) =>
+    status.backends.find((backend) => backend.id === id)?.credential;
+  return { status, credentialOf };
+}
+
+test("status names the variable a Claude API backend's key comes from, never the key", () => {
+  // A key wins over a sign-in that is there too, which is the trap this is here to show.
+  const env = { ANTHROPIC_API_KEY: "sk-ant-secret", ANTHROPIC_CONFIG_DIR: antFolder() };
+  const { status, credentialOf } = claudeApiStatus(env);
+  assert.deepEqual(credentialOf("opus"), { type: "api-key", env: "ANTHROPIC_API_KEY" });
+  assert.doesNotMatch(JSON.stringify(status), /sk-ant-secret/);
+});
+
+test("status names the profile a Claude API backend is signed in with, never its token", () => {
+  const folder = antFolder(["default", "work"], { active: "work", token: "secret-token" });
+  const { status, credentialOf } = claudeApiStatus({ ANTHROPIC_CONFIG_DIR: folder });
+  assert.deepEqual(credentialOf("opus"), { type: "sign-in", profile: "work" });
+  assert.doesNotMatch(JSON.stringify(status), /secret-token/);
+});
+
+test("status gives no credential for a Claude API backend without one, or another provider", () => {
+  // An empty folder, so a sign-in on this computer can't count.
+  const { credentialOf } = claudeApiStatus({ ANTHROPIC_CONFIG_DIR: antFolder([]) });
+  assert.equal(credentialOf("opus"), null);
+  assert.equal(credentialOf("gpt"), null);
+});
+
 test("custom instructions reach the routed model but not the decision model", async () => {
   const backends = [...twoBackends(), makeBackend({ id: "router", skills: { chat: 1 } })];
   const { engine, calls } = setup(makeConfig(backends, undefined, ["router"]), {
@@ -2053,4 +2251,54 @@ test("a kept CLI session is forgotten through its backend, and an unknown backen
   await engine.forgetCliSession("claude", "s1");
   await engine.forgetCliSession("gone", "s2");
   assert.deepEqual(forgotten, [["claude", "s1"]]);
+});
+
+function localSetup() {
+  const server = { up: false };
+  const localServers = new LocalServers({
+    ttlMs: 0,
+    fetch: (async () => {
+      if (!server.up) throw new TypeError("fetch failed");
+      return new Response("{}");
+    }) as typeof fetch,
+  });
+  const config = makeConfig(
+    [
+      makeBackend({
+        id: "local",
+        account: "ollama",
+        baseUrl: "http://localhost:11434/v1",
+        skills: { chat: 9 },
+      }),
+      makeBackend({ id: "cloud", skills: { chat: 5 }, trust: "low" }),
+    ],
+    [makeAccount("ollama", { kind: "free" }), makeAccount("main")],
+  );
+  const { adapters, calls } = scriptedAdapters({ local: replies("home"), cloud: replies("away") });
+  const ledger = new UsageLedger(":memory:");
+  const engine = new Engine({ config, ledger, adapters, localServers, env: {}, now: () => NOW });
+  const view = () => engine.status().backends.find((backend) => backend.id === "local");
+  return { engine, calls, server, view };
+}
+
+test("a local backend is routed to only while its server answers", async () => {
+  const { engine, server, view } = localSetup();
+  assert.equal(outputOf(await collect(engine, ask("hi"))), "away");
+  assert.equal(view()?.available, false);
+  assert.equal(view()?.reason, "Ollama isn't running on port 11434");
+
+  server.up = true;
+  assert.equal(outputOf(await collect(engine, ask("hi"))), "home");
+  assert.equal(view()?.available, true);
+  assert.equal(view()?.reason, null);
+});
+
+test("a trusted local backend takes private prompts", async () => {
+  const { engine, server, calls } = localSetup();
+  server.up = true;
+  assert.equal(outputOf(await collect(engine, ask("hi", { private: true }))), "home");
+  assert.deepEqual(
+    calls.map((call) => call.backend),
+    ["local"],
+  );
 });

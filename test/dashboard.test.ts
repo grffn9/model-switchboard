@@ -1,0 +1,418 @@
+// Runs public/app.js on public/index.html, to check the wiring between the page and the server.
+// Logic that needs no page is tested in the module it lives in.
+
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import type { Session, StoredMessage } from "../src/sessions.ts";
+import type { Candidate, Decision } from "../src/types.ts";
+import {
+  type Dashboard,
+  openDashboard,
+  RunStream,
+  type Status,
+  type StatusBackend,
+} from "./dashboard.ts";
+
+function backend(id: string, label: string, account: string, efforts: StatusBackend["efforts"]) {
+  return {
+    id,
+    label,
+    account,
+    model: id,
+    efforts,
+    trust: "high",
+    tasks: ["chat"],
+    fromProvider: false,
+    agent: false,
+    available: true,
+    ready: true,
+    reason: null,
+    benchmark: null,
+    credential: null,
+    pausedUntil: null,
+  } satisfies StatusBackend;
+}
+
+function account(id: string, label: string): Status["accounts"][number] {
+  return {
+    id,
+    account: id,
+    label,
+    kind: "subscription",
+    liveSource: null,
+    headroom: 1,
+    limits: [],
+    cooldownUntil: null,
+    cooldownReason: null,
+    source: "config",
+    checkedAt: null,
+    liveError: null,
+    liveRetryAt: null,
+    costGaps: {},
+  };
+}
+
+const status: Status = {
+  now: 0,
+  accounts: [account("claude", "Claude Max"), account("openai", "ChatGPT Plus")],
+  backends: [
+    backend("opus", "Opus", "claude", ["low", "medium", "high"]),
+    backend("haiku", "Haiku", "claude", []),
+    backend("gpt", "GPT", "openai", ["low", "xhigh"]),
+  ],
+  benchmarks: null,
+  mcp: [],
+  recent: [],
+};
+
+function candidate(id: string, label: string, owner: string, score: number): Candidate {
+  return {
+    id,
+    label,
+    account: owner,
+    score,
+    skill: 8,
+    headroom: 1,
+    quotaKnown: false,
+    costClass: "subscription",
+    listPrice: null,
+    effort: null,
+    benchmark: null,
+  };
+}
+
+const decision: Decision = {
+  task: "code",
+  complexity: 2,
+  priority: "balanced",
+  backend: "opus",
+  label: "Opus",
+  effort: "high",
+  reason: "Best at code with quota left.",
+  decidedBy: "heuristic",
+  private: false,
+  privateReasons: [],
+  fallbacks: ["gpt"],
+  candidates: [candidate("opus", "Opus", "claude", 8.5), candidate("gpt", "GPT", "openai", 7.25)],
+  excluded: [],
+};
+
+function makeSession(overrides: Partial<Session> = {}): Session {
+  return {
+    id: "s1",
+    title: "Sort a list",
+    folder: null,
+    createdAt: 1,
+    updatedAt: 1,
+    status: "idle",
+    unread: false,
+    archived: false,
+    messages: [],
+    decision: null,
+    ...overrides,
+  };
+}
+
+const question: StoredMessage = { role: "user", content: "Sort a list" };
+const answer: StoredMessage = {
+  role: "assistant",
+  content: "Use sort().",
+  label: "Opus",
+  effort: "high",
+};
+
+/** A page whose first prompt starts session s1, with the run's events for the test to send. */
+async function openToSend(t: Parameters<typeof openDashboard>[0]) {
+  const run = new RunStream();
+  const session = makeSession();
+  const sessions: Session[] = [];
+  const page = await openDashboard(t, {
+    status,
+    sessions,
+    routes: {
+      "POST /api/sessions": () => {
+        sessions.push(session);
+        return session;
+      },
+      "POST /api/sessions/s1/messages": (body) => {
+        session.status = "running";
+        session.messages.push({ role: "user", content: (body as { text: string }).text });
+        return { ok: true };
+      },
+      "GET /api/sessions/s1/events": run.route,
+      "POST /api/sessions/s1/stop": () => ({ ok: true }),
+    },
+  });
+  return { page, run, session };
+}
+
+const promptBox = (page: Dashboard) => page.get<HTMLTextAreaElement>("#prompt");
+
+function overrideForm(page: Dashboard) {
+  const form = page.get("#override form");
+  const [model, effort] = page.all<HTMLSelectElement>("select", form);
+  assert.ok(model && effort, "the form has a model list and an effort list");
+  return { form, model, effort, submit: page.get<HTMLButtonElement>("button", form) };
+}
+
+const values = (select: HTMLSelectElement) =>
+  Array.from(select.options).map((option) => option.value);
+
+test("sending a prompt starts a session and posts the text with the top bar's choices", async (t) => {
+  const { page } = await openToSend(t);
+  page.pick(page.get("#priority"), "quality");
+  page.pick(page.get("#backend"), "gpt");
+  assert.deepEqual(values(page.get("#effort")), ["auto", "low", "xhigh"]);
+  page.pick(page.get("#effort"), "xhigh");
+  page.get("#private").click();
+  promptBox(page).value = "  Sort a list  ";
+  page.get("#send").click();
+  await page.settled();
+
+  assert.deepEqual(page.posted("/api/sessions"), [{ folder: null }]);
+  assert.deepEqual(page.posted("/api/sessions/s1/messages"), [
+    {
+      text: "Sort a list",
+      attachments: [],
+      hints: { priority: "quality", backend: "gpt", effort: "xhigh", private: true },
+    },
+  ]);
+  assert.equal(promptBox(page).value, "");
+  assert.equal(page.get("#thread .message.user .body").textContent, "Sort a list");
+  assert.equal(
+    page.get("#session-list .session-row.active .session-title").textContent,
+    "Sort a list",
+  );
+  assert.equal(page.window.location.hash, "#s1");
+});
+
+test("Enter sends the prompt, and Shift+Enter leaves it for a new line", async (t) => {
+  const { page } = await openToSend(t);
+  promptBox(page).value = "Sort a list";
+  page.press(promptBox(page), "Enter", { shiftKey: true });
+  await page.settled();
+  assert.deepEqual(page.posted("/api/sessions/s1/messages"), []);
+
+  page.press(promptBox(page), "Enter");
+  await page.settled();
+  assert.equal(page.posted("/api/sessions/s1/messages").length, 1);
+});
+
+test("a prompt the server turns away stays in the composer, with the reason", async (t) => {
+  const page = await openDashboard(t, {
+    status,
+    routes: {
+      "POST /api/sessions": () => Response.json({ error: "Disk is full" }, { status: 500 }),
+    },
+  });
+  promptBox(page).value = "Sort a list";
+  page.get("#send").click();
+  await page.settled();
+  assert.equal(promptBox(page).value, "Sort a list");
+  assert.equal(page.get("#composer-status").textContent, "Disk is full");
+});
+
+test("while a prompt runs, Send becomes Stop and stops the run", async (t) => {
+  const { page } = await openToSend(t);
+  promptBox(page).value = "Sort a list";
+  page.get("#send").click();
+  await page.settled();
+  assert.equal(page.get("#send").textContent, "Stop");
+  assert.deepEqual(page.posted("/api/sessions/s1/stop"), []);
+
+  promptBox(page).value = "Another";
+  page.get("#send").click();
+  await page.settled();
+  assert.deepEqual(page.posted("/api/sessions/s1/stop"), [{}]);
+  assert.equal(page.posted("/api/sessions/s1/messages").length, 1);
+});
+
+test("the routing decision shows as it is made, and the reply as it streams", async (t) => {
+  const { page, run, session } = await openToSend(t);
+  assert.equal(page.get("#route").textContent, "No prompt routed yet.");
+  promptBox(page).value = "Sort a list";
+  page.get("#send").click();
+  await page.settled();
+
+  run.send({ type: "decision", decision });
+  await page.settled();
+  assert.equal(page.get("#route .route-choice").textContent, "Opus");
+  assert.equal(page.get("#route .route-reason").textContent, "Best at code with quota left.");
+  assert.deepEqual(
+    page.all("#route .tag").map((tag) => tag.textContent),
+    ["code", "complexity 2", "High effort", "Scored locally"],
+  );
+  assert.deepEqual(
+    page
+      .all("#route .rank")
+      .map((row) => [
+        page.get(".name", row).textContent,
+        page.get(".value", row).textContent,
+        row.classList.contains("chosen"),
+      ]),
+    [
+      ["Opus", "8.50", true],
+      ["GPT", "7.25", false],
+    ],
+  );
+
+  run.send({
+    type: "attempt",
+    backend: "opus",
+    label: "Opus",
+    attempt: 1,
+    effort: "high",
+    startedAt: Date.now(),
+  });
+  run.send({ type: "text", text: "Use " });
+  run.send({ type: "text", text: "`sort()`." });
+  await page.settled();
+  const reply = page.get("#thread .message.assistant");
+  assert.equal(page.get(".meta", reply).textContent, "Opus · High effort");
+  assert.equal(page.get(".body", reply).textContent, "Use sort().");
+  assert.equal(page.get(".body code", reply).textContent, "sort()");
+
+  // Once the run ends, the page shows what the server saved.
+  Object.assign(session, { status: "idle", updatedAt: 2, decision });
+  session.messages.push(answer);
+  run.end();
+  await page.settled();
+  assert.equal(page.get("#route .route-choice").textContent, "Opus");
+  assert.equal(page.get("#thread .message.assistant .body").textContent, "Use sort().");
+  assert.equal(page.get("#send").textContent, "Send");
+});
+
+test("Disagree? Rerun on is hidden while a prompt runs, and shown once it has an answer", async (t) => {
+  const run = new RunStream();
+  // Routed before, so only the run itself keeps the form away.
+  const session = makeSession({ status: "running", messages: [question], decision });
+  const page = await openDashboard(t, {
+    status,
+    sessions: [session],
+    hash: "s1",
+    routes: { "GET /api/sessions/s1/events": run.route },
+  });
+  assert.equal(page.get("#override").hidden, true);
+  assert.equal(page.get("#override").childElementCount, 0);
+
+  Object.assign(session, { status: "idle", updatedAt: 2 });
+  session.messages.push(answer);
+  run.end();
+  await page.settled();
+  assert.equal(page.get("#override").hidden, false);
+  const { form, model, effort, submit } = overrideForm(page);
+  assert.equal(page.get("h3", form).textContent, "Disagree? Rerun on");
+  // It starts on the router's pick, and offers only the models that could take the prompt.
+  assert.deepEqual(values(model), ["opus", "gpt"]);
+  assert.deepEqual([model.value, effort.value], ["opus", "high"]);
+  assert.deepEqual([model.disabled, effort.disabled, submit.disabled], [false, false, false]);
+});
+
+test("Rerun posts the model and effort picked, and hides the form while it runs", async (t) => {
+  const run = new RunStream();
+  const session = makeSession({ messages: [question, answer], decision });
+  const page = await openDashboard(t, {
+    status,
+    sessions: [session],
+    hash: "s1",
+    routes: {
+      "POST /api/sessions/s1/rerun": () => {
+        session.status = "running";
+        return { ok: true };
+      },
+      "GET /api/sessions/s1/events": run.route,
+    },
+  });
+  const { model, effort, submit } = overrideForm(page);
+  page.pick(model, "gpt");
+  // GPT doesn't accept Opus's "high", so the list changes to GPT's levels and goes back to Auto.
+  assert.deepEqual(values(effort), ["auto", "low", "xhigh"]);
+  assert.equal(effort.value, "auto");
+  page.pick(effort, "xhigh");
+  submit.click();
+  await page.settled();
+
+  assert.deepEqual(page.posted("/api/sessions/s1/rerun"), [
+    { hints: { backend: "gpt", effort: "xhigh", priority: "balanced", private: false } },
+  ]);
+  assert.equal(page.get("#override").hidden, true);
+});
+
+test("a prompt that had attachments shows the rerun form disabled, and says why", async (t) => {
+  const asked = { ...question, attachments: ["list.png"] };
+  const session = makeSession({ messages: [asked, answer], decision });
+  const page = await openDashboard(t, { status, sessions: [session], hash: "s1" });
+  assert.equal(page.get("#override").hidden, false);
+  const { form, model, effort, submit } = overrideForm(page);
+  assert.deepEqual([model.disabled, effort.disabled, submit.disabled], [true, true, true]);
+  assert.match(page.get(".footnote", form).textContent ?? "", /had attachments/);
+
+  submit.click();
+  await page.settled();
+  assert.deepEqual(page.posted("/api/sessions/s1/rerun"), []);
+});
+
+test("an answer a rerun replaced is folded away above the one that replaced it", async (t) => {
+  const replacement: StoredMessage = {
+    role: "assistant",
+    content: "Use toSorted().",
+    label: "GPT",
+    effort: "xhigh",
+  };
+  const session = makeSession({
+    messages: [question, { ...answer, superseded: true }, replacement],
+    decision,
+  });
+  const page = await openDashboard(t, { status, sessions: [session], hash: "s1" });
+  const [old, latest, ...more] = page.all("#thread .message.assistant");
+  assert.ok(old && latest);
+  assert.equal(more.length, 0);
+
+  const fold = page.get<HTMLDetailsElement>("details.replaced");
+  assert.equal(fold.parentElement, old);
+  assert.equal(old.childElementCount, 1, "nothing of the old answer is outside the fold");
+  assert.equal(fold.open, false);
+  assert.equal(page.get("summary", fold).textContent, "Replaced: Opus · High effort");
+  assert.equal(page.get(".body", fold).textContent, "Use sort().");
+  assert.equal(page.get(".meta", latest).textContent, "GPT · Extra high effort");
+  assert.equal(page.get(".body", latest).textContent, "Use toSorted().");
+});
+
+test("the Antigravity card shows each group's own numbers, or why there are none", async (t) => {
+  const gemini = { ...account("agy", "Gemini Pro"), liveSource: "antigravity" as const };
+  const limit = (window: "5h" | "week", used: number) => ({
+    window,
+    metric: "percent" as const,
+    used,
+    limit: 100,
+    remaining: (100 - used) / 100,
+    resetsAt: null,
+    model: "Gemini",
+    modelFamily: true,
+  });
+  const read: Status["accounts"][number] = {
+    ...gemini,
+    source: "provider",
+    headroom: 0.01,
+    checkedAt: Date.now(),
+    limits: [limit("week", 99), limit("5h", 0)],
+  };
+  const failed = { ...gemini, id: "signed-out", liveError: "No Antigravity sign-in" };
+  const page = await openDashboard(t, {
+    status: {
+      ...status,
+      accounts: [read, failed],
+      backends: [
+        backend("hydrogen", "Antigravity · Gemini 4 Hydrogen", "agy", []),
+        backend("flash", "Antigravity · Gemini 3.8 Flash", "signed-out", []),
+      ],
+    },
+  });
+  const [numbers, none] = page.all("#usage .account").map((card) => card.textContent ?? "");
+  assert.match(numbers ?? "", /Running low/);
+  assert.match(numbers ?? "", /99% usedGemini · Weekly limit/);
+  assert.match(numbers ?? "", /0% usedGemini · 5-hour limit/);
+  assert.match(numbers ?? "", /From Antigravity, checked just now\./);
+  assert.match(none ?? "", /No usage numbers from Antigravity: No Antigravity sign-in\./);
+  assert.doesNotMatch(none ?? "", /%/);
+});

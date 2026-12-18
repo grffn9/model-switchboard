@@ -4,12 +4,14 @@ import {
   defaultReaders,
   findCommand,
   LiveUsage,
+  LocalServers,
   ModelLists,
   UsageLedger,
 } from "model-backends";
 import { appAdapters } from "./adapters/index.ts";
-import { Alerts, AlertWatch, takeAlertChannel } from "./alerts.ts";
+import { ALERT_URL, Alerts, AlertWatch, takeAlertChannel } from "./alerts.ts";
 import { Autopilot } from "./autopilot.ts";
+import { credentialLine } from "./claude-credentials.ts";
 import { execText, gitInTurn, shellCheck } from "./commands.ts";
 import { checkoutRoot, ConfigError, loadConfig, REPO_ROOT } from "./config.ts";
 import { Engine } from "./engine.ts";
@@ -55,6 +57,8 @@ async function main(): Promise<void> {
   const benchmarks = new Benchmarks();
   // Each provider's own model list, read hourly, so new models appear without editing the config.
   const modelLists = new ModelLists(defaultListers());
+  // Ollama, LM Studio and the like: usable only while they run.
+  const localServers = new LocalServers();
   const engine = new Engine({
     config,
     ledger,
@@ -64,6 +68,7 @@ async function main(): Promise<void> {
     prices,
     benchmarks,
     modelLists,
+    localServers,
   });
   engine.setInstructions(saved.instructions);
   // Keys saved in setup go to the .env file npm start loads, and apply without a restart.
@@ -80,6 +85,7 @@ async function main(): Promise<void> {
     env: process.env,
     hasCommand: (command) => findCommand(command) !== null,
     platform: process.platform,
+    localServers,
   });
   // Read provider usage and model lists now, so the first page load does not wait on them.
   void engine.refreshUsage();
@@ -117,6 +123,7 @@ async function main(): Promise<void> {
     ownFolder: checkoutRoot(),
     askMs: config.autopilot.askMinutes * 60_000,
     atOnce: config.autopilot.maxRunning,
+    alerts,
   });
   // Sessions held for a build that nothing will finish now are let go before anything starts.
   sessions.sealOrphans((id) => autopilot.holds(id) || apps.holds(id));
@@ -144,6 +151,8 @@ async function main(): Promise<void> {
     const url = `http://localhost:${port}`;
     console.log(`Model Switchboard: ${url}`);
     console.log(`Backends set up: ${ready}/${status.backends.length}`);
+    const credential = credentialLine(status.backends);
+    if (credential) console.log(credential);
     if (!saved.setupComplete) console.log("First run: the dashboard opens on account setup.");
     for (const entry of status.mcp) {
       console.log(
@@ -154,7 +163,9 @@ async function main(): Promise<void> {
       const repos = config.autopilot.repos.length;
       console.log(`Autopilot: watching ${repos} repo${repos === 1 ? "" : "s"}`);
     }
-    if (alerts.enabled) console.log("Alerts: on");
+    console.log(
+      alerts.enabled ? "Alerts: on" : `Alerts: off. Set ${ALERT_URL} in .env to get them.`,
+    );
     watch?.start();
     if (shouldOpenBrowser(process.argv, process.env, process.platform)) openBrowser(url);
   });

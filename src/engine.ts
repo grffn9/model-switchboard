@@ -11,7 +11,15 @@ import {
   providerHeadroom,
   windowStart,
 } from "model-backends";
-import type { CallRecord, LiveUsage, ModelLists, TokenUsage, UsageLedger } from "model-backends";
+import type {
+  CallRecord,
+  LiveUsage,
+  LocalServers,
+  ModelLists,
+  TokenUsage,
+  UsageLedger,
+} from "model-backends";
+import { credentialInUse } from "./claude-credentials.ts";
 import { callsSince, costGap, isBilled } from "./costs.ts";
 import type { CostGaps } from "./costs.ts";
 import { chooseEffort } from "./effort.ts";
@@ -106,6 +114,8 @@ export interface EngineDeps {
   benchmarks?: Benchmarks;
   /** Each account's models as its provider lists them. Without it, the config's list stands. */
   modelLists?: ModelLists;
+  /** Which model servers on this computer answer. Without it, they are taken to be running. */
+  localServers?: LocalServers;
   env?: Record<string, string | undefined>;
   hasCommand?: (command: string) => boolean;
   now?: () => number;
@@ -293,7 +303,13 @@ export class Engine {
     }
     const unlisted = this.unlisted.get(backend.id);
     if (unlisted) return { available: false, reason: unlisted };
-    return checkBackend(backend, this.deps.env ?? process.env, has);
+    return this.checkSetup(backend, has);
+  }
+
+  /** Whether a backend has its key, sign-in or CLI, or for a local one, its server running. */
+  private checkSetup(backend: RoutedBackend, has: Lookup) {
+    const env = this.deps.env ?? process.env;
+    return checkBackend(backend, env, has, this.deps.localServers?.reason);
   }
 
   /** Returns why a backend cannot serve right now, or null if it can. */
@@ -313,6 +329,29 @@ export class Engine {
   private headroom(backend: RoutedBackend, usage: AccountUsage): number {
     const own = modelHeadroom(usage.limits, backend.model);
     return own ? Math.min(usage.headroom, own.remaining) : usage.headroom;
+  }
+
+  /**
+   * Whether a backend's quota is known: a limit covers it, or its provider says it has none.
+   * Otherwise it counts as available, but nothing is known, as for an Antigravity model whose
+   * group agy doesn't list.
+   */
+  private quotaKnown(backend: RoutedBackend, usage: AccountUsage): boolean {
+    if (!usage.limits.length) return usage.source === "provider";
+    return usage.limits.some((limit) => !limit.model || limitCoversModel(limit, backend.model));
+  }
+
+  /**
+   * The most any of an account's set-up models has left. It is the account's own headroom, unless
+   * every model has a lower limit of its own, as on Antigravity, whose limits are all per group.
+   */
+  private accountHeadroom(account: Account, usage: AccountUsage, has: Lookup): number {
+    const left = this.all
+      .filter(
+        (backend) => backend.account === account.id && this.availability(backend, has).available,
+      )
+      .map((backend) => this.headroom(backend, usage));
+    return left.length ? Math.max(...left) : usage.headroom;
   }
 
   /**
@@ -347,8 +386,13 @@ export class Engine {
     );
   }
 
-  /** Reads provider usage and, once a day, model list prices and benchmarks. */
+  /**
+   * Reads provider usage, which local servers answer and, once a day, model list prices and
+   * benchmarks.
+   */
   async refreshUsage(has: Lookup = this.lookup()): Promise<void> {
+    // First, since a server that isn't running has no models to list.
+    await this.deps.localServers?.refresh(this.deps.config.backends);
     await Promise.all([
       this.deps.prices?.refresh(),
       this.deps.benchmarks?.refresh(),
@@ -367,9 +411,8 @@ export class Engine {
   private async refreshModelLists(has: Lookup): Promise<void> {
     const lists = this.deps.modelLists;
     if (!lists) return;
-    const env = this.deps.env ?? process.env;
     await lists.refresh(
-      this.deps.config.backends.filter((backend) => checkBackend(backend, env, has).available),
+      this.deps.config.backends.filter((backend) => this.checkSetup(backend, has).available),
     );
     this.mergeModelLists();
   }
@@ -411,6 +454,7 @@ export class Engine {
       kind: account.kind,
       liveSource: account.liveUsage?.source ?? null,
       ...(usage.get(account.id) as AccountUsage),
+      headroom: this.accountHeadroom(account, usage.get(account.id) as AccountUsage, has),
       costGaps: this.costGaps(account, usage.get(account.id) as AccountUsage, now),
     }));
     const backends = this.all.map((backend) => {
@@ -430,6 +474,10 @@ export class Engine {
         agent: canWorkInFolder(backend),
         /** Set up: its key, sign-in or CLI is present. */
         available: availability.available,
+        /** What an available Claude API backend bills: its key's variable or its sign-in. */
+        credential: availability.available
+          ? credentialInUse(backend, this.deps.env ?? process.env)
+          : null,
         /** Set up and its account can take a prompt right now. */
         ready: blocked === null,
         reason: blocked,
@@ -607,6 +655,7 @@ export class Engine {
     isPrivate: boolean,
     inFolder: boolean,
     has: Lookup,
+    effort: Prepared["hints"]["effort"],
     picked: string | null = null,
   ): { ranked: Candidate[]; excluded: Decision["excluded"] } {
     const now = this.now();
@@ -631,8 +680,7 @@ export class Engine {
       if (!reason && !unscored && !canHandle(backend, task, modes)) reason = `Cannot do ${task}`;
       if (reason) excluded.push({ id: backend.id, label: backend.label, reason });
       else {
-        // No numbers from the provider and no cap of yours: available, but nothing is known.
-        const quotaKnown = usage.source === "provider" || usage.limits.length > 0;
+        const quotaKnown = this.quotaKnown(backend, usage);
         inputs.push({
           backend,
           account,
@@ -650,6 +698,7 @@ export class Engine {
       complexity,
       this.deps.config.router.reserve,
       inFolder,
+      effort,
     );
     return { ranked, excluded };
   }
@@ -738,6 +787,7 @@ export class Engine {
       isPrivate,
       inFolder,
       has,
+      hints.effort,
       forced ?? carried,
     );
 
@@ -831,6 +881,7 @@ export class Engine {
           isPrivate,
           inFolder,
           has,
+          hints.effort,
         );
         if (next.ranked.length) {
           task = nextTask;

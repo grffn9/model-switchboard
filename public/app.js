@@ -14,6 +14,7 @@ import { ARTIFICIAL_ANALYSIS_SITE, benchmarkNote, benchmarkSummary } from "./ben
 import { createEpics } from "./epics.js";
 import {
   costGapNote,
+  credentialNote,
   hasPausedModel,
   isModelPaused,
   isSetUp,
@@ -256,7 +257,12 @@ function formatWindow(window) {
   );
 }
 
-const PROVIDERS = { copilot: "GitHub", claude: "Claude", codex: "OpenAI" };
+const PROVIDERS = {
+  copilot: "GitHub",
+  claude: "Claude",
+  codex: "OpenAI",
+  antigravity: "Antigravity",
+};
 const UNITS = { requests: " requests", tokens: " tokens", credits: " AI credits" };
 const PROVIDER_WINDOWS = {
   "5h": "5-hour limit",
@@ -549,10 +555,10 @@ function renderBackends(status) {
       const why = paused
         ? `${backend.reason}. Back in ${formatTime(backend.pausedUntil)}`
         : backend.reason || "Unavailable";
-      row.append(
-        el("span", "", backend.label),
-        backend.ready ? el("span", "status good", "Ready") : el("span", "why", why),
-      );
+      const name = el("span", "", backend.label);
+      const credential = credentialNote(backend.credential);
+      if (credential) name.append(el("span", "credential", credential));
+      row.append(name, backend.ready ? el("span", "status good", "Ready") : el("span", "why", why));
       const measured = benchmarkSummary(backend.benchmark);
       if (measured) row.title = `Artificial Analysis: ${measured}`;
       if (paused) row.append(resumeModelButton(backend));
@@ -1309,7 +1315,7 @@ function renderFolder() {
   // A session's folder is fixed once it starts.
   button.disabled = Boolean(state.activeId);
   $("agent-note").hidden = !folder;
-  // CLIs cannot read attachments, and only CLIs work in folders.
+  // Only CLIs work in folders, and of those only Codex reads any attachment, so none are offered.
   $("attach").disabled = Boolean(folder);
   $("attach-label").classList.toggle("disabled", Boolean(folder));
   $("attach-label").title = folder
