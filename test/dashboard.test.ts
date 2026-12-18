@@ -377,3 +377,42 @@ test("an answer a rerun replaced is folded away above the one that replaced it",
   assert.equal(page.get(".meta", latest).textContent, "GPT · Extra high effort");
   assert.equal(page.get(".body", latest).textContent, "Use toSorted().");
 });
+
+test("the Antigravity card shows each group's own numbers, or why there are none", async (t) => {
+  const gemini = { ...account("agy", "Gemini Pro"), liveSource: "antigravity" as const };
+  const limit = (window: "5h" | "week", used: number) => ({
+    window,
+    metric: "percent" as const,
+    used,
+    limit: 100,
+    remaining: (100 - used) / 100,
+    resetsAt: null,
+    model: "Gemini",
+    modelFamily: true,
+  });
+  const read: Status["accounts"][number] = {
+    ...gemini,
+    source: "provider",
+    headroom: 0.01,
+    checkedAt: Date.now(),
+    limits: [limit("week", 99), limit("5h", 0)],
+  };
+  const failed = { ...gemini, id: "signed-out", liveError: "No Antigravity sign-in" };
+  const page = await openDashboard(t, {
+    status: {
+      ...status,
+      accounts: [read, failed],
+      backends: [
+        backend("hydrogen", "Antigravity · Gemini 4 Hydrogen", "agy", []),
+        backend("flash", "Antigravity · Gemini 3.8 Flash", "signed-out", []),
+      ],
+    },
+  });
+  const [numbers, none] = page.all("#usage .account").map((card) => card.textContent ?? "");
+  assert.match(numbers ?? "", /Running low/);
+  assert.match(numbers ?? "", /99% usedGemini · Weekly limit/);
+  assert.match(numbers ?? "", /0% usedGemini · 5-hour limit/);
+  assert.match(numbers ?? "", /From Antigravity, checked just now\./);
+  assert.match(none ?? "", /No usage numbers from Antigravity: No Antigravity sign-in\./);
+  assert.doesNotMatch(none ?? "", /%/);
+});

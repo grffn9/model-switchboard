@@ -255,7 +255,12 @@ function formatWindow(window) {
   );
 }
 
-const PROVIDERS = { copilot: "GitHub", claude: "Claude", codex: "OpenAI" };
+const PROVIDERS = {
+  copilot: "GitHub",
+  claude: "Claude",
+  codex: "OpenAI",
+  antigravity: "Antigravity",
+};
 const UNITS = { requests: " requests", tokens: " tokens", credits: " AI credits" };
 const PROVIDER_WINDOWS = {
   "5h": "5-hour limit",

@@ -317,6 +317,29 @@ export class Engine {
   }
 
   /**
+   * Whether a backend's quota is known: a limit covers it, or its provider says it has none.
+   * Otherwise it counts as available, but nothing is known, as for an Antigravity model whose
+   * group agy doesn't list.
+   */
+  private quotaKnown(backend: RoutedBackend, usage: AccountUsage): boolean {
+    if (!usage.limits.length) return usage.source === "provider";
+    return usage.limits.some((limit) => !limit.model || limitCoversModel(limit, backend.model));
+  }
+
+  /**
+   * The most any of an account's set-up models has left. It is the account's own headroom, unless
+   * every model has a lower limit of its own, as on Antigravity, whose limits are all per group.
+   */
+  private accountHeadroom(account: Account, usage: AccountUsage, has: Lookup): number {
+    const left = this.all
+      .filter(
+        (backend) => backend.account === account.id && this.availability(backend, has).available,
+      )
+      .map((backend) => this.headroom(backend, usage));
+    return left.length ? Math.max(...left) : usage.headroom;
+  }
+
+  /**
    * An account's usage. The provider's own numbers win when they can be read; otherwise the
    * ledger checks calls made here against any caps set in the config. Cooldowns apply either way.
    */
@@ -412,6 +435,7 @@ export class Engine {
       kind: account.kind,
       liveSource: account.liveUsage?.source ?? null,
       ...(usage.get(account.id) as AccountUsage),
+      headroom: this.accountHeadroom(account, usage.get(account.id) as AccountUsage, has),
       costGaps: this.costGaps(account, usage.get(account.id) as AccountUsage, now),
     }));
     const backends = this.all.map((backend) => {
@@ -637,8 +661,7 @@ export class Engine {
       if (!reason && !unscored && !canHandle(backend, task, modes)) reason = `Cannot do ${task}`;
       if (reason) excluded.push({ id: backend.id, label: backend.label, reason });
       else {
-        // No numbers from the provider and no cap of yours: available, but nothing is known.
-        const quotaKnown = usage.source === "provider" || usage.limits.length > 0;
+        const quotaKnown = this.quotaKnown(backend, usage);
         inputs.push({
           backend,
           account,
