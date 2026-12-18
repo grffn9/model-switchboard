@@ -1916,6 +1916,16 @@ td {
   white-space: nowrap;
 }
 
+/* Five columns in the rail's width: closer columns, and none after the last. */
+.recent-calls th,
+.recent-calls td {
+  padding-right: var(--space-1);
+}
+
+.recent-calls :is(th, td):last-child {
+  padding-right: 0;
+}
+
 th {
   color: var(--ink-muted);
   font-family: var(--font-mono);
