@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { ModelLists, UsageLedger } from "model-backends";
 import type { ListedModel } from "model-backends";
 import { Engine, RequestError } from "../src/engine.ts";
-import { applyModelLists } from "../src/model-lists.ts";
+import { applyModelLists, localModelLister, ProviderModelLists } from "../src/model-lists.ts";
 import type { PriceList } from "../src/pricing.ts";
 import type { RoutedBackend, RunEvent } from "../src/types.ts";
 import { makeAccount, makeBackend, makeConfig, replies, scriptedAdapters } from "./helpers.ts";
@@ -263,6 +263,124 @@ test("a model you pick from a provider's list isn't sent attachments", async () 
   for await (const event of engine.run(request, new AbortController().signal)) events.push(event);
   assert.equal(calls.length, 0);
   assert.match(JSON.stringify(events), /Not known to read attachments/);
+});
+
+function ollamaBackend(model = "llama3.2"): RoutedBackend {
+  return makeBackend({
+    id: "ollama",
+    label: `Ollama · ${model}`,
+    account: "ollama",
+    adapter: "openai",
+    baseUrl: "http://localhost:11434/v1",
+    model,
+  });
+}
+
+const ollamaModel = (id: string): ListedModel => ({ id, label: id, efforts: [], chat: true });
+
+test("a model configured without a tag matches Ollama's listed :latest", () => {
+  const { backends, unlisted } = applyModelLists(
+    [ollamaBackend("llama3.2")],
+    accounts("ollama"),
+    () => [ollamaModel("llama3.2:latest"), ollamaModel("qwen3:latest"), ollamaModel("qwen3:8b")],
+    canList,
+  );
+  assert.equal(unlisted.size, 0);
+  assert.deepEqual(
+    backends.map((backend) => [backend.id, backend.model]),
+    [
+      ["ollama", "llama3.2"],
+      ["ollama/qwen3", "qwen3:latest"],
+      ["ollama/qwen3:8b", "qwen3:8b"],
+    ],
+  );
+});
+
+test("a model configured with :latest matches a list that leaves the tag out", () => {
+  const { backends, unlisted } = applyModelLists(
+    [ollamaBackend("llama3.2:latest")],
+    accounts("ollama"),
+    () => [ollamaModel("llama3.2")],
+    canList,
+  );
+  assert.equal(unlisted.size, 0);
+  assert.equal(backends.length, 1);
+});
+
+/** A local server's /models, answering with whatever `ids` holds when asked. */
+function fakeServer(ids: string[]) {
+  const requests: { url: string; authorization: string | undefined }[] = [];
+  const fetchFn = (async (url: string | URL | Request, init?: RequestInit) => {
+    const headers = (init?.headers ?? {}) as Record<string, string>;
+    requests.push({ url: String(url), authorization: headers.authorization });
+    const data = ids.map((id) => ({ id, object: "model", owned_by: "library" }));
+    return new Response(JSON.stringify({ object: "list", data }), { status: 200 });
+  }) as typeof fetch;
+  return { fetchFn, requests };
+}
+
+test("a local server's models are listed without a key, and with one when it's set", async () => {
+  const { fetchFn, requests } = fakeServer(["llama3.2:latest", "nomic-embed-text:latest"]);
+  const signal = new AbortController().signal;
+  const models = await localModelLister({ fetch: fetchFn, env: {} })(ollamaBackend(), signal);
+  assert.deepEqual(models, [
+    { id: "llama3.2:latest", label: "llama3.2", efforts: [], chat: true },
+    { id: "nomic-embed-text:latest", label: "nomic-embed-text", efforts: [], chat: false },
+  ]);
+  assert.deepEqual(requests, [
+    { url: "http://localhost:11434/v1/models", authorization: undefined },
+  ]);
+
+  const keyed = { ...ollamaBackend(), apiKeyEnv: "LMSTUDIO_KEY" };
+  await localModelLister({ fetch: fetchFn, env: { LMSTUDIO_KEY: " secret " } })(keyed, signal);
+  assert.equal(requests[1]?.authorization, "Bearer secret");
+});
+
+test("a local server that turns down the list says so by its address", async () => {
+  const fetchFn = (async () => new Response("nope", { status: 500 })) as typeof fetch;
+  await assert.rejects(
+    localModelLister({ fetch: fetchFn, env: {} })(ollamaBackend(), new AbortController().signal),
+    /localhost:11434 returned HTTP 500/,
+  );
+});
+
+test("models pulled into or removed from a local server show up without a restart", async () => {
+  const ids = ["llama3.2:latest", "qwen3:latest"];
+  const { fetchFn } = fakeServer(ids);
+  let now = 0;
+  const local = new ModelLists(
+    { openai: localModelLister({ fetch: fetchFn, env: {} }) },
+    { ttlMs: 15_000, now: () => now },
+  );
+  // The hosted list would need a key; a local server must never be asked through it.
+  const remote = new ModelLists({
+    openai: async () => {
+      throw new Error("OPENAI_API_KEY is not set");
+    },
+  });
+  const ollama = makeAccount("ollama", { kind: "free" });
+  const { adapters } = scriptedAdapters({ ollama: replies("from llama") });
+  const engine = new Engine({
+    config: makeConfig([ollamaBackend()], [ollama]),
+    ledger: new UsageLedger(":memory:"),
+    adapters,
+    modelLists: new ProviderModelLists(remote, local),
+    env: {},
+    hasCommand: () => true,
+  });
+  const ollamaIds = () =>
+    engine
+      .status()
+      .backends.filter((backend) => backend.available)
+      .map((backend) => backend.id);
+
+  await engine.refreshUsage();
+  assert.deepEqual(ollamaIds(), ["ollama", "ollama/qwen3"]);
+
+  ids.splice(1, 1, "mistral:latest");
+  now += 16_000;
+  await engine.refreshUsage();
+  assert.deepEqual(ollamaIds(), ["ollama", "ollama/mistral"]);
 });
 
 test("a local server that doesn't list a model says it doesn't have it", () => {

@@ -12,14 +12,7 @@ import {
   providerHeadroom,
   windowStart,
 } from "model-backends";
-import type {
-  CallRecord,
-  LiveUsage,
-  LocalServers,
-  ModelLists,
-  TokenUsage,
-  UsageLedger,
-} from "model-backends";
+import type { CallRecord, LiveUsage, LocalServers, TokenUsage, UsageLedger } from "model-backends";
 import { CallEfforts } from "./call-efforts.ts";
 import type { CallEffort } from "./call-efforts.ts";
 import { credentialInUse } from "./claude-credentials.ts";
@@ -29,6 +22,7 @@ import { chooseEffort } from "./effort.ts";
 import { LOCAL_MODEL_RECHECK_MS, missingLocalModel } from "./local-models.ts";
 import type { McpHub } from "./mcp.ts";
 import { applyModelLists } from "./model-lists.ts";
+import type { ModelListSource } from "./model-lists.ts";
 import { listPriceFor } from "./pricing.ts";
 import type { Benchmarks } from "./benchmarks.ts";
 import type { PriceList } from "./pricing.ts";
@@ -126,7 +120,7 @@ export interface EngineDeps {
   /** Model benchmarks from Artificial Analysis; routing keeps to the config's without them. */
   benchmarks?: Benchmarks;
   /** Each account's models as its provider lists them. Without it, the config's list stands. */
-  modelLists?: ModelLists;
+  modelLists?: ModelListSource;
   /** Which model servers on this computer answer. Without it, they are taken to be running. */
   localServers?: LocalServers;
   env?: Record<string, string | undefined>;
