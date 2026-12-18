@@ -48,6 +48,7 @@ function account(id: string, label: string): Status["accounts"][number] {
     checkedAt: null,
     liveError: null,
     liveRetryAt: null,
+    plan: null,
     costGaps: {},
   };
 }
@@ -415,6 +416,34 @@ test("the Antigravity card shows each group's own numbers, or why there are none
   assert.match(numbers ?? "", /From Antigravity, checked just now\./);
   assert.match(none ?? "", /No usage numbers from Antigravity: No Antigravity sign-in\./);
   assert.doesNotMatch(none ?? "", /%/);
+});
+
+test("the Codex card names the plan OpenAI reports, and no plan before it's read", async (t) => {
+  const codex = { ...account("codex", "ChatGPT (Codex)"), liveSource: "codex" as const };
+  const read = { ...codex, source: "provider" as const, checkedAt: Date.now(), plan: "pro" };
+  const page = await openDashboard(t, {
+    status: {
+      ...status,
+      accounts: [
+        read,
+        { ...read, id: "new-plan", plan: "self_serve_business_usage_based" },
+        { ...codex, id: "unread" },
+      ],
+      backends: [
+        backend("sol", "Codex · GPT-6.2 Sol", "codex", []),
+        backend("astra", "Codex · GPT-6.2 Astra", "new-plan", []),
+        backend("luna", "Codex · GPT-6 Luna", "unread", []),
+      ],
+    },
+  });
+  assert.deepEqual(
+    page.all("#usage .account .label").map((label) => label.textContent),
+    [
+      "ChatGPT (Codex) · Pro plan",
+      "ChatGPT (Codex) · self_serve_business_usage_based plan",
+      "ChatGPT (Codex)",
+    ],
+  );
 });
 
 test("Resume clears one model's pause, or all of an account's, and keeps keyboard focus", async (t) => {

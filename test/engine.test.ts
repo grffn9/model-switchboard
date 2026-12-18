@@ -1137,6 +1137,54 @@ test("an effort the provider rejects is retried once at its default, without a p
   assert.deepEqual(engine.status().backends[0]?.efforts, ALL_EFFORTS);
 });
 
+test("recent calls show the effort each ran at, the model's default after a rejected level", async () => {
+  const backends = [
+    makeBackend({ id: "best", skills: { chat: 9 }, efforts: ALL_EFFORTS }),
+    makeBackend({ id: "plain", skills: { chat: 1 } }),
+  ];
+  const picky: Script = async function* (input) {
+    if (input.effort === "xhigh") throw new BackendError("bad_request", "effort not supported");
+    yield { type: "text", text: "ok" };
+  };
+  const { engine } = setup(makeConfig(backends), { best: picky, plain: replies("ok") });
+  await collect(engine, ask("hello", { effort: "high" }));
+  await collect(engine, ask("hello", { effort: "xhigh" }));
+  await collect(engine, ask("hello", { backend: "plain" }));
+  const recent = engine.status().recent.map(({ backend, status, effort, effortKnown }) => ({
+    backend,
+    status,
+    effort,
+    effortKnown,
+  }));
+  // Newest first; every call has the same time here, so rows pair up by the order written.
+  assert.deepEqual(recent, [
+    { backend: "plain", status: "ok", effort: null, effortKnown: true },
+    { backend: "best", status: "ok", effort: "default", effortKnown: true },
+    { backend: "best", status: "bad_request", effort: "xhigh", effortKnown: true },
+    { backend: "best", status: "ok", effort: "high", effortKnown: true },
+  ]);
+});
+
+test("a call recorded before efforts were kept says its effort isn't known", () => {
+  const { engine, ledger } = setup(makeConfig([makeBackend({ id: "best" })]), {});
+  ledger.record({
+    ts: NOW,
+    account: "main",
+    backend: "best",
+    task: "chat",
+    status: "ok",
+    inputTokens: 1,
+    outputTokens: 1,
+    usd: 0,
+    weight: 1,
+    latencyMs: 1,
+    estimated: false,
+  });
+  const [call] = engine.status().recent;
+  assert.equal(call?.effortKnown, false);
+  assert.equal(call?.effort, null);
+});
+
 const live = (readers: ConstructorParameters<typeof LiveUsage>[0]) =>
   new LiveUsage(readers, { now: () => NOW });
 const creditsUsed = (used: number): LimitUsage[] => [
@@ -1165,6 +1213,15 @@ test("provider usage replaces limits set in the config", async () => {
   assert.equal(usage?.checkedAt, NOW);
   assert.equal(usage?.liveError, null);
   assert.equal(usage?.liveRetryAt, null);
+});
+
+test("the plan the provider reports goes with its usage, and there is none before a read", async () => {
+  const account = makeAccount("main", { liveUsage: { source: "codex" } });
+  const liveUsage = live({ codex: async () => ({ limits: creditsUsed(30), plan: "pro" }) });
+  const { engine } = setup(makeConfig(twoBackends(), [account]), {}, undefined, liveUsage);
+  assert.equal(engine.status().accounts[0]?.plan, null);
+  await engine.refreshUsage();
+  assert.equal(engine.status().accounts[0]?.plan, "pro");
 });
 
 test("an account the provider reports exhausted is not routed to or shown as ready", async () => {

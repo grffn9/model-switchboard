@@ -53,3 +53,38 @@ test("a git dir that is not a .git folder, as in a bare repo, falls back to the 
   const bare = () => `${path.join(base, "bare.git")}\n`;
   assert.equal(mainCheckoutRoot(worktree, bare), worktree);
 });
+
+test("git that answers with an error, as outside a repo, means the folder is its own checkout", () => {
+  const notARepo = () => {
+    throw Object.assign(new Error("Command failed: git rev-parse"), { status: 128, signal: null });
+  };
+  assert.equal(mainCheckoutRoot(worktree, notARepo), worktree);
+});
+
+test("git that doesn't answer in time is an error, not a sign there is no repo", () => {
+  // The shape execFileSync throws when its timeout ends the call.
+  const slow = () => {
+    throw Object.assign(new Error("spawnSync git ETIMEDOUT"), {
+      code: "ETIMEDOUT",
+      signal: "SIGTERM",
+      status: null,
+    });
+  };
+  assert.throws(
+    () => mainCheckoutRoot(worktree, slow),
+    (error: Error) => error.message.includes(worktree) && /in time/.test(error.message),
+  );
+});
+
+test("git that is stopped before it answers is an error, not a sign there is no repo", () => {
+  const killed = () => {
+    throw Object.assign(new Error("Command failed: git rev-parse"), {
+      signal: "SIGKILL",
+      status: null,
+    });
+  };
+  assert.throws(
+    () => mainCheckoutRoot(worktree, killed),
+    (error: Error) => error.message.includes(worktree),
+  );
+});

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
+  accountName,
   costGapNote,
   credentialNote,
   hasPausedModel,
@@ -136,4 +137,14 @@ test("a Claude API backend's credential is named by its key's variable or its pr
 
 test("a backend with no credential to name gets no note", () => {
   assert.equal(credentialNote(null), null);
+});
+
+test("an account is named with the plan its provider reports, as written when it's new", () => {
+  const codex = { label: "ChatGPT (Codex)" };
+  assert.equal(accountName({ ...codex, plan: "plus" }), "ChatGPT (Codex) · Plus plan");
+  assert.equal(
+    accountName({ ...codex, plan: "constructor" }),
+    "ChatGPT (Codex) · constructor plan",
+  );
+  assert.equal(accountName({ ...codex, plan: null }), "ChatGPT (Codex)");
 });

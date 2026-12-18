@@ -90,22 +90,33 @@ export interface CheckOutcome {
 export type RunCheck = (command: string, cwd: string, signal: AbortSignal) => Promise<CheckOutcome>;
 
 /**
+ * Ends a check's shell and everything it started, resolving once the signal has been sent. It
+ * never rejects: a tree that is already gone has nothing left to end.
+ */
+export type KillTree = (child: ChildProcess, signal: NodeJS.Signals) => Promise<void>;
+
+/**
  * Ends a check's shell and everything it started, such as npm and the test runner under it, so
  * nothing keeps changing the worktree or holding the output open. On Windows `taskkill /T` walks
- * the tree; elsewhere the shell leads its own process group, which is signalled as a whole.
+ * the tree, and the signal counts as sent once taskkill has finished, which on a busy machine
+ * can take seconds of its own. Elsewhere the shell leads its own process group, which is
+ * signalled as a whole at once.
  */
-function killTree(child: ChildProcess, signal: NodeJS.Signals): void {
-  if (child.pid === undefined) return;
-  if (process.platform === "win32") {
-    execFile("taskkill", ["/pid", String(child.pid), "/T", "/F"], { windowsHide: true }, () => {});
-    return;
-  }
-  try {
-    process.kill(-child.pid, signal);
-  } catch {
-    // Already gone.
-  }
-}
+export const killTree: KillTree = (child, signal) =>
+  new Promise((resolve) => {
+    if (child.pid === undefined) return resolve();
+    if (process.platform === "win32") {
+      const args = ["/pid", String(child.pid), "/T", "/F"];
+      execFile("taskkill", args, { windowsHide: true }, () => resolve());
+      return;
+    }
+    try {
+      process.kill(-child.pid, signal);
+    } catch {
+      // Already gone.
+    }
+    resolve();
+  });
 
 /**
  * A process's group and whether it still runs, from Linux's `/proc/<pid>/stat`. One that has
@@ -171,9 +182,16 @@ function duration(ms: number): string {
  * such as `npm test` works as typed on every OS. The checks run code an agent wrote, so they get
  * no API keys or GitHub tokens. On a timeout or abort the whole process tree is ended, forcibly
  * after `graceMs`. The check resolves once every process it started has stopped, including any
- * left running after the shell exits, or reports within three grace periods that some didn't.
+ * left running after the shell exits, or reports that some didn't three grace periods after the
+ * tree was told to stop. On Windows that is once taskkill has finished, which a busy machine
+ * slows, so the report comes within six grace periods.
  */
-export function shellCheck(env: Env, timeoutMs = CHECK_TIMEOUT_MS, graceMs = 5_000): RunCheck {
+export function shellCheck(
+  env: Env,
+  timeoutMs = CHECK_TIMEOUT_MS,
+  graceMs = 5_000,
+  kill: KillTree = killTree,
+): RunCheck {
   return (command, cwd, signal) =>
     new Promise((resolve) => {
       let output = "";
@@ -191,23 +209,40 @@ export function shellCheck(env: Env, timeoutMs = CHECK_TIMEOUT_MS, graceMs = 5_0
         windowsHide: true,
         stdio: ["ignore", "pipe", "pipe"],
       });
+      let done = false;
       const finish = (outcome: CheckOutcome) => {
+        if (done) return;
+        done = true;
         for (const timer of timers) clearTimeout(timer);
         signal.removeEventListener("abort", onAbort);
         resolve(outcome);
       };
+      /**
+       * Ends the tree, forcibly after a grace period, and gives up with `note` after three. They
+       * count from when the first signal was sent, since sending it can be slow too: on Windows
+       * taskkill has to start and walk the tree.
+       */
+      const endAll = (note: string) => {
+        let counting = false;
+        const count = () => {
+          if (done || counting) return;
+          counting = true;
+          timers.push(setTimeout(() => void kill(child, "SIGKILL"), graceMs));
+          // A process that can't be ended still can't hold the build up for good.
+          timers.push(
+            setTimeout(() => {
+              finish({ ok: false, code: null, output: `${output}\n${note}`.trim() });
+            }, graceMs * 3),
+          );
+        };
+        void kill(child, "SIGTERM").then(count);
+        // Nor can a signal that never reports being sent.
+        timers.push(setTimeout(count, graceMs * 3));
+      };
       const end = (why: string) => {
         if (stopped) return;
         stopped = why;
-        killTree(child, "SIGTERM");
-        timers.push(setTimeout(() => killTree(child, "SIGKILL"), graceMs));
-        // A process that can't be ended still can't hold the build up for good.
-        timers.push(
-          setTimeout(() => {
-            const note = `${why}, and it didn't stop.`;
-            finish({ ok: false, code: null, output: `${output}\n${note}`.trim() });
-          }, graceMs * 3),
-        );
+        endAll(`${why}, and it didn't stop.`);
       };
       const onAbort = () => end("Stopped");
       timers.push(setTimeout(() => end(`Timed out after ${duration(timeoutMs)}`), timeoutMs));
@@ -228,14 +263,7 @@ export function shellCheck(env: Env, timeoutMs = CHECK_TIMEOUT_MS, graceMs = 5_0
         // changing the worktree, so it is ended too, and the check waits for that.
         if (!stopped) {
           stopped = "It left processes running";
-          killTree(child, "SIGTERM");
-          timers.push(setTimeout(() => killTree(child, "SIGKILL"), graceMs));
-          timers.push(
-            setTimeout(() => {
-              const note = "It left processes running that didn't stop.";
-              finish({ ok: false, code: null, output: `${output}\n${note}`.trim() });
-            }, graceMs * 3),
-          );
+          endAll("It left processes running that didn't stop.");
         }
         const left = stopped === "It left processes running";
         const ended = left

@@ -134,12 +134,12 @@ accounts:
     kind: api
     limits:
       - { window: month, usd: 5 }
-  # ChatGPT Pro, reached through Codex: ChatGPT has no API of its own for a subscription, and
+  # ChatGPT, reached through Codex: ChatGPT has no API of its own for a subscription, and
   # Codex's ChatGPT sign-in is how its models run here. Plan usage and credits belong to the
   # sign-in in CODEX_HOME (~/.codex when unset); an API key never spends them. Routing skips Codex
-  # once a plan window is used up. On another ChatGPT plan, rename the label to match.
+  # once a plan window is used up. The label names no plan: the card adds the one OpenAI reports.
   codex:
-    label: ChatGPT Pro (Codex)
+    label: ChatGPT (Codex)
     kind: subscription
     liveUsage: { source: codex, configDir: "${CODEX_HOME}" }
   # More metered APIs. None has a budget yet: add a limits entry to set one of your own.

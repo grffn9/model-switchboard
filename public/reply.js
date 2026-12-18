@@ -54,3 +54,23 @@ export function replyMeta(label, effort, reason) {
   const why = reason ? ` (${reason})` : "";
   return `${label} · ${EFFORT_LABELS[effort] ?? effort} effort${why}`;
 }
+
+/**
+ * A recent call's effort as the Recent calls table shows it, with a tooltip for anything a
+ * level alone doesn't explain. Never a guess: a call made before efforts were kept says so.
+ * @param {{ effort?: string | null, effortKnown?: boolean }} call
+ * @returns {{ text: string, title: string }}
+ */
+export function callEffortText(call) {
+  if (!call.effortKnown) {
+    return { text: "Unknown", title: "Not recorded: made before efforts were kept" };
+  }
+  if (call.effort === "default") {
+    return {
+      text: "Default",
+      title: "Turned the level down, so it ran at the model's own default",
+    };
+  }
+  if (!call.effort) return { text: "No setting", title: "This model has no effort setting" };
+  return { text: EFFORT_LABELS[call.effort] ?? call.effort, title: "" };
+}

@@ -10,7 +10,15 @@ import {
 import os from "node:os";
 import path from "node:path";
 import { after, test } from "node:test";
-import { ExecError, execText, gitInTurn, processStat, shellCheck } from "../src/commands.ts";
+import {
+  ExecError,
+  execText,
+  gitInTurn,
+  killTree,
+  processStat,
+  shellCheck,
+} from "../src/commands.ts";
+import type { KillTree } from "../src/commands.ts";
 
 // A real path, since macOS reports its temp folder's /private path as the cwd.
 const dir = realpathSync(mkdtempSync(path.join(os.tmpdir(), "switchboard-commands-")));
@@ -106,13 +114,24 @@ const GRACE_MS = 2_000;
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
-/** Whether a process is still running. Signal 0 only asks, on every OS. */
+/**
+ * Whether a process is still running. Signal 0 only asks, on every OS. On Linux it also finds a
+ * process that has ended but not been collected yet, which has stopped all the same: a check's
+ * processes are collected by init once their parents are gone, and in some containers init does
+ * that only every second or two.
+ */
 function alive(pid: number): boolean {
   try {
     process.kill(pid, 0);
-    return true;
   } catch (error) {
     return (error as NodeJS.ErrnoException).code === "EPERM";
+  }
+  if (process.platform !== "linux") return true;
+  try {
+    return processStat(readFileSync(`/proc/${pid}/stat`, "utf8"))?.running ?? true;
+  } catch {
+    // Collected since it was asked about.
+    return false;
   }
 }
 
@@ -206,6 +225,47 @@ test("stopping a check ends everything it started", async () => {
     await assertEnded(files, "the check's node processes");
   });
 });
+
+test("the time a stopped check's processes get counts from when the stop was sent", async () => {
+  // On Windows the stop is sent by taskkill, which on a busy machine can take longer than three
+  // grace periods to start and walk the tree. That is no sign the processes won't end.
+  const graceMs = 300;
+  const slowKill: KillTree = async (child, kind) => {
+    await sleep(graceMs * 5);
+    await killTree(child, kind);
+  };
+  const { command, files, grandchild } = treeCheck("slow-stop");
+  await killingAfter(files, async () => {
+    const controller = new AbortController();
+    const check = shellCheck(baseEnv, 60_000, graceMs, slowKill);
+    const running = check(command, dir, controller.signal);
+    await until(() => pidsIn([grandchild]).length > 0, 30_000, "the grandchild started");
+    controller.abort();
+    const result = await running;
+    assert.match(result.output, /Stopped\.$/);
+    await assertEnded(files, "the check's node processes");
+  });
+});
+
+// Without a limit it would hang, so the test has one.
+test(
+  "a stop that never reports being sent can't hold a check up for good",
+  { timeout: 30_000 },
+  async () => {
+    const graceMs = 200;
+    const neverSent: KillTree = () => new Promise(() => {});
+    const { command, files, grandchild } = treeCheck("never-sent");
+    await killingAfter(files, async () => {
+      const controller = new AbortController();
+      const check = shellCheck(baseEnv, 60_000, graceMs, neverSent);
+      const running = check(command, dir, controller.signal);
+      await until(() => pidsIn([grandchild]).length > 0, 30_000, "the grandchild started");
+      controller.abort();
+      const result = await running;
+      assert.match(result.output, /Stopped, and it didn't stop\.$/);
+    });
+  },
+);
 
 // Windows has no process groups: taskkill /T ends the tree, which the tests above cover.
 test(
