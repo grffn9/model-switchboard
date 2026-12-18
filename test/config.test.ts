@@ -5,7 +5,6 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, test } from "node:test";
 import { checkBackend } from "model-backends";
-import { mainCheckoutRoot } from "../src/checkout.ts";
 import { checkoutRoot, ConfigError, parseConfig } from "../src/config.ts";
 import { canWorkInFolder } from "../src/router.ts";
 import type { RoutedBackend } from "../src/types.ts";
@@ -589,8 +588,14 @@ backends:
 
 test("by default, relative paths resolve from the main checkout, even in a worktree", () => {
   const repo = path.resolve(import.meta.dirname, "..");
-  assert.equal(checkoutRoot(), mainCheckoutRoot(repo));
-  assert.deepEqual(parseConfig(shipped, {}).workspaces.roots, [path.dirname(checkoutRoot())]);
+  // Git's own answer, asked with no time limit, so a busy machine slows this test but can't fail it.
+  const gitDir = execFileSync("git", ["rev-parse", "--path-format=absolute", "--git-common-dir"], {
+    cwd: repo,
+    encoding: "utf8",
+  }).trim();
+  const main = path.dirname(path.resolve(gitDir));
+  assert.equal(checkoutRoot(), main);
+  assert.deepEqual(parseConfig(shipped, {}).workspaces.roots, [path.dirname(main)]);
 });
 
 test("a backend can name the model to look up in the benchmark list", () => {
