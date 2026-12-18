@@ -9,7 +9,7 @@ import {
   UsageLedger,
 } from "model-backends";
 import { appAdapters } from "./adapters/index.ts";
-import { Alerts, AlertWatch, takeAlertChannel } from "./alerts.ts";
+import { ALERT_URL, Alerts, AlertWatch, takeAlertChannel } from "./alerts.ts";
 import { Autopilot } from "./autopilot.ts";
 import { credentialLine } from "./claude-credentials.ts";
 import { execText, gitInTurn, shellCheck } from "./commands.ts";
@@ -123,6 +123,7 @@ async function main(): Promise<void> {
     ownFolder: checkoutRoot(),
     askMs: config.autopilot.askMinutes * 60_000,
     atOnce: config.autopilot.maxRunning,
+    alerts,
   });
   // Sessions held for a build that nothing will finish now are let go before anything starts.
   sessions.sealOrphans((id) => autopilot.holds(id) || apps.holds(id));
@@ -162,7 +163,9 @@ async function main(): Promise<void> {
       const repos = config.autopilot.repos.length;
       console.log(`Autopilot: watching ${repos} repo${repos === 1 ? "" : "s"}`);
     }
-    if (alerts.enabled) console.log("Alerts: on");
+    console.log(
+      alerts.enabled ? "Alerts: on" : `Alerts: off. Set ${ALERT_URL} in .env to get them.`,
+    );
     watch?.start();
     if (shouldOpenBrowser(process.argv, process.env, process.platform)) openBrowser(url);
   });

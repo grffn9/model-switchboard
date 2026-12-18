@@ -511,6 +511,7 @@ test("accounts can read live usage from their provider", () => {
   });
   assert.deepEqual(usage('{ source: claude, configDir: "${DIR}" }'), { source: "claude" });
   assert.deepEqual(usage('{ source: codex, configDir: "${CODEX_HOME}" }'), { source: "codex" });
+  assert.deepEqual(usage("{ source: antigravity }"), { source: "antigravity" });
   assert.throws(
     () => usage("{ source: openai }"),
     /liveUsage.source must be copilot, claude, codex or antigravity/,
@@ -545,7 +546,7 @@ test("the Codex account is named for the ChatGPT Pro plan it signs in with", () 
   assert.equal(codex?.kind, "subscription");
 });
 
-test("the shipped config reads live usage for Copilot, Codex and the Claude subscriptions", () => {
+test("the shipped config reads live usage for every subscription", () => {
   const accounts = parseConfig(shipped, { CLAUDE_PRO_CONFIG_DIR: "profiles/pro" }).accounts;
   assert.deepEqual(accounts.get("codex")?.liveUsage, { source: "codex" });
   assert.deepEqual(parseConfig(shipped, { CODEX_HOME: "c" }).accounts.get("codex")?.liveUsage, {
@@ -553,6 +554,7 @@ test("the shipped config reads live usage for Copilot, Codex and the Claude subs
     configDir: "c",
   });
   assert.deepEqual(accounts.get("ghcp-pro")?.liveUsage, { source: "copilot" });
+  assert.deepEqual(accounts.get("gemini-pro")?.liveUsage, { source: "antigravity" });
   assert.deepEqual(accounts.get("claude-max")?.liveUsage, { source: "claude" });
   assert.deepEqual(accounts.get("claude-pro")?.liveUsage, {
     source: "claude",

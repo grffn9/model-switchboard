@@ -1353,6 +1353,93 @@ test("Claude's scoped limits for models no backend there uses, or with no usage,
   }
 });
 
+/**
+ * An Antigravity subscription with a model in each of two quota groups, the weekly share each
+ * group has used, and a weaker model on another account. Antigravity reports no group for its
+ * third model unless `gpt` is given. The usage is read before the test starts.
+ */
+async function antigravitySetup(used: { gemini: number; claude: number; gpt?: number }) {
+  const accounts = [
+    makeAccount("agy", { liveUsage: { source: "antigravity" }, limitScope: "model" }),
+    makeAccount("b"),
+  ];
+  const backends = [
+    makeBackend({
+      id: "hydrogen",
+      account: "agy",
+      model: "gemini-4-hydrogen-{effort}",
+      skills: { code: 10 },
+    }),
+    makeBackend({
+      id: "opus",
+      account: "agy",
+      model: "claude-opus-4-6-thinking",
+      skills: { code: 9 },
+    }),
+    makeBackend({ id: "oss", account: "agy", model: "gpt-oss-120b-medium", skills: { code: 3 } }),
+    makeBackend({ id: "other", account: "b", skills: { code: 5 } }),
+  ];
+  const usage = async (): Promise<LimitUsage[]> => [
+    percent("5h", 0, { model: "Gemini", modelFamily: true }),
+    percent("week", used.gemini, { model: "Gemini", modelFamily: true }),
+    percent("week", used.claude, { model: "Claude", modelFamily: true }),
+    ...(used.gpt === undefined
+      ? []
+      : [percent("week", used.gpt, { model: "GPT", modelFamily: true })]),
+  ];
+  const { engine } = setup(
+    makeConfig(backends, accounts),
+    {},
+    undefined,
+    live({ antigravity: usage }),
+  );
+  await engine.checkUsageNow("agy");
+  return engine;
+}
+
+test("an Antigravity model is ranked by what its own quota group has left", async () => {
+  const engine = await antigravitySetup({ gemini: 60, claude: 10 });
+  const decision = await engine.route(ask("Fix this bug"));
+  const headroom = Object.fromEntries(
+    decision.candidates.map((candidate) => [candidate.id, candidate.headroom]),
+  );
+  assert.equal(headroom.hydrogen, 0.4);
+  assert.equal(headroom.opus, 0.9);
+});
+
+test("a model no provider limit covers has an unknown quota, not a full one", async () => {
+  const engine = await antigravitySetup({ gemini: 60, claude: 10 });
+  const decision = await engine.route(ask("Fix this bug"));
+  const known = Object.fromEntries(
+    decision.candidates.map((candidate) => [candidate.id, candidate.quotaKnown]),
+  );
+  assert.deepEqual(known, { hydrogen: true, opus: true, oss: false, other: false });
+});
+
+test("a prompt goes elsewhere before an Antigravity group runs out, and its other group stays in use", async () => {
+  // 1% left is under the reserve, so the group's models are kept for when nothing else is left.
+  const low = await antigravitySetup({ gemini: 99, claude: 10 });
+  assert.equal((await low.route(ask("Fix this bug"))).backend, "opus");
+
+  const spent = await antigravitySetup({ gemini: 100, claude: 10 });
+  const decision = await spent.route(ask("Fix this bug"));
+  assert.equal(decision.backend, "opus");
+  assert.equal(
+    decision.excluded.find((entry) => entry.id === "hydrogen")?.reason,
+    "Usage limit for Gemini reached",
+  );
+});
+
+test("an account with only per-model limits shows what its best model has left", async () => {
+  for (const [used, left] of [
+    [{ gemini: 99, claude: 60, gpt: 60 }, 0.4],
+    [{ gemini: 100, claude: 100, gpt: 100 }, 0],
+  ] as const) {
+    const engine = await antigravitySetup(used);
+    assert.equal(engine.status().accounts[0]?.headroom, left);
+  }
+});
+
 test("a usage limit error that names a model pauses only that model, not the account", async () => {
   const message =
     "codex exited with 1: ERROR: You’ve hit your usage limit for gpt-5.3-codex-spark. Switch to another model now, or try again at 3:04 PM.";
