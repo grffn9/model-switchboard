@@ -25,18 +25,18 @@ A local dashboard that sends each prompt to the best AI model you have access to
 This needs no git, Node or terminal on Windows and macOS. Download the one for your computer from the [latest release](https://github.com/grffn9/model-switchboard/releases/latest), once there is one, and run it:
 
 - **Windows 10 or 11:** `ModelSwitchboard-Setup.exe`. It isn't signed yet, so Windows may say it protected your PC: choose **More info**, then **Run anyway**.
-- **macOS 13.5 or later:** `ModelSwitchboard.pkg`, for Apple silicon and Intel. It isn't signed yet either, so macOS blocks it the first time: open **System Settings > Privacy & Security** and choose **Open Anyway**.
+- **macOS 13.5 or later:** `ModelSwitchboard.pkg`, for Apple silicon and Intel. It isn't signed yet either, so macOS blocks it the first time: open **System Settings > Privacy & Security**, choose **Open Anyway** and enter your Mac password when it asks.
 - **Linux:** run this, with `arm64` in place of `x64` on an Arm computer:
 
   ```bash
   curl -fsSL https://github.com/grffn9/model-switchboard/releases/latest/download/model-switchboard-linux-x64.tar.gz | tar -xz && ./model-switchboard/install
   ```
 
-It installs for you alone, with no administrator password, opens setup in your browser, and from then on runs in the background from each login. Open it at <http://localhost:4319>, or as **Model Switchboard** in the Start menu, your Applications folder or your app menu. Everything runs on your computer with your own accounts. API keys work as soon as you paste them; a Claude, ChatGPT, Copilot or Antigravity plan also needs that provider's own CLI, which setup shows how to install.
+The installer itself needs no administrator password. It installs for you alone, opens setup in your browser, and from then on runs in the background from each login. Open it at <http://localhost:4319>, or as **Model Switchboard** in the Start menu on Windows, in Spotlight or the Applications folder inside your home folder on a Mac, or in your app menu on Linux. Everything runs on your computer with your own accounts. API keys work as soon as you paste them; a Claude, ChatGPT, Copilot or Antigravity plan also needs that provider's own CLI. The `npm install` commands setup shows for those need [Node.js](https://nodejs.org); without it, follow the link beside the command to the provider's own installer.
 
-An installed copy starts from [`config/starter.yaml`](config/starter.yaml): every model in the shipped config, with autopilot off, no MCP servers and no budgets. To change it, write a config of your own that starts with `extends: starter` and has just the sections you want to replace, and set `SWITCHBOARD_CONFIG` to its full path in your `.env`. An account you list there changes only the fields you give it.
+An installed copy starts from [`config/starter.yaml`](config/starter.yaml): every model in the shipped config, with autopilot off, no MCP servers and no budgets. To change it, write a config of your own that starts with `extends: starter` and has just the sections you want to replace, and set `SWITCHBOARD_CONFIG` to its full path in your `.env`. Changes to either file apply once you restart your computer. An account you list there changes only the fields you give it.
 
-It checks this repo's published releases every six hours. A newer one is downloaded, checked against the SHA-256 GitHub gives for it, and started once no session or build is running. If it doesn't start within 2 minutes, the version before it comes back and that release is skipped. Set `SWITCHBOARD_UPDATES=false` in `.env` to stay on the version you have.
+It checks this repo's published releases every six hours. A newer one is downloaded, checked against the SHA-256 GitHub gives for it, and started once no session or build is running. If it isn't ready within 2 minutes, or ends by itself twice before it has run for 5, the version before it comes back and that release is skipped. To stay on the version you have, set `SWITCHBOARD_UPDATES=false` in `.env` and restart your computer.
 
 |                  | Windows                           | macOS                                            | Linux                              |
 | ---------------- | --------------------------------- | ------------------------------------------------ | ---------------------------------- |
