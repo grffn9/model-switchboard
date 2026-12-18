@@ -488,7 +488,7 @@ test("accounts can read live usage from their provider", () => {
   assert.deepEqual(usage('{ source: codex, configDir: "${CODEX_HOME}" }'), { source: "codex" });
   assert.throws(
     () => usage("{ source: openai }"),
-    /liveUsage.source must be copilot, claude or codex/,
+    /liveUsage.source must be copilot, claude, codex or antigravity/,
   );
 });
 
