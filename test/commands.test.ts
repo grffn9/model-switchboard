@@ -199,6 +199,44 @@ function treeCheck(name: string): { command: string; files: string[]; grandchild
   return { command: `"${process.execPath}" "${script}"`, files: [child, grandchild], grandchild };
 }
 
+/**
+ * A check whose shell starts node, which starts another node and exits once that one is running,
+ * leaving it without a parent. With `then`, the shell goes on to run that command, which may
+ * write its own pid to `waiter`. `taskkill /T` walks a tree by parent pid, so it can't reach the
+ * grandchild once its parent has gone.
+ */
+function orphanCheck(
+  name: string,
+  then?: string,
+): { command: string; child: string; grandchild: string } {
+  const child = path.join(dir, `${name}-child.pid`);
+  const grandchild = path.join(dir, `${name}-grandchild.pid`);
+  const script = path.join(dir, `${name}.cjs`);
+  writeFileSync(
+    script,
+    [
+      `const fs = require("node:fs");`,
+      `fs.writeFileSync(${JSON.stringify(child)}, String(process.pid));`,
+      // Its output goes nowhere, so it doesn't keep the shell's pipes open. On Windows Node ends
+      // the processes it started when it exits, unless they are detached; elsewhere detaching
+      // would take the grandchild out of the check's process group, which a program that
+      // starts a background process doesn't do.
+      `require("node:child_process").spawn(process.execPath, ["-e", ${JSON.stringify(`require("node:fs").writeFileSync(${JSON.stringify(grandchild)}, String(process.pid)); setInterval(() => {}, 1000)`)}], { stdio: "ignore", detached: process.platform === "win32" });`,
+      `const started = () => fs.existsSync(${JSON.stringify(grandchild)}) && fs.readFileSync(${JSON.stringify(grandchild)}, "utf8") !== "";`,
+      `const timer = setInterval(() => started() && (clearInterval(timer), process.exit(0)), 20);`,
+    ].join("\n"),
+  );
+  const command = `"${process.execPath}" "${script}"`;
+  return { command: then ? `${command} && ${then}` : command, child, grandchild };
+}
+
+/** A command that writes its pid to `file` and runs until it is killed. */
+function waiterCommand(file: string): string {
+  return node(
+    `require('node:fs').writeFileSync(${JSON.stringify(file).replaceAll('"', "'")}, String(process.pid)); setInterval(() => {}, 1000)`,
+  );
+}
+
 test("a check that times out is ended along with everything it started", async () => {
   const { command, files } = treeCheck("timeout");
   await killingAfter(files, async () => {
@@ -224,6 +262,56 @@ test("stopping a check ends everything it started", async () => {
     assert.match(result.output, /Stopped\.$/);
     await assertEnded(files, "the check's node processes");
   });
+});
+
+test("stopping a check ends a process whose parent exited before the stop", async () => {
+  const waiter = path.join(dir, "orphan-stop-waiter.pid");
+  const { command, child, grandchild } = orphanCheck("orphan-stop", waiterCommand(waiter));
+  await killingAfter([child, grandchild, waiter], async () => {
+    const controller = new AbortController();
+    const running = shellCheck(baseEnv, 60_000, GRACE_MS)(command, dir, controller.signal);
+    // The shell has moved on to the waiter, so the child that started the grandchild has exited.
+    await until(() => pidsIn([waiter]).length > 0, 30_000, "the waiter started");
+    const [childPid] = pidsIn([child]);
+    assert.ok(childPid, "the child wrote its pid");
+    await until(() => !alive(childPid), 5_000, "the child exited");
+    const [grandchildPid] = pidsIn([grandchild]);
+    assert.ok(grandchildPid && alive(grandchildPid), "the grandchild outlived its parent");
+    controller.abort();
+    const result = await running;
+    assert.equal(result.ok, false);
+    assert.match(result.output, /Stopped\.$/);
+    await assertEnded([grandchild, waiter], "the orphaned grandchild and the waiter");
+  });
+});
+
+test("a passing check's process whose parent exited is ended before the check resolves", async () => {
+  const { command, child, grandchild } = orphanCheck("orphan-left");
+  await killingAfter([child, grandchild], async () => {
+    const result = await shellCheck(baseEnv, 60_000, GRACE_MS)(command, dir, signal);
+    assert.equal(result.ok, true);
+    assert.match(result.output, /It left processes running, which were ended\.$/);
+    await assertEnded([grandchild], "the process it left behind");
+  });
+});
+
+test("a check's command runs as typed, and sees nothing of how it was started", async () => {
+  const check = shellCheck(baseEnv);
+  const seen = node("console.log(process.env.SWITCHBOARD_GO ?? 'unset')");
+  const both = await check(`${seen} && ${node("console.log('second')")}`, dir, signal);
+  assert.deepEqual([both.ok, both.output.trim().split(/\r?\n/)], [true, ["unset", "second"]]);
+  const either = await check(
+    `${node("process.exit(2)")} || ${node("console.log('rescued')")}`,
+    dir,
+    signal,
+  );
+  assert.deepEqual([either.ok, either.output.trim()], [true, "rescued"]);
+  const failing = await check(
+    `${node("console.log('first')")} && ${node("process.exit(5)")}`,
+    dir,
+    signal,
+  );
+  assert.deepEqual([failing.ok, failing.code], [false, 5]);
 });
 
 test("the time a stopped check's processes get counts from when the stop was sent", async () => {
