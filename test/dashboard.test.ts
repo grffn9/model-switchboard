@@ -3,6 +3,7 @@
 
 import assert from "node:assert/strict";
 import { mock, test } from "node:test";
+import type { AppEntry } from "../src/orchestrator.ts";
 import type { Session, StoredMessage } from "../src/sessions.ts";
 import type { Candidate, Decision } from "../src/types.ts";
 import {
@@ -523,4 +524,83 @@ test("Check again looks again for a model a local server didn't have", async (t)
   await page.settled();
   assert.deepEqual(page.posted("/api/local/recheck"), [{}]);
   assert.equal(page.all(button).length, 0);
+});
+
+function makeApp(id: string, name: string, note: string): AppEntry {
+  return {
+    id,
+    name,
+    folder: `/apps/${id}`,
+    repo: `me/${id}`,
+    url: null,
+    base: "main",
+    step: "build",
+    paused: false,
+    note,
+    checks: [],
+    acceptance: null,
+    goals: [],
+    maxGoals: 5,
+    questions: [
+      {
+        id: `${id}-q`,
+        text: "Should trip costs be shown in one currency, or each stop's own?",
+        kind: "charter",
+        blocking: true,
+        issue: null,
+        answered: false,
+        askedAt: 0,
+        advice: {
+          decision: "Which currency trip costs are shown in",
+          options: [
+            { label: "Euros", detail: "Every cost in EUR." },
+            { label: "Each stop's own", detail: "No conversion." },
+          ],
+          recommended: 0,
+          why: "The trips are in France.",
+          by: "Claude",
+        },
+      },
+    ],
+    decisions: [],
+    findings: null,
+    failures: 0,
+    retryAt: 0,
+    sessionId: null,
+    createdAt: 0,
+    updatedAt: 0,
+    charterWaiting: false,
+    tokens: null,
+  };
+}
+
+test("an app's note that only repeats the decision below it is left out, in the rail and on its page", async (t) => {
+  const repeats = makeApp(
+    "trips",
+    "Trips",
+    "Waiting for you: `Which currency trip costs are shown in`",
+  );
+  const other = makeApp("costs", "Costs", "Waiting for you on #4. The last build said: tests fail");
+  const page = await openDashboard(t, {
+    status,
+    routes: {
+      "GET /api/apps": () => ({ folder: "/apps", apps: [repeats, other] }),
+      "GET /api/apps/trips/charter": () => ({ charter: "# Trips" }),
+      "GET /api/apps/costs/charter": () => ({ charter: "# Costs" }),
+    },
+  });
+  const [railRepeats, railOther] = page.all("#apps .autopilot-build");
+  assert.ok(railRepeats && railOther);
+  assert.equal(page.all(".build-note", railRepeats).length, 0, "no note above the decision");
+  assert.match(page.get(".app-decision", railRepeats).textContent ?? "", /Deciding.*currency/);
+  assert.equal(page.get(".build-note", railOther).textContent, other.note, "any other note shows");
+
+  page.get('#apps [aria-label="Open Trips"]').click();
+  await page.settled();
+  assert.equal(page.all("#epic .epic-note").length, 0);
+  assert.match(page.get("#epic legend.app-decision").textContent ?? "", /Deciding.*currency/);
+
+  page.get('#apps [aria-label="Open Costs"]').click();
+  await page.settled();
+  assert.equal(page.get("#epic .epic-note").textContent, other.note);
 });
