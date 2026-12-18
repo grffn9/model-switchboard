@@ -3,7 +3,7 @@ import { spawn } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { test } from "node:test";
+import { after, test } from "node:test";
 import { Engine, RequestError } from "../src/engine.ts";
 import {
   classifyFailure,
@@ -26,14 +26,18 @@ import type {
 } from "../src/types.ts";
 import { UsageLedger } from "model-backends";
 import {
+  antFolder,
   fails,
   makeAccount,
   makeBackend,
   makeConfig,
+  removeAntFolders,
   replies,
   scriptedAdapters,
 } from "./helpers.ts";
 import type { Script } from "./helpers.ts";
+
+after(removeAntFolders);
 
 const NOW = Date.UTC(2026, 10, 23, 12);
 const ask = (content: string, hints: RunRequest["hints"] = {}): RunRequest => ({
@@ -1044,6 +1048,31 @@ test("a chosen effort is clamped to what each backend accepts, fallbacks include
   );
 });
 
+test("routing scores each backend at the effort it would run at, your choice included", async () => {
+  // Alike but for their levels, with the high-only one listed first, so it wins a tie.
+  const backends = [
+    makeBackend({ id: "deep", efforts: ["high"] }),
+    makeBackend({ id: "light", efforts: ["low", "high"] }),
+  ];
+  const { engine } = setup(makeConfig(backends), {});
+  for (const priority of ["fast", "cheap"] as const) {
+    const auto = await engine.route(ask("hi", { priority }));
+    assert.equal(auto.backend, "light");
+    assert.equal(auto.effort, "low");
+    assert.deepEqual(
+      auto.candidates.map((candidate) => [candidate.id, candidate.effort]),
+      [
+        ["light", "low"],
+        ["deep", "high"],
+      ],
+    );
+    // Asked for high effort, both run at it, so neither is ahead.
+    const chosen = await engine.route(ask("hi", { priority, effort: "high" }));
+    assert.equal(chosen.backend, "deep");
+    assert.equal(chosen.candidates[0]?.score, chosen.candidates[1]?.score);
+  }
+});
+
 test("decision models run at their lowest effort", async () => {
   const backends = [
     ...twoBackends(),
@@ -1783,6 +1812,43 @@ test("status says which backends can work in a folder", () => {
     .backends.filter((backend) => backend.agent)
     .map((backend) => backend.id);
   assert.deepEqual(agents, ["claude", "copilot"]);
+});
+
+/** The status of a Claude API backend and an OpenAI one, as the environment sets them up. */
+function claudeApiStatus(env: Record<string, string>) {
+  const backends = [
+    makeBackend({ id: "opus", adapter: "anthropic", apiKeyEnv: "ANTHROPIC_API_KEY" }),
+    makeBackend({ id: "gpt", adapter: "openai", apiKeyEnv: "OPENAI_API_KEY" }),
+  ];
+  const ledger = new UsageLedger(":memory:");
+  const { adapters } = scriptedAdapters({});
+  const status = new Engine({ config: makeConfig(backends), ledger, adapters, env }).status();
+  ledger.close();
+  const credentialOf = (id: string) =>
+    status.backends.find((backend) => backend.id === id)?.credential;
+  return { status, credentialOf };
+}
+
+test("status names the variable a Claude API backend's key comes from, never the key", () => {
+  // A key wins over a sign-in that is there too, which is the trap this is here to show.
+  const env = { ANTHROPIC_API_KEY: "sk-ant-secret", ANTHROPIC_CONFIG_DIR: antFolder() };
+  const { status, credentialOf } = claudeApiStatus(env);
+  assert.deepEqual(credentialOf("opus"), { type: "api-key", env: "ANTHROPIC_API_KEY" });
+  assert.doesNotMatch(JSON.stringify(status), /sk-ant-secret/);
+});
+
+test("status names the profile a Claude API backend is signed in with, never its token", () => {
+  const folder = antFolder(["default", "work"], { active: "work", token: "secret-token" });
+  const { status, credentialOf } = claudeApiStatus({ ANTHROPIC_CONFIG_DIR: folder });
+  assert.deepEqual(credentialOf("opus"), { type: "sign-in", profile: "work" });
+  assert.doesNotMatch(JSON.stringify(status), /secret-token/);
+});
+
+test("status gives no credential for a Claude API backend without one, or another provider", () => {
+  // An empty folder, so a sign-in on this computer can't count.
+  const { credentialOf } = claudeApiStatus({ ANTHROPIC_CONFIG_DIR: antFolder([]) });
+  assert.equal(credentialOf("opus"), null);
+  assert.equal(credentialOf("gpt"), null);
 });
 
 test("custom instructions reach the routed model but not the decision model", async () => {

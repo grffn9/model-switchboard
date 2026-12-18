@@ -301,6 +301,8 @@ export interface Candidate {
    * config. It measures how heavy the model is, also for subscriptions. Null when unknown.
    */
   listPrice: { input: number; output: number } | null;
+  /** The effort it would run at for this prompt, or null when it has no effort setting. */
+  effort: Effort | null;
   /** The model's benchmark from Artificial Analysis, or null when there is none. */
   benchmark: CandidateBenchmark | null;
 }

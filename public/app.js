@@ -12,7 +12,14 @@ import {
 } from "./autopilot.js";
 import { ARTIFICIAL_ANALYSIS_SITE, benchmarkNote, benchmarkSummary } from "./benchmarks.js";
 import { createEpics } from "./epics.js";
-import { costGapNote, isSetUp, limitModelName, readyGroups, usageGroups } from "./limits.js";
+import {
+  costGapNote,
+  credentialNote,
+  isSetUp,
+  limitModelName,
+  readyGroups,
+  usageGroups,
+} from "./limits.js";
 import { parseMarkdown } from "./markdown.js";
 import { menuPosition, sessionMenuItems } from "./menu.js";
 import { rerunDefaults, rerunGroups, rerunState } from "./override.js";
@@ -512,10 +519,10 @@ function renderBackends(status) {
       const why = backend.pausedUntil
         ? `${backend.reason}. Back in ${formatTime(backend.pausedUntil)}`
         : backend.reason || "Unavailable";
-      row.append(
-        el("span", "", backend.label),
-        backend.ready ? el("span", "status good", "Ready") : el("span", "why", why),
-      );
+      const name = el("span", "", backend.label);
+      const credential = credentialNote(backend.credential);
+      if (credential) name.append(el("span", "credential", credential));
+      row.append(name, backend.ready ? el("span", "status good", "Ready") : el("span", "why", why));
       const measured = benchmarkSummary(backend.benchmark);
       if (measured) row.title = `Artificial Analysis: ${measured}`;
       details.append(row);
