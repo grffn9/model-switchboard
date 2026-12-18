@@ -1004,6 +1004,31 @@ test("a chosen effort is clamped to what each backend accepts, fallbacks include
   );
 });
 
+test("routing scores each backend at the effort it would run at, your choice included", async () => {
+  // Alike but for their levels, with the high-only one listed first, so it wins a tie.
+  const backends = [
+    makeBackend({ id: "deep", efforts: ["high"] }),
+    makeBackend({ id: "light", efforts: ["low", "high"] }),
+  ];
+  const { engine } = setup(makeConfig(backends), {});
+  for (const priority of ["fast", "cheap"] as const) {
+    const auto = await engine.route(ask("hi", { priority }));
+    assert.equal(auto.backend, "light");
+    assert.equal(auto.effort, "low");
+    assert.deepEqual(
+      auto.candidates.map((candidate) => [candidate.id, candidate.effort]),
+      [
+        ["light", "low"],
+        ["deep", "high"],
+      ],
+    );
+    // Asked for high effort, both run at it, so neither is ahead.
+    const chosen = await engine.route(ask("hi", { priority, effort: "high" }));
+    assert.equal(chosen.backend, "deep");
+    assert.equal(chosen.candidates[0]?.score, chosen.candidates[1]?.score);
+  }
+});
+
 test("decision models run at their lowest effort", async () => {
   const backends = [
     ...twoBackends(),
