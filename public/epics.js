@@ -14,6 +14,7 @@ import {
   goalLinks,
   goalsText,
   goalStatus,
+  noteRepeatsDecision,
   openQuestions,
   queuedGoals,
   queueStale,
@@ -340,6 +341,9 @@ export function createEpics({ api, el, renderMarkdown, sessions, builds, openSes
   /** Notes are also posted on GitHub, where backticks mark code; here they are plain text. */
   const plain = (note) => note.replaceAll("`", "");
 
+  /** The app's note, or nothing when it only repeats the decision of a question shown below. */
+  const noteShown = (app) => (app.note && !noteRepeatsDecision(app) ? plain(app.note) : "");
+
   /**
    * The goals the app has planned ahead and not filed yet, in order, and why they'll be planned
    * again if they will. Nothing when there's no queue. Titles are planner output, so they're text.
@@ -375,7 +379,8 @@ export function createEpics({ api, el, renderMarkdown, sessions, builds, openSes
     const head = el("div", "build-head");
     head.append(el("span", "build-title app-name", app.name), statusLight(app));
     item.append(head);
-    if (app.note) item.append(el("p", "footnote build-note", plain(app.note)));
+    const note = noteShown(app);
+    if (note) item.append(el("p", "footnote build-note", note));
     const actions = el("div", "account-actions");
     const draft = app.step === "draft";
     const word = draft ? "Edit" : "Open";
@@ -757,7 +762,8 @@ export function createEpics({ api, el, renderMarkdown, sessions, builds, openSes
     const head = el("div", "epic-state");
     head.append(statusLight(app), actions);
     const nodes = [steps, head];
-    if (app.note) nodes.push(el("p", "epic-note", plain(app.note)));
+    const note = noteShown(app);
+    if (note) nodes.push(el("p", "epic-note", note));
     if (openQuestions(app).length) nodes.push(section("Needs you", questionList("page", app)));
 
     const goals = section("Goals", el("p", "footnote", goalsText(app)));

@@ -116,3 +116,49 @@ test("the red Delete label in the sidebar is readable in both themes", async () 
     assert.ok(ratio >= 4.5, `--critical on --surface-sunken is ${ratio.toFixed(2)}:1`);
   }
 });
+
+// #179's question card was only looked at in the light theme. It sits on the rail's sunken
+// surface and on the epic page, with the picked option raised, so check it in both themes.
+test("a question laid out as options uses only theme tokens, readable in both themes", async () => {
+  const all = await rules();
+  const card = all.filter((rule) =>
+    rule.selectors.some((selector) =>
+      /\.app-(decision|option|choice|why|asked|pick)|^\.tag$/.test(selector),
+    ),
+  );
+  assert.ok(card.length > 0, "the question card has styles");
+  const used = new Set<string>();
+  for (const { selectors, body } of card) {
+    for (const [, property, value] of body.matchAll(/([\w-]+):\s*([^;]+);/g)) {
+      if (!/color|background|^border(-(top|right|bottom|left))?$/.test(property as string))
+        continue;
+      const names = [...(value as string).matchAll(/var\((--[\w-]+)\)/g)].map(
+        (m) => m[1] as string,
+      );
+      assert.ok(
+        !/#[0-9a-f]{3,8}\b|rgb|hsl/i.test(value as string),
+        `${selectors} ${property}: ${value}`,
+      );
+      for (const name of names) used.add(name);
+    }
+  }
+  const themes = all.filter((rule) => rule.selectors.includes(":root"));
+  assert.equal(themes.length, 2, "expected a light and a dark :root block");
+  const [light, dark] = themes as [(typeof themes)[0], (typeof themes)[0]];
+  for (const name of used) {
+    assert.ok(token(light.body, name), `${name} is a token`);
+    assert.ok(token(dark.body, name), `${name} has a dark value`);
+  }
+  assert.ok(used.has("--ink-muted") && used.has("--line"), "the card's colors were read");
+  for (const [index, theme] of themes.entries()) {
+    for (const ink of ["--ink", "--ink-secondary", "--ink-muted"]) {
+      for (const surface of ["--surface", "--surface-raised", "--surface-sunken"]) {
+        const ratio = contrast(
+          token(theme.body, ink) as string,
+          token(theme.body, surface) as string,
+        );
+        assert.ok(ratio >= 4.5, `${ink} on ${surface} in theme ${index} is ${ratio.toFixed(2)}:1`);
+      }
+    }
+  }
+});
