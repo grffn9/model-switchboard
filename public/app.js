@@ -1271,7 +1271,7 @@ function renderFolder() {
   // A session's folder is fixed once it starts.
   button.disabled = Boolean(state.activeId);
   $("agent-note").hidden = !folder;
-  // CLIs cannot read attachments, and only CLIs work in folders.
+  // Only CLIs work in folders, and of those only Codex reads any attachment, so none are offered.
   $("attach").disabled = Boolean(folder);
   $("attach-label").classList.toggle("disabled", Boolean(folder));
   $("attach-label").title = folder
