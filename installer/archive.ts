@@ -43,6 +43,16 @@ execSync("npm ci --omit=dev --no-audit --no-fund", { cwd: STAGE, stdio: "inherit
 // Links to commands nothing here runs.
 rmSync(path.join(STAGE, "node_modules", ".bin"), { recursive: true, force: true });
 
+if (process.platform === "darwin") {
+  // For both chips, since either one's archive goes into the same installer.
+  const arches = ["-arch", "arm64", "-arch", "x86_64", "-mmacosx-version-min=13.5"];
+  const source = path.join(ROOT, "installer", "macos", "open.c");
+  const out = path.join(STAGE, "open-app");
+  execFileSync("clang", [...arches, "-Os", "-Wall", "-Werror", "-o", out, source], {
+    stdio: "inherit",
+  });
+}
+
 const node = path.join(STAGE, nodeName());
 copyFileSync(process.execPath, node);
 chmodSync(node, 0o755);

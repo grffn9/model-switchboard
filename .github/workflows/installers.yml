@@ -42,13 +42,21 @@ jobs:
           cache: npm
       - run: node installer/archive.ts
 
-      - name: Install, run and uninstall from the archive
+      - name: Install, reinstall, run and uninstall from the archive
         if: runner.os != 'Windows'
         shell: bash
         run: |
           mkdir -p "$RUNNER_TEMP/unpacked"
           tar -xzf dist/model-switchboard-*.tar.gz -C "$RUNNER_TEMP/unpacked"
-          "$RUNNER_TEMP/unpacked/model-switchboard/install"
+          app="$RUNNER_TEMP/unpacked/model-switchboard"
+          "$app/install"
+          node installer/smoke.ts installed
+          # Again over the running copy. On macOS with Node signed anew, as a later release's is:
+          # macOS can refuse a program whose signature changed in place.
+          if [ "$RUNNER_OS" = macOS ]; then
+            codesign --force --sign - --identifier reinstall "$app/node"
+          fi
+          "$app/install"
           node installer/smoke.ts installed
           "$(node -p 'process.platform === "darwin" ? process.env.HOME + "/Library/Application Support/ModelSwitchboard" : process.env.HOME + "/.local/share/model-switchboard"')/uninstall"
           node installer/smoke.ts removed
@@ -62,16 +70,19 @@ jobs:
           if (-not $iscc) { $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" }
           & $iscc /Qp "/DVersion=$version" installer\windows.iss
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-      - name: Install, run and uninstall on Windows
+      - name: Install, reinstall, run and uninstall on Windows
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $quiet = "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"
           $log = "$env:RUNNER_TEMP\setup.log"
-          $setup = Start-Process dist\ModelSwitchboard-Setup.exe ($quiet + "/LOG=$log") -PassThru
-          if (-not $setup.WaitForExit(240000) -or $setup.ExitCode) { Get-Content $log -Tail 60; exit 1 }
-          node installer/smoke.ts installed
-          if ($LASTEXITCODE) { exit 1 }
+          # The second time is over the running copy.
+          foreach ($time in 1, 2) {
+            $setup = Start-Process dist\ModelSwitchboard-Setup.exe ($quiet + "/LOG=$log") -PassThru
+            if (-not $setup.WaitForExit(240000) -or $setup.ExitCode) { Get-Content $log -Tail 60; exit 1 }
+            node installer/smoke.ts installed
+            if ($LASTEXITCODE) { exit 1 }
+          }
           $run = (Get-ItemProperty HKCU:\Software\Microsoft\Windows\CurrentVersion\Run).ModelSwitchboard
           if ($run -notlike "*supervisor.mts*") { throw "It isn't set to start at login" }
           Start-Process "$env:LOCALAPPDATA\ModelSwitchboard\unins000.exe" $quiet -Wait

@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { defaultRoot, systemEntries } from "../src/installed/install.ts";
 import { installPaths, stop, startInBackground, whenReady } from "../src/installed/supervisor.ts";
@@ -36,7 +38,15 @@ if (what === "installed") {
 
   assert.equal(await stop(root), true, "it didn't stop");
   assert.equal(await answers(`${url}/`), false, "it still answers after stopping");
-  startInBackground(root);
+  if (process.platform === "darwin") {
+    // As a click in Finder does it, which a script-only app fails on a Mac without Rosetta.
+    const app = path.join(os.homedir(), "Applications", "Model Switchboard.app");
+    const arches = execFileSync("lipo", ["-archs", path.join(app, "Contents", "MacOS", "open")]);
+    assert.deepEqual(String(arches).trim().split(" ").sort(), ["arm64", "x86_64"]);
+    execFileSync("open", [app]);
+  } else {
+    startInBackground(root);
+  }
   assert.equal(await whenReady(root), url, "it didn't start again");
   console.log(`Installed in ${root} and running at ${url}`);
 } else if (what === "removed") {
