@@ -12,6 +12,29 @@ export function limitModelName(limit, backends, accountId) {
   return backend ? backend.label.split(" · ").at(-1) : limit.model;
 }
 
+/** OpenAI's names for the ChatGPT plans a Codex sign-in can be on, as its usage reply gives them. */
+const CODEX_PLANS = {
+  free: "Free",
+  go: "Go",
+  plus: "Plus",
+  pro: "Pro",
+  team: "Team",
+  business: "Business",
+  enterprise: "Enterprise",
+  edu: "Edu",
+};
+
+/**
+ * Names an account with the plan its provider reports, such as "ChatGPT (Codex) · Pro plan".
+ * A plan this app doesn't know is shown as the provider wrote it; with no plan read, the
+ * account's own label stands alone, so it never names a plan the account may not be on.
+ */
+export function accountName(account) {
+  if (!account.plan) return account.label;
+  const plan = Object.hasOwn(CODEX_PLANS, account.plan) ? CODEX_PLANS[account.plan] : account.plan;
+  return `${account.label} · ${plan} plan`;
+}
+
 const calls = (count) => `${count} call${count === 1 ? "" : "s"}`;
 
 /**

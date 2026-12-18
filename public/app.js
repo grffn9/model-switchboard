@@ -13,6 +13,7 @@ import {
 import { ARTIFICIAL_ANALYSIS_SITE, benchmarkNote, benchmarkSummary } from "./benchmarks.js";
 import { createEpics } from "./epics.js";
 import {
+  accountName,
   costGapNote,
   credentialNote,
   hasPausedModel,
@@ -373,7 +374,7 @@ function accountRow(account, status) {
   const [tone, label] = accountStatus(account, usable);
   const row = el("div", "account");
   const head = el("div", "account-head");
-  head.append(el("span", "label", account.label), el("span", `status ${tone}`, label));
+  head.append(el("span", "label", accountName(account)), el("span", `status ${tone}`, label));
 
   if (usable) {
     // With only some models paused, the account can still be paused as a whole.
