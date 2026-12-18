@@ -357,22 +357,66 @@ function accountStatus(account, usable) {
 function renderUsage(status) {
   const container = $("usage");
   const wasOpen = Boolean(container.querySelector("details[open]"));
+  const focus = usageFocus(container);
   container.replaceChildren();
   const { shown, usedUp } = usageGroups(status.accounts, status.backends);
   if (!shown.length) container.append(el("p", "muted", "No account has usage left right now."));
   for (const account of shown) container.append(accountRow(account, status));
-  if (!usedUp.length) return;
-  const details = el("details", "backend-group");
-  details.open = wasOpen;
-  details.append(el("summary", "", `Out of usage: ${usedUp.length}`));
-  for (const account of usedUp) details.append(accountRow(account, status));
-  container.append(details);
+  if (usedUp.length) {
+    const details = el("details", "backend-group");
+    details.open = wasOpen;
+    const summary = el("summary", "", `Out of usage: ${usedUp.length}`);
+    summary.dataset.focus = "used-up";
+    details.append(summary);
+    for (const account of usedUp) details.append(accountRow(account, status));
+    container.append(details);
+  }
+  if (focus) restoreUsageFocus(container, focus);
+}
+
+/**
+ * The usage control a Check now press came from. The button is disabled while it reads, which
+ * can drop focus to the page, so the redraw after the read finds its way back from this.
+ */
+let usagePressed = null;
+
+/** Which usage control has focus, and its account, so a redraw can put focus back. */
+function usageFocus(container) {
+  const pressed = usagePressed;
+  usagePressed = null;
+  const active = document.activeElement;
+  if (active && container.contains(active)) {
+    return { key: active.dataset.focus, account: active.closest(".account")?.dataset.account };
+  }
+  // Focus fell to the page while the press ran; anywhere else, you moved it yourself.
+  const dropped = !active || active === document.body;
+  return dropped ? pressed : null;
+}
+
+/**
+ * Focuses the same control again, or the first control left in its account's row, such as Resume
+ * once Pause is gone. Inside the closed Out of usage group, the group's summary takes it.
+ */
+function restoreUsageFocus(container, { key, account }) {
+  const enabled = (node) => !node.disabled;
+  const controls = [...container.querySelectorAll("[data-focus]")].filter(enabled);
+  const row = [...container.querySelectorAll(".account")].find(
+    (node) => node.dataset.account === account,
+  );
+  let target =
+    controls.find((node) => node.dataset.focus === key) ??
+    (row && [...row.querySelectorAll("[data-focus]")].find(enabled));
+  if (!target) return;
+  const group = target.closest("details");
+  if (group && !group.open) target = group.querySelector("summary");
+  target.focus({ preventScroll: true });
 }
 
 function accountRow(account, status) {
   const usable = isSetUp(account, status.backends);
   const [tone, label] = accountStatus(account, usable);
   const row = el("div", "account");
+  row.dataset.account = account.id;
   const head = el("div", "account-head");
   head.append(el("span", "label", accountName(account)), el("span", `status ${tone}`, label));
 
@@ -436,6 +480,7 @@ function accountRow(account, status) {
 function cooldownButton(account, text, label, minutes) {
   const button = el("button", "quiet mini", text);
   button.type = "button";
+  button.dataset.focus = `${minutes ? "pause" : "resume"}:${account.id}`;
   button.setAttribute("aria-label", label);
   button.addEventListener("click", async () => {
     await api(`/api/accounts/${account.id}/cooldown`, { minutes }).catch(showStatusError);
@@ -468,16 +513,19 @@ function usageActions(account) {
     link.href = COPILOT_SETTINGS;
     link.target = "_blank";
     link.rel = "noopener noreferrer";
+    link.dataset.focus = `billing:${account.id}`;
     actions.append(link);
   }
   const check = el("button", "quiet mini", "Check now");
   check.type = "button";
+  check.dataset.focus = `check:${account.id}`;
   check.setAttribute("aria-label", `Check ${account.label} usage now`);
   if (rateLimited(account)) {
     check.disabled = true;
     check.title = `${PROVIDERS[account.liveSource]} is limiting usage checks. Try again in ${formatTime(account.liveRetryAt)}.`;
   }
   check.addEventListener("click", async () => {
+    usagePressed = { key: check.dataset.focus, account: account.id };
     check.disabled = true;
     check.textContent = "Checking…";
     await api(`/api/accounts/${account.id}/usage`, {}).catch(showStatusError);

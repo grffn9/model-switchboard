@@ -521,6 +521,136 @@ test("Resume clears one model's pause, or all of an account's, and keeps keyboar
   assert.equal(page.all(resumeAll).length, 0);
 });
 
+/** Checks which element has focus. On a mismatch, assert.equal would print the whole page. */
+function assertFocused(page: Dashboard, element: Element | null, message: string) {
+  assert.ok(page.document.activeElement === element, message);
+}
+
+/** Two Copilot accounts read from GitHub: one with usage left, and one used up. */
+function copilotUsage(): Status {
+  const read = {
+    liveSource: "copilot" as const,
+    source: "provider" as const,
+    checkedAt: Date.now(),
+  };
+  return {
+    ...status,
+    accounts: [
+      { ...account("ghcp", "GitHub Copilot"), ...read },
+      { ...account("ghcp-team", "Copilot Business"), ...read, headroom: 0 },
+    ],
+    backends: [
+      backend("sol", "Copilot · GPT-6.2 Sol", "ghcp", []),
+      backend("luna", "Copilot · GPT-6 Luna", "ghcp-team", []),
+    ],
+  };
+}
+
+test("focus on a usage panel control stays on it across a refresh, without scrolling", async (t) => {
+  const page = await openDashboard(t, { status: copilotUsage() });
+  page.get<HTMLDetailsElement>("#usage details").open = true;
+  const controls: Record<string, () => HTMLElement> = {
+    Pause: () => page.get('#usage [aria-label="Pause GitHub Copilot"]'),
+    "Check now": () => page.get('#usage [aria-label="Check GitHub Copilot usage now"]'),
+    "the billing link": () => page.all("#usage a")[0] as HTMLElement,
+    "the Out of usage group": () => page.get("#usage details > summary"),
+    "Check now in the group": () =>
+      page.get('#usage [aria-label="Check Copilot Business usage now"]'),
+  };
+  const focus = t.mock.method(page.window.HTMLElement.prototype, "focus");
+  for (const [name, find] of Object.entries(controls)) {
+    const drawn = find();
+    drawn.focus();
+    focus.mock.resetCalls();
+    mock.timers.tick(10_000);
+    await page.settled();
+    const redrawn = find();
+    assert.ok(redrawn !== drawn, `${name} is drawn again`);
+    assertFocused(page, redrawn, `${name} keeps focus`);
+    assert.ok(focus.mock.calls.length > 0, `${name} is focused again`);
+    for (const call of focus.mock.calls) {
+      assert.deepEqual(call.arguments, [{ preventScroll: true }], "a refresh never scrolls");
+    }
+  }
+});
+
+test("Pause, Resume and Check now leave focus on that account's controls", async (t) => {
+  const live = copilotUsage();
+  const [left, spent] = live.accounts as [Status["accounts"][number], Status["accounts"][number]];
+  let mine = left;
+  const show = () => {
+    live.accounts = [mine, spent];
+  };
+  // What each Check now finds, in turn.
+  const reads: (() => void)[] = [];
+  const page = await openDashboard(t, {
+    status: live,
+    routes: {
+      "POST /api/accounts/ghcp/cooldown": (body) => {
+        const { minutes } = body as { minutes: number | null };
+        mine = minutes
+          ? {
+              ...mine,
+              cooldownUntil: Date.now() + minutes * 60_000,
+              cooldownReason: "Paused by you",
+            }
+          : { ...mine, cooldownUntil: null, cooldownReason: null };
+        show();
+        return { ok: true };
+      },
+      "POST /api/accounts/ghcp/usage": () => {
+        reads.shift()?.();
+        show();
+        return { ok: true };
+      },
+    },
+  });
+  const pause = '#usage [aria-label="Pause GitHub Copilot"]';
+  const resume = '#usage [aria-label="Resume GitHub Copilot"]';
+  const check = '#usage [aria-label="Check GitHub Copilot usage now"]';
+  async function press(selector: string) {
+    const button = page.get(selector);
+    button.focus();
+    button.click();
+    await page.settled();
+  }
+
+  await press(pause);
+  assert.deepEqual(page.posted("/api/accounts/ghcp/cooldown"), [{ minutes: 60 }]);
+  assertFocused(page, page.get(resume), "Pause hands focus to Resume");
+  await press(resume);
+  assertFocused(page, page.get(pause), "Resume hands focus back to Pause");
+
+  // A browser drops focus to the page when the button it is on is disabled for the read.
+  reads.push(() => page.document.body.focus());
+  await press(check);
+  assert.equal(page.posted("/api/accounts/ghcp/usage").length, 1);
+  assertFocused(page, page.get(check), "Check now keeps focus once the read is back");
+
+  // Moving on while the read runs keeps focus where you moved it.
+  reads.push(() => promptBox(page).focus());
+  await press(check);
+  assertFocused(page, promptBox(page), "the prompt box keeps focus");
+
+  // A read that finds the account used up folds it into the closed group, which takes focus.
+  reads.push(() => {
+    mine = { ...mine, headroom: 0 };
+  });
+  await press(check);
+  const group = page.get<HTMLDetailsElement>("#usage details");
+  assert.ok(!group.open && group.contains(page.get(check)), "the account is in the closed group");
+  assertFocused(page, page.get("#usage details > summary"), "the closed group takes focus");
+
+  // A Check now the provider turns away comes back disabled, so focus goes to Pause beside it.
+  group.open = true;
+  reads.push(() => {
+    mine = { ...mine, liveRetryAt: Date.now() + 60_000 };
+  });
+  await press(check);
+  assert.ok(page.get<HTMLButtonElement>(check).disabled);
+  assertFocused(page, page.get(pause), "Pause takes focus from the disabled Check now");
+});
+
 test("Check again looks again for a model a local server didn't have", async (t) => {
   const [opus, haiku, gpt] = status.backends as [StatusBackend, StatusBackend, StatusBackend];
   const missing = {
