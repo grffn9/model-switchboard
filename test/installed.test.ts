@@ -1,19 +1,25 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   realpathSync,
   rmSync,
+  statSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
+import net from "node:net";
+import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import type { TestContext } from "node:test";
+import { pathToFileURL } from "node:url";
 import { defaultRoot, placeFiles, systemEntries } from "../src/installed/install.ts";
 import { takeInstallRoot } from "../src/installed/root.ts";
 import {
@@ -22,7 +28,6 @@ import {
   readCurrent,
   run,
   stop,
-  UPDATE_EXIT,
   whenReady,
   writeCurrent,
 } from "../src/installed/supervisor.ts";
@@ -34,7 +39,7 @@ import {
   Updater,
   updatesOn,
 } from "../src/installed/update.ts";
-import { userPath } from "../src/installed/user-path.ts";
+import { pathRefresher, userPath } from "../src/installed/user-path.ts";
 
 /** Stops the supervisor running in a folder, which has to end before the folder can go. */
 const stops = new Map<string, () => Promise<void>>();
@@ -71,9 +76,15 @@ process.send({ ready: ${JSON.stringify(url)} });
 `;
 
 /** Runs the supervisor until the test's folder is removed. */
-function supervise(root: string, readyMs = 20_000) {
+function supervise(root: string, options: { readyMs?: number; trialMs?: number } = {}) {
   const controller = new AbortController();
-  const done = run(root, { signal: controller.signal, retryMs: 20, readyMs, stopMs: 5_000 });
+  const done = run(root, {
+    signal: controller.signal,
+    retryMs: 20,
+    readyMs: 20_000,
+    stopMs: 15_000,
+    ...options,
+  });
   stops.set(root, async () => {
     controller.abort();
     await done;
@@ -138,20 +149,20 @@ writeFileSync(${JSON.stringify(installPaths(root).current)}, JSON.stringify({
   version: "2.0.0", previous: "1.0.0", pending: true, failed: null,
 }));
 process.send({ ready: "http://localhost:1" });
-process.exit(${UPDATE_EXIT});
+process.exit(0);
 `;
 
-test("an update is started in place of the old version, and kept once it's ready", async (t) => {
+test("an update is started in place of the old version, and kept once it has kept running", async (t) => {
   const root = tempRoot(t);
   const { current: file } = installPaths(root);
   addVersion(root, "1.0.0", updatesTo2(root));
   addVersion(root, "2.0.0", answers("http://localhost:3"));
   writeCurrent(file, current("1.0.0"));
-  supervise(root);
-  await until(
-    () => readCurrent(file)?.pending === false && readCurrent(file)?.version === "2.0.0",
-    "2.0.0 runs",
-  );
+  supervise(root, { trialMs: 200 });
+  await until(() => {
+    const now = readCurrent(file);
+    return now?.version === "2.0.0" && !now.pending;
+  }, "2.0.0 is kept");
   assert.equal(await whenReady(root, 20_000), "http://localhost:3");
   assert.deepEqual(readCurrent(file), {
     version: "2.0.0",
@@ -161,21 +172,110 @@ test("an update is started in place of the old version, and kept once it's ready
   });
 });
 
+const onTrial = { version: "2.0.0", previous: "1.0.0", pending: true, failed: null };
+
 for (const [how, script, readyMs] of [
   ["ends before it's ready", "process.exit(1);", 20_000],
   ["never gets ready", "setInterval(() => {}, 1000);", 500],
+  [
+    "keeps ending soon after it's ready",
+    `process.send({ ready: "http://localhost:5" }); setTimeout(() => process.exit(1), 50);`,
+    20_000,
+  ],
 ] as const) {
   test(`an update that ${how} is undone and not tried again`, async (t) => {
     const root = tempRoot(t);
     const { current: file } = installPaths(root);
     addVersion(root, "1.0.0", answers("http://localhost:4"));
     addVersion(root, "2.0.0", script);
-    writeCurrent(file, { version: "2.0.0", previous: "1.0.0", pending: true, failed: null });
-    supervise(root, readyMs);
+    writeCurrent(file, onTrial);
+    supervise(root, { readyMs });
+    await until(() => readCurrent(file)?.version === "1.0.0", "1.0.0 is back");
     assert.equal(await whenReady(root, 20_000), "http://localhost:4");
     assert.deepEqual(readCurrent(file), { ...current("1.0.0"), failed: "2.0.0" });
   });
 }
+
+test("an update whose Node can't run here is undone, not the end of the supervisor", async (t) => {
+  const root = tempRoot(t);
+  const { current: file, log } = installPaths(root);
+  addVersion(root, "1.0.0", answers("http://localhost:6"));
+  const broken = path.join(addVersion(root, "2.0.0", ""), nodeName());
+  writeFileSync(broken, "not a program");
+  chmodSync(broken, 0o755);
+  writeCurrent(file, onTrial);
+  supervise(root);
+  assert.equal(await whenReady(root, 20_000), "http://localhost:6");
+  assert.deepEqual(readCurrent(file), { ...current("1.0.0"), failed: "2.0.0" });
+  assert.match(readFileSync(log, "utf8"), /Going back to 1\.0\.0/);
+});
+
+test(
+  "an update is still undone when the file that says so can't be written at first",
+  {
+    skip: process.platform !== "win32" && "only Windows refuses to replace a file in use",
+  },
+  async (t) => {
+    const root = tempRoot(t);
+    const { current: file, log } = installPaths(root);
+    addVersion(root, "1.0.0", answers("http://localhost:10"));
+    addVersion(root, "2.0.0", "process.exit(1);");
+    writeCurrent(file, onTrial);
+    // Read-only, which Windows refuses to replace just as it does a file another program has open.
+    chmodSync(file, 0o444);
+    supervise(root);
+    await until(
+      () => existsSync(log) && readFileSync(log, "utf8").includes("Couldn't save"),
+      "it fails",
+    );
+    chmodSync(file, 0o666);
+    assert.equal(await whenReady(root, 20_000), "http://localhost:10");
+    assert.deepEqual(readCurrent(file), { ...current("1.0.0"), failed: "2.0.0" });
+  },
+);
+
+test("an update that ends once after it was ready is started again, as after a shutdown", async (t) => {
+  const root = tempRoot(t);
+  const { current: file } = installPaths(root);
+  addVersion(root, "1.0.0", "");
+  addVersion(
+    root,
+    "2.0.0",
+    `import { existsSync, writeFileSync } from "node:fs";
+process.send({ ready: "http://localhost:7" });
+if (!existsSync("ended")) { writeFileSync("ended", ""); setTimeout(() => process.exit(1), 50); }
+else { writeFileSync("again", ""); process.on("message", () => process.exit(0)); }`,
+  );
+  writeCurrent(file, onTrial);
+  supervise(root, { trialMs: 1_000 });
+  const again = path.join(installPaths(root).versions, "2.0.0", "again");
+  await until(() => existsSync(again), "2.0.0 runs again");
+  // Still on trial, so it could yet be undone.
+  assert.deepEqual(readCurrent(file), onTrial);
+  await until(() => readCurrent(file)?.pending === false, "2.0.0 is kept");
+  assert.equal(readCurrent(file)?.version, "2.0.0");
+});
+
+test("a large log starts a new one, and one that can't be moved stops nothing", async (t) => {
+  const root = tempRoot(t);
+  const { current: file, log } = installPaths(root);
+  addVersion(root, "1.0.0", answers("http://localhost:8"));
+  addVersion(root, "2.0.0", answers("http://localhost:9"));
+  mkdirSync(path.dirname(log), { recursive: true });
+  writeFileSync(log, Buffer.alloc(6 * 1024 * 1024));
+  // A folder in its place, standing in for a program that has the log open.
+  mkdirSync(path.join(`${log}.1`, "in the way"), { recursive: true });
+  writeCurrent(file, onTrial);
+  supervise(root);
+  assert.equal(await whenReady(root, 20_000), "http://localhost:9");
+  assert.equal(readCurrent(file)?.version, "2.0.0");
+  await stop(root);
+  rmSync(`${log}.1`, { recursive: true });
+  supervise(root);
+  assert.equal(await whenReady(root, 20_000), "http://localhost:9");
+  assert.equal(statSync(`${log}.1`).size >= 6 * 1024 * 1024, true);
+  assert.equal(statSync(log).size < 1024, true);
+});
 
 test("versions compare by number, not by letter", () => {
   assert.equal(isNewer("0.10.0", "0.9.9"), true);
@@ -216,7 +316,8 @@ test("a release is refused without a version, an archive for this computer, a ch
 
 /** Version 1.0.0 installed, and a server with 2.0.0 that gives `sha256` as its checksum. */
 function withUpdate(t: TestContext, sha256?: string) {
-  const root = tempRoot(t);
+  // As under a user name that Windows tar can't be given the path of.
+  const root = path.join(tempRoot(t), "山田");
   addVersion(root, "1.0.0", "");
   addVersion(root, "0.9.0", "");
   const { current: file } = installPaths(root);
@@ -295,6 +396,14 @@ test("a version that failed here, or isn't newer, is never downloaded", async (t
   assert.equal(it.restarts(), 0);
 });
 
+test("an update found while the last one is on trial goes back to the version before both", async (t) => {
+  const it = withUpdate(t);
+  const trial = { version: "1.0.0", previous: "0.9.0", pending: true, failed: null };
+  writeCurrent(it.file, trial);
+  await it.updater.check();
+  assert.deepEqual(readCurrent(it.file), { ...trial, version: "2.0.0" });
+});
+
 test("starting removes versions that are neither running nor the one to go back to", (t) => {
   const it = withUpdate(t);
   it.updater.start();
@@ -304,23 +413,46 @@ test("starting removes versions that are neither running nor the one to go back 
   assert.equal(existsSync(path.join(versions, "0.9.0")), false);
 });
 
-test("installing again replaces the app and leaves your files alone", (t) => {
-  const root = tempRoot(t);
-  const source = tempRoot(t);
+/** Fills a folder with what an unpacked version 1.2.3 has, as far as installing it goes. */
+function unpacked(source: string): string {
   mkdirSync(path.join(source, "src", "installed"), { recursive: true });
   writeFileSync(path.join(source, "package.json"), JSON.stringify({ version: "1.2.3" }));
   writeFileSync(path.join(source, nodeName()), "node");
   writeFileSync(path.join(source, "src", "installed", "supervisor.ts"), "// new");
+  return source;
+}
+
+test("installing again replaces the app and leaves your files alone", (t) => {
+  const root = tempRoot(t);
+  const source = unpacked(tempRoot(t));
   const paths = installPaths(root);
   assert.equal(placeFiles(root, source), "1.2.3");
   writeFileSync(path.join(paths.user, ".env"), "KEY=mine");
   writeFileSync(path.join(paths.versions, "1.2.3", "left-over"), "");
+  const before = statSync(paths.node, { bigint: true }).ino;
   placeFiles(root, source);
+  // A new file, not the old one written over, which macOS can refuse to run.
+  assert.notEqual(statSync(paths.node, { bigint: true }).ino, before);
   assert.equal(readFileSync(path.join(paths.user, ".env"), "utf8"), "KEY=mine");
   assert.equal(existsSync(path.join(paths.versions, "1.2.3", "left-over")), false);
   assert.equal(readFileSync(paths.supervisor, "utf8"), "// new");
   assert.deepEqual(readCurrent(paths.current), current("1.2.3"));
 });
+
+test("what Setup unpacked in place stays there, also through a link to another drive", (t) => {
+  const real = tempRoot(t);
+  const root = path.join(tempRoot(t), "AppData");
+  symlinkSync(real, root, "junction");
+  const folder = unpacked(path.join(real, "versions", "1.2.3"));
+  const before = statSync(folder, { bigint: true }).ino;
+  assert.equal(placeFiles(root, folder), "1.2.3");
+  // Windows can't remove it, since the Node running this is in it.
+  assert.equal(statSync(folder, { bigint: true }).ino, before);
+  assert.deepEqual(readCurrent(installPaths(root).current), current("1.2.3"));
+});
+
+/** An entry's text. */
+const text = (entry?: { content: unknown }) => String(entry?.content ?? "");
 
 test("each system installs for one user and starts it at login", () => {
   assert.equal(
@@ -335,16 +467,16 @@ test("each system installs for one user and starts it at login", () => {
 
   const mac = systemEntries("/Users/a/R & D", "darwin", {}, "/Users/a");
   const agent = mac.find((entry) => entry.file.includes("LaunchAgents"));
-  assert.match(agent?.content ?? "", /<key>RunAtLoad<\/key>\s*<true\/>/);
-  assert.match(agent?.content ?? "", /<string>\/Users\/a\/R &amp; D\/.*supervisor\.mts<\/string>/);
+  assert.match(text(agent), /<key>RunAtLoad<\/key>\s*<true\/>/);
+  assert.match(text(agent), /<string>\/Users\/a\/R &amp; D\/.*supervisor\.mts<\/string>/);
 
   const linux = systemEntries("/home/a/it's $1 100%", "linux", {}, "/home/a");
   const autostart = linux.find((entry) => entry.file.includes("autostart"));
   assert.equal(autostart?.file, "/home/a/.config/autostart/model-switchboard.desktop");
   // A desktop entry escapes $ for its quotes, then the backslash for the file, and doubles %.
-  assert.match(autostart?.content ?? "", /^Exec="\/home\/a\/it's \\\\\$1 100%%\//m);
+  assert.match(text(autostart), /^Exec="\/home\/a\/it's \\\\\$1 100%%\//m);
   const uninstall = linux.find((entry) => entry.file.endsWith("/uninstall"));
-  assert.match(uninstall?.content ?? "", /it'\\''s \$1/);
+  assert.match(text(uninstall), /it'\\''s \$1/);
 });
 
 test("an installed copy uses the PATH a new terminal gets, then its own Node last", async () => {
@@ -356,7 +488,7 @@ test("an installed copy uses the PATH a new terminal gets, then its own Node las
     nodeDir: "/app",
     ask: async (command, args) => {
       assert.equal(command, "/bin/zsh");
-      const mark = /"(\w+)\$PATH/.exec(args[1] ?? "")?.[1];
+      const mark = /'%s%s%s' (\w+) "\$PATH"/.exec(args[1] ?? "")?.[1];
       return `welcome!\n${mark}/home/a/.npm/bin:/usr/bin${mark}`;
     },
   });
@@ -384,4 +516,132 @@ test("a shell that doesn't answer leaves the PATH it started with", async () => 
     ask: async () => null,
   });
   assert.match(found, /^\/usr\/bin:\/Users\/a\/\.local\/bin:/);
+});
+
+test(
+  "a real shell gives its PATH, without your keys and whatever its startup files do",
+  {
+    skip: process.platform === "win32" && "Windows asks PowerShell instead",
+  },
+  async (t) => {
+    const home = tempRoot(t);
+    // It says something, asks for something, and looks for a key.
+    writeFileSync(
+      path.join(home, ".bash_profile"),
+      `echo "Welcome back"
+read -p "Start tmux? " answer
+export PATH="/opt/my tools/bin:/key-${"$"}{ANTHROPIC_API_KEY:-none}:$PATH"
+`,
+    );
+    const found = await userPath({
+      platform: "linux",
+      env: { ...process.env, HOME: home, ANTHROPIC_API_KEY: "secret" },
+      home,
+      shell: "/bin/bash",
+      nodeDir: "/app",
+    });
+    assert.deepEqual(found.split(":").slice(0, 2), ["/opt/my tools/bin", "/key-none"]);
+    assert.doesNotMatch(found, /SWITCHBOARD_PATH|Welcome/);
+  },
+);
+
+test("lookups of the PATH that overlap share one shell, and a later one starts another", async () => {
+  const env: Record<string, string | undefined> = {};
+  const answers: ((found: string) => void)[] = [];
+  const refresh = pathRefresher(env, () => new Promise<string>((resolve) => answers.push(resolve)));
+  const both = Promise.all([refresh(), refresh()]);
+  assert.equal(answers.length, 1);
+  answers[0]?.("/first");
+  await both;
+  assert.equal(env.PATH, "/first");
+  const later = refresh();
+  answers[1]?.("/second");
+  await later;
+  assert.equal(env.PATH, "/second");
+});
+
+async function freePort(): Promise<number> {
+  const server = net.createServer();
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address() as AddressInfo;
+  await new Promise((resolve) => server.close(resolve));
+  return port;
+}
+
+function runs(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+test("stopping the dashboard ends a working agent before it says it has stopped", async (t) => {
+  const root = tempRoot(t);
+  const paths = installPaths(root);
+  const folder = path.join(root, "project");
+  mkdirSync(folder);
+  mkdirSync(paths.user);
+  // An agent that works without a word, behind the kind of script npm installs a CLI as.
+  const pidFile = path.join(folder, "agent.pid");
+  const agent = path.join(root, "agent.mjs");
+  writeFileSync(
+    agent,
+    `import { writeFileSync } from "node:fs";
+writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));
+setInterval(() => {}, 1000);`,
+  );
+  const cli = path.join(root, process.platform === "win32" ? "agent.cmd" : "agent.sh");
+  writeFileSync(
+    cli,
+    process.platform === "win32"
+      ? `@echo off\r\n"${process.execPath}" "${agent}" %*\r\n`
+      : `#!/bin/sh\nexec "${process.execPath}" "${agent}" "$@"\n`,
+    { mode: 0o755 },
+  );
+  writeFileSync(
+    path.join(paths.user, "test.yaml"),
+    `workspaces: { roots: [${JSON.stringify(root)}] }
+accounts:
+  codex: { label: Codex, kind: subscription }
+backends:
+  - { id: agent, account: codex, adapter: codex, model: m, command: ${JSON.stringify(cli)}, trust: high, skills: { chat: 8, code: 8 } }
+`,
+  );
+  const port = await freePort();
+  writeFileSync(
+    path.join(paths.user, ".env"),
+    `SWITCHBOARD_PORT=${port}\nSWITCHBOARD_CONFIG=test.yaml\nSWITCHBOARD_UPDATES=false\n`,
+  );
+  // The app in this checkout, as the version installed.
+  const main = pathToFileURL(path.join(import.meta.dirname, "..", "src", "main.ts"));
+  addVersion(root, "1.0.0", `await import(${JSON.stringify(main.href)});`);
+  writeCurrent(paths.current, current("1.0.0"));
+  supervise(root);
+  const url = await whenReady(root, 20_000);
+  assert.equal(url, `http://localhost:${port}`, readFileSync(paths.log, "utf8"));
+
+  const post = async (at: string, body: unknown) => {
+    const response = await fetch(`${url}${at}`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    const answer = (await response.json()) as { id: string };
+    assert.ok(response.ok, JSON.stringify(answer));
+    return answer;
+  };
+  const { id } = await post("/api/sessions", { folder });
+  await post(`/api/sessions/${id}/messages`, { text: "Work on this" });
+  await until(() => existsSync(pidFile) && readFileSync(pidFile, "utf8") !== "", "it works");
+  const pid = Number(readFileSync(pidFile, "utf8"));
+  t.after(() => {
+    if (!runs(pid)) return;
+    if (process.platform === "win32") spawnSync("taskkill", ["/pid", String(pid), "/T", "/F"]);
+    else process.kill(pid, "SIGKILL");
+  });
+  assert.equal(runs(pid), true);
+  assert.equal(await stop(root), true);
+  assert.equal(runs(pid), false, "the agent still runs");
 });

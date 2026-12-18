@@ -18,7 +18,7 @@ import { installPaths, nodeName, readCurrent, writeCurrent } from "./supervisor.
 /**
  * Updates an installed copy from this repo's GitHub releases, without git: downloads the newest
  * release for this computer, checks it, waits until nothing is running, and ends the dashboard so
- * the supervisor starts the new version. The supervisor goes back if that one doesn't start.
+ * the supervisor starts the new version. The supervisor goes back if that one doesn't work.
  */
 
 const RELEASES = "https://github.com/grffn9/model-switchboard/releases/download/";
@@ -78,15 +78,20 @@ export function parseRelease(data: unknown, asset: string): Release {
   return { version, url, sha256 };
 }
 
-/** Unpacks with the system's tar, which Windows 10 and later, macOS and Linux all have. */
-function untar(archive: string, into: string): Promise<void> {
+/**
+ * Unpacks an archive beside itself, with the system's tar, which Windows 10 and later, macOS and
+ * Linux all have. It runs in that folder and gets only the archive's name: tar on Windows can't
+ * open a path with characters outside the system's code page, such as a user name can have.
+ */
+function untar(archive: string): Promise<void> {
   // By its full path on Windows, where Git's tar may come first and can't read C:\ paths.
   const tar =
     process.platform === "win32"
       ? path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "tar.exe")
       : "tar";
   return new Promise((resolve, reject) => {
-    execFile(tar, ["-xzf", archive, "-C", into], { windowsHide: true }, (error) =>
+    const options = { cwd: path.dirname(archive), windowsHide: true };
+    execFile(tar, ["-xzf", path.basename(archive)], options, (error) =>
       error ? reject(new Error(`couldn't unpack the download: ${error.message}`)) : resolve(),
     );
   });
@@ -178,7 +183,8 @@ export class Updater {
     // Nothing may be awaited from here on, or a run could start and be cut short.
     writeCurrent(this.paths.current, {
       version: release.version,
-      previous: current.version,
+      // One still on trial hasn't shown that it can be gone back to.
+      previous: (current.pending && current.previous) || current.version,
       pending: true,
       failed: current.failed,
     });
@@ -214,7 +220,7 @@ export class Updater {
       if (hash.digest("hex") !== release.sha256) {
         throw new Error(`version ${release.version} didn't match its SHA-256`);
       }
-      await untar(archive, this.paths.downloads);
+      await untar(archive);
       const unpacked = path.join(this.paths.downloads, ARCHIVE_FOLDER);
       const { version } = JSON.parse(readFileSync(path.join(unpacked, "package.json"), "utf8")) as {
         version?: unknown;

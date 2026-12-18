@@ -2,6 +2,7 @@ import { spawn, spawnSync } from "node:child_process";
 import type { ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
+  appendFileSync,
   closeSync,
   existsSync,
   mkdirSync,
@@ -18,7 +19,7 @@ import path from "node:path";
 
 /**
  * Keeps an installed dashboard running in the background: starts it, restarts it after a crash,
- * and moves it to a downloaded update, going back if the new version doesn't start.
+ * and moves it to a downloaded update, going back if the new version doesn't work.
  *
  * The installer copies this one file beside the versions, as supervisor.mts, where no update
  * replaces it. So it imports nothing but Node, and stays small.
@@ -28,11 +29,11 @@ import path from "node:path";
  *   node supervisor.mts stop   Stop it and wait until it has.
  */
 
-/** The dashboard ends with this exit code when it has put an update in place. */
-export const UPDATE_EXIT = 75;
 export const LAUNCH_AGENT = "io.github.grffn9.model-switchboard";
 
 const READY_MS = 2 * 60_000;
+/** An update is on trial until it has run this long, well past its own first look for a newer one. */
+const TRIAL_MS = 5 * 60_000;
 const STOP_MS = 30_000;
 const FIRST_RETRY_MS = 2_000;
 const MAX_RETRY_MS = 60_000;
@@ -45,9 +46,9 @@ export interface Current {
   version: string;
   /** The version before this one, to go back to. */
   previous: string | null;
-  /** Just updated, and not yet seen to start. */
+  /** Just updated, and on trial: not yet seen to start and keep running. */
   pending: boolean;
-  /** An update that didn't start. It is never installed again. */
+  /** An update that didn't work here. It is never installed again. */
   failed: string | null;
 }
 
@@ -102,6 +103,7 @@ export function writeCurrent(file: string, current: Current): void {
 
 export interface RunOptions {
   readyMs?: number;
+  trialMs?: number;
   stopMs?: number;
   retryMs?: number;
   /** Ends the run, as `stop` does. */
@@ -110,7 +112,13 @@ export interface RunOptions {
 
 /** Runs the dashboard until told to stop. Returns at once if another supervisor already is. */
 export async function run(root: string, options: RunOptions = {}): Promise<void> {
-  const { readyMs = READY_MS, stopMs = STOP_MS, retryMs = FIRST_RETRY_MS, signal } = options;
+  const {
+    readyMs = READY_MS,
+    trialMs = TRIAL_MS,
+    stopMs = STOP_MS,
+    retryMs = FIRST_RETRY_MS,
+    signal,
+  } = options;
   const paths = installPaths(root);
   mkdirSync(path.dirname(paths.log), { recursive: true });
   let child: ChildProcess | null = null;
@@ -148,44 +156,80 @@ export async function run(root: string, options: RunOptions = {}): Promise<void>
   process.on("SIGINT", stop);
   process.on("SIGTERM", stop);
 
+  /** Saves which version runs. On Windows this fails while another program has the file open. */
+  const save = (next: Current): boolean => {
+    try {
+      writeCurrent(paths.current, next);
+      return true;
+    } catch (error) {
+      note(paths, `Couldn't save ${paths.current}: ${String(error)}`);
+      return false;
+    }
+  };
+
   let retry = retryMs;
+  /** The update on trial that has ended by itself once after it was ready. */
+  let endedOnce: string | null = null;
   try {
     while (!stopping) {
       const current = readCurrent(paths.current);
       if (!current) throw new Error(`${paths.current} is missing or damaged. Install again.`);
       const started = Date.now();
       let late: NodeJS.Timeout | undefined;
-      const code = await new Promise<number | null>((resolve) => {
-        const running = startVersion(paths, current.version);
+      let trial: NodeJS.Timeout | undefined;
+      await new Promise<void>((resolve) => {
+        let running: ChildProcess;
+        try {
+          running = startVersion(paths, current.version);
+        } catch (error) {
+          // Node throws what it doesn't report as an error event, such as a program this computer
+          // can't run. That must not end the supervisor, or a bad update could never be undone.
+          note(paths, `Couldn't start version ${current.version}: ${String(error)}`);
+          return resolve();
+        }
         child = running;
         running.on("message", (message) => {
           const ready = (message as { ready?: unknown } | null)?.ready;
           if (typeof ready !== "string") return;
           clearTimeout(late);
           url = ready;
-          // It started, so this version is kept.
-          if (current.pending) writeCurrent(paths.current, { ...current, pending: false });
+          if (current.pending) {
+            trial = setTimeout(() => {
+              // Unless a newer update was put in place meanwhile, which has a trial of its own.
+              if (readCurrent(paths.current)?.version !== current.version) return;
+              // If it can't be saved, it's on trial again the next time it starts.
+              save({ ...current, pending: false });
+            }, trialMs);
+          }
           for (const socket of waiting) socket.end(`${url}\n`);
         });
-        running.on("error", () => resolve(null));
-        running.on("exit", (exitCode) => resolve(exitCode));
+        running.on("error", (error) => {
+          note(paths, `Couldn't start version ${current.version}: ${error.message}`);
+          resolve();
+        });
+        running.on("exit", () => resolve());
         if (current.pending) late = setTimeout(() => running.kill("SIGKILL"), readyMs);
       });
       clearTimeout(late);
+      clearTimeout(trial);
       const wasReady = url !== null;
       child = null;
       url = null;
       if (stopping) break;
-      if (current.pending && !wasReady && current.previous) {
-        writeCurrent(paths.current, {
-          version: current.previous,
-          previous: null,
-          pending: false,
-          failed: current.version,
-        });
-        continue;
+      const now = readCurrent(paths.current);
+      // It put an update in place before it ended.
+      if (now && now.version !== current.version) continue;
+      if (now?.pending && now.previous) {
+        // Once it was ready, ending a single time may have nothing to do with the update, such as
+        // when the computer shuts down and ends the dashboard before this.
+        if (!wasReady || endedOnce === now.version) {
+          note(paths, `Version ${now.version} doesn't work here. Going back to ${now.previous}.`);
+          const back = { version: now.previous, previous: null, pending: false };
+          // If it can't be saved, this version gets another try and is undone after that.
+          if (save({ ...back, failed: now.version })) continue;
+        }
+        endedOnce = now.version;
       }
-      if (code === UPDATE_EXIT && readCurrent(paths.current)?.version !== current.version) continue;
       if (Date.now() - started >= STEADY_MS) retry = retryMs;
       const wait = retry;
       retry = Math.min(retry * 2, MAX_RETRY_MS);
@@ -208,14 +252,37 @@ export async function run(root: string, options: RunOptions = {}): Promise<void>
   }
 }
 
+/** Adds a line of the supervisor's own to the dashboard's log. */
+function note(paths: Paths, line: string): void {
+  try {
+    appendFileSync(paths.log, `${line}\n`);
+  } catch {
+    // Nothing here depends on it.
+  }
+}
+
+/**
+ * Opens the log, starting a new one when it's large. Another program can have it locked on Windows,
+ * which is no reason not to run: the dashboard then goes on with the large log, or with none.
+ */
+function openLog(file: string): number | "ignore" {
+  try {
+    if (statSync(file).size > MAX_LOG_BYTES) renameSync(file, `${file}.1`);
+  } catch {
+    // It isn't there yet, or it's locked.
+  }
+  try {
+    return openSync(file, "a");
+  } catch {
+    return "ignore";
+  }
+}
+
 /** Starts one version, its output going to the log. */
 function startVersion(paths: Paths, version: string): ChildProcess {
   const cwd = path.join(paths.versions, version);
   const own = path.join(cwd, nodeName());
-  if (existsSync(paths.log) && statSync(paths.log).size > MAX_LOG_BYTES) {
-    renameSync(paths.log, `${paths.log}.1`);
-  }
-  const log = openSync(paths.log, "a");
+  const log = openLog(paths.log);
   try {
     return spawn(
       existsSync(own) ? own : process.execPath,
@@ -228,7 +295,7 @@ function startVersion(paths: Paths, version: string): ChildProcess {
       },
     );
   } finally {
-    closeSync(log);
+    if (log !== "ignore") closeSync(log);
   }
 }
 

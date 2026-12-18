@@ -1,18 +1,32 @@
 import { execFile } from "node:child_process";
 import os from "node:os";
 import path from "node:path";
+import { withoutSecrets } from "model-backends";
 
 type Env = Record<string, string | undefined>;
 /** Runs a program and returns what it prints, or null when it fails or takes too long. */
-export type Ask = (command: string, args: string[]) => Promise<string | null>;
+export type Ask = (command: string, args: string[], env: Env) => Promise<string | null>;
 
 const MARK = "__SWITCHBOARD_PATH__";
 
-const askProgram: Ask = (command, args) =>
+const askProgram: Ask = (command, args, env) =>
   new Promise((resolve) => {
-    execFile(command, args, { timeout: 10_000, windowsHide: true }, (error, stdout) =>
-      resolve(error ? null : stdout),
+    const child = execFile(
+      command,
+      args,
+      {
+        // A shell's startup files can start programs that outlive it, which shouldn't hold your keys.
+        env: withoutSecrets(env),
+        timeout: 10_000,
+        // An interactive shell ignores SIGTERM.
+        killSignal: "SIGKILL",
+        windowsHide: true,
+      },
+      (error, stdout) => resolve(error ? null : stdout),
     );
+    // Closed, so a startup file that asks for input gets none instead of waiting for it.
+    child.stdin?.on("error", () => {});
+    child.stdin?.end();
   });
 
 export interface UserPathOptions {
@@ -44,12 +58,17 @@ async function terminalPath(platform: NodeJS.Platform, env: Env, shell: string |
       env.SystemRoot ?? "C:\\Windows",
       "System32\\WindowsPowerShell\\v1.0\\powershell.exe",
     );
-    const answer = await ask(powershell, ["-NoProfile", "-NonInteractive", "-Command", script]);
+    const answer = await ask(
+      powershell,
+      ["-NoProfile", "-NonInteractive", "-Command", script],
+      env,
+    );
     return answer ? Buffer.from(answer.trim(), "base64").toString("utf8") : null;
   }
   if (!shell) return null;
-  // Marked, since a shell's startup files may print lines of their own.
-  const answer = await ask(shell, ["-ilc", `printf '%s' "${MARK}$PATH${MARK}"`]);
+  // Marked, since a shell's startup files may print lines of their own. The marks are arguments of
+  // their own, or the shell would read the second one as part of the variable's name.
+  const answer = await ask(shell, ["-ilc", `printf '%s%s%s' ${MARK} "$PATH" ${MARK}`], env);
   return answer?.split(MARK)[1] ?? null;
 }
 
@@ -83,4 +102,25 @@ export async function userPath(options: UserPathOptions = {}): Promise<string> {
   return [...new Set(folders.map((folder) => folder.trim()).filter(Boolean))].join(
     flavor.delimiter,
   );
+}
+
+/**
+ * Returns a function that brings `env.PATH` up to date. Calls that overlap share one lookup, since
+ * each lookup starts a shell and a web page elsewhere can have the browser ask for setup often.
+ */
+export function pathRefresher(
+  env: Env = process.env,
+  find: () => Promise<string> = () => userPath({ env }),
+): () => Promise<void> {
+  let running: Promise<void> | null = null;
+  return () => {
+    running ??= find()
+      .then((found) => {
+        env.PATH = found;
+      })
+      .finally(() => {
+        running = null;
+      });
+    return running;
+  };
 }

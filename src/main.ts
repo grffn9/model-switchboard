@@ -21,9 +21,8 @@ import { PriceList } from "./pricing.ts";
 import { Benchmarks } from "./benchmarks.ts";
 import { Orchestrator } from "./orchestrator.ts";
 import { INSTALL_ROOT } from "./installed/root.ts";
-import { UPDATE_EXIT } from "./installed/supervisor.ts";
 import { updatesOn, Updater } from "./installed/update.ts";
-import { userPath } from "./installed/user-path.ts";
+import { pathRefresher } from "./installed/user-path.ts";
 import { McpHub } from "./mcp.ts";
 import { openBrowser, shouldOpenBrowser } from "./open-browser.ts";
 import { createServer } from "./server.ts";
@@ -34,9 +33,10 @@ import { SetupService } from "./setup.ts";
 const HOST = "127.0.0.1"; // The API can spend quota, so it is never exposed to the network.
 
 /** A copy started at login never sees a PATH change made since, so it asks for the current one. */
-async function refreshPath(): Promise<void> {
-  process.env.PATH = await userPath();
-}
+const refreshPath = pathRefresher();
+
+/** The longest an installed copy waits for what it stopped to end. The supervisor allows 30 s. */
+const END_MS = 10_000;
 
 async function main(): Promise<void> {
   // First, so no MCP server, CLI or check started from here can see where alerts go.
@@ -150,8 +150,9 @@ async function main(): Promise<void> {
           root: INSTALL_ROOT,
           idle: () =>
             autopilot.view().running === 0 &&
+            !apps.view().apps.some((app) => app.writing) &&
             !sessions.list().some((session) => session.status === "running"),
-          restart: () => shutdown(UPDATE_EXIT),
+          restart: () => shutdown(),
         })
       : null;
   const server = createServer(engine, mcp, path.join(REPO_ROOT, "public"), {
@@ -206,7 +207,7 @@ async function main(): Promise<void> {
     .finally(() => apps.start());
 
   let stopping = false;
-  const shutdown = (code = 0) => {
+  const shutdown = () => {
     if (stopping) return;
     stopping = true;
     updater?.stop();
@@ -216,20 +217,28 @@ async function main(): Promise<void> {
     sessions.stopAll();
     server.closeAllConnections();
     server.close();
-    void mcp.close().finally(() => {
+    // On Windows another program, taskkill, ends an agent and what it started. Exiting before it has
+    // would leave the agent changing files after an uninstall, with nothing to stop it.
+    const ended = INSTALL_ROOT
+      ? Promise.race([
+          Promise.allSettled([sessions.idle(), autopilot.idle(), apps.idle()]),
+          new Promise((resolve) => setTimeout(resolve, END_MS)),
+        ])
+      : null;
+    void Promise.allSettled([mcp.close(), ended]).then(() => {
       ledger.close();
       callEfforts.close();
-      process.exit(code);
+      process.exit(0);
     });
   };
-  process.on("SIGINT", () => shutdown());
-  process.on("SIGTERM", () => shutdown());
+  process.on("SIGINT", shutdown);
+  process.on("SIGTERM", shutdown);
   if (INSTALL_ROOT) {
     // How the supervisor stops it: Windows has no signal a program can act on.
     process.on("message", (message) => {
       if (message === "stop") shutdown();
     });
-    process.on("disconnect", () => shutdown());
+    process.on("disconnect", shutdown);
   }
 }
 

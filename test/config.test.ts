@@ -843,6 +843,12 @@ test("a config that extends another replaces its sections and only the account f
   assert.equal(mine.accounts.get("claude-api")?.kind, "api");
   assert.ok(mine.backends.length > 0);
 
+  // As Notepad or Windows PowerShell can save it, and with the key quoted.
+  for (const start of ["\uFEFFextends: starter", '"extends": starter']) {
+    writeFileSync(file, `${start}\nautopilot:\n  enabled: true\n`);
+    assert.ok(parseConfig(readConfigSource(file), {}).backends.length > 0, start);
+  }
+
   writeFileSync(file, "extends: ../../secrets\n");
   assert.throws(() => readConfigSource(file), ConfigError);
   writeFileSync(file, "extends: nothing-here\n");

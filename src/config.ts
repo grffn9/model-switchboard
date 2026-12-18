@@ -252,14 +252,15 @@ function parseApps(value: unknown, base: string): AppsConfig {
 export function readConfigSource(file: string, seen: string[] = []): string {
   let source: string;
   try {
-    source = readFileSync(file, "utf8");
+    // Without the byte order mark some Windows editors put first.
+    source = readFileSync(file, "utf8").replace(/^\uFEFF/, "");
   } catch {
     throw new ConfigError(`cannot read ${file}`);
   }
   // The merge keys and aliases model-backends allows, which the shipped config uses.
   const read = (yaml: string) =>
     asRecord(parse(yaml, { merge: true, maxAliasCount: 1000 }) ?? {}, "config");
-  if (!/^extends\s*:/m.test(source)) return source;
+  if (!/^(["']?)extends\1\s*:/m.test(source)) return source;
   const { extends: name, ...own } = read(source);
   if (typeof name !== "string" || !/^[\w-]+$/.test(name)) {
     throw new ConfigError(`extends in ${file} must name a file in config/, such as starter`);

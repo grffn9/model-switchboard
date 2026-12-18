@@ -5,6 +5,7 @@ import {
   existsSync,
   mkdirSync,
   readFileSync,
+  realpathSync,
   renameSync,
   rmSync,
   writeFileSync,
@@ -69,8 +70,20 @@ const shellArg = (text: string) => `'${text.replace(/'/g, `'\\''`)}'`;
 
 interface Entry {
   file: string;
-  content: string;
+  /** What it holds, or the program to copy there. */
+  content: string | { program: string };
   executable?: boolean;
+}
+
+/**
+ * Copies a program over another one, by renaming. macOS remembers the signature of a program that
+ * has run, and can end the new one at its start when it was written into the same file.
+ */
+function replaceProgram(from: string, to: string): void {
+  const temp = `${to}.new`;
+  copyFileSync(from, temp);
+  chmodSync(temp, 0o755);
+  renameSync(temp, to);
 }
 
 /** The files that start it at login, list it with the other apps, and uninstall it. */
@@ -129,10 +142,14 @@ ${strings}
   <key>CFBundlePackageType</key>
   <string>APPL</string>`),
       },
+      // Runs open.sh below. See installer/macos/open.c for why the app isn't just the script.
       {
         file: path.posix.join(contents, "MacOS", "open"),
-        content: `#!/bin/sh\nexec ${shellArg(node)} ${shellArg(supervisor)} open\n`,
-        executable: true,
+        content: { program: path.join(SOURCE, "open-app") },
+      },
+      {
+        file: path.posix.join(contents, "Resources", "open.sh"),
+        content: `exec ${shellArg(node)} ${shellArg(supervisor)} open\n`,
       },
     ];
   }
@@ -165,16 +182,16 @@ export function placeFiles(root: string, source: string = SOURCE): string {
     // .env and your sessions are in here, so no other user of this computer may read it.
     mkdirSync(dir, { recursive: true, mode: 0o700 });
   }
-  // Windows Setup unpacks straight into the version's folder.
-  if (path.resolve(source) !== path.resolve(folder)) {
+  // Windows Setup unpacks straight into the version's folder. Real paths, since Node gives this
+  // file's own, and the root can go through a link, such as a user folder moved to another drive.
+  if (!existsSync(folder) || realpathSync(source) !== realpathSync(folder)) {
     const partial = `${folder}.partial`;
     rmSync(partial, { recursive: true, force: true });
     cpSync(source, partial, { recursive: true });
     rmSync(folder, { recursive: true, force: true });
     renameSync(partial, folder);
   }
-  copyFileSync(path.join(folder, nodeName()), paths.node);
-  chmodSync(paths.node, 0o755);
+  replaceProgram(path.join(folder, nodeName()), paths.node);
   copyFileSync(path.join(folder, "src", "installed", "supervisor.ts"), paths.supervisor);
   writeCurrent(paths.current, { version, previous: null, pending: false, failed: null });
   return version;
@@ -188,7 +205,11 @@ export async function install(root: string, options: { open?: boolean } = {}): P
   const version = placeFiles(root);
   for (const { file, content, executable } of systemEntries(root)) {
     mkdirSync(path.dirname(file), { recursive: true });
-    writeFileSync(file, content, { mode: executable ? 0o755 : 0o644 });
+    if (typeof content === "string") {
+      writeFileSync(file, content, { mode: executable ? 0o755 : 0o644 });
+    } else {
+      replaceProgram(content.program, file);
+    }
   }
   console.log(`Installed ${NAME} ${version} in ${root}`);
   if (options.open === false) return true;
