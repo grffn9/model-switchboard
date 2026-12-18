@@ -83,7 +83,31 @@ function replaceProgram(from: string, to: string): void {
   const temp = `${to}.new`;
   copyFileSync(from, temp);
   chmodSync(temp, 0o755);
-  renameSync(temp, to);
+  try {
+    renameOver(temp, to);
+  } catch (error) {
+    rmSync(temp, { force: true });
+    throw error;
+  }
+}
+
+function renameOver(from: string, to: string): void {
+  try {
+    renameSync(from, to);
+  } catch (error) {
+    if (process.platform !== "win32" || !existsSync(to)) throw error;
+    // Windows doesn't replace a program that is running, such as one still waiting to open the
+    // dashboard, but lets it be renamed. The updater removes it later.
+    const old = `${to}.old`;
+    rmSync(old, { force: true });
+    renameSync(to, old);
+    try {
+      renameSync(from, to);
+    } catch (again) {
+      renameSync(old, to);
+      throw again;
+    }
+  }
 }
 
 /** The files that start it at login, list it with the other apps, and uninstall it. */

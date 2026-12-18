@@ -41,10 +41,6 @@ Name: "{autoprograms}\Model Switchboard"; Filename: "{sys}\conhost.exe"; Paramet
 ; a console no one sees.
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "ModelSwitchboard"; ValueData: """{sys}\conhost.exe"" --headless ""{app}\node.exe"" ""{app}\supervisor.mts"" run"; Flags: uninsdeletevalue
 
-[Run]
-Filename: "{app}\versions\{#Version}\node.exe"; Parameters: "src\installed\install.ts install --no-open --root ""{app}"""; WorkingDir: "{app}\versions\{#Version}"; StatusMsg: "Setting up Model Switchboard..."; Flags: runhidden
-Filename: "{app}\node.exe"; Parameters: """{app}\supervisor.mts"" open"; StatusMsg: "Starting Model Switchboard..."; Flags: runhidden
-
 [UninstallRun]
 Filename: "{app}\node.exe"; Parameters: """{app}\supervisor.mts"" stop"; Flags: runhidden; RunOnceId: "stop"
 
@@ -53,21 +49,69 @@ Filename: "{app}\node.exe"; Parameters: """{app}\supervisor.mts"" stop"; Flags: 
 ; versions Setup doesn't know of.
 Type: filesandordirs; Name: "{app}\versions"
 Type: filesandordirs; Name: "{app}\downloads"
-Type: files; Name: "{app}\node.exe"
+; With node.exe.old, which is there when the last one was replaced while in use.
+Type: files; Name: "{app}\node.exe*"
 Type: files; Name: "{app}\supervisor.mts"
 Type: files; Name: "{app}\current.json"
 Type: dirifempty; Name: "{app}"
 
 [Code]
+var
+  Failed: Boolean;
+
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   Code: Integer;
 begin
   Result := '';
-  if not FileExists(ExpandConstant('{app}\supervisor.mts')) then
+  { Without its Node there is nothing to ask, and nothing that could be running. }
+  if not FileExists(ExpandConstant('{app}\supervisor.mts')) or
+    not FileExists(ExpandConstant('{app}\node.exe')) then
     exit;
   { Windows can't replace a program that is running. }
   if not Exec(ExpandConstant('{app}\node.exe'), ExpandConstant('"{app}\supervisor.mts" stop'), '',
     SW_HIDE, ewWaitUntilTerminated, Code) or (Code <> 0) then
     Result := 'Model Switchboard is still running. Restart your computer, then run this again.';
+end;
+
+function RunHidden(Filename, Params, Folder, Status: String): Boolean;
+var
+  Code: Integer;
+begin
+  WizardForm.StatusLabel.Caption := Status;
+  Result := Exec(Filename, Params, Folder, SW_HIDE, ewWaitUntilTerminated, Code) and (Code = 0);
+end;
+
+{ Not in a [Run] section, which doesn't look at how a program ended. }
+procedure CurStepChanged(CurStep: TSetupStep);
+begin
+  if CurStep <> ssPostInstall then
+    exit;
+  Failed := not RunHidden(ExpandConstant('{app}\versions\{#Version}\node.exe'),
+    ExpandConstant('src\installed\install.ts install --no-open --root "{app}"'),
+    ExpandConstant('{app}\versions\{#Version}'), 'Setting up Model Switchboard...');
+  if Failed then
+    SuppressibleMsgBox('Model Switchboard couldn''t be set up, most likely because Windows is ' +
+      'still using one of its files. Run this again in a few minutes. Your keys and sessions ' +
+      'are still there.', mbCriticalError, MB_OK, IDOK);
+  { It opens the dashboard, or a page that says why it can't. If this failed, that's the version
+    there was before, which was stopped above, or nothing when there was none. }
+  if FileExists(ExpandConstant('{app}\current.json')) then
+    RunHidden(ExpandConstant('{app}\node.exe'), ExpandConstant('"{app}\supervisor.mts" open'),
+      ExpandConstant('{app}'), 'Starting Model Switchboard...');
+end;
+
+procedure CurPageChanged(CurPageID: Integer);
+begin
+  if Failed and (CurPageID = wpFinished) then
+    WizardForm.FinishedLabel.Caption :=
+      'This version of Model Switchboard isn''t set up yet. Run this again in a few minutes.';
+end;
+
+{ What Setup ends with, for a script that runs it: 4 is its own code for failing partway. }
+function GetCustomSetupExitCode: Integer;
+begin
+  Result := 0;
+  if Failed then
+    Result := 4;
 end;

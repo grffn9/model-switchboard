@@ -143,12 +143,14 @@ async function main(): Promise<void> {
   sessions.sealOrphans((id) => autopilot.holds(id) || apps.holds(id));
   // Only with somewhere to send alerts: it reads provider usage on a timer to spot expired sign-ins.
   const watch = alerts.enabled ? new AlertWatch({ alerts, engine }) : null;
+  const runs = new Set<Promise<void>>();
   // Only an installed copy: a checkout is updated with git, as src/deploy.ts does.
   const updater =
     INSTALL_ROOT && updatesOn(process.env)
       ? new Updater({
           root: INSTALL_ROOT,
           idle: () =>
+            runs.size === 0 &&
             autopilot.view().running === 0 &&
             !apps.view().apps.some((app) => app.writing) &&
             !sessions.list().some((session) => session.status === "running"),
@@ -160,6 +162,7 @@ async function main(): Promise<void> {
     workspaceRoots: config.workspaces.roots,
     setup,
     autopilot,
+    runs,
     apps,
   });
 
@@ -221,7 +224,7 @@ async function main(): Promise<void> {
     // would leave the agent changing files after an uninstall, with nothing to stop it.
     const ended = INSTALL_ROOT
       ? Promise.race([
-          Promise.allSettled([sessions.idle(), autopilot.idle(), apps.idle()]),
+          Promise.allSettled([sessions.idle(), autopilot.idle(), apps.idle(), ...runs]),
           new Promise((resolve) => setTimeout(resolve, END_MS)),
         ])
       : null;

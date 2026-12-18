@@ -1,11 +1,14 @@
 import assert from "node:assert/strict";
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
+import { once } from "node:events";
 import {
   chmodSync,
+  copyFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   rmSync,
@@ -600,6 +603,61 @@ test("an update found while the last one is on trial goes back to the version be
   assert.deepEqual(readCurrent(it.file), { ...trial, version: "2.0.0" });
 });
 
+test("an update found during a trial that has since passed goes back to the version that passed", async (t) => {
+  const it = withUpdate(t);
+  const trial = { version: "1.0.0", previous: "0.9.0", pending: true, failed: null };
+  writeCurrent(it.file, trial);
+  it.setBusy(true);
+  const checking = it.updater.check();
+  await until(() => it.log.some((line) => line.includes("once nothing is running")), "it waits");
+  writeCurrent(it.file, { ...trial, pending: false });
+  it.setBusy(false);
+  await checking;
+  assert.deepEqual(readCurrent(it.file), { ...trial, version: "2.0.0", previous: "1.0.0" });
+});
+
+/** Runs a copy of this Node from `file`, which Windows then doesn't replace or remove. */
+async function hold(root: string, file: string): Promise<() => Promise<void>> {
+  mkdirSync(path.dirname(file), { recursive: true });
+  if (!existsSync(file)) copyFileSync(process.execPath, file);
+  const child = spawn(file, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+  await once(child, "spawn");
+  const end = async () => {
+    if (child.exitCode !== null || child.signalCode !== null) return;
+    child.kill("SIGKILL");
+    await once(child, "exit");
+  };
+  const others = stops.get(root);
+  stops.set(root, async () => {
+    await end();
+    await others?.();
+  });
+  return end;
+}
+
+test("a version that can't be fully removed yet isn't left in part under its own name", async (t) => {
+  const it = withUpdate(t);
+  const paths = installPaths(it.root);
+  const folder = path.join(paths.versions, "2.0.0");
+  // It was undone without being to blame, and something it started still runs its Node.
+  const end = await hold(path.dirname(it.root), path.join(folder, nodeName()));
+  writeFileSync(path.join(folder, "config"), "");
+  it.updater.start();
+  it.updater.stop();
+  assert.equal(
+    existsSync(folder) && !existsSync(path.join(folder, "config")),
+    false,
+    "the next check would start what is left of it",
+  );
+  await end();
+  // A later start removes what was left. Windows can need a moment to let go of it.
+  await until(() => {
+    it.updater.start();
+    it.updater.stop();
+    return readdirSync(paths.versions).join() === "1.0.0";
+  }, "the rest is removed");
+});
+
 test("starting removes versions that are neither running nor the one to go back to", (t) => {
   const it = withUpdate(t);
   it.updater.start();
@@ -634,6 +692,36 @@ test("installing again replaces the app and leaves your files alone", (t) => {
   assert.equal(readFileSync(paths.supervisor, "utf8"), "// new");
   assert.deepEqual(readCurrent(paths.current), current("1.2.3"));
 });
+
+test("installing again works while something still runs the Node it replaces", async (t) => {
+  const root = tempRoot(t);
+  const source = unpacked(tempRoot(t));
+  const paths = installPaths(root);
+  // As a click in the Start menu does for up to 2 minutes when the dashboard doesn't start.
+  await hold(root, paths.node);
+  assert.equal(placeFiles(root, source), "1.2.3");
+  assert.equal(readFileSync(paths.node, "utf8"), "node");
+  assert.deepEqual(readCurrent(paths.current), current("1.2.3"));
+});
+
+test(
+  "a reinstall that can't replace the Node leaves the version there was in place",
+  {
+    skip: process.platform !== "win32" && "only Windows holds on to a program in use",
+  },
+  async (t) => {
+    const root = tempRoot(t);
+    const source = unpacked(tempRoot(t));
+    const paths = installPaths(root);
+    writeCurrent(paths.current, current("1.0.0"));
+    await hold(root, paths.node);
+    await hold(root, `${paths.node}.old`);
+    assert.throws(() => placeFiles(root, source), /EPERM|EBUSY|EACCES/);
+    assert.equal(statSync(paths.node).size, statSync(process.execPath).size);
+    assert.equal(existsSync(`${paths.node}.new`), false);
+    assert.deepEqual(readCurrent(paths.current), current("1.0.0"));
+  },
+);
 
 test("what Setup unpacked in place stays there, also through a link to another drive", (t) => {
   const real = tempRoot(t);
@@ -773,71 +861,88 @@ function runs(pid: number): boolean {
   }
 }
 
-test("stopping the dashboard ends a working agent before it says it has stopped", async (t) => {
-  const root = tempRoot(t);
-  const paths = installPaths(root);
-  const folder = path.join(root, "project");
-  mkdirSync(folder);
-  mkdirSync(paths.user);
-  // An agent that works without a word, behind the kind of script npm installs a CLI as.
-  const pidFile = path.join(folder, "agent.pid");
-  const agent = path.join(root, "agent.mjs");
-  writeFileSync(
-    agent,
-    `import { writeFileSync } from "node:fs";
+for (const how of ["a session", "POST /api/run"]) {
+  test(`stopping the dashboard ends an agent started by ${how} before it says it has stopped`, async (t) => {
+    const root = tempRoot(t);
+    const paths = installPaths(root);
+    const folder = path.join(root, "project");
+    mkdirSync(folder);
+    mkdirSync(paths.user);
+    // An agent behind the kind of script npm installs a CLI as. One works without a word. The other
+    // says what it does all the while, also as it's being ended. Its steps have no id, since each
+    // id is only passed on once.
+    const step = { type: "command_execution", command: "x" };
+    const says = `console.log(${JSON.stringify(JSON.stringify({ type: "item.started", item: step }))})`;
+    const pidFile = path.join(folder, "agent.pid");
+    const agent = path.join(root, "agent.mjs");
+    writeFileSync(
+      agent,
+      `import { writeFileSync } from "node:fs";
 writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));
-setInterval(() => {}, 1000);`,
-  );
-  const cli = path.join(root, process.platform === "win32" ? "agent.cmd" : "agent.sh");
-  writeFileSync(
-    cli,
-    process.platform === "win32"
-      ? `@echo off\r\n"${process.execPath}" "${agent}" %*\r\n`
-      : `#!/bin/sh\nexec "${process.execPath}" "${agent}" "$@"\n`,
-    { mode: 0o755 },
-  );
-  writeFileSync(
-    path.join(paths.user, "test.yaml"),
-    `workspaces: { roots: [${JSON.stringify(root)}] }
+process.stdout.on("error", () => {});
+setInterval(() => ${how === "a session" ? "{}" : says}, 20);`,
+    );
+    const cli = path.join(root, process.platform === "win32" ? "agent.cmd" : "agent.sh");
+    writeFileSync(
+      cli,
+      process.platform === "win32"
+        ? `@echo off\r\n"${process.execPath}" "${agent}" %*\r\n`
+        : `#!/bin/sh\nexec "${process.execPath}" "${agent}" "$@"\n`,
+      { mode: 0o755 },
+    );
+    writeFileSync(
+      path.join(paths.user, "test.yaml"),
+      `workspaces: { roots: [${JSON.stringify(root)}] }
 accounts:
   codex: { label: Codex, kind: subscription }
 backends:
   - { id: agent, account: codex, adapter: codex, model: m, command: ${JSON.stringify(cli)}, trust: high, skills: { chat: 8, code: 8 } }
 `,
-  );
-  const port = await freePort();
-  writeFileSync(
-    path.join(paths.user, ".env"),
-    `SWITCHBOARD_PORT=${port}\nSWITCHBOARD_CONFIG=test.yaml\nSWITCHBOARD_UPDATES=false\n`,
-  );
-  // The app in this checkout, as the version installed.
-  const main = pathToFileURL(path.join(import.meta.dirname, "..", "src", "main.ts"));
-  addVersion(root, "1.0.0", `await import(${JSON.stringify(main.href)});`);
-  writeCurrent(paths.current, current("1.0.0"));
-  supervise(root);
-  const url = await whenReady(root, 20_000);
-  assert.equal(url, `http://localhost:${port}`, readFileSync(paths.log, "utf8"));
+    );
+    const port = await freePort();
+    writeFileSync(
+      path.join(paths.user, ".env"),
+      `SWITCHBOARD_PORT=${port}\nSWITCHBOARD_CONFIG=test.yaml\nSWITCHBOARD_UPDATES=false\n`,
+    );
+    // The app in this checkout, as the version installed.
+    const main = pathToFileURL(path.join(import.meta.dirname, "..", "src", "main.ts"));
+    addVersion(root, "1.0.0", `await import(${JSON.stringify(main.href)});`);
+    writeCurrent(paths.current, current("1.0.0"));
+    supervise(root);
+    const url = await whenReady(root, 20_000);
+    assert.equal(url, `http://localhost:${port}`, readFileSync(paths.log, "utf8"));
 
-  const post = async (at: string, body: unknown) => {
-    const response = await fetch(`${url}${at}`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify(body),
+    const post = async (at: string, body: unknown) => {
+      const response = await fetch(`${url}${at}`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      const answer = (await response.json()) as { id: string };
+      assert.ok(response.ok, JSON.stringify(answer));
+      return answer;
+    };
+    if (how === "a session") {
+      const { id } = await post("/api/sessions", { folder });
+      await post(`/api/sessions/${id}/messages`, { text: "Work on this" });
+    } else {
+      // It streams for as long as the agent works, so stopping the dashboard cuts it off.
+      post("/api/run", { messages: [{ role: "user", content: "Work on this" }], folder }).catch(
+        () => {},
+      );
+    }
+    await until(() => existsSync(pidFile) && readFileSync(pidFile, "utf8") !== "", "it works");
+    const pid = Number(readFileSync(pidFile, "utf8"));
+    // If it's still there, it goes before its folder does.
+    const others = stops.get(root);
+    stops.set(root, async () => {
+      await others?.();
+      if (!runs(pid)) return;
+      if (process.platform === "win32") spawnSync("taskkill", ["/pid", String(pid), "/T", "/F"]);
+      else process.kill(pid, "SIGKILL");
     });
-    const answer = (await response.json()) as { id: string };
-    assert.ok(response.ok, JSON.stringify(answer));
-    return answer;
-  };
-  const { id } = await post("/api/sessions", { folder });
-  await post(`/api/sessions/${id}/messages`, { text: "Work on this" });
-  await until(() => existsSync(pidFile) && readFileSync(pidFile, "utf8") !== "", "it works");
-  const pid = Number(readFileSync(pidFile, "utf8"));
-  t.after(() => {
-    if (!runs(pid)) return;
-    if (process.platform === "win32") spawnSync("taskkill", ["/pid", String(pid), "/T", "/F"]);
-    else process.kill(pid, "SIGKILL");
+    assert.equal(runs(pid), true);
+    assert.equal(await stop(root), true);
+    assert.equal(runs(pid), false, "the agent still runs");
   });
-  assert.equal(runs(pid), true);
-  assert.equal(await stop(root), true);
-  assert.equal(runs(pid), false, "the agent still runs");
-});
+}

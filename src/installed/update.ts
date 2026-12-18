@@ -181,12 +181,14 @@ export class Updater {
       if (signal.aborted) return;
     }
     // Nothing may be awaited from here on, or a run could start and be cut short.
+    // Read again, since the version running may have passed its trial meanwhile.
+    const now = readCurrent(this.paths.current) ?? current;
     writeCurrent(this.paths.current, {
       version: release.version,
       // One still on trial hasn't shown that it can be gone back to.
-      previous: (current.pending && current.previous) || current.version,
+      previous: (now.pending && now.previous) || now.version,
       pending: true,
-      failed: current.failed,
+      failed: now.failed,
     });
     this.log(`Updating from ${current.version} to ${release.version}.`);
     this.deps.restart();
@@ -235,18 +237,29 @@ export class Updater {
     }
   }
 
-  /** Removes versions that are neither running nor the one to go back to. */
+  /** Removes versions that are neither running nor the one to go back to, and a replaced Node. */
   private prune(): void {
     const current = readCurrent(this.paths.current);
     if (!current) return;
     const keep = new Set([current.version, current.previous]);
     for (const name of readdirSync(this.paths.versions)) {
       if (keep.has(name)) continue;
+      let folder = path.join(this.paths.versions, name);
       try {
-        rmSync(path.join(this.paths.versions, name), { recursive: true, force: true });
+        // Renamed first, so a version that can only be removed in part isn't taken for a whole one.
+        if (VERSION.test(name)) {
+          renameSync(folder, `${folder}.old`);
+          folder += ".old";
+        }
+        rmSync(folder, { recursive: true, force: true });
       } catch {
         // Still in use, as Windows does with a program that just ended. The next start tries again.
       }
+    }
+    try {
+      rmSync(`${this.paths.node}.old`, { force: true });
+    } catch {
+      // The same.
     }
   }
 }
