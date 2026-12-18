@@ -264,3 +264,20 @@ test("a model you pick from a provider's list isn't sent attachments", async () 
   assert.equal(calls.length, 0);
   assert.match(JSON.stringify(events), /Not known to read attachments/);
 });
+
+test("a local server that doesn't list a model says it doesn't have it", () => {
+  const local = makeBackend({
+    id: "ollama-qwen",
+    account: "ollama",
+    model: "qwen3",
+    label: "Ollama · Qwen 3",
+    baseUrl: "http://localhost:11434/v1",
+  });
+  const { unlisted } = applyModelLists(
+    [local],
+    new Map([["ollama", makeAccount("ollama")]]),
+    () => [{ id: "llama4", label: "Llama 4", efforts: [], chat: true }],
+    () => true,
+  );
+  assert.equal(unlisted.get("ollama-qwen"), "Ollama doesn't have qwen3");
+});

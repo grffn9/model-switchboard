@@ -1,5 +1,6 @@
-import { EFFORT_SLOT } from "model-backends";
+import { EFFORT_SLOT, isLocalBackend } from "model-backends";
 import type { Account, ListedModel } from "model-backends";
+import { missingLocalModel } from "./local-models.ts";
 import type { Price } from "./pricing.ts";
 import type { RoutedBackend } from "./types.ts";
 
@@ -72,7 +73,13 @@ export function applyModelLists(
 
     for (const backend of listing) {
       if (!requestIds(backend).some((id) => listed.has(id))) {
-        unlisted.set(backend.id, `${labelPrefix(own, account)} no longer lists this model for you`);
+        unlisted.set(
+          backend.id,
+          // A server on this computer lists only the models pulled to it.
+          isLocalBackend(backend)
+            ? missingLocalModel(backend)
+            : `${labelPrefix(own, account)} no longer lists this model for you`,
+        );
       }
     }
 

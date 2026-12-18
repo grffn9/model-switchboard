@@ -11,9 +11,10 @@ import {
   LiveUsage,
   LiveUsageError,
   LocalServers,
+  ModelLists,
   RateLimitError,
 } from "model-backends";
-import type { SpawnFn } from "model-backends";
+import type { ListedModel, SpawnFn } from "model-backends";
 import type { McpHub } from "../src/mcp.ts";
 import { PriceList } from "../src/pricing.ts";
 import { BackendError } from "../src/types.ts";
@@ -1017,6 +1018,32 @@ test("a model the account cannot use is skipped without pausing the account", as
     decision.excluded.find((entry) => entry.id === "best")?.reason,
     "Model not available on this account",
   );
+  assert.equal(calls.filter((call) => call.backend === "best").length, 1);
+});
+
+test("a remote model its provider doesn't have stays skipped for 6 hours", async () => {
+  let now = NOW;
+  const { adapters, calls } = scriptedAdapters({
+    best: fails(new BackendError("unavailable", "HTTP 404: model not found")),
+    next: replies("rescued"),
+  });
+  const engine = new Engine({
+    config: makeConfig(twoBackends()),
+    ledger: new UsageLedger(":memory:"),
+    adapters,
+    env: {},
+    now: () => now,
+  });
+  const best = () => engine.status().backends.find((backend) => backend.id === "best");
+  await collect(engine, ask("Fix this bug"));
+  assert.equal(best()?.reason, "Model not available on this account");
+  assert.equal(best()?.localModelMissing, false);
+
+  now += 60_000;
+  await engine.recheckLocal();
+  assert.equal(best()?.ready, false, "a minute and Check again don't bring it back");
+  now = NOW + 6 * 60 * 60_000;
+  assert.equal(best()?.ready, true);
   assert.equal(calls.filter((call) => call.backend === "best").length, 1);
 });
 
@@ -2310,8 +2337,9 @@ test("a kept CLI session is forgotten through its backend, and an unknown backen
   assert.deepEqual(forgotten, [["claude", "s1"]]);
 });
 
-function localSetup() {
+function localSetup(options: { local?: Script; models?: ListedModel[] } = {}) {
   const server = { up: false };
+  const clock = { now: NOW };
   const localServers = new LocalServers({
     ttlMs: 0,
     fetch: (async () => {
@@ -2331,12 +2359,94 @@ function localSetup() {
     ],
     [makeAccount("ollama", { kind: "free" }), makeAccount("main")],
   );
-  const { adapters, calls } = scriptedAdapters({ local: replies("home"), cloud: replies("away") });
+  const { adapters, calls } = scriptedAdapters({
+    local: options.local ?? replies("home"),
+    cloud: replies("away"),
+  });
   const ledger = new UsageLedger(":memory:");
-  const engine = new Engine({ config, ledger, adapters, localServers, env: {}, now: () => NOW });
+  const models = options.models;
+  const modelLists = models ? new ModelLists({ openai: async () => [...models] }) : undefined;
+  const engine = new Engine({
+    config,
+    ledger,
+    adapters,
+    localServers,
+    modelLists,
+    env: {},
+    now: () => clock.now,
+  });
   const view = () => engine.status().backends.find((backend) => backend.id === "local");
-  return { engine, calls, server, view };
+  return { engine, calls, server, view, clock };
 }
+
+/** Ollama's answer for a model it doesn't have, until `pulled.done`. */
+function ollamaModel() {
+  const pulled = { done: false };
+  const local: Script = (input) =>
+    pulled.done
+      ? replies("home")(input)
+      : fails(new BackendError("unavailable", 'HTTP 404: model "test-model" not found'))(input);
+  return { pulled, local };
+}
+
+test("a local model its server doesn't have says so, and is tried again a minute later", async () => {
+  const { pulled, local } = ollamaModel();
+  const { engine, server, view, clock } = localSetup({ local });
+  server.up = true;
+  assert.equal(outputOf(await collect(engine, ask("hi"))), "away");
+  assert.equal(view()?.reason, "Ollama doesn't have test-model");
+  assert.equal(view()?.localModelMissing, true);
+
+  pulled.done = true;
+  clock.now += 59_000;
+  assert.equal(outputOf(await collect(engine, ask("hi"))), "away", "skipped for a minute");
+  clock.now += 1_000;
+  assert.equal(outputOf(await collect(engine, ask("hi"))), "home");
+  assert.equal(view()?.reason, null);
+  assert.equal(view()?.localModelMissing, false);
+});
+
+test("Check again uses a local model pulled since it was missing, at once", async () => {
+  const { pulled, local } = ollamaModel();
+  const { engine, server, view } = localSetup({ local });
+  server.up = true;
+  await collect(engine, ask("hi"));
+  assert.equal(view()?.ready, false);
+
+  pulled.done = true;
+  await engine.recheckLocal();
+  assert.equal(view()?.ready, true);
+  assert.equal(outputOf(await collect(engine, ask("hi"))), "home");
+});
+
+test("a local model its server doesn't list is used once it's listed, within a minute", async () => {
+  const models: ListedModel[] = [{ id: "other", label: "Other", efforts: [], chat: true }];
+  const { engine, server, view, clock } = localSetup({ models });
+  server.up = true;
+  await engine.refreshUsage();
+  assert.equal(view()?.reason, "Ollama doesn't have test-model");
+  assert.equal(view()?.localModelMissing, true);
+
+  models.push({ id: "test-model", label: "Test", efforts: [], chat: true });
+  clock.now += 30_000;
+  await engine.refreshUsage();
+  assert.equal(view()?.ready, false, "the list is read again after a minute, not sooner");
+  clock.now += 30_000;
+  await engine.refreshUsage();
+  assert.equal(view()?.ready, true);
+  assert.equal(outputOf(await collect(engine, ask("hi"))), "home");
+});
+
+test("Check again reads a local server's model list at once", async () => {
+  const models: ListedModel[] = [];
+  const { engine, server, view } = localSetup({ models });
+  server.up = true;
+  await engine.refreshUsage();
+  assert.equal(view()?.ready, false);
+  models.push({ id: "test-model", label: "Test", efforts: [], chat: true });
+  await engine.recheckLocal();
+  assert.equal(view()?.ready, true);
+});
 
 test("a local backend is routed to only while its server answers", async () => {
   const { engine, server, view } = localSetup();
