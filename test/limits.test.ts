@@ -1,6 +1,13 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { costGapNote, limitModelName, readyGroups, usageGroups } from "../public/limits.js";
+import {
+  costGapNote,
+  hasPausedModel,
+  isModelPaused,
+  limitModelName,
+  readyGroups,
+  usageGroups,
+} from "../public/limits.js";
 
 const backends = [
   { account: "codex", model: "gpt-5.3-codex-spark", label: "Codex · GPT-5.3-Codex-Spark" },
@@ -78,6 +85,31 @@ test("backend groups with nothing ready are left out", () => {
     readyGroups(groups).map((group) => group.account.id),
     ["a"],
   );
+});
+
+const open = { id: "agy", cooldownUntil: null };
+const stopped = { id: "agy", cooldownUntil: 2_000 };
+const paused = { account: "agy", available: true, ready: false, pausedUntil: 1_000 };
+
+test("a model counts as paused alone only when its own pause is what stops it", () => {
+  assert.equal(isModelPaused(paused, open), true);
+  assert.equal(isModelPaused({ ...paused, pausedUntil: null }, open), false);
+  assert.equal(isModelPaused({ ...paused, available: false }, open), false);
+  assert.equal(isModelPaused(paused, stopped), false);
+});
+
+test("an account has a paused model only when the model is its own", () => {
+  const other = { ...paused, account: "other" };
+  assert.equal(hasPausedModel(open, [other, paused]), true);
+  assert.equal(hasPausedModel(open, [other, { ...paused, pausedUntil: null }]), false);
+});
+
+test("a group whose only model is paused stays listed, so the model can be resumed", () => {
+  const groups = [
+    { account: open, backends: [paused] },
+    { account: stopped, backends: [paused] },
+  ];
+  assert.deepEqual(readyGroups(groups), [groups[0]]);
 });
 
 test("a budget says how many calls it can't give the full cost of", () => {

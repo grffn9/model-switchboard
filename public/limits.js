@@ -58,11 +58,29 @@ export function usageGroups(accounts, backends) {
 }
 
 /**
- * Keeps the backend groups that have at least one backend ready.
- * @template {{ backends: { ready: boolean }[] }} T
+ * True when a model is set up and stopped by a pause of its own, which can be cleared by itself.
+ * While its whole account is paused, the account's Resume is the one that helps.
+ */
+export function isModelPaused(backend, account) {
+  return Boolean(backend.available && backend.pausedUntil && !account.cooldownUntil);
+}
+
+/** True when any of the account's models is paused on its own. */
+export function hasPausedModel(account, backends) {
+  return backends.some(
+    (backend) => backend.account === account.id && isModelPaused(backend, account),
+  );
+}
+
+/**
+ * Keeps the backend groups with a backend that is ready, or paused on its own, so its Resume
+ * button stays in view.
+ * @template {{ account: object, backends: { ready: boolean }[] }} T
  * @param {T[]} groups
  * @returns {T[]}
  */
 export function readyGroups(groups) {
-  return groups.filter((group) => group.backends.some((backend) => backend.ready));
+  return groups.filter((group) =>
+    group.backends.some((backend) => backend.ready || isModelPaused(backend, group.account)),
+  );
 }
