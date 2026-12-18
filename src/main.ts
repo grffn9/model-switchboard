@@ -4,6 +4,7 @@ import {
   defaultReaders,
   findCommand,
   LiveUsage,
+  LocalServers,
   ModelLists,
   UsageLedger,
 } from "model-backends";
@@ -55,6 +56,8 @@ async function main(): Promise<void> {
   const benchmarks = new Benchmarks();
   // Each provider's own model list, read hourly, so new models appear without editing the config.
   const modelLists = new ModelLists(defaultListers());
+  // Ollama, LM Studio and the like: usable only while they run.
+  const localServers = new LocalServers();
   const engine = new Engine({
     config,
     ledger,
@@ -64,6 +67,7 @@ async function main(): Promise<void> {
     prices,
     benchmarks,
     modelLists,
+    localServers,
   });
   engine.setInstructions(saved.instructions);
   // Keys saved in setup go to the .env file npm start loads, and apply without a restart.
@@ -80,6 +84,7 @@ async function main(): Promise<void> {
     env: process.env,
     hasCommand: (command) => findCommand(command) !== null,
     platform: process.platform,
+    localServers,
   });
   // Read provider usage and model lists now, so the first page load does not wait on them.
   void engine.refreshUsage();

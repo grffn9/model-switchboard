@@ -6,7 +6,7 @@ import type { Engine } from "./engine.ts";
 import type { EnvFile } from "./env-file.ts";
 import type { McpHub } from "./mcp.ts";
 import { describeProviders, settableEnv } from "model-backends";
-import type { Provider } from "model-backends";
+import type { LocalServers, Provider } from "model-backends";
 import { MAX_INSTRUCTIONS } from "./settings.ts";
 import type { SettingsStore } from "./settings.ts";
 import type { Config, McpServerConfig } from "./types.ts";
@@ -144,6 +144,8 @@ export interface SetupDeps {
   env: Env;
   hasCommand: (command: string) => boolean;
   platform: NodeJS.Platform;
+  /** Shared with the engine, so setup and routing agree on which local servers run. */
+  localServers?: LocalServers;
 }
 
 /**
@@ -163,6 +165,12 @@ export class SetupService {
   /** Every MCP server the hub should run: the config's, then the ones added here. */
   servers(): McpServerConfig[] {
     return [...this.config.mcpServers, ...this.deps.settings.get().mcpServers];
+  }
+
+  /** The setup screens' data, after asking each local server again whether it's running. */
+  async load(): Promise<SetupView> {
+    await this.deps.localServers?.refresh(this.config.backends, true);
+    return this.view();
   }
 
   view(): SetupView {
@@ -195,6 +203,7 @@ export class SetupService {
           env: this.deps.env,
           source: (name) => this.deps.envFile.source(name, saved),
           hasCommand: this.deps.hasCommand,
+          serverReason: this.deps.localServers?.reason,
           platform: this.deps.platform,
         },
       ),

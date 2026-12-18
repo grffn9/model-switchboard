@@ -12,7 +12,8 @@ import { McpHub } from "../src/mcp.ts";
 import { createServer } from "../src/server.ts";
 import { SettingsStore } from "../src/settings.ts";
 import { mcpServerFromLocation, SetupService } from "../src/setup.ts";
-import { UsageLedger } from "model-backends";
+import type { SetupView } from "../src/setup.ts";
+import { LocalServers, UsageLedger } from "model-backends";
 import { replies, scriptedAdapters } from "./helpers.ts";
 
 const fixture = path.join(import.meta.dirname, "fixtures", "prompt-server.mjs");
@@ -266,4 +267,49 @@ test("finishing setup saves the instructions, and every routed prompt then carri
 
   const tooLong = await call("POST", "/api/setup/complete", { instructions: "x".repeat(20_001) });
   assert.equal(tooLong.status, 400);
+});
+
+test("setup shows a local server as linked or not, asking it again each time it loads", async () => {
+  const local = http.createServer((_req, res) => res.end("{}"));
+  await new Promise<void>((resolve) => local.listen(0, "127.0.0.1", resolve));
+  const localPort = (local.address() as AddressInfo).port;
+  const config = parseConfig(
+    `accounts: { local: { label: Local, kind: free } }
+backends: [{ id: l, account: local, adapter: openai, model: m, baseUrl: "http://127.0.0.1:${localPort}/v1", skills: { chat: 5 } }]`,
+    {},
+  );
+  const place = tempFolder();
+  const localServers = new LocalServers();
+  const engine = new Engine({ config, ledger, adapters: {}, env: {}, localServers });
+  const hub = new McpHub([], root);
+  const setup = new SetupService(config, {
+    engine,
+    mcp: hub,
+    settings: new SettingsStore(path.join(place, "settings.json")),
+    envFile: new EnvFile(path.join(place, ".env"), {}, path.join(place, ".env.example")),
+    loadConfig: () => config,
+    env: {},
+    hasCommand: () => false,
+    platform: "linux",
+    localServers,
+  });
+  const app = createServer(engine, hub, path.join(root, "public"), { setup });
+  await new Promise<void>((resolve) => app.listen(0, "127.0.0.1", resolve));
+  const url = `http://127.0.0.1:${(app.address() as AddressInfo).port}/api/setup`;
+  const provider = async () => {
+    const view = (await (await fetch(url)).json()) as SetupView;
+    return view.providers[0];
+  };
+  try {
+    assert.equal((await provider())?.linked, true);
+    local.closeAllConnections();
+    await new Promise((resolve) => local.close(resolve));
+    const stopped = await provider();
+    assert.equal(stopped?.linked, false);
+    assert.equal(stopped?.reason, `No local server is running on port ${localPort}`);
+  } finally {
+    local.close();
+    app.closeAllConnections();
+    await new Promise((resolve) => app.close(resolve));
+  }
 });

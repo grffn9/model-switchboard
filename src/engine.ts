@@ -11,7 +11,14 @@ import {
   providerHeadroom,
   windowStart,
 } from "model-backends";
-import type { CallRecord, LiveUsage, ModelLists, TokenUsage, UsageLedger } from "model-backends";
+import type {
+  CallRecord,
+  LiveUsage,
+  LocalServers,
+  ModelLists,
+  TokenUsage,
+  UsageLedger,
+} from "model-backends";
 import { callsSince, costGap, isBilled } from "./costs.ts";
 import type { CostGaps } from "./costs.ts";
 import { chooseEffort } from "./effort.ts";
@@ -106,6 +113,8 @@ export interface EngineDeps {
   benchmarks?: Benchmarks;
   /** Each account's models as its provider lists them. Without it, the config's list stands. */
   modelLists?: ModelLists;
+  /** Which model servers on this computer answer. Without it, they are taken to be running. */
+  localServers?: LocalServers;
   env?: Record<string, string | undefined>;
   hasCommand?: (command: string) => boolean;
   now?: () => number;
@@ -293,7 +302,13 @@ export class Engine {
     }
     const unlisted = this.unlisted.get(backend.id);
     if (unlisted) return { available: false, reason: unlisted };
-    return checkBackend(backend, this.deps.env ?? process.env, has);
+    return this.checkSetup(backend, has);
+  }
+
+  /** Whether a backend has its key, sign-in or CLI, or for a local one, its server running. */
+  private checkSetup(backend: RoutedBackend, has: Lookup) {
+    const env = this.deps.env ?? process.env;
+    return checkBackend(backend, env, has, this.deps.localServers?.reason);
   }
 
   /** Returns why a backend cannot serve right now, or null if it can. */
@@ -347,8 +362,13 @@ export class Engine {
     );
   }
 
-  /** Reads provider usage and, once a day, model list prices and benchmarks. */
+  /**
+   * Reads provider usage, which local servers answer and, once a day, model list prices and
+   * benchmarks.
+   */
   async refreshUsage(has: Lookup = this.lookup()): Promise<void> {
+    // First, since a server that isn't running has no models to list.
+    await this.deps.localServers?.refresh(this.deps.config.backends);
     await Promise.all([
       this.deps.prices?.refresh(),
       this.deps.benchmarks?.refresh(),
@@ -367,9 +387,8 @@ export class Engine {
   private async refreshModelLists(has: Lookup): Promise<void> {
     const lists = this.deps.modelLists;
     if (!lists) return;
-    const env = this.deps.env ?? process.env;
     await lists.refresh(
-      this.deps.config.backends.filter((backend) => checkBackend(backend, env, has).available),
+      this.deps.config.backends.filter((backend) => this.checkSetup(backend, has).available),
     );
     this.mergeModelLists();
   }

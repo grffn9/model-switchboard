@@ -748,3 +748,32 @@ test("the shipped config has autopilot on with its caps, set up with each repo's
     },
   ]);
 });
+
+/** The shipped config with its commented-out Ollama account and backend turned on. */
+function withOllama(): string {
+  const lines = shipped.split(/\r?\n/);
+  for (const first of ["  # ollama:", "  # - id: ollama"]) {
+    const start = lines.indexOf(first);
+    assert.ok(start >= 0, first);
+    for (let at = start; lines[at]?.startsWith("  # "); at++) {
+      lines[at] = `  ${lines[at]?.slice(4)}`;
+    }
+  }
+  return lines.join("\n");
+}
+
+test("the shipped Ollama example works once uncommented, with its model from OLLAMA_MODEL", () => {
+  const find = (source: string, env = {}) =>
+    parseConfig(source, env).backends.find((backend) => backend.id === "ollama");
+  assert.equal(find(shipped), undefined, "commented out as shipped");
+  const ollama = find(withOllama(), { OLLAMA_MODEL: "my-model" });
+  assert.equal(ollama?.adapter, "openai");
+  assert.equal(ollama?.baseUrl, "http://localhost:11434/v1");
+  assert.equal(ollama?.apiKeyEnv, undefined);
+  assert.equal(ollama?.model, "my-model");
+  assert.equal(ollama?.trust, "high");
+  // No default, since nothing says which models are pulled.
+  const unset = find(withOllama());
+  assert.ok(unset);
+  assert.equal(checkBackend(unset, {}).reason, "No model configured");
+});

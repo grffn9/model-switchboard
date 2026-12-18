@@ -4,7 +4,11 @@
 const GROUPS = [
   { kind: "subscription", title: "Subscriptions", note: "Each signs in through its own CLI." },
   { kind: "api", title: "API keys", note: "Billed per token by the provider." },
-  { kind: "free", title: "Free tiers", note: "Free keys with the provider's own limits." },
+  {
+    kind: "free",
+    title: "Free tiers",
+    note: "Free keys with the provider's own limits, and models on this computer.",
+  },
 ];
 
 /**
@@ -37,6 +41,18 @@ export function providerState(provider) {
       ? plural(provider.models, "model")
       : `${provider.ready} of ${plural(provider.models, "model")}`;
   return { tone: "good", text: `Linked: ${count} ready` };
+}
+
+/**
+ * Why a provider isn't linked, or null when it is or when its own fields already say so: a key
+ * to paste, a sign-in folder or a CLI's steps.
+ * @param {{ linked: boolean, reason: string | null, keys: { set: boolean }[], folders: unknown[], cli: unknown }} provider
+ * @returns {string | null}
+ */
+export function unlinkedReason(provider) {
+  const explained =
+    provider.keys.some((key) => !key.set) || provider.folders.length > 0 || provider.cli;
+  return provider.linked || explained ? null : provider.reason;
 }
 
 /**
@@ -168,11 +184,8 @@ export function createSetup({ api, el, onChange }) {
       el("span", `status ${state.tone}`, state.text),
     );
     node.append(head);
-    // Key, folder and CLI fields explain themselves; any other reason is spelled out.
-    const explained = provider.keys.length || provider.folders.length || provider.cli;
-    if (!provider.linked && provider.reason && !explained) {
-      node.append(el("p", "provider-reason", provider.reason));
-    }
+    const reason = unlinkedReason(provider);
+    if (reason) node.append(el("p", "provider-reason", reason));
     for (const key of provider.keys) node.append(keyForm(key));
     for (const folder of provider.folders) node.append(folderForm(folder));
     if (provider.cli) node.append(cliNode(provider.cli, provider.linked));

@@ -284,7 +284,7 @@ export function createServer(
   const setupRoutes = async (req: IncomingMessage, res: ServerResponse, url: string) => {
     if (!setup) throw new HttpError(404, "Not found");
     const key = `${req.method} ${url}`;
-    if (key === "GET /api/setup") return sendJson(res, 200, setup.view());
+    if (key === "GET /api/setup") return sendJson(res, 200, await setup.load());
     if (key === "POST /api/setup/env") {
       const body = await readJson(req);
       return sendJson(res, 200, await setup.setEnv(body.name, body.value));
