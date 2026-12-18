@@ -62,7 +62,7 @@ The Claude API backends accept either credential:
 - **Sign in once** with the [`ant` CLI](https://github.com/anthropics/anthropic-cli): install it, then run `ant auth login`. The dashboard reads that sign-in through the Anthropic SDK, which refreshes it for you. To use a profile other than the active one, sign in with `ant auth login --profile <name>` and set `ANTHROPIC_PROFILE` in `.env`.
 - **Or set `ANTHROPIC_API_KEY`** in `.env`.
 
-A key that is set is used instead of the sign-in, as in the `ant` CLI and SDKs, so leave `ANTHROPIC_API_KEY` empty, and unset in your shell, to use the sign-in. When a sign-in expires, the Claude API account pauses for an hour and the error says to run `ant auth login` again.
+A key that is set is used instead of the sign-in, as in the `ant` CLI and SDKs, so leave `ANTHROPIC_API_KEY` empty, and unset in your shell, to use the sign-in. The startup log and the dashboard's model list say which one is in use: the variable the key is in, or the sign-in's profile. When a sign-in expires, the Claude API account pauses for an hour and the error says to run `ant auth login` again.
 
 ### Two Claude accounts
 
