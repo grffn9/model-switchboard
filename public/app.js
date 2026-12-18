@@ -527,6 +527,19 @@ function resumeModelButton(backend) {
   return button;
 }
 
+/** Looks again at a local server's models, for one pulled since it was found missing. */
+function checkLocalButton(backend) {
+  const button = el("button", "quiet mini", "Check again");
+  button.type = "button";
+  button.dataset.focus = `recheck:${backend.id}`;
+  button.setAttribute("aria-label", `Check again for ${backend.label}`);
+  button.addEventListener("click", async () => {
+    await api("/api/local/recheck", {}).catch(showStatusError);
+    refresh();
+  });
+  return button;
+}
+
 function renderBackends(status) {
   const container = $("backends");
   const active = container.contains(document.activeElement) ? document.activeElement : null;
@@ -563,6 +576,7 @@ function renderBackends(status) {
       const measured = benchmarkSummary(backend.benchmark);
       if (measured) row.title = `Artificial Analysis: ${measured}`;
       if (paused) row.append(resumeModelButton(backend));
+      else if (backend.localModelMissing) row.append(checkLocalButton(backend));
       details.append(row);
     }
     container.append(details);

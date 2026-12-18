@@ -469,6 +469,10 @@ export function createServer(
       engine.resumeBackend(String((await readJson(req)).backend));
       return sendJson(res, 200, { ok: true });
     }
+    if (key === "POST /api/local/recheck") {
+      await engine.recheckLocal();
+      return sendJson(res, 200, engine.status());
+    }
     const usage = url.match(/^\/api\/accounts\/([\w-]+)\/usage$/);
     if (usage && req.method === "POST") {
       await engine.checkUsageNow(usage[1] as string);
