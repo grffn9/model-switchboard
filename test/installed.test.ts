@@ -869,8 +869,9 @@ for (const how of ["a session", "POST /api/run"]) {
     mkdirSync(folder);
     mkdirSync(paths.user);
     // An agent behind the kind of script npm installs a CLI as. One works without a word. The other
-    // says what it does all the while, also as it's being ended.
-    const step = { id: "1", type: "command_execution", command: "x" };
+    // says what it does all the while, also as it's being ended. Its steps have no id, since each
+    // id is only passed on once.
+    const step = { type: "command_execution", command: "x" };
     const says = `console.log(${JSON.stringify(JSON.stringify({ type: "item.started", item: step }))})`;
     const pidFile = path.join(folder, "agent.pid");
     const agent = path.join(root, "agent.mjs");
