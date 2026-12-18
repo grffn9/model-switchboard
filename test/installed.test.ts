@@ -773,71 +773,80 @@ function runs(pid: number): boolean {
   }
 }
 
-test("stopping the dashboard ends a working agent before it says it has stopped", async (t) => {
-  const root = tempRoot(t);
-  const paths = installPaths(root);
-  const folder = path.join(root, "project");
-  mkdirSync(folder);
-  mkdirSync(paths.user);
-  // An agent that works without a word, behind the kind of script npm installs a CLI as.
-  const pidFile = path.join(folder, "agent.pid");
-  const agent = path.join(root, "agent.mjs");
-  writeFileSync(
-    agent,
-    `import { writeFileSync } from "node:fs";
+for (const how of ["a session", "POST /api/run"]) {
+  test(`stopping the dashboard ends an agent started by ${how} before it says it has stopped`, async (t) => {
+    const root = tempRoot(t);
+    const paths = installPaths(root);
+    const folder = path.join(root, "project");
+    mkdirSync(folder);
+    mkdirSync(paths.user);
+    // An agent that works without a word, behind the kind of script npm installs a CLI as.
+    const pidFile = path.join(folder, "agent.pid");
+    const agent = path.join(root, "agent.mjs");
+    writeFileSync(
+      agent,
+      `import { writeFileSync } from "node:fs";
 writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));
 setInterval(() => {}, 1000);`,
-  );
-  const cli = path.join(root, process.platform === "win32" ? "agent.cmd" : "agent.sh");
-  writeFileSync(
-    cli,
-    process.platform === "win32"
-      ? `@echo off\r\n"${process.execPath}" "${agent}" %*\r\n`
-      : `#!/bin/sh\nexec "${process.execPath}" "${agent}" "$@"\n`,
-    { mode: 0o755 },
-  );
-  writeFileSync(
-    path.join(paths.user, "test.yaml"),
-    `workspaces: { roots: [${JSON.stringify(root)}] }
+    );
+    const cli = path.join(root, process.platform === "win32" ? "agent.cmd" : "agent.sh");
+    writeFileSync(
+      cli,
+      process.platform === "win32"
+        ? `@echo off\r\n"${process.execPath}" "${agent}" %*\r\n`
+        : `#!/bin/sh\nexec "${process.execPath}" "${agent}" "$@"\n`,
+      { mode: 0o755 },
+    );
+    writeFileSync(
+      path.join(paths.user, "test.yaml"),
+      `workspaces: { roots: [${JSON.stringify(root)}] }
 accounts:
   codex: { label: Codex, kind: subscription }
 backends:
   - { id: agent, account: codex, adapter: codex, model: m, command: ${JSON.stringify(cli)}, trust: high, skills: { chat: 8, code: 8 } }
 `,
-  );
-  const port = await freePort();
-  writeFileSync(
-    path.join(paths.user, ".env"),
-    `SWITCHBOARD_PORT=${port}\nSWITCHBOARD_CONFIG=test.yaml\nSWITCHBOARD_UPDATES=false\n`,
-  );
-  // The app in this checkout, as the version installed.
-  const main = pathToFileURL(path.join(import.meta.dirname, "..", "src", "main.ts"));
-  addVersion(root, "1.0.0", `await import(${JSON.stringify(main.href)});`);
-  writeCurrent(paths.current, current("1.0.0"));
-  supervise(root);
-  const url = await whenReady(root, 20_000);
-  assert.equal(url, `http://localhost:${port}`, readFileSync(paths.log, "utf8"));
+    );
+    const port = await freePort();
+    writeFileSync(
+      path.join(paths.user, ".env"),
+      `SWITCHBOARD_PORT=${port}\nSWITCHBOARD_CONFIG=test.yaml\nSWITCHBOARD_UPDATES=false\n`,
+    );
+    // The app in this checkout, as the version installed.
+    const main = pathToFileURL(path.join(import.meta.dirname, "..", "src", "main.ts"));
+    addVersion(root, "1.0.0", `await import(${JSON.stringify(main.href)});`);
+    writeCurrent(paths.current, current("1.0.0"));
+    supervise(root);
+    const url = await whenReady(root, 20_000);
+    assert.equal(url, `http://localhost:${port}`, readFileSync(paths.log, "utf8"));
 
-  const post = async (at: string, body: unknown) => {
-    const response = await fetch(`${url}${at}`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify(body),
+    const post = async (at: string, body: unknown) => {
+      const response = await fetch(`${url}${at}`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      const answer = (await response.json()) as { id: string };
+      assert.ok(response.ok, JSON.stringify(answer));
+      return answer;
+    };
+    if (how === "a session") {
+      const { id } = await post("/api/sessions", { folder });
+      await post(`/api/sessions/${id}/messages`, { text: "Work on this" });
+    } else {
+      // It streams for as long as the agent works, so stopping the dashboard cuts it off.
+      post("/api/run", { messages: [{ role: "user", content: "Work on this" }], folder }).catch(
+        () => {},
+      );
+    }
+    await until(() => existsSync(pidFile) && readFileSync(pidFile, "utf8") !== "", "it works");
+    const pid = Number(readFileSync(pidFile, "utf8"));
+    t.after(() => {
+      if (!runs(pid)) return;
+      if (process.platform === "win32") spawnSync("taskkill", ["/pid", String(pid), "/T", "/F"]);
+      else process.kill(pid, "SIGKILL");
     });
-    const answer = (await response.json()) as { id: string };
-    assert.ok(response.ok, JSON.stringify(answer));
-    return answer;
-  };
-  const { id } = await post("/api/sessions", { folder });
-  await post(`/api/sessions/${id}/messages`, { text: "Work on this" });
-  await until(() => existsSync(pidFile) && readFileSync(pidFile, "utf8") !== "", "it works");
-  const pid = Number(readFileSync(pidFile, "utf8"));
-  t.after(() => {
-    if (!runs(pid)) return;
-    if (process.platform === "win32") spawnSync("taskkill", ["/pid", String(pid), "/T", "/F"]);
-    else process.kill(pid, "SIGKILL");
+    assert.equal(runs(pid), true);
+    assert.equal(await stop(root), true);
+    assert.equal(runs(pid), false, "the agent still runs");
   });
-  assert.equal(runs(pid), true);
-  assert.equal(await stop(root), true);
-  assert.equal(runs(pid), false, "the agent still runs");
-});
+}

@@ -171,6 +171,8 @@ export interface ServerExtras {
   setup?: SetupService;
   /** Builds issues labelled ready into pull requests. */
   autopilot?: Pick<Autopilot, "view" | "setPaused" | "setMaxPerDay" | "remove" | "poll">;
+  /** Holds the runs started with POST /api/run, each until it has ended. */
+  runs?: Set<Promise<void>>;
   /** Builds whole apps from a charter you write. */
   apps?: Pick<
     Orchestrator,
@@ -206,6 +208,7 @@ export function createServer(
     folderPicker = nativeFolderPicker,
     setup,
     autopilot,
+    runs = new Set(),
     apps,
   } = extras;
   const appRoutes = async (req: IncomingMessage, res: ServerResponse, url: string) => {
@@ -446,7 +449,9 @@ export function createServer(
         const reason = sessions.reserved(checkFolder(body.folder));
         if (reason) throw new HttpError(409, reason);
       }
-      return streamRun(engine, body, res);
+      const run = streamRun(engine, body, res).finally(() => runs.delete(run));
+      runs.add(run);
+      return run;
     }
 
     const cooldown = url.match(/^\/api\/accounts\/([\w-]+)\/cooldown$/);
