@@ -106,13 +106,24 @@ const GRACE_MS = 2_000;
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
-/** Whether a process is still running. Signal 0 only asks, on every OS. */
+/**
+ * Whether a process is still running. Signal 0 only asks, on every OS. On Linux it also finds a
+ * process that has ended but not been collected yet, which has stopped all the same: a check's
+ * processes are collected by init once their parents are gone, and in some containers init does
+ * that only every second or two.
+ */
 function alive(pid: number): boolean {
   try {
     process.kill(pid, 0);
-    return true;
   } catch (error) {
     return (error as NodeJS.ErrnoException).code === "EPERM";
+  }
+  if (process.platform !== "linux") return true;
+  try {
+    return processStat(readFileSync(`/proc/${pid}/stat`, "utf8"))?.running ?? true;
+  } catch {
+    // Collected since it was asked about.
+    return false;
   }
 }
 
