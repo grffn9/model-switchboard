@@ -9,6 +9,8 @@
 #   codex    percent of the plan's usage windows, any per-model limits, and the credit balance,
 #            with the ChatGPT sign-in in CODEX_HOME. Routing follows the windows; a model's own
 #            limit skips only that model; credits are never routed to.
+#   antigravity  percent of each model group's 5-hour and weekly limits, from `agy usage` (agy
+#            1.5.22 or later). Each group's limits steer only its own models.
 # limits are caps YOU choose, such as a monthly API budget. The ledger counts only calls made
 # through this app against them. Don't put a guess at a provider's limit here: an account with no
 # real numbers shows none, and pauses itself when the provider reports a limit.
@@ -92,12 +94,13 @@ accounts:
     label: GitHub Copilot Pro
     kind: subscription
     liveUsage: { source: copilot }
-  # This app can't read Antigravity usage yet, so this account shows none. Antigravity keeps its
-  # own quota per model group, apart from the Gemini app's usage page, each with its own reset, so
-  # a limit error pauses only the model that hit it, until the reset agy reports.
+  # Antigravity keeps its own quota per model group, apart from the Gemini app's usage page, each
+  # with its own reset, so a limit error pauses only the model that hit it, until the reset agy
+  # reports.
   gemini-pro:
     label: Gemini Pro (Antigravity)
     kind: subscription
+    liveUsage: { source: antigravity }
     limitScope: model
   claude-max:
     label: Claude Max
