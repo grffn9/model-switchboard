@@ -223,9 +223,15 @@ export interface RunRequest {
    * Agent mode only: no one is reading this run, as in an autopilot build or an orchestrator
    * setup run. Claude Code then runs lean: its default output style, MCP servers only from the
    * folder's own .mcp.json and from here, and a prompt cache shared across worktrees. Hooks and CLAUDE.md still load.
-   * Copilot runs without its built-in MCP servers, and Codex uses cached web search, not live.
+   * Copilot runs without its built-in MCP servers, and Codex uses cached web search, not live, and
+   * keeps less of each tool's output.
    */
   unattended?: boolean;
+  /**
+   * Unattended runs only: the check commands of the repo in `folder`, such as `npm test`. Claude
+   * Code gives the agent only the end of their output (see src/trim-checks.ts).
+   */
+  checks?: string[];
   /**
    * Runs only the model in hints.backend, with no fallback even on a limit, as a rerun does: you
    * asked for that model's answer to compare. A model picked in the Model menu falls back on a

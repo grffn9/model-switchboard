@@ -45,6 +45,7 @@ import {
   taskSize,
 } from "./router.ts";
 import type { DecisionInput, RankInput, Verdict } from "./router.ts";
+import { unattendedSettings } from "./trim-checks.ts";
 import { BackendError, EFFORTS, PRIORITIES, TASKS } from "./types.ts";
 import type {
   Account,
@@ -156,6 +157,8 @@ interface Prepared {
   folder?: string;
   /** An agent run no one is reading, such as an autopilot build. */
   unattended: boolean;
+  /** An unattended run's repo's check commands. */
+  checks: string[];
   /** A rerun: the model you picked runs with no fallback. */
   alone: boolean;
   tag?: CallTag;
@@ -757,6 +760,10 @@ export class Engine {
       injected,
       folder,
       unattended: folder !== undefined && request.unattended === true,
+      // It comes from the dashboard too, unchecked.
+      checks: Array.isArray(request.checks)
+        ? request.checks.filter((check) => typeof check === "string")
+        : [],
       alone: request.alone === true,
       tag: checkTag(request.tag),
       ...(thread ? { thread: { ...thread } } : {}),
@@ -1339,6 +1346,11 @@ export class Engine {
         unattended: prepared.unattended || undefined,
         // Agents only: a chat stays tool-free.
         mcpServers: prepared.folder ? this.deps.mcp?.agentServers() : undefined,
+        // Not for a session you start: its CLI runs as it would by hand.
+        cliSettings:
+          prepared.folder && prepared.unattended
+            ? unattendedSettings(prepared.checks, prepared.folder)
+            : undefined,
         instructions: this.instructions || undefined,
         tag: prepared.tag,
         ...(thread ? { session: resume ? { id: resume } : {} } : {}),

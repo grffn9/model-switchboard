@@ -26,6 +26,7 @@ import type {
   RunEvent,
   RunRequest,
 } from "../src/types.ts";
+import { unattendedSettings } from "../src/trim-checks.ts";
 import { UsageLedger } from "model-backends";
 import {
   antFolder,
@@ -2014,6 +2015,23 @@ test("an agent gets the MCP servers set up here, attended or not, and a chat get
   } finally {
     rmSync(folder, { recursive: true, force: true });
     await hub.close();
+  }
+});
+
+test("only an unattended agent gets settings of its own, with its repo's checks", async () => {
+  const { engine, calls, folder } = agentSetup({ claude: replies("edited"), api: replies("chat") });
+  const checks = ["npm test"];
+  try {
+    await collect(engine, { ...ask("Add a login form"), folder, checks, unattended: true });
+    // A session you start in a folder, and a chat, whatever else the request says.
+    await collect(engine, { ...ask("Add a login form"), folder, checks });
+    await collect(engine, { ...ask("Add a login form"), checks, unattended: true });
+    assert.deepEqual(
+      calls.map(({ input }) => input.cliSettings),
+      [unattendedSettings(checks, folder), undefined, undefined],
+    );
+  } finally {
+    rmSync(folder, { recursive: true, force: true });
   }
 });
 

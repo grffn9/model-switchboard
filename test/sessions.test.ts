@@ -15,6 +15,7 @@ import { after, test } from "node:test";
 import { rerunState } from "../public/override.js";
 import { Engine, RequestError } from "../src/engine.ts";
 import { SessionError, SessionStore } from "../src/sessions.ts";
+import { unattendedSettings } from "../src/trim-checks.ts";
 import { BackendError } from "../src/types.ts";
 import type { RoutedAdapter, RunEvent } from "../src/types.ts";
 import { createCliAdapter, UsageLedger } from "model-backends";
@@ -876,9 +877,13 @@ test("a held session's runs are unattended; a folder session you start is not", 
 
 test("Claude Code runs lean for autopilot and with your full setup in your own session", async () => {
   const args: string[][] = [];
+  /** Each run's settings file, read while it runs. */
+  const files: string[] = [];
   const result = JSON.stringify({ type: "result", subtype: "success", result: "Done." });
   const spawn: SpawnFn = (_command, argv, options) => {
     args.push(argv);
+    const at = argv.indexOf("--settings");
+    files.push(at < 0 ? "{}" : readFileSync(argv[at + 1] ?? "", "utf8"));
     return nodeSpawn(process.execPath, ["-e", `console.log(${JSON.stringify(result)})`], options);
   };
   const engine = new Engine({
@@ -894,7 +899,8 @@ test("Claude Code runs lean for autopilot and with your full setup in your own s
   store.send(store.create(repo).id, { text: "yours" });
   await store.idle();
   const build = store.create(tempDir("switchboard-tree-"));
-  store.send(build.id, { text: "autopilot's" }, store.hold(build.id, "Autopilot is building."));
+  const buildKey = store.hold(build.id, "Autopilot is building.", ["npm test"]);
+  store.send(build.id, { text: "autopilot's" }, buildKey);
   await store.idle();
   const setupRun = store.create(repo);
   store.send(setupRun.id, { text: "setup" }, store.hold(setupRun.id, "Setting up."));
@@ -907,9 +913,12 @@ test("Claude Code runs lean for autopilot and with your full setup in your own s
     assert.ok(setupArgs?.includes(flag), flag);
   }
   assert.ok(!yours?.includes("--settings"));
-  assert.deepEqual(JSON.parse(autopilot?.[autopilot.indexOf("--settings") + 1] ?? "{}"), {
+  assert.deepEqual(JSON.parse(files[1] ?? ""), {
     outputStyle: "default",
+    ...unattendedSettings(["npm test"], build.folder ?? "").claude,
   });
+  // Nothing is written where the agent works.
+  assert.deepEqual(readdirSync(build.folder ?? ""), []);
   // Only the repo's own MCP servers: the worktree has no .mcp.json, the repo does.
   assert.ok(!autopilot?.includes("--mcp-config"));
   assert.equal(setupArgs?.[setupArgs.indexOf("--mcp-config") + 1], path.join(repo, ".mcp.json"));
@@ -944,6 +953,10 @@ test("Copilot and Codex run lean for autopilot and with your full setup in your 
       const settings = (argv: string[]) => argv.filter((_, i) => argv[i - 1] === "-c");
       assert.ok(!settings(yours).some((setting) => setting.startsWith("web_search=")));
       assert.ok(settings(autopilot).includes("web_search=cached"));
+      const limit = (argv: string[]) =>
+        settings(argv).filter((setting) => setting.startsWith("tool_output_token_limit="));
+      assert.deepEqual(limit(yours), []);
+      assert.deepEqual(limit(autopilot), ["tool_output_token_limit=4000"]);
     }
   }
 });
