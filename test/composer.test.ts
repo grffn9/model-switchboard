@@ -44,7 +44,7 @@ const status: Status = {
     {
       id: "claude",
       account: "claude",
-      label: "Claude Max",
+      label: "Claude",
       kind: "subscription",
       liveSource: null,
       headroom: 1,

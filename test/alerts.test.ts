@@ -381,10 +381,10 @@ test("sign-in errors are told apart from outages, rate limits and bad replies", 
 test("the sign-in alert names the account and what to run, and says what stops", () => {
   const alert = signInAlert({
     id: "claude-max",
-    label: "Claude Max",
+    label: "Claude",
     liveError: "Claude sign-in expired. Run claude once to refresh it",
   });
-  assert.equal(alert.title, "Claude Max needs you to sign in again");
+  assert.equal(alert.title, "Claude needs you to sign in again");
   assert.match(alert.message, /^Claude sign-in expired\. Run claude once to refresh it\. Do that/);
   assert.match(alert.message, /runs on it are likely to fail/);
   assert.equal(alert.priority, "high");
@@ -423,7 +423,7 @@ function watchEngine(accounts: FakeAccount[]) {
 test("the watch alerts once per expired sign-in and again only after it worked in between", async () => {
   const max: FakeAccount = {
     id: "max",
-    label: "Claude Max",
+    label: "Claude",
     liveSource: "claude",
     liveError: "Claude sign-in expired. Run claude once to refresh it",
     checkedAt: 1,
@@ -446,7 +446,7 @@ test("the watch alerts once per expired sign-in and again only after it worked i
   // Once, and only for the account whose usage is read from its provider.
   assert.deepEqual(
     sent.map((alert) => alert.title),
-    ["Claude Max needs you to sign in again"],
+    ["Claude needs you to sign in again"],
   );
 
   // An outage says nothing about the sign-in, so it neither alerts nor clears it.
