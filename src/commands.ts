@@ -2,7 +2,7 @@ import { execFile, spawn } from "node:child_process";
 import type { ChildProcess, ChildProcessByStdio } from "node:child_process";
 import { readdirSync, readFileSync } from "node:fs";
 import type { Readable, Writable } from "node:stream";
-import { redactKeys, withoutSecrets } from "model-backends";
+import { withoutSecrets } from "model-backends";
 import { holdInJob } from "./job.ts";
 import type { Job } from "./job.ts";
 
@@ -108,15 +108,13 @@ export function gitInTurn(exec: Exec): Exec {
 }
 
 /**
- * Runs commands with [key] in place of each secret wherever gh or git would publish it: in a title,
- * a body or a commit message. An agent writes most of those, and can quote what it was given.
+ * Runs commands with `clean` applied to whatever gh or git would publish: a title, a body or a
+ * commit message. An agent writes most of those, and can quote a secret it was given.
  */
-export function withoutPublishing(secrets: () => string[], exec: Exec): Exec {
+export function cleaningPosts(clean: (text: string) => string, exec: Exec): Exec {
   return (file, args, options) => {
     const commits = file === "git" && args[0] === "commit";
     if (file !== "gh" && !commits) return exec(file, args, options);
-    const found = secrets();
-    const clean = (text: string) => redactKeys(text, found);
     const flag = commits ? "-m" : "--title";
     return exec(
       file,

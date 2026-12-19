@@ -11,13 +11,13 @@ import os from "node:os";
 import path from "node:path";
 import { after, mock, test } from "node:test";
 import {
+  cleaningPosts,
   ExecError,
   execText,
   gitInTurn,
   killTree,
   processStat,
   shellCheck,
-  withoutPublishing,
 } from "../src/commands.ts";
 import type { CheckOutcome, Exec, KillTree } from "../src/commands.ts";
 
@@ -524,7 +524,7 @@ test("a secret is taken out of what gh and git publish, and out of nothing else"
     calls.push({ file, args, input });
     return secret;
   };
-  const exec = withoutPublishing(() => [secret], run);
+  const exec = cleaningPosts((text) => text.replaceAll(secret, "[key]"), run);
   const said = `notes --token ${secret} failed`;
   const create = ["pr", "create", "--head", secret, "--title", said, "--body-file", "-"];
   // What a command prints is still given back as it is.

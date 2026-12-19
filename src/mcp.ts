@@ -4,6 +4,7 @@ import {
   getDefaultEnvironment,
   StdioClientTransport,
 } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { mcpSecrets, redactKeys } from "model-backends";
 import { scrubbed } from "./mcp-secrets.ts";
 import type { McpServerConfig } from "./types.ts";
 
@@ -65,12 +66,15 @@ function errorText(error: unknown, config: McpServerConfig, fallback: string): s
 /** Connects to MCP servers over stdio and exposes their prompts for injection. */
 export class McpHub {
   private connections: Connection[];
+  /** Of every server since start: an agent may still quote one that has been removed. */
+  private readonly secrets = new Set<string>();
   private readonly cwd: string;
   private closing = false;
 
   constructor(servers: McpServerConfig[], cwd: string) {
     this.cwd = cwd;
     this.connections = servers.map(newConnection);
+    this.remember(servers);
   }
 
   async connectAll(): Promise<void> {
@@ -82,6 +86,7 @@ export class McpHub {
    * listed are closed. Unchanged servers keep their connection.
    */
   async setServers(servers: McpServerConfig[]): Promise<void> {
+    this.remember(servers);
     const key = (config: McpServerConfig) => JSON.stringify(config);
     const current = new Map(
       this.connections.map((connection) => [key(connection.config), connection]),
@@ -101,6 +106,15 @@ export class McpHub {
    */
   agentServers(): McpServerConfig[] {
     return this.connections.map(({ config }) => ({ ...config, ...this.launch(config) }));
+  }
+
+  private remember(servers: McpServerConfig[]): void {
+    for (const secret of servers.flatMap(mcpSecrets)) this.secrets.add(secret);
+  }
+
+  /** `text` with [key] in place of the servers' secrets, for what is posted where others read it. */
+  withoutSecrets(text: string): string {
+    return redactKeys(text, [...this.secrets]);
   }
 
   /** How to start a server, with the paths it names, relative to the hub's folder, in full. */

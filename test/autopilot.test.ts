@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import os from "node:os";
 import path from "node:path";
 import { after, test } from "node:test";
-import { mcpSecrets, UsageLedger } from "model-backends";
+import { UsageLedger } from "model-backends";
 import { HANDBACK_ADVICE_SCHEMA } from "../src/advice.ts";
 import {
   Autopilot,
@@ -33,9 +33,10 @@ import {
 } from "../src/autopilot.ts";
 import type { Alert } from "../src/alerts.ts";
 import type { AutopilotDeps, Build, Issue, Review } from "../src/autopilot.ts";
-import { EXEC_TIMEOUT_MS, ExecError, withoutPublishing } from "../src/commands.ts";
+import { cleaningPosts, EXEC_TIMEOUT_MS, ExecError } from "../src/commands.ts";
 import type { CheckOutcome, Exec } from "../src/commands.ts";
 import { Engine } from "../src/engine.ts";
+import { McpHub } from "../src/mcp.ts";
 import { SessionStore } from "../src/sessions.ts";
 import { BackendError } from "../src/types.ts";
 import type { AutopilotConfig, AutopilotRepo, Effort, RoutedInput } from "../src/types.ts";
@@ -2939,18 +2940,26 @@ const withBranch =
 
 test("an MCP server's token an agent quotes is not in what autopilot posts", async () => {
   const secret = "Ab3dEf6hIj9kLm2nOp5q";
-  const server = { name: "notes", command: "npx", args: ["notes-mcp", "--token", secret] };
+  const command = `npx notes-mcp --token ${secret}`;
+  const hub = new McpHub(
+    [{ name: "notes", command: "npx", args: command.split(" ").slice(1) }],
+    "",
+  );
+  const clean = (text: string) => hub.withoutSecrets(text);
   for (const reply of [
-    `Closes #12\n\nAdds a dark theme. This failed: npx notes-mcp --token ${secret}`,
-    `GOAL QUESTION: Should npx notes-mcp --token ${secret} work?`,
+    `Closes #12\n\nAdds a dark theme. This failed: ${command}`,
+    `GOAL QUESTION: Should ${command} work?`,
+    // Shortened to 300 characters, which would cut the token in two.
+    `GOAL QUESTION: ${"Why? ".repeat(52)}${command}`,
   ]) {
     const { deps, github, run } = setup({ builder: inTurn([reply]) });
     // As src/main.ts does.
-    deps.exec = withoutPublishing(() => mcpSecrets(server), github.exec);
-    await run();
+    Object.assign(deps, { clean, exec: cleaningPosts(clean, github.exec) });
+    const build = await run();
     const posted = [...github.prs, ...github.comments].map(({ body }) => body).join("\n");
-    assert.match(posted, /npx notes-mcp --token \[key\]/);
-    assert.ok(!JSON.stringify(github.calls).includes(secret));
+    assert.match(posted, /npx notes-mcp --token \[key/);
+    const kept = JSON.stringify([build, github.calls]);
+    assert.ok(!kept.includes(secret.slice(0, 8)), kept);
   }
 });
 

@@ -1113,6 +1113,27 @@ test("a setup that needs a decision asks you before going on", async () => {
   assert.equal(asked.filter((entry) => entry.kind === "setup").length, 2);
 });
 
+test("a secret that an agent's question quotes doesn't go into the charter", async () => {
+  const { orchestrator, deps, git, settle, startInYours } = setup({
+    models: {
+      setup: [
+        { reply: "CHARTER QUESTION: Why did notes --token s3cret fail?", writeAppFile: false },
+        { reply: "Set up." },
+      ],
+    },
+  });
+  deps.clean = (text) => text.replaceAll("s3cret", "[key]");
+  const waiting = await startInYours();
+  orchestrator.answer(waiting.id, waiting.questions[0]?.id, "It was down.");
+  const app = await settle();
+  assert.equal(app.step, "done", app.note);
+  assert.match(
+    git.charter() ?? "",
+    /- \*\*Why did notes --token \[key\] fail\?\*\* It was down\.\n$/,
+  );
+  assert.ok(!JSON.stringify(app).includes("s3cret"));
+});
+
 test("a setup that leaves no app file is told once, then the step fails", async () => {
   const { asked, start } = setup({
     models: { setup: [{ reply: "Done.", writeAppFile: false }] },

@@ -305,6 +305,8 @@ export interface OrchestratorDeps {
   autopilot: Pick<Autopilot, "buildIssue" | "reviewByCopilot">;
   /** Runs git and gh. */
   exec: Exec;
+  /** Takes out the secrets an agent may quote, before its reply is shortened, kept or posted. */
+  clean?: (text: string) => string;
   runCheck: RunCheck;
   /** Where apps are kept; null keeps them in memory. */
   file: string | null;
@@ -1896,11 +1898,17 @@ export class Orchestrator {
     this.update(app, app.step === "build" ? { note } : {});
   }
 
+  private clean(text: string): string {
+    return this.deps.clean?.(text) ?? text;
+  }
+
   private ask(
     app: App,
-    text: string,
+    asked: string,
     options: { kind: AppQuestion["kind"]; blocking: boolean; issue?: number },
   ): void {
+    // A question goes into the charter with its answer, and the charter is pushed as it is.
+    const text = this.clean(asked);
     app.questions.push({
       id: randomUUID(),
       text,
@@ -2393,7 +2401,8 @@ export class Orchestrator {
       this.live();
       if (run.stopped) throw new Error("the setup agent was stopped");
       if (run.error) throw new Error(`the setup agent's run failed: ${run.error}`);
-      const question = charterQuestion(run.reply);
+      const reply = this.clean(run.reply);
+      const question = charterQuestion(reply);
       if (question) return { question };
       const setup = readAppFile(folder);
       let wrong: { why: string; detail: string };
@@ -2401,7 +2410,7 @@ export class Orchestrator {
         wrong = { why: `${APP_FILE.replaceAll("\\", "/")} ${setup}`, detail: "" };
       } else {
         const found = await verify(setup.checks);
-        if (!found) return { ...setup, reply: run.reply };
+        if (!found) return { ...setup, reply };
         wrong = found;
       }
       if (round >= 1) throw new Error(wrong.why);
@@ -2959,7 +2968,7 @@ export class Orchestrator {
     );
     this.live();
     if ("why" in answer) throw new Error(answer.why);
-    const { questions } = answer.result;
+    const questions = answer.result.questions.map((question) => this.clean(question));
     const picked = this.resolvePlan(app, answer.result, queued, files);
     const goals = picked.now.slice(0, room);
     // Goals picked beyond the room go first in the queue, since they need nothing more.

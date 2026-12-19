@@ -370,6 +370,8 @@ export interface AutopilotDeps {
   engine: Pick<Engine, "route" | "run" | "status">;
   /** Runs git and gh. */
   exec: Exec;
+  /** Takes out the secrets an agent may quote, before its reply is shortened, kept or posted. */
+  clean?: (text: string) => string;
   runCheck: RunCheck;
   /** Where builds, the pause switch and start times are kept; null keeps them in memory. */
   file: string | null;
@@ -2504,20 +2506,21 @@ export class Autopilot {
         if (agent.stopped) return outcome({ stopped: true, failure: "The build was stopped" });
         // Earlier checks don't describe the agent's latest work, so none are reported.
         if (agent.error) return outcome({ failure: `The agent's run failed: ${agent.error}` });
-        const lockedTest = lockedTestReport(agent.reply, repo.locked ?? []);
+        const reply = this.deps.clean?.(agent.reply) ?? agent.reply;
+        const lockedTest = lockedTestReport(reply, repo.locked ?? []);
         if (lockedTest) {
           return outcome({
             refine: `The agent says a locked test is wrong: ${brief(lockedTest)}`,
             lockedTest,
           });
         }
-        const question = goalQuestion(agent.reply);
+        const question = goalQuestion(reply);
         if (question) {
           return outcome({
             refine: `The agent says the goal can't be met as written: ${brief(question)}`,
           });
         }
-        run.description = agent.reply.trim() || run.description;
+        run.description = reply.trim() || run.description;
       }
       await this.commitLeftovers(worktree, "Commit changes the agent left uncommitted");
       const sha = (await this.git(["rev-parse", "HEAD"], worktree)).trim();
