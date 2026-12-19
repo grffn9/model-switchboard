@@ -1,0 +1,344 @@
+// Runs public/app.js on public/index.html, to check what the composer sends: the folder and the
+// library prompt picked in their dialogs, and attached files. Which pasted and dropped files
+// count is tested in paste.test.ts.
+
+import assert from "node:assert/strict";
+import { test, type TestContext } from "node:test";
+import type { McpPrompt } from "../src/mcp.ts";
+import type { Session } from "../src/sessions.ts";
+import type { Attachment } from "../src/types.ts";
+import {
+  assertFocused,
+  type Dashboard,
+  type DashboardOptions,
+  openDashboard,
+  type Status,
+  type StatusBackend,
+} from "./dashboard.ts";
+
+/** A model that works in folders if `agent` is set. */
+function backend(id: string, agent: boolean): StatusBackend {
+  return {
+    id,
+    label: id,
+    account: "claude",
+    model: id,
+    efforts: [],
+    trust: "high",
+    tasks: ["chat"],
+    fromProvider: false,
+    agent,
+    available: true,
+    ready: true,
+    reason: null,
+    benchmark: null,
+    credential: null,
+    pausedUntil: null,
+    localModelMissing: false,
+  };
+}
+
+const status: Status = {
+  now: 0,
+  accounts: [
+    {
+      id: "claude",
+      account: "claude",
+      label: "Claude Max",
+      kind: "subscription",
+      liveSource: null,
+      headroom: 1,
+      limits: [],
+      cooldownUntil: null,
+      cooldownReason: null,
+      source: "config",
+      checkedAt: null,
+      liveError: null,
+      liveRetryAt: null,
+      plan: null,
+      costGaps: {},
+    },
+  ],
+  backends: [backend("claude-code", true), backend("haiku-api", false), backend("codex", true)],
+  benchmarks: null,
+  mcp: [],
+  recent: [],
+};
+
+function makeSession(overrides: Partial<Session> = {}): Session {
+  return {
+    id: "s1",
+    title: "Sort a list",
+    folder: null,
+    createdAt: 1,
+    updatedAt: 1,
+    status: "idle",
+    unread: false,
+    archived: false,
+    messages: [],
+    decision: null,
+    ...overrides,
+  };
+}
+
+const SITE = "/work/site";
+const API = "/work/api";
+
+const REVIEW: McpPrompt = {
+  server: "library",
+  name: "review",
+  description: "Review a change",
+  arguments: [{ name: "focus", description: "What to look at", required: true }],
+};
+const REVIEW_TEXT = "Review this change for speed.";
+
+/** A page on a new session, with folders and library prompts to pick. Sending starts s1. */
+function openToSend(t: TestContext, options: Partial<DashboardOptions> = {}): Promise<Dashboard> {
+  const sessions: Session[] = [];
+  return openDashboard(t, {
+    status,
+    sessions,
+    ...options,
+    routes: {
+      "GET /api/folders": () => ({
+        roots: ["/work"],
+        folders: [
+          { name: "api", path: API },
+          { name: "site", path: SITE },
+        ],
+        recent: [],
+        canPick: true,
+      }),
+      "POST /api/folders/pick": () => ({ path: API }),
+      "GET /api/mcp/prompts": () => ({ prompts: [{ ...REVIEW, name: "plan" }, REVIEW] }),
+      "POST /api/mcp/render": () => ({ text: `${REVIEW_TEXT}\n` }),
+      "POST /api/sessions": (body) => {
+        const session = makeSession({ folder: (body as { folder: string | null }).folder });
+        sessions.push(session);
+        return session;
+      },
+      "POST /api/sessions/s1/messages": () => ({ ok: true }),
+      ...options.routes,
+    },
+  });
+}
+
+const promptBox = (page: Dashboard) => page.get<HTMLTextAreaElement>("#prompt");
+const attachInput = (page: Dashboard) => page.get<HTMLInputElement>("#attach");
+const composerStatus = (page: Dashboard) => page.get("#composer-status").textContent;
+
+/** The one button in a dialog that starts with `label`. */
+function dialogButton(page: Dashboard, dialog: string, label: string) {
+  const found = page
+    .all<HTMLButtonElement>(`${dialog}[open] button`)
+    .filter((button) => button.textContent?.startsWith(label));
+  assert.equal(found.length, 1, `${dialog} is open with one ${label} button`);
+  return found[0] as HTMLButtonElement;
+}
+
+async function openDialog(page: Dashboard, opener: string) {
+  page.get(opener).click();
+  await page.settled();
+}
+
+async function send(page: Dashboard, text?: string) {
+  if (text !== undefined) promptBox(page).value = text;
+  page.get("#send").click();
+  await page.settled();
+}
+
+interface SentMessage {
+  text: string;
+  attachments: Attachment[];
+  hints: { backend: string; library?: { name: string; text: string } };
+}
+
+/** The one message sent to session s1. */
+function sentMessage(page: Dashboard): SentMessage {
+  const messages = page.posted("/api/sessions/s1/messages");
+  assert.equal(messages.length, 1, "one message was sent");
+  return messages[0] as SentMessage;
+}
+
+/** The ways to choose SITE or API in the open folder dialog. */
+const folderChoices = [
+  {
+    how: "from the list",
+    folder: SITE,
+    choose: (page: Dashboard) => dialogButton(page, "#folder-dialog", "site").click(),
+  },
+  {
+    how: "by its path",
+    folder: SITE,
+    choose: (page: Dashboard) => {
+      page.get<HTMLInputElement>("#folder-path").value = SITE;
+      dialogButton(page, "#folder-dialog", "Use folder").click();
+    },
+  },
+  {
+    how: "with Browse",
+    folder: API,
+    choose: (page: Dashboard) => dialogButton(page, "#folder-dialog", "Browse").click(),
+  },
+];
+
+for (const { how, folder, choose } of folderChoices) {
+  test(`a folder chosen ${how} is where the next session starts`, async (t) => {
+    const page = await openToSend(t);
+    await openDialog(page, "#folder");
+    choose(page);
+    await page.settled();
+
+    assert.equal(page.all("dialog[open]").length, 0, "the dialog closes");
+    assert.equal(page.get("#folder").title, folder);
+    assertFocused(page, promptBox(page), "you can type the prompt right away");
+
+    await send(page, "Fix the header");
+    assert.deepEqual(page.posted("/api/sessions"), [{ folder }]);
+    assert.equal(sentMessage(page).text, "Fix the header");
+  });
+}
+
+test("choosing a folder turns Attach off and offers only models that work in folders", async (t) => {
+  const page = await openToSend(t);
+  const models = page.get<HTMLSelectElement>("#backend");
+  const offered = () =>
+    Array.from(models.options)
+      .filter((option) => !option.disabled)
+      .map((option) => option.value);
+  assert.equal(attachInput(page).disabled, false);
+  assert.deepEqual(offered(), ["auto", "claude-code", "haiku-api", "codex"]);
+  page.pick(models, "haiku-api");
+
+  await openDialog(page, "#folder");
+  dialogButton(page, "#folder-dialog", "site").click();
+
+  assert.equal(attachInput(page).disabled, true);
+  assert.deepEqual(offered(), ["auto", "claude-code", "codex"]);
+  assert.equal(models.value, "auto", "a picked model that can't work there is dropped");
+
+  await openDialog(page, "#folder");
+  dialogButton(page, "#folder-dialog", "No folder").click();
+
+  assert.equal(attachInput(page).disabled, false);
+  assert.deepEqual(offered(), ["auto", "claude-code", "haiku-api", "codex"]);
+});
+
+/** Picks the review prompt in the Prompts dialog, fills it in and inserts it. */
+async function insertReview(page: Dashboard) {
+  await openDialog(page, "#open-prompts");
+  dialogButton(page, "#prompt-dialog", "review").click();
+  page.get<HTMLInputElement>('#prompt-args input[name="focus"]').value = "speed";
+  dialogButton(page, "#prompt-dialog", "Insert").click();
+  await page.settled();
+}
+
+test("an inserted library prompt lands in the composer, and is sent with its name", async (t) => {
+  const page = await openToSend(t);
+  await insertReview(page);
+
+  assert.deepEqual(page.posted("/api/mcp/render"), [
+    { server: "library", name: "review", arguments: { focus: "speed" } },
+  ]);
+  assert.equal(promptBox(page).value.trim(), REVIEW_TEXT);
+  assert.equal(page.all("dialog[open]").length, 0, "the dialog closes");
+  assertFocused(page, promptBox(page), "you can add to the prompt right away");
+
+  await send(page);
+  const { text, hints } = sentMessage(page);
+  assert.equal(text, REVIEW_TEXT);
+  assert.deepEqual(hints.library, { name: "review", text: REVIEW_TEXT });
+});
+
+test("a library prompt edited before sending goes without its name", async (t) => {
+  const page = await openToSend(t);
+  await insertReview(page);
+  await send(page, "Review this change for safety.");
+
+  const { text, hints } = sentMessage(page);
+  assert.equal(text, "Review this change for safety.");
+  assert.equal(hints.library, undefined);
+});
+
+/** A PNG in name and type. Made with the open page's File, the one its FileReader can read. */
+const png = (name: string, bytes: string) => new File([bytes], name, { type: "image/png" });
+const base64 = (text: string) => Buffer.from(text).toString("base64");
+
+/** Fires a paste or a drag event at the message box, carrying files as a browser hands them over. */
+function fire(page: Dashboard, type: string, files: File[]) {
+  // happy-dom's own DataTransfer leaves "Files" out of its types, which is how app.js knows them.
+  const transfer = { files, types: ["Files"], dropEffect: "none", getData: () => "" };
+  const event = new page.window.Event(type, { bubbles: true, cancelable: true });
+  Object.assign(event, { [type === "paste" ? "clipboardData" : "dataTransfer"]: transfer });
+  promptBox(page).dispatchEvent(event as unknown as Event);
+  assert.ok(event.defaultPrevented, `the page handles the ${type} itself`);
+}
+
+function pickFiles(page: Dashboard, files: File[]) {
+  const input = attachInput(page);
+  Object.assign(input, { files });
+  const change = new page.window.Event("change", { bubbles: true });
+  input.dispatchEvent(change as unknown as Event);
+}
+
+function dropFiles(page: Dashboard, files: File[]) {
+  for (const type of ["dragenter", "dragover", "drop"]) fire(page, type, files);
+}
+
+const pasteFiles = (page: Dashboard, files: File[]) => fire(page, "paste", files);
+
+const chips = (page: Dashboard) => page.all("#files .file-chip");
+const chipNames = (page: Dashboard) =>
+  chips(page).map((chip) => page.get(".file-name", chip).textContent);
+
+const waysToAttach = [
+  { how: "picked", attach: pickFiles },
+  { how: "pasted", attach: pasteFiles },
+  { how: "dropped", attach: dropFiles },
+];
+
+for (const { how, attach } of waysToAttach) {
+  test(`${how} files show as chips, can be removed, and are sent with the prompt`, async (t) => {
+    const page = await openToSend(t);
+    attach(page, [png("before.png", "old"), png("after.png", "new")]);
+    await page.settled();
+    assert.equal(page.get("#files").hidden, false);
+    assert.deepEqual(chipNames(page), ["before.png", "after.png"]);
+
+    page.get('#files [aria-label="Remove before.png"]').click();
+    assert.deepEqual(chipNames(page), ["after.png"]);
+
+    await send(page, "What changed?");
+    const { text, attachments } = sentMessage(page);
+    assert.equal(text, "What changed?");
+    assert.deepEqual(attachments, [{ name: "after.png", mime: "image/png", data: base64("new") }]);
+    assert.deepEqual(chipNames(page), [], "the next prompt starts without them");
+  });
+}
+
+test("each pasted screenshot gets a name of its own", async (t) => {
+  const page = await openToSend(t);
+  for (const bytes of ["first", "second"]) {
+    pasteFiles(page, [png("image.png", bytes)]);
+    await page.settled();
+  }
+  assert.deepEqual(chipNames(page), ["Pasted image.png", "Pasted image 2.png"]);
+
+  await send(page);
+  assert.deepEqual(
+    sentMessage(page).attachments.map(({ data }) => data),
+    [base64("first"), base64("second")],
+  );
+});
+
+for (const { how, attach } of waysToAttach.filter(({ how }) => how !== "picked")) {
+  test(`a file ${how} in a folder session isn't attached, and the composer says why`, async (t) => {
+    const session = makeSession({ folder: SITE });
+    const page = await openToSend(t, { sessions: [session], hash: "s1" });
+    attach(page, [png("after.png", "new")]);
+    await page.settled();
+
+    assert.equal(composerStatus(page), "Agents in a folder cannot read attachments");
+    assert.deepEqual(chipNames(page), []);
+  });
+}

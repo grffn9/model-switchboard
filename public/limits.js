@@ -108,6 +108,31 @@ export function hasPausedModel(account, backends) {
 }
 
 /**
+ * When the first model pause ends, for an account kept from working by its models' own pauses:
+ * at least one is paused and no set-up model is ready. Null when one is ready, or when the
+ * account's own pause or used-up usage is what stops it, since a model's pause ending won't help.
+ */
+export function modelsPausedUntil(account, backends) {
+  if (account.headroom <= 0 || !hasPausedModel(account, backends)) return null;
+  const own = backends.filter((backend) => backend.account === account.id);
+  if (own.some((backend) => backend.ready)) return null;
+  const paused = own.filter((backend) => isModelPaused(backend, account));
+  return Math.min(...paused.map((backend) => backend.pausedUntil));
+}
+
+/** An account's status light and label in the usage panel. */
+export function accountStatus(account, backends) {
+  if (account.cooldownUntil) {
+    return ["critical", account.cooldownReason === "Paused by you" ? "Paused" : "Blocked"];
+  }
+  if (!isSetUp(account, backends)) return ["off", "Not set up"];
+  if (account.headroom <= 0) return ["critical", "Limit reached"];
+  if (modelsPausedUntil(account, backends)) return ["critical", "Models paused"];
+  if (account.headroom < 0.2) return ["warning", "Running low"];
+  return ["good", "Available"];
+}
+
+/**
  * Keeps the backend groups with a backend that is ready, paused on its own, or missing from its
  * local server, so its Resume or Check again button stays in view.
  * @template {{ account: object, backends: { ready: boolean, localModelMissing?: boolean }[] }} T

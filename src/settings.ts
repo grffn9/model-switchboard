@@ -12,7 +12,10 @@ export interface Settings {
   setupComplete: boolean;
   /** Sent to every model with each prompt. Empty for none. */
   instructions: string;
-  /** MCP servers added in setup, on top of the ones in the config file. */
+  /**
+   * MCP servers added in setup, on top of the ones in the config file. Their environment variables
+   * can be tokens, so like .env this file is readable only by you and never sent to the page.
+   */
   mcpServers: McpServerConfig[];
 }
 
@@ -24,7 +27,11 @@ function isServer(value: unknown): value is McpServerConfig {
     typeof server?.name === "string" &&
     typeof server.command === "string" &&
     Array.isArray(server.args) &&
-    server.args.every((arg) => typeof arg === "string")
+    server.args.every((arg) => typeof arg === "string") &&
+    (server.env === undefined ||
+      (typeof server.env === "object" &&
+        server.env !== null &&
+        Object.values(server.env).every((entry) => typeof entry === "string")))
   );
 }
 

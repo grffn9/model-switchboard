@@ -4,6 +4,7 @@ import {
   getDefaultEnvironment,
   StdioClientTransport,
 } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { scrubbed } from "./mcp-secrets.ts";
 import type { McpServerConfig } from "./types.ts";
 
 const MAX_RETRY_MS = 60_000;
@@ -54,6 +55,11 @@ function newConnection(config: McpServerConfig): Connection {
     timer: null,
     removed: false,
   };
+}
+
+/** An error's message, without any token the server was given: it is logged and shown. */
+function errorText(error: unknown, config: McpServerConfig, fallback: string): string {
+  return error instanceof Error ? scrubbed(error.message, config) : fallback;
 }
 
 /** Connects to MCP servers over stdio and exposes their prompts for injection. */
@@ -146,7 +152,7 @@ export class McpHub {
       connection.retryMs = 2000;
     } catch (error) {
       connection.client = null;
-      connection.error = error instanceof Error ? error.message : "Connection failed";
+      connection.error = errorText(error, config, "Connection failed");
       await client.close().catch(() => {});
       this.scheduleRetry(connection);
     }
@@ -190,7 +196,7 @@ export class McpHub {
             })),
           }));
         } catch (error) {
-          connection.error = error instanceof Error ? error.message : "Could not list prompts";
+          connection.error = errorText(error, connection.config, "Could not list prompts");
           return [];
         }
       }),
@@ -206,7 +212,11 @@ export class McpHub {
     const connection = this.connections.find((entry) => entry.config.name === server);
     if (!connection) throw new Error(`Unknown MCP server: ${server}`);
     if (!connection.client) throw new Error(`MCP server ${server} is not connected`);
-    const result = await connection.client.getPrompt({ name, arguments: args });
+    const result = await connection.client
+      .getPrompt({ name, arguments: args })
+      .catch((error: unknown) => {
+        throw new Error(errorText(error, connection.config, "Could not read the prompt"));
+      });
     return result.messages
       .map((message) => (message.content.type === "text" ? message.content.text : ""))
       .filter(Boolean)

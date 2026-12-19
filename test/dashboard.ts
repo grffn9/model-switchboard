@@ -45,6 +45,7 @@ const SETUP_DONE: SetupView = {
   envFile: ".env",
   providers: [],
   mcpServers: [],
+  foundServers: [],
 };
 
 /** A run's events, which the test sends one at a time as the server would stream them. */
@@ -142,11 +143,13 @@ export class Dashboard {
   /**
    * Waits until the page has handled every answer. The stubbed server answers from memory, so
    * the page is done once a turn of the event loop passes without it asking for anything more.
+   * Attached files are read on the window's own timers, so it waits for those too.
    */
   async settled(): Promise<void> {
     let seen: number;
     do {
       seen = this.requests.length;
+      await this.window.happyDOM.waitUntilComplete();
       await nextTurn();
     } while (this.requests.length !== seen);
     assert.deepEqual(this.unstubbed, [], "every request the page makes has a route");
@@ -284,6 +287,9 @@ export async function openDashboard(t: TestContext, options: DashboardOptions): 
     localStorage: window.localStorage,
     fetch: page.fetch,
     confirm: page.confirm,
+    // A pair: this FileReader reads only this File, not Node's.
+    File: window.File,
+    FileReader: window.FileReader,
   };
   const before = Object.keys(globals).map(
     (name) => [name, Object.getOwnPropertyDescriptor(globalThis, name)] as const,

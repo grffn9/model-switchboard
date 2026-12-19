@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import os from "node:os";
@@ -8,6 +8,7 @@ import { after, afterEach, before, test } from "node:test";
 import { parseConfig } from "../src/config.ts";
 import { Engine } from "../src/engine.ts";
 import { EnvFile } from "../src/env-file.ts";
+import { findMcpServers } from "../src/found-servers.ts";
 import { McpHub } from "../src/mcp.ts";
 import { createServer } from "../src/server.ts";
 import { SettingsStore } from "../src/settings.ts";
@@ -18,6 +19,7 @@ import { LocalServers, UsageLedger } from "model-backends";
 import { replies, scriptedAdapters } from "./helpers.ts";
 
 const fixture = path.join(import.meta.dirname, "fixtures", "prompt-server.mjs");
+const envFixture = path.join(import.meta.dirname, "fixtures", "token-server.mjs");
 const root = path.resolve(import.meta.dirname, "..");
 const folders: string[] = [];
 
@@ -142,6 +144,14 @@ before(async () => {
     env,
     hasCommand: () => false,
     platform: "linux",
+    // Fixtures only, never the config files of the apps on this machine.
+    findServers: () =>
+      findMcpServers({
+        home: path.join(folder, "home"),
+        env: {},
+        platform: process.platform,
+        roots: [path.join(folder, "repos")],
+      }),
   });
   server = createServer(engine, mcp, path.join(root, "public"), { setup });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -184,6 +194,7 @@ test("a first run reports setup to do, the providers to link and the configured 
       name: "library",
       command: "node",
       args: [fixture.replaceAll("\\", "/")],
+      envNames: [],
       source: "config",
       connected: true,
       promptCount: 1,
@@ -254,6 +265,121 @@ test("an MCP server added by location connects at once, persists, and can be rem
     ["library"],
   );
   assert.deepEqual(new SettingsStore(path.join(folder, "settings.json")).get().mcpServers, []);
+});
+
+test("a server added with environment variables starts with them, and the page gets only names", async () => {
+  const added = await call("POST", "/api/setup/mcp", {
+    name: "with-env",
+    location: envFixture,
+    args: "--api-key key-in-args",
+    env: [
+      { name: "FIXTURE_TOKEN", value: " tok-from-form " },
+      { name: "", value: "" },
+    ],
+  });
+  assert.equal(added.status, 200);
+  const entry = added.data.mcpServers.find(({ name }: { name: string }) => name === "with-env");
+  assert.equal(entry.connected, true, "the server only starts with its token");
+  assert.deepEqual(entry.envNames, ["FIXTURE_TOKEN"]);
+  assert.deepEqual(entry.args, [envFixture, "--api-key", "•••"]);
+  const texts = [added.text];
+  for (const url of ["/api/setup", "/api/status"]) texts.push((await call("GET", url)).text);
+  assert.doesNotMatch(texts.join(), /tok-from-form|key-in-args/);
+  const file = path.join(folder, "settings.json");
+  assert.deepEqual(new SettingsStore(file).get().mcpServers[0]?.env, {
+    FIXTURE_TOKEN: "tok-from-form",
+  });
+  if (process.platform !== "win32") assert.equal(statSync(file).mode & 0o777, 0o600);
+  await call("DELETE", "/api/setup/mcp/with-env");
+});
+
+test("a server's error never carries its variables to the page", async () => {
+  const added = await call("POST", "/api/setup/mcp", {
+    name: "rejects",
+    location: envFixture,
+    env: [{ name: "FIXTURE_TOKEN", value: "bad-tok-123" }],
+  });
+  const entry = added.data.mcpServers.find(({ name }: { name: string }) => name === "rejects");
+  assert.match(entry.error, /Rejected token •••/);
+  assert.doesNotMatch(added.text + (await call("GET", "/api/status")).text, /bad-tok-123/);
+  await call("DELETE", "/api/setup/mcp/rejects");
+});
+
+test("bad environment variables are refused without repeating their value", async () => {
+  const refused = async (env: unknown) => {
+    const reply = await call("POST", "/api/setup/mcp", { name: "bad", location: fixture, env });
+    assert.equal(reply.status, 400);
+    assert.doesNotMatch(reply.text, /s3cret/);
+    return reply.data.error;
+  };
+  assert.match(await refused([{ name: "A B", value: "s3cret" }]), /letters, numbers/);
+  assert.match(await refused([{ name: "", value: "s3cret" }]), /letters, numbers/);
+  assert.match(await refused([{ name: "A", value: " " }]), /Enter a value/);
+  assert.match(await refused([{ name: "A", value: "s3cret\0" }]), /null/);
+  const twice = { name: "A", value: "s3cret" };
+  assert.match(await refused([twice, twice]), /once/);
+  assert.match(await refused({ A: "s3cret" }), /list/);
+  assert.match(await refused([{ name: "A", value: 5 }]), /text/);
+});
+
+test("a server found in another app is added by id alone, and nothing starts before that", async () => {
+  const secret = "tok-from-app";
+  const entry = { command: "node", args: [envFixture], env: { FIXTURE_TOKEN: secret } };
+  const servers = (patch = {}) => ({
+    mcpServers: {
+      "From App": { ...entry, ...patch },
+      library: { command: "other" },
+      asks: { command: "npx", env: { T: "${input:token}" } },
+    },
+  });
+  mkdirSync(path.join(folder, "repos", "app"), { recursive: true });
+  const file = path.join(folder, "repos", "app", ".mcp.json");
+  writeFileSync(file, JSON.stringify(servers()));
+
+  const { data, text } = await call("GET", "/api/setup");
+  assert.doesNotMatch(text, /tok-from-app/);
+  const names = (view: SetupView) => view.foundServers.map((server) => server.name);
+  assert.deepEqual(names(data), ["From-App", "asks"], "library is already set up");
+  const [found, asks] = data.foundServers;
+  assert.deepEqual(
+    { ...found, id: "" },
+    {
+      id: "",
+      name: "From-App",
+      command: "node",
+      args: [envFixture],
+      envNames: ["FIXTURE_TOKEN"],
+      from: [{ label: "app/.mcp.json", file }],
+      blocked: null,
+    },
+  );
+  assert.ok(!mcp.status().some((server) => server.name === "From-App"));
+
+  const blocked = await call("POST", "/api/setup/mcp/found", { id: asks.id });
+  assert.equal(blocked.status, 400);
+  assert.match(blocked.data.error, /input:token/);
+
+  // Edited after it was listed: what would start isn't what was shown.
+  writeFileSync(file, JSON.stringify(servers({ args: [envFixture, "--more"] })));
+  const stale = await call("POST", "/api/setup/mcp/found", { id: found.id });
+  assert.equal(stale.status, 400);
+  assert.match(stale.data.error, /changed/);
+  assert.equal((await call("POST", "/api/setup/mcp/found", {})).status, 400);
+
+  writeFileSync(file, JSON.stringify(servers()));
+  const added = await call("POST", "/api/setup/mcp/found", { id: found.id });
+  assert.equal(added.status, 200);
+  assert.doesNotMatch(added.text, /tok-from-app/);
+  const now = added.data.mcpServers.find(({ name }: { name: string }) => name === "From-App");
+  assert.equal(now.connected, true);
+  assert.equal(now.source, "setup");
+  assert.deepEqual(names(added.data), ["asks"]);
+  assert.deepEqual(new SettingsStore(path.join(folder, "settings.json")).get().mcpServers, [
+    { name: "From-App", ...entry },
+  ]);
+
+  const removed = await call("DELETE", "/api/setup/mcp/From-App");
+  assert.deepEqual(names(removed.data), ["From-App", "asks"]);
 });
 
 test("finishing setup saves the instructions, and every routed prompt then carries them", async () => {
