@@ -1,4 +1,5 @@
 import { modelKey } from "./pricing.ts";
+import { redactKey } from "./redact.ts";
 import { EFFORTS } from "./types.ts";
 import type { CandidateBenchmark, Effort, RoutedBackend } from "./types.ts";
 
@@ -188,6 +189,7 @@ export class Benchmarks {
   }
 
   private async read(): Promise<void> {
+    const key = this.key();
     try {
       const entries: Entry[] = [];
       let complete = false;
@@ -195,14 +197,16 @@ export class Benchmarks {
         const url = new URL(ARTIFICIAL_ANALYSIS_URL);
         if (page > 1) url.searchParams.set("page", String(page));
         const response = await this.fetch(url, {
-          headers: { "x-api-key": this.key() },
+          headers: { "x-api-key": key },
           signal: AbortSignal.timeout(this.timeoutMs),
         });
         if (response.status === 401) throw new Error("Artificial Analysis turned down the key");
         if (response.status === 429)
           throw new Error("Artificial Analysis's daily limit is used up");
         if (!response.ok) throw new Error(`Artificial Analysis answered HTTP ${response.status}`);
-        const result = parseArtificialAnalysis(await response.json());
+        // The parser's error quotes a piece of a reply that isn't JSON, so the key goes first.
+        const text = redactKey(await response.text(), key);
+        const result = parseArtificialAnalysis(JSON.parse(text));
         entries.push(...result.entries);
         if (!result.hasMore) {
           complete = true;
@@ -233,7 +237,8 @@ export class Benchmarks {
       this.error = null;
     } catch (error) {
       this.failedAt = this.now();
-      this.error = error instanceof Error ? error.message : String(error);
+      // fetch quotes a key it can't send, such as one with a line break in it.
+      this.error = redactKey(error instanceof Error ? error.message : String(error), key);
     }
   }
 
