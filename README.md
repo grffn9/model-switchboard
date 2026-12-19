@@ -223,15 +223,15 @@ The first three read endpoints that the providers' own apps use. They are not do
 
 Limits in the config are caps you choose, such as the monthly API budgets, and the ledger counts only calls made through this app against them. An account with neither live usage nor a cap of yours, like the free Gemini API, shows no numbers and is treated as available; the decision model is told its usage is not reported. Usage there, and in other apps, is invisible until the provider returns a limit error, and then the account is paused until its reset.
 
-#### macOS keychain prompts
-
-On macOS, Claude Code keeps each sign-in in your login keychain: `Claude Code-credentials` for the default folder, and `Claude Code-credentials-` plus 8 characters for a folder of its own, such as Claude Pro's. The dashboard reads them with Apple's `security` command. macOS may ask whether `security` can use that item, or for your login password if the keychain is locked. Choose **Always Allow**, or it may ask again at the next check. If you choose **Deny**, the card shows no numbers and names the item it couldn't read; press **Check now** to be asked again. Claude Code itself isn't affected.
-
 A call you stop, or one that times out, is still billed for what the model read and wrote before it stopped. The ledger prices such a call from the usage its provider had reported by then. If the provider had reported none, the cost is unknown: the budget doesn't count it, and the card says how many calls that is and that you may have spent more than shown. Your provider's own billing page has the full amount.
 
 Antigravity keeps its own quota for each model group, separate from the usage page in the Gemini app, so that page can show 1% used while `agy` reports "Individual quota reached". Its account has `limitScope: model`, so the limit pauses only the models that hit it, until the reset `agy` reports ("Resets in 4h48m33s"), and its other models stay routable. If the quota comes back sooner, **Resume** beside the model in the backend list clears its pause, and **Resume** on the account clears all of its models' pauses. Agent work spends this quota fastest, since an agent makes many model calls for one prompt.
 
 Paid overage is never used automatically: an account at its included allowance is skipped even if the provider would bill extra usage.
+
+#### macOS keychain prompts
+
+On macOS, Claude Code keeps each sign-in in your login keychain: `Claude Code-credentials` for the default folder, and `Claude Code-credentials-` plus 8 characters for a folder of its own, such as Claude Pro's. The dashboard reads them with Apple's `security` command. macOS may ask whether `security` can use that item, or for your login password if the keychain is locked. Choose **Always Allow**, or it may ask again at the next check. If you choose **Deny**, the card shows no numbers and names the item it couldn't read; press **Check now** to be asked again. Claude Code itself isn't affected.
 
 ## How routing works
 
