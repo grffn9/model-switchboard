@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { after, test } from "node:test";
 import { UsageLedger } from "model-backends";
+import { HANDBACK_ADVICE_SCHEMA } from "../src/advice.ts";
 import {
   Autopilot,
   buildJob,
@@ -318,6 +319,8 @@ interface Setup {
   file?: string | null;
   /** The effort levels the builder's model takes; none unless given. */
   builderEfforts?: Effort[];
+  /** The label of the backend that runs the builder's model; its id unless given. */
+  sameModelLabel?: string;
 }
 
 /** A clock tests can move on. */
@@ -334,7 +337,12 @@ function setup(options: Setup = {}) {
       efforts: options.builderEfforts ?? [],
     }),
     // Ranks first for the review, but runs the builder's model on the builder's account.
-    makeBackend({ id: "same-model", adapter: "claude-cli", model: "claude-opus-5-5" }),
+    makeBackend({
+      id: "same-model",
+      adapter: "claude-cli",
+      model: "claude-opus-5-5",
+      label: options.sameModelLabel ?? "same-model",
+    }),
     ...(options.noOtherJudge
       ? []
       : [
@@ -342,6 +350,7 @@ function setup(options: Setup = {}) {
             id: "other-model",
             adapter: "openai",
             model: "gpt-6",
+            efforts: ["low", "medium", "high", "xhigh"],
             skills: { code: 5, chat: 5 },
           }),
         ]),
@@ -566,6 +575,10 @@ test("each model call a build makes is tagged with the build and its stage", asy
   assert.equal(build.state, "pr-open");
   assert.deepEqual(stagesOf(agentCalls()), ["build", "fix round 1", "fix round 2"]);
   assert.deepEqual(stagesOf(reviewCalls()), ["goal check", "goal check"]);
+  assert.deepEqual(
+    reviewCalls().map((call) => call.input.effort),
+    ["high", "high"],
+  );
   const jobs = new Set([...agentCalls(), ...reviewCalls()].map((call) => call.input.tag?.job));
   assert.deepEqual([...jobs], [buildJob(build)]);
   assert.equal(buildJob(build), `build:me/app#12:${build.startedAt}`);
@@ -1512,12 +1525,14 @@ test("an issue without a goal gets one drafted into it and comes back to you to 
   const { autopilot, github, sessions, draftCalls, agentCalls, run } = setup({
     github: { issues },
     drafts: ["## Goal\n\nA dark theme.\n\n## Done when\n- It can be switched on."],
+    builderEfforts: ["low", "medium", "high"],
   });
   const build = await run();
 
   assert.equal(build.state, "refine-goal");
   assert.equal(draftCalls().length, 1);
   assert.deepEqual(stagesOf(draftCalls()), ["goal draft"]);
+  assert.equal(draftCalls()[0]?.input.effort, "medium", "you edit it before any build");
   const prompt = lastPrompt(draftCalls()[0]!.input);
   assert.match(prompt, /^Draft the goal for GitHub issue #12 in me\/app\./);
   assert.match(prompt, /don't list the repo's checks \(`npm test`\)/);
@@ -3075,9 +3090,9 @@ test("a saved verdict keeps only the start of long findings", async () => {
 });
 
 test("a build saved before builders were recorded has them worked out from its models, or isn't judged", async () => {
-  const carryOn = async (models: string[]) => {
+  const carryOn = async (models: string[], sameModelLabel?: string) => {
     const file = path.join(tempDir("autopilot-state-"), "autopilot.json");
-    const { deps, github, repo, reviewCalls } = setup({ file });
+    const { deps, github, repo, reviewCalls } = setup({ file, sameModelLabel });
     const earlier: Partial<Build> = savedBuild(repo, { models });
     delete earlier.builders;
     writeFileSync(file, JSON.stringify({ paused: false, started: [], builds: [earlier] }));
@@ -3092,6 +3107,17 @@ test("a build saved before builders were recorded has them worked out from its m
   assert.deepEqual(known.build.builders, ["same-model", "builder"]);
   assert.deepEqual(known.judged, ["other-model"]);
   assert.equal(known.build.state, "pr-open");
+
+  // Saved under a label the shipped config has since renamed, or one your own config still uses.
+  for (const [saved, now] of [
+    ["Claude Max · Opus 5.5", "Claude · Opus 5.5"],
+    ["Claude Pro · Opus 5.5", "Claude (second sign-in) · Opus 5.5"],
+    ["Claude Max · Opus 5.5", "Claude Max · Opus 5.5"],
+  ] as const) {
+    const renamed = await carryOn([saved], now);
+    assert.deepEqual(renamed.build.builders, ["same-model", "builder"], `${saved} as ${now}`);
+    assert.deepEqual(renamed.judged, ["other-model"]);
+  }
 
   // One that's gone from the config, or none at all, could have been any model.
   for (const models of [["same-model", "A model since removed"], []]) {
@@ -3692,11 +3718,16 @@ test("a finished build can be removed from the list, and stays removed after a r
 
 test("a goal handed back to refine is laid out as options, from its goal and why it came back", async () => {
   const failing = { ok: false, code: 2, output: "Error: broken theme" };
-  const { autopilot, adviceCalls, run } = setup({ checks: [failing, failing, failing] });
+  const { autopilot, adviceCalls, run } = setup({
+    checks: [failing, failing, failing],
+    builderEfforts: ["low", "medium", "high"],
+  });
   const build = await run();
   assert.equal(build.state, "refine-goal");
   assert.equal(adviceCalls().length, 1);
   assert.deepEqual(stagesOf(adviceCalls()), ["advice"]);
+  assert.equal(adviceCalls()[0]?.input.effort, "medium", "you choose from it");
+  assert.deepEqual(adviceCalls()[0]?.input.replySchema, HANDBACK_ADVICE_SCHEMA);
   const { by, ...laidOut } = build.advice ?? { by: "" };
   assert.deepEqual(laidOut, ADVICE);
   assert.ok(by, "it says which model laid them out");
@@ -3779,4 +3810,173 @@ test("a hand-back a restart cut short is laid out at the next start; one from be
   const older = await restart();
   assert.equal(older.asked, 0);
   assert.equal(older.build?.advice, null);
+});
+
+/** The options for a hand-back, the second of which only labels the issue ready. */
+const READY_ADVICE = {
+  ...ADVICE,
+  options: [ADVICE.options[0]!, { ...ADVICE.options[1]!, action: "ready" as const }],
+};
+
+/** An autopilot with issue 12 handed back to refine, saved with its options, and not yet started. */
+function handedBack(github: GitHubOptions = {}, fields: Partial<Build> = {}) {
+  const file = path.join(tempDir("autopilot-state-"), "autopilot.json");
+  const made = setup({ file, github, secondJudge: ["VERDICT: MET\n- Saved now."] });
+  const build = savedBuild(made.repo, {
+    advice: { ...READY_ADVICE, by: "Judge" },
+    models: ["builder"],
+    builders: ["builder"],
+    ...fields,
+  });
+  const builds = [build];
+  const state = { paused: false, started: [], builds, tracksBuilders: true, advises: true };
+  writeFileSync(file, JSON.stringify(state));
+  const autopilot = new Autopilot({ ...made.deps, file, exec: withBranch(made.github) });
+  made.github.labels.set(12, new Set([LABELS.refineGoal.name]));
+  const label = (option: unknown = 1, startedAt: unknown = build.startedAt) =>
+    autopilot.labelReady(build.id, startedAt, option);
+  const readied = () => made.github.ran(/^gh issue edit .*--add-label autopilot: ready/).length;
+  return { ...made, autopilot, build, file, label, readied };
+}
+
+test("picking an option that only labels the issue ready does so, and the next check builds it", async () => {
+  const { autopilot, github, label, readied } = handedBack();
+  const [shown] = (await label()).builds;
+  assert.deepEqual([shown?.relabel, shown?.pending, shown?.handoffError], ["done", null, null]);
+  assert.deepEqual([...github.labels.get(12)!], [READY], "the hand-back label goes");
+  assert.equal(github.comments.length, 0);
+
+  await assert.rejects(label(), /#12 is already labelled ready/, "a second press does nothing");
+  assert.equal(readied(), 1);
+
+  await autopilot.poll();
+  await autopilot.idle();
+  const [built] = autopilot.view().builds;
+  assert.equal(built?.state, "pr-open");
+  assert.equal(built?.relabel, undefined, "the new build starts with a clean record");
+  await assert.rejects(label(), /#12 isn't handed back to you any more/);
+  assert.equal(readied(), 1);
+});
+
+test("a build started from the panel carries on from the branch, with the earlier verdict", async () => {
+  const { autopilot, file, github, label, reviewCalls } = handedBack(
+    {},
+    { lastVerdict: leftVerdict() },
+  );
+  const [shown] = (await label()).builds;
+  assert.equal("lastVerdict" in shown!, false, "the panel has no use for it");
+  const saved = JSON.parse(readFileSync(file, "utf8")) as { builds: Build[] };
+  assert.deepEqual(saved.builds[0]?.lastVerdict, leftVerdict(), "kept for the next build");
+
+  await autopilot.poll();
+  await autopilot.idle();
+  const [add] = github.ran(/^git worktree add/);
+  assert.equal(add?.args.at(-1), "switchboard/12-add-dark-mode", "no new branch is made");
+  assert.equal(autopilot.view().builds[0]?.state, "pr-open");
+  const [check] = reviewCalls();
+  assert.equal(check?.backend, "second-judge", "the earlier judge is asked first");
+  assert.match(
+    lastPrompt(check!.input),
+    /The earlier check's findings:\n\n- The toggle isn't saved/,
+  );
+});
+
+test("two presses at once label the issue once", async () => {
+  const { label, readied } = handedBack();
+  const [first, second] = await Promise.allSettled([label(), label()]);
+  assert.equal(first.status, "fulfilled");
+  assert.equal(second.status, "rejected");
+  assert.match(String((second as PromiseRejectedResult).reason), /still has an update to make/);
+  assert.equal(readied(), 1);
+});
+
+test("only an option saved as ready on the hand-back you saw may label the issue", async () => {
+  const { autopilot, build, github, label } = handedBack();
+  for (const option of [0, 2, -1, 0.5, "1", "ready", null, undefined, "__proto__"]) {
+    const press = autopilot.labelReady(build.id, build.startedAt, option);
+    await assert.rejects(press, { name: "RangeError", message: /only labels the issue ready/ });
+  }
+  await assert.rejects(label(1, build.startedAt + 1), /isn't handed back to you any more/);
+  await assert.rejects(autopilot.labelReady("me/app#99", 0, 1), RangeError);
+
+  // Options saved before they had actions, and states that aren't a hand-back.
+  const older = handedBack({}, { advice: { ...ADVICE, by: "Judge" } });
+  await assert.rejects(older.label(), /only labels the issue ready/);
+  for (const state of ["building", "pr-open", "merged", "skipped"] as const) {
+    const moved = handedBack({}, { state });
+    await assert.rejects(moved.label(), /isn't handed back to you any more/);
+    assert.equal(moved.github.calls.length, 0);
+  }
+  assert.equal(github.calls.length, 0, "GitHub isn't asked for any of them");
+});
+
+test("an issue closed or relabelled on GitHub since isn't labelled ready, and the panel says why", async () => {
+  const closed = handedBack({ closed: true });
+  await assert.rejects(closed.label(), { name: "RangeError", message: /#12 is closed on GitHub/ });
+  assert.equal(closed.readied(), 0);
+
+  const cases: [string[], RegExp][] = [
+    [[READY], /now labelled autopilot: ready on GitHub/],
+    [[LABELS.building.name], /now labelled autopilot: building on GitHub/],
+    [[LABELS.needsYou.name], /now labelled autopilot: needs-you on GitHub/],
+    [[], /no longer labelled autopilot: refine-goal on GitHub/],
+  ];
+  for (const [names, why] of cases) {
+    const { autopilot, github, label, readied } = handedBack();
+    github.labels.set(12, new Set(names));
+    await assert.rejects(label(), why);
+    assert.equal(readied(), 0);
+    const [build] = autopilot.view().builds;
+    assert.deepEqual([build?.relabel, build?.pending], ["refused", null]);
+    assert.match(build?.handoffError ?? "", why);
+    // Put back on GitHub, it can be pressed again.
+    github.labels.set(12, new Set([LABELS.refineGoal.name]));
+    assert.equal((await label()).builds[0]?.relabel, "done");
+  }
+});
+
+test("a ready label GitHub refuses waits, and is retried on the next check, after a restart too", async () => {
+  const failures = [{ pattern: /^gh issue edit .*--add-label autopilot: ready/, times: 1 }];
+  const { deps, file, github, label, readied } = handedBack({ failures });
+  const [waiting] = (await label()).builds;
+  assert.equal(waiting?.relabel, "asked");
+  assert.deepEqual(waiting?.pending, { label: READY, comment: null });
+  assert.match(waiting?.handoffError ?? "", /refused/);
+  await assert.rejects(label(), /still has an update to make/);
+
+  const restarted = new Autopilot({ ...deps, file });
+  restarted.setPaused(true);
+  await restarted.poll();
+  assert.equal(readied(), 2);
+  assert.deepEqual([...github.labels.get(12)!], [READY]);
+  const [build] = restarted.view().builds;
+  assert.deepEqual([build?.relabel, build?.pending, build?.handoffError], ["done", null, null]);
+});
+
+test("a waiting ready label is dropped if the issue changed meanwhile, and done if it's there", async () => {
+  const offline = [{ pattern: /^gh issue view/, times: 1 }];
+  const changed = handedBack({ failures: offline });
+  assert.equal((await changed.label()).builds[0]?.relabel, "asked", "GitHub couldn't be asked");
+  changed.github.labels.set(12, new Set([LABELS.needsYou.name]));
+  await changed.autopilot.poll();
+  assert.equal(changed.readied(), 0);
+  assert.equal(changed.autopilot.view().builds[0]?.relabel, "refused");
+  assert.equal(changed.autopilot.view().error, null, "nothing is left to send");
+
+  // The try that failed may have gone through on GitHub all the same.
+  const there = handedBack({ failures: offline });
+  await there.label();
+  there.github.labels.set(12, new Set([READY]));
+  there.autopilot.setPaused(true);
+  await there.autopilot.poll();
+  assert.equal(there.readied(), 0);
+  assert.equal(there.autopilot.view().builds[0]?.relabel, "done");
+
+  // Or have added the label without taking the old one off.
+  const half = handedBack({ failures: offline });
+  await half.label();
+  half.github.labels.get(12)?.add(READY);
+  half.autopilot.setPaused(true);
+  await half.autopilot.poll();
+  assert.deepEqual([...half.github.labels.get(12)!], [READY]);
 });

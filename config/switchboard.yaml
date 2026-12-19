@@ -714,87 +714,87 @@ backends:
     speed: 7
     skills: *gpt-oss-120b-skills
 
-  # Claude Max: every Claude model Claude Code accepts.
+  # Claude: every Claude model Claude Code accepts.
   - <<: [*claude-max, *fable-5-2]
     id: claude-max-fable-5-2
-    label: Claude Max · Fable 5.2
+    label: Claude · Fable 5.2
   - <<: [*claude-max, *fable-5-1]
     id: claude-max-fable-5-1
-    label: Claude Max · Fable 5.1
+    label: Claude · Fable 5.1
   - <<: [*claude-max, *fable-5]
     id: claude-max-fable-5
-    label: Claude Max · Fable 5
+    label: Claude · Fable 5
   - <<: [*claude-max, *opus-5-5]
     id: claude-max-opus-5-5
-    label: Claude Max · Opus 5.5
+    label: Claude · Opus 5.5
   - <<: [*claude-max, *opus-5]
     id: claude-max-opus-5
-    label: Claude Max · Opus 5
+    label: Claude · Opus 5
   - <<: [*claude-max, *opus-4-8]
     id: claude-max-opus-4-8
-    label: Claude Max · Opus 4.8
+    label: Claude · Opus 4.8
   - <<: [*claude-max, *opus-4-7]
     id: claude-max-opus-4-7
-    label: Claude Max · Opus 4.7
+    label: Claude · Opus 4.7
   - <<: [*claude-max, *opus-4-6]
     id: claude-max-opus-4-6
-    label: Claude Max · Opus 4.6
+    label: Claude · Opus 4.6
   - <<: [*claude-max, *sonnet-5-5]
     id: claude-max-sonnet-5-5
-    label: Claude Max · Sonnet 5.5
+    label: Claude · Sonnet 5.5
   - <<: [*claude-max, *sonnet-5]
     id: claude-max-sonnet-5
-    label: Claude Max · Sonnet 5
+    label: Claude · Sonnet 5
   - <<: [*claude-max, *sonnet-4-6]
     id: claude-max-sonnet-4-6
-    label: Claude Max · Sonnet 4.6
+    label: Claude · Sonnet 4.6
   - <<: [*claude-max, *haiku-5-5]
     id: claude-max-haiku-5-5
-    label: Claude Max · Haiku 5.5
+    label: Claude · Haiku 5.5
   - <<: [*claude-max, *haiku-4-5]
     id: claude-max-haiku-4-5
-    label: Claude Max · Haiku 4.5
+    label: Claude · Haiku 4.5
 
-  # Claude Pro: every Claude model Claude Code accepts.
+  # Claude (second sign-in): every Claude model Claude Code accepts.
   - <<: [*claude-pro, *fable-5-2]
     id: claude-pro-fable-5-2
-    label: Claude Pro · Fable 5.2
+    label: Claude (second sign-in) · Fable 5.2
   - <<: [*claude-pro, *fable-5-1]
     id: claude-pro-fable-5-1
-    label: Claude Pro · Fable 5.1
+    label: Claude (second sign-in) · Fable 5.1
   - <<: [*claude-pro, *fable-5]
     id: claude-pro-fable-5
-    label: Claude Pro · Fable 5
+    label: Claude (second sign-in) · Fable 5
   - <<: [*claude-pro, *opus-5-5]
     id: claude-pro-opus-5-5
-    label: Claude Pro · Opus 5.5
+    label: Claude (second sign-in) · Opus 5.5
   - <<: [*claude-pro, *opus-5]
     id: claude-pro-opus-5
-    label: Claude Pro · Opus 5
+    label: Claude (second sign-in) · Opus 5
   - <<: [*claude-pro, *opus-4-8]
     id: claude-pro-opus-4-8
-    label: Claude Pro · Opus 4.8
+    label: Claude (second sign-in) · Opus 4.8
   - <<: [*claude-pro, *opus-4-7]
     id: claude-pro-opus-4-7
-    label: Claude Pro · Opus 4.7
+    label: Claude (second sign-in) · Opus 4.7
   - <<: [*claude-pro, *opus-4-6]
     id: claude-pro-opus-4-6
-    label: Claude Pro · Opus 4.6
+    label: Claude (second sign-in) · Opus 4.6
   - <<: [*claude-pro, *sonnet-5-5]
     id: claude-pro-sonnet-5-5
-    label: Claude Pro · Sonnet 5.5
+    label: Claude (second sign-in) · Sonnet 5.5
   - <<: [*claude-pro, *sonnet-5]
     id: claude-pro-sonnet-5
-    label: Claude Pro · Sonnet 5
+    label: Claude (second sign-in) · Sonnet 5
   - <<: [*claude-pro, *sonnet-4-6]
     id: claude-pro-sonnet-4-6
-    label: Claude Pro · Sonnet 4.6
+    label: Claude (second sign-in) · Sonnet 4.6
   - <<: [*claude-pro, *haiku-5-5]
     id: claude-pro-haiku-5-5
-    label: Claude Pro · Haiku 5.5
+    label: Claude (second sign-in) · Haiku 5.5
   - <<: [*claude-pro, *haiku-4-5]
     id: claude-pro-haiku-4-5
-    label: Claude Pro · Haiku 4.5
+    label: Claude (second sign-in) · Haiku 4.5
 
   # Claude API: every Claude model. Mythos models need a verified organization.
   - <<: [*claude-api, *fable-5-2]

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { after, test } from "node:test";
 import { UsageLedger } from "model-backends";
-import { askable, askModels } from "../src/agents.ts";
+import { askable, askModels, nullable, objectSchema } from "../src/agents.ts";
 import { Engine } from "../src/engine.ts";
 import { BackendError } from "../src/types.ts";
 import { makeAccount, makeBackend, makeConfig, scriptedAdapters } from "./helpers.ts";
@@ -54,6 +54,7 @@ const ask = (engine: Engine, signal = new AbortController().signal, timeoutMs?: 
   askModels(engine, "Judge this.", {
     accept: (text) => (text.startsWith("VERDICT") ? text : null),
     noAnswer: "no verdict",
+    effort: "high",
     signal,
     timeoutMs,
   });
@@ -143,6 +144,7 @@ test("after a timeout, another maker's model is asked next, and at a lower effor
   const answer = await askModels(engine, long, {
     accept: (text) => (text.startsWith("VERDICT") ? text : null),
     noAnswer: "no verdict",
+    effort: "high",
     signal: new AbortController().signal,
     timeoutMs: 50,
   });
@@ -155,6 +157,107 @@ test("after a timeout, another maker's model is asked next, and at a lower effor
       ["grok", "medium"],
     ],
   );
+});
+
+test("a question runs at the effort it's asked at, and a level lower after a timeout", async () => {
+  for (const [effort, lower] of [
+    ["high", "medium"],
+    ["medium", "low"],
+  ] as const) {
+    const { adapters, calls } = scriptedAdapters({ slow: hangs, quick: answers("A draft.") });
+    const ledger = new UsageLedger(":memory:");
+    ledgers.push(ledger);
+    const efforts = ["low", "medium", "high"] as const;
+    const engine = new Engine({
+      config: makeConfig([
+        makeBackend({ id: "slow", efforts: [...efforts], skills: { code: 9 } }),
+        makeBackend({ id: "quick", efforts: [...efforts], skills: { code: 8 } }),
+      ]),
+      ledger,
+      adapters,
+      env: {},
+      hasCommand: () => true,
+    });
+    const answer = await askModels(engine, "Draft this.", {
+      accept: (text) => text,
+      noAnswer: "no draft",
+      signal: new AbortController().signal,
+      effort,
+      timeoutMs: 50,
+    });
+    assert.deepEqual(answer, { result: "A draft.", label: "quick", backend: "quick" });
+    assert.deepEqual(
+      calls.map((call) => [call.backend, call.input.effort]),
+      [
+        ["slow", effort],
+        ["quick", lower],
+      ],
+    );
+  }
+});
+
+const SCHEMA = objectSchema({ goal: nullable({ type: "string" }) });
+
+/** Asks a question whose reply has a schema. Returns the answer and each call's schema. */
+async function askWithSchema(scripts: [string, Script][]) {
+  const schemas: unknown[] = [];
+  const { engine, asked } = engineFor(
+    scripts.map(([id, script]) => [
+      id,
+      (input) => {
+        schemas.push(input.replySchema);
+        return script(input);
+      },
+    ]),
+  );
+  const answer = await askModels(engine, "Rewrite this.", {
+    accept: (text) => (text.startsWith("{") ? text : null),
+    noAnswer: "no rewrite",
+    signal: new AbortController().signal,
+    effort: "high",
+    replySchema: SCHEMA,
+  });
+  return { answer, asked: asked(), schemas };
+}
+
+test("a reply's schema reaches the adapter", async () => {
+  const { answer, schemas } = await askWithSchema([["a", answers('{"goal": "G"}')]]);
+  assert.ok("result" in answer);
+  assert.deepEqual(schemas, [SCHEMA]);
+});
+
+test("a model that turns the schema down is asked again by the prompt alone", async () => {
+  for (const [kind, message] of [
+    ["bad_request", "HTTP 400: This response_format type is unavailable now"],
+    ["bad_request", "HTTP 400: Invalid schema for response_format 'reply'"],
+    ["bad_request", "400 output_config.format.schema: Schema is too complex for compilation."],
+    ["bad_request", "HTTP 422: Unsupported parameter"],
+    ["unavailable", "Failed to validate JSON. Please adjust your prompt."],
+    ["unavailable", "claude exited with 1: error: unknown option '--json-schema'"],
+    ["unavailable", "codex exited with 2: error: unexpected argument '--output-schema' found"],
+    ["unavailable", "claude exited with 1: error_max_structured_output_retries"],
+  ] as const) {
+    const picky: Script = async function* (input) {
+      if (input.replySchema) throw new BackendError(kind, message);
+      yield { type: "text", text: '{"goal": "G"}' };
+    };
+    const { answer, asked, schemas } = await askWithSchema([
+      ["picky", picky],
+      ["next", answers("{}")],
+    ]);
+    assert.deepEqual(answer, { result: '{"goal": "G"}', label: "picky", backend: "picky" });
+    assert.deepEqual(asked, ["picky", "picky"], message);
+    assert.deepEqual(schemas, [SCHEMA, undefined]);
+  }
+});
+
+test("a model that can't take the question at all isn't asked again without the schema", async () => {
+  const { answer, asked } = await askWithSchema([
+    ["out", refuses("unavailable")],
+    ["next", answers('{"goal": "G"}')],
+  ]);
+  assert.ok("result" in answer);
+  assert.deepEqual(asked, ["out", "next"]);
 });
 
 test("a slow maker's other models are still asked when there is no one else", async () => {
@@ -239,6 +342,7 @@ test("a preferred model is asked first, and says who answered", async () => {
   const answer = await askModels(engine, "Judge this.", {
     accept: (text) => (text.startsWith("VERDICT") ? text : null),
     noAnswer: "no verdict",
+    effort: "high",
     signal: new AbortController().signal,
     prefer: "b",
   });
@@ -255,6 +359,7 @@ test("a preferred model that may not take the question is passed over", async ()
   const answer = await askModels(engine, "Judge this.", {
     accept: (text) => (text.startsWith("VERDICT") ? text : null),
     noAnswer: "no verdict",
+    effort: "high",
     signal: new AbortController().signal,
     avoid: new Set(["b"]),
     prefer: "b",
@@ -316,6 +421,7 @@ test("with no model free, the reason names who may not judge and what keeps the 
   const answer = await askModels(engine, prompt, {
     accept: () => "never asked",
     noAnswer: "no verdict",
+    effort: "high",
     signal,
     avoid: new Set(["builder"]),
   });

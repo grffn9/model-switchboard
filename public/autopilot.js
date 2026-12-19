@@ -33,7 +33,8 @@ export function stateTone(state) {
 /**
  * @typedef {object} HandbackAdvice
  * @property {string} decision what you're deciding, in a line
- * @property {{ label: string, detail: string }[]} options each with what picking it means
+ * @property {{ label: string, detail: string, action?: "ready" }[]} options each with what
+ *   picking it means, and "ready" when that only labels the issue ready again
  * @property {number} recommended the index of the option a model recommends
  * @property {string} why
  * @property {string} by the model that laid it out
@@ -50,6 +51,47 @@ export function handbackAdvice(build) {
   if (build.forApp || (build.state !== "refine-goal" && build.state !== "needs-you")) return null;
   if (build.advice === undefined) return "waiting";
   return build.advice ? "ready" : "none";
+}
+
+/**
+ * When a build of an issue labelled ready now would start.
+ * @param {{ enabled: boolean, paused: boolean }} view
+ * @returns {string}
+ */
+function nextStart(view) {
+  if (!view.enabled) return "once you turn autopilot on";
+  if (view.paused) return "once you resume autopilot";
+  return "at autopilot's next check that your caps allow";
+}
+
+/**
+ * What you are asked before a hand-back is labelled ready again: which issue, and that a build
+ * nobody watches starts from it.
+ * @param {{ issue: number, title: string, repo: string }} build
+ * @param {{ enabled: boolean, paused: boolean }} view
+ * @returns {string}
+ */
+export function readyPrompt(build, view) {
+  return `Label #${build.issue} ${build.title} “autopilot: ready” as it is?\n\nAn unattended build starts ${nextStart(view)}. It can open a pull request, and merge it if you let autopilot merge in ${build.repo}, without asking you again.`;
+}
+
+/**
+ * How labelling a hand-back ready from the panel stands, or null when it wasn't asked for.
+ * @param {{ relabel?: "asked" | "done" | "refused", handoffError: string | null, noJudge?: string | null }} build
+ * @param {{ enabled: boolean, paused: boolean }} view
+ * @returns {string | null}
+ */
+export function readyNote({ relabel, handoffError, noJudge }, view) {
+  if (relabel === "refused") return `Not labelled ready: ${handoffError}.`;
+  if (relabel === "asked") {
+    return handoffError
+      ? `Waiting to label it ready: GitHub didn't take it yet (${handoffError}). Autopilot tries again at its next check.`
+      : "Labelling it ready on GitHub…";
+  }
+  if (relabel !== "done") return null;
+  return noJudge
+    ? "Labelled ready. Its build starts once a model that didn't build it is free to judge it."
+    : `Labelled ready. Its build starts ${nextStart(view)}.`;
 }
 
 /**

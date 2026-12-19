@@ -11,10 +11,18 @@ import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { withoutSecrets } from "model-backends";
 import type { UsageLedger } from "model-backends";
-import { advicePrompt, parseAdvice } from "./advice.ts";
+import { advicePrompt, HANDBACK_ADVICE_SCHEMA, parseAdvice } from "./advice.ts";
 import type { QuestionAdvice } from "./advice.ts";
-import { askable, askModels, backendModels, message, modelMaker, runAgentTurn } from "./agents.ts";
-import type { AgentRun } from "./agents.ts";
+import {
+  ASK_EFFORT,
+  askable,
+  askModels,
+  backendModels,
+  message,
+  modelMaker,
+  runAgentTurn,
+} from "./agents.ts";
+import type { AgentRun, Schema } from "./agents.ts";
 import type { Alert, Alerts } from "./alerts.ts";
 import { EXEC_TIMEOUT_MS } from "./commands.ts";
 import type { Exec, RunCheck } from "./commands.ts";
@@ -148,8 +156,13 @@ export interface Build {
    * autopilot label), then the comment. Each is null once done.
    */
   pending: { label: string | null; comment: string | null } | null;
-  /** Why the last try at that update failed. */
+  /** Why the last try at that update failed, or why the issue wasn't labelled ready again. */
   handoffError: string | null;
+  /**
+   * How labelling this hand-back ready from the panel stands: "asked" until GitHub takes it,
+   * "done" once it has, or "refused" when the issue had moved on. The next build has a new record.
+   */
+  relabel?: "asked" | "done" | "refused";
   /**
    * Its worktree and session are still to be closed: set before the worktree is made, cleared
    * once it is removed or kept and the session sealed. A shutdown in between leaves it set, and
@@ -231,6 +244,21 @@ function buildTag(build: Build, stage: string): CallTag {
 
 /** The most builds a day the config or the dashboard takes. */
 export const MAX_PER_DAY = 100;
+
+/**
+ * Labels the shipped config gave its Claude backends while they named a plan, and what each starts
+ * with now. Builds saved before builders were recorded know their models only by these.
+ */
+const RENAMED_LABELS = [
+  ["Claude Max · ", "Claude · "],
+  ["Claude Pro · ", "Claude (second sign-in) · "],
+] as const;
+
+/** A saved label as the shipped config has it now. */
+function currentLabel(label: string): string {
+  const renamed = RENAMED_LABELS.find(([old]) => label.startsWith(old));
+  return renamed ? renamed[1] + label.slice(renamed[0].length) : label;
+}
 
 function validCap(value: unknown): value is number {
   return Number.isInteger(value) && (value as number) >= 1 && (value as number) <= MAX_PER_DAY;
@@ -1613,6 +1641,36 @@ export class Autopilot {
     return this.view();
   }
 
+  /**
+   * Labels an issue handed back to you ready again, which starts its next build, for an option
+   * that takes nothing else. `startedAt` is the build whose options you saw, and the option is
+   * looked up in what was saved for it. GitHub failing leaves the label to the next check.
+   */
+  async labelReady(id: string, startedAt: unknown, option: unknown): Promise<AutopilotView> {
+    const build = this.saved.builds.find((entry) => entry.id === id);
+    const back = build && HANDED_BACK.some((state) => state === build.state);
+    if (!back || build.startedAt !== startedAt) {
+      throw new RangeError(`#${id.split("#").at(-1)} isn't handed back to you any more`);
+    }
+    if (build.relabel === "done") throw new RangeError(`#${build.issue} is already labelled ready`);
+    if (build.pending) {
+      throw new RangeError(`#${build.issue} still has an update to make on GitHub`);
+    }
+    if (!build.advice?.options.some((entry, at) => at === option && entry.action === "ready")) {
+      throw new RangeError(`That isn't an option that only labels the issue ready`);
+    }
+    this.update(build, {
+      relabel: "asked",
+      handoffError: null,
+      pending: { label: LABELS.ready.name, comment: null },
+    });
+    await this.deliver(build);
+    if (build.relabel === "refused") {
+      throw new RangeError(build.handoffError ?? `#${build.issue} wasn't labelled ready`);
+    }
+    return this.view();
+  }
+
   private get maxPerDay(): number {
     return this.saved.maxPerDay ?? this.config.maxPerDay;
   }
@@ -1769,10 +1827,10 @@ export class Autopilot {
 
   /** The issue as GitHub has it now, and whether it is open and labelled ready. */
   private async issueNow(
-    info: RepoInfo,
+    info: Pick<RepoInfo, "name">,
     number: number,
     folder: string,
-  ): Promise<{ issue: Issue; ready: boolean; open: boolean }> {
+  ): Promise<{ issue: Issue; ready: boolean; open: boolean; labels: string[] }> {
     const data = JSON.parse(
       await this.gh(
         [
@@ -1793,9 +1851,9 @@ export class Autopilot {
       body: data.body ?? "",
       url: data.url ?? "",
     };
-    const labelled = (data.labels ?? []).some((label) => label.name === LABELS.ready.name);
+    const labels = (data.labels ?? []).map((label) => label.name);
     const open = data.state?.toUpperCase() === "OPEN";
-    return { issue, ready: labelled && open, open };
+    return { issue, ready: labels.includes(LABELS.ready.name) && open, open, labels };
   }
 
   /** Looked up once per repo, also when two builds ask at the same time. */
@@ -2017,6 +2075,7 @@ export class Autopilot {
         {
           accept: (text) => cleanDraft(text) || null,
           noAnswer: "no model gave a draft",
+          effort: ASK_EFFORT.youReview,
           tag: buildTag(build, "goal draft"),
         },
       );
@@ -2264,7 +2323,9 @@ export class Autopilot {
     const known = [...backendModels(this.deps.engine)];
     const builders: string[] = [];
     for (const label of labels) {
-      const backend = known.find(([, entry]) => entry.label === label);
+      // The label as saved comes first, since your own config may still use an old one.
+      const named = (wanted: string) => known.find(([, entry]) => entry.label === wanted);
+      const backend = named(label) ?? named(currentLabel(label));
       if (!backend) return null;
       if (!builders.includes(backend[0])) builders.push(backend[0]);
     }
@@ -3151,6 +3212,8 @@ export class Autopilot {
         {
           accept: parseAdvice,
           noAnswer: "no model laid out options",
+          effort: ASK_EFFORT.youReview,
+          replySchema: HANDBACK_ADVICE_SCHEMA,
           tag: buildTag(build, "advice"),
         },
       );
@@ -3190,6 +3253,14 @@ export class Autopilot {
     const pending = build.pending;
     if (!pending) return true;
     try {
+      if (build.relabel === "asked") {
+        const { why, done } = await this.movedOn(build);
+        if (why || done) {
+          const relabel = why ? "refused" : "done";
+          this.update(build, { pending: null, relabel, handoffError: why });
+          return true;
+        }
+      }
       if (pending.label !== null) {
         await this.relabel(build.repo, build.folder, build.issue, pending.label || null);
         pending.label = null;
@@ -3198,12 +3269,30 @@ export class Autopilot {
       if (pending.comment !== null) {
         await this.comment(build.repo, build.folder, build.issue, pending.comment);
       }
+      if (build.relabel === "asked") build.relabel = "done";
       this.update(build, { pending: null, handoffError: null });
       return true;
     } catch (error) {
       if (!this.stopping) this.update(build, { handoffError: message(error) });
       return false;
     }
+  }
+
+  /**
+   * Looks at a hand-back's issue right before labelling it ready: why it mustn't be, when it was
+   * closed or relabelled since, or whether an earlier try that seemed to fail already did it.
+   */
+  private async movedOn(build: Build): Promise<{ why: string | null; done: boolean }> {
+    const now = await this.issueNow({ name: build.repo }, build.issue, build.folder);
+    if (!now.open) return { why: `#${build.issue} is closed on GitHub`, done: false };
+    const given = (build.state === "refine-goal" ? LABELS.refineGoal : LABELS.needsYou).name;
+    // That try may also have added the label without taking the old one off, so that's done again.
+    if (now.ready && build.handoffError) return { why: null, done: !now.labels.includes(given) };
+    const ours = Object.values(LABELS).map((label) => label.name as string);
+    const other = now.labels.find((name) => name !== given && ours.includes(name));
+    if (other) return { why: `#${build.issue} is now labelled ${other} on GitHub`, done: false };
+    const why = `#${build.issue} is no longer labelled ${given} on GitHub`;
+    return { why: now.labels.includes(given) ? null : why, done: false };
   }
 
   /** Builds a restart cut short go back to you, keeping their work on their branches. */
@@ -3344,6 +3433,7 @@ export class Autopilot {
     const answer = await this.ask(prompt, {
       accept: parseVerdict,
       noAnswer: "no model that didn't build it gave a verdict",
+      effort: ASK_EFFORT.decides,
       avoid: new Set(build.builders),
       tag: buildTag(build, "goal check"),
       // Asked first, so a fix is judged by the model that asked for it when it's free.
@@ -3428,6 +3518,8 @@ export class Autopilot {
     options: {
       accept: (text: string) => T | null;
       noAnswer: string;
+      effort: Effort;
+      replySchema?: Schema;
       avoid?: Set<string>;
       tag: CallTag;
       prefer?: string;

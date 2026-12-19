@@ -64,7 +64,7 @@ function account(id: string, label: string): Status["accounts"][number] {
 
 const status: Status = {
   now: 0,
-  accounts: [account("claude", "Claude Max"), account("openai", "ChatGPT Plus")],
+  accounts: [account("claude", "Claude"), account("openai", "ChatGPT Plus")],
   backends: [
     backend("opus", "Opus", "claude", ["low", "medium", "high"]),
     backend("haiku", "Haiku", "claude", []),
@@ -516,6 +516,36 @@ test("Copilot and Claude cards name the plan their provider reports, and none be
   );
 });
 
+test("Recent calls names each backend by its label, or by its id once it's gone from the config", async (t) => {
+  const call: Status["recent"][number] = {
+    ts: 1,
+    backend: "claude-max-opus-5-5",
+    account: "claude",
+    task: "code",
+    status: "ok",
+    inputTokens: 10,
+    outputTokens: 5,
+    usd: 0,
+    weight: 1,
+    estimated: false,
+    latencyMs: 1,
+    usageUnknown: false,
+    effort: null,
+    effortKnown: true,
+  };
+  const page = await openDashboard(t, {
+    status: {
+      ...status,
+      backends: [backend("claude-max-opus-5-5", "Claude · Opus 5.5", "claude", [])],
+      recent: [call, { ...call, backend: "removed-model" }],
+    },
+  });
+  assert.deepEqual(
+    page.all("#recent td:first-child").map((cell) => cell.textContent),
+    ["Claude · Opus 5.5", "removed-model"],
+  );
+});
+
 test("the Codex card says when routing spends credits, showing only the balance OpenAI reports", async (t) => {
   const codex = {
     ...account("codex", "ChatGPT (Codex)"),
@@ -595,9 +625,9 @@ test("Resume clears one model's pause, or all of an account's, and keeps keyboar
       },
     },
   });
-  const resumeAll = '#usage [aria-label="Resume all paused models on Claude Max"]';
+  const resumeAll = '#usage [aria-label="Resume all paused models on Claude"]';
   page.get(resumeAll);
-  page.get('#usage [aria-label="Pause Claude Max"]');
+  page.get('#usage [aria-label="Pause Claude"]');
   assert.equal(page.all('#usage [aria-label*="Resume"]').length, 1);
 
   const group = '#backends details[data-account="claude"]';
@@ -1080,6 +1110,125 @@ test("a build's folds stay as you left them when the Autopilot panel redraws, an
   view.builds = [makeBuild(1, 175), makeBuild(2, 275)];
   await redraw(t, page);
   assert.equal(fold(1, "token-details").open, false, "a build that left the list is forgotten");
+});
+
+/** A panel with issue 1 handed back, whose second option only labels it ready. */
+async function openHandback(t: TestContext, ready: (view: AutopilotView) => unknown) {
+  const build = makeBuild(1, 100);
+  build.startedAt = 5;
+  build.advice!.options = [
+    { label: "Narrow it", detail: "Edit the Goal, then label it ready." },
+    { label: "Try again", detail: "Label it ready as it is.", action: "ready" },
+  ];
+  const view: AutopilotView = {
+    enabled: true,
+    paused: false,
+    checking: false,
+    lastPollAt: null,
+    error: null,
+    repos: ["me/trips"],
+    running: 0,
+    maxRunning: 1,
+    startedToday: 0,
+    maxPerDay: 5,
+    builds: [build],
+  };
+  const page = await openDashboard(t, {
+    status,
+    routes: {
+      "GET /api/autopilot": () => view,
+      "POST /api/autopilot/ready": () => ready(view),
+    },
+  });
+  const buttons = () => page.all<HTMLButtonElement>("#autopilot .build-ready");
+  const change = (fields: Partial<BuildEntry>) => {
+    view.builds = [{ ...view.builds[0]!, ...fields }];
+  };
+  const line = () => page.get('#autopilot [data-focus="ready:me/trips#1"]');
+  return { page, view, buttons, change, line };
+}
+
+test("an option that only labels the issue ready has a button, which asks before it does", async (t) => {
+  const waiting = Promise.withResolvers<void>();
+  const { page, view, buttons, change, line } = await openHandback(t, async () => {
+    await waiting.promise;
+    change({ relabel: "done", pending: null });
+    return view;
+  });
+  const [button] = buttons();
+  assert.equal(buttons().length, 1, "the option that needs a goal edit has none");
+  assert.match(button!.closest("li")!.textContent ?? "", /^Try again/);
+  assert.equal(button!.getAttribute("aria-label"), "Label it ready: issue 1, Try again");
+
+  button!.focus();
+  button!.click();
+  await page.settled();
+  assert.match(page.asked[0] ?? "", /^Label #1 Goal 1 .*An unattended build starts/s);
+  assert.deepEqual(page.posted("/api/autopilot/ready"), [], "Cancel sends nothing");
+  assertFocused(page, button!, "focus stays on the button after Cancel");
+  change({ updatedAt: 1 });
+  await redraw(t, page);
+  assertDifferentElement(buttons()[0]!, button!, "the panel is drawn again");
+  assertFocused(page, buttons()[0]!, "the button keeps focus across a redraw");
+
+  page.confirmAnswer = true;
+  buttons()[0]!.click();
+  // A refresh while GitHub is still answering shows it being labelled, with no button to press.
+  change({ relabel: "asked", pending: { label: "autopilot: ready", comment: null } });
+  mock.timers.tick(10_000);
+  await page.settled();
+  assert.equal(buttons().length, 0);
+  assert.match(line().textContent ?? "", /^Labelling it ready on GitHub/);
+
+  waiting.resolve();
+  await page.settled();
+  assert.deepEqual(page.posted("/api/autopilot/ready"), [
+    { id: "me/trips#1", startedAt: 5, option: 1 },
+  ]);
+  assert.match(line().textContent ?? "", /^Labelled ready\./);
+  assertFocused(page, line(), "focus moves to how it went");
+  assert.equal(buttons().length, 0);
+});
+
+test("a ready label GitHub hasn't taken yet shows as waiting, with why", async (t) => {
+  const { page, view, buttons, change, line } = await openHandback(t, () => {
+    const pending = { label: "autopilot: ready", comment: null };
+    change({ relabel: "asked", pending, handoffError: "offline" });
+    return view;
+  });
+  page.confirmAnswer = true;
+  buttons()[0]!.click();
+  await page.settled();
+  assert.match(line().textContent ?? "", /^Waiting to label it ready: .*offline/);
+  assertFocused(page, line(), "focus moves to how it went");
+  assert.equal(buttons().length, 0);
+});
+
+test("a press the server turns down says why, and focus stays in the panel", async (t) => {
+  const replies: (() => Partial<BuildEntry>)[] = [
+    () => ({ relabel: "refused", handoffError: "#1 is closed on GitHub" }),
+    () => ({ relabel: undefined, handoffError: null }),
+    () => ({ relabel: undefined, state: "building", advice: undefined }),
+  ];
+  const { page, buttons, change, line } = await openHandback(t, () => {
+    change(replies.shift()!());
+    return Response.json({ error: "#1 has moved on" }, { status: 400 });
+  });
+  page.confirmAnswer = true;
+  const press = async () => {
+    buttons()[0]!.click();
+    await page.settled();
+    assert.equal(page.get("#composer-status").textContent, "#1 has moved on");
+  };
+  await press();
+  assert.equal(line().textContent, "Not labelled ready: #1 is closed on GitHub.");
+  assertFocused(page, line(), "focus moves to why");
+  await press();
+  assertFocused(page, buttons()[0]!, "with nothing said, focus goes back to the button");
+  await press();
+  assert.equal(buttons().length, 0, "a new build took the issue up");
+  const issue = page.get('#autopilot [aria-label="Issue 1 on GitHub"]');
+  assertFocused(page, issue, "focus moves to its issue link");
 });
 
 test("an epic page's folds stay as you left them when it redraws, and keep focus", async (t) => {

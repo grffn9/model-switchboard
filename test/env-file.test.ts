@@ -26,10 +26,11 @@ test("a set value replaces the existing line and keeps every other line and comm
 });
 
 test("a commented placeholder is filled in where it stands", () => {
-  const source = "# Claude Pro stays off until this is set.\n# CLAUDE_PRO_CONFIG_DIR=\nA=1\n";
+  const source =
+    "# The second sign-in stays off until this is set.\n# CLAUDE_PRO_CONFIG_DIR=\nA=1\n";
   assert.equal(
     setEnvLine(source, "CLAUDE_PRO_CONFIG_DIR", "/home/me/.claude-pro"),
-    "# Claude Pro stays off until this is set.\nCLAUDE_PRO_CONFIG_DIR=/home/me/.claude-pro\nA=1\n",
+    "# The second sign-in stays off until this is set.\nCLAUDE_PRO_CONFIG_DIR=/home/me/.claude-pro\nA=1\n",
   );
 });
 

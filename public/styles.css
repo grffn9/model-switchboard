@@ -1613,6 +1613,11 @@ h1::before {
   list-style: none;
 }
 
+.build-ready {
+  align-self: flex-start;
+  margin-top: var(--space-1);
+}
+
 /* Your cap on builds a day. */
 .cap-form {
   display: flex;
@@ -1924,6 +1929,11 @@ td {
 
 .recent-calls :is(th, td):last-child {
   padding-right: 0;
+}
+
+/* Backend labels run longer than the column, so they wrap rather than push the rest out. */
+.recent-calls td:first-child {
+  white-space: normal;
 }
 
 th {

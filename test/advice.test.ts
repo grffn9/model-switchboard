@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { advicePrompt } from "../src/advice.ts";
+import { advicePrompt, parseAdvice } from "../src/advice.ts";
 import type { Handback } from "../src/advice.ts";
 
 const HANDBACK: Handback = {
@@ -46,4 +46,28 @@ test("a hand-back with no goal, branch or details says so rather than leaving a 
 test("details that only repeat the note aren't given twice", () => {
   const text = advicePrompt({ handback: { ...HANDBACK, details: HANDBACK.note } });
   assert.equal(text.split(HANDBACK.note).length - 1, 1);
+});
+
+test("a hand-back's options each say whether picking one only labels the issue ready", () => {
+  const text = advicePrompt({ handback: HANDBACK });
+  assert.match(text, /"action": "none"/);
+  assert.match(text, /"ready" only when/);
+  const charter = { name: "Trips", charter: "A trip log.", question: "Which currency?" };
+  assert.doesNotMatch(advicePrompt(charter), /"action"/, "a charter question has nothing to label");
+});
+
+test("only an option marked exactly ready keeps its action; anything else has none", () => {
+  const actions = ["ready", "none", "edit", "READY", "ready ", true, ["ready"], null, undefined];
+  for (const action of actions) {
+    const reply = {
+      decision: "Whether to try again",
+      options: [{ label: "Try again", detail: "As it is.", action }, { label: "Close it" }],
+      recommended: 0,
+      why: "It timed out.",
+    };
+    const [first, second] = parseAdvice(JSON.stringify(reply))?.options ?? [];
+    const plain = { label: "Try again", detail: "As it is." };
+    assert.deepEqual(first, action === "ready" ? { ...plain, action } : plain);
+    assert.deepEqual(second, { label: "Close it", detail: "" });
+  }
 });
