@@ -857,6 +857,52 @@ test("the page marks its requests, and asks again a second after the server stop
   assert.equal(await after(2_999), 0, "back to every 3 seconds");
 });
 
+test("an app's note that only repeats a question shown without options is left out, in the rail and on its page", async (t) => {
+  const asking = (id: string, asked: Partial<AppEntry["questions"][number]>, more = "") => {
+    const app = makeApp(id, id, "");
+    const [question] = app.questions;
+    assert.ok(question);
+    delete question.advice;
+    const questions = [{ ...question, ...asked }];
+    return { ...app, questions, note: `Waiting for you: ${questions[0]?.text}${more}` };
+  };
+  const retry = "The plan step failed: `gh` timed out, 3 times in a row. Answer to try again.";
+  const repeats = [
+    asking("waiting", {}),
+    asking("none", { advice: null }),
+    asking("retry", { kind: "retry", text: retry }),
+    asking("goals", { kind: "goals", text: "It has filed 5 goals. Answer to allow 5 more." }),
+  ];
+  const adds = asking("adds", {}, " #4 failed too.");
+  const apps = [...repeats, adds];
+  const page = await openDashboard(t, {
+    status,
+    routes: {
+      "GET /api/apps": () => ({ folder: "/apps", apps }),
+      ...Object.fromEntries(
+        apps.map(({ id }) => [`GET /api/apps/${id}/charter`, () => ({ charter: "# App" })]),
+      ),
+    },
+  });
+  const rail = page.all("#apps .autopilot-build");
+  assert.equal(rail.length, apps.length);
+  for (const [index, app] of apps.entries()) {
+    const item = rail[index];
+    assert.ok(item);
+    const notes = app === adds ? [adds.note] : [];
+    const text = app.questions[0]?.text;
+    const texts = (selector: string, within?: Element) =>
+      page.all(selector, within).map((node) => node.textContent);
+    assert.deepEqual(texts(".build-note", item), notes, `${app.id} in the rail`);
+    assert.equal(texts(".app-question p", item)[0], text, "the question stays");
+
+    page.get(`#apps [aria-label="Open ${app.name}"]`).click();
+    await page.settled();
+    assert.deepEqual(texts("#epic .epic-note"), notes, `${app.id} on its page`);
+    assert.equal(texts("#epic .app-question p")[0], text, "the question stays");
+  }
+});
+
 /** Tokens as reported by one stage, so the total and its breakdown have the same number in. */
 function tokensIn(inputTokens: number): TokenSummary {
   const counts = {

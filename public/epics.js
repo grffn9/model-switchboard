@@ -343,7 +343,7 @@ export function createEpics({ api, el, renderMarkdown, sessions, builds, openSes
   /** Notes are also posted on GitHub, where backticks mark code; here they are plain text. */
   const plain = (note) => note.replaceAll("`", "");
 
-  /** The app's note, or nothing when it only repeats the decision of a question shown below. */
+  /** The app's note, or nothing when it only repeats a question shown below. */
   const noteShown = (app) => (app.note && !noteRepeatsDecision(app) ? plain(app.note) : "");
 
   /**
