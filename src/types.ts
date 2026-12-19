@@ -240,6 +240,12 @@ export interface RunRequest {
    * limit instead.
    */
   alone?: boolean;
+  /**
+   * Chats only: a JSON Schema for the reply. Claude Code, Codex and the Anthropic and
+   * OpenAI-compatible APIs hold the reply to it; the others go by the prompt alone, as does one
+   * that turns the schema down.
+   */
+  replySchema?: Record<string, unknown>;
   /** What the run is for. Every call it makes, choosing the model included, carries it. */
   tag?: CallTag;
   /**

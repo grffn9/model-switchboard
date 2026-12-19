@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { after, test } from "node:test";
 import { UsageLedger } from "model-backends";
+import { HANDBACK_ADVICE_SCHEMA } from "../src/advice.ts";
 import {
   Autopilot,
   buildJob,
@@ -319,6 +320,8 @@ interface Setup {
   file?: string | null;
   /** The effort levels the builder's model takes; none unless given. */
   builderEfforts?: Effort[];
+  /** The label of the backend that runs the builder's model; its id unless given. */
+  sameModelLabel?: string;
 }
 
 /** A clock tests can move on. */
@@ -335,7 +338,12 @@ function setup(options: Setup = {}) {
       efforts: options.builderEfforts ?? [],
     }),
     // Ranks first for the review, but runs the builder's model on the builder's account.
-    makeBackend({ id: "same-model", adapter: "claude-cli", model: "claude-opus-5-5" }),
+    makeBackend({
+      id: "same-model",
+      adapter: "claude-cli",
+      model: "claude-opus-5-5",
+      label: options.sameModelLabel ?? "same-model",
+    }),
     ...(options.noOtherJudge
       ? []
       : [
@@ -343,6 +351,7 @@ function setup(options: Setup = {}) {
             id: "other-model",
             adapter: "openai",
             model: "gpt-6",
+            efforts: ["low", "medium", "high", "xhigh"],
             skills: { code: 5, chat: 5 },
           }),
         ]),
@@ -570,6 +579,10 @@ test("each model call a build makes is tagged with the build and its stage", asy
   assert.equal(build.state, "pr-open");
   assert.deepEqual(stagesOf(agentCalls()), ["build", "fix round 1", "fix round 2"]);
   assert.deepEqual(stagesOf(reviewCalls()), ["goal check", "goal check"]);
+  assert.deepEqual(
+    reviewCalls().map((call) => call.input.effort),
+    ["high", "high"],
+  );
   const jobs = new Set([...agentCalls(), ...reviewCalls()].map((call) => call.input.tag?.job));
   assert.deepEqual([...jobs], [buildJob(build)]);
   assert.equal(buildJob(build), `build:me/app#12:${build.startedAt}`);
@@ -1516,12 +1529,14 @@ test("an issue without a goal gets one drafted into it and comes back to you to 
   const { autopilot, github, sessions, draftCalls, agentCalls, run } = setup({
     github: { issues },
     drafts: ["## Goal\n\nA dark theme.\n\n## Done when\n- It can be switched on."],
+    builderEfforts: ["low", "medium", "high"],
   });
   const build = await run();
 
   assert.equal(build.state, "refine-goal");
   assert.equal(draftCalls().length, 1);
   assert.deepEqual(stagesOf(draftCalls()), ["goal draft"]);
+  assert.equal(draftCalls()[0]?.input.effort, "medium", "you edit it before any build");
   const prompt = lastPrompt(draftCalls()[0]!.input);
   assert.match(prompt, /^Draft the goal for GitHub issue #12 in me\/app\./);
   assert.match(prompt, /don't list the repo's checks \(`npm test`\)/);
@@ -3079,9 +3094,9 @@ test("a saved verdict keeps only the start of long findings", async () => {
 });
 
 test("a build saved before builders were recorded has them worked out from its models, or isn't judged", async () => {
-  const carryOn = async (models: string[]) => {
+  const carryOn = async (models: string[], sameModelLabel?: string) => {
     const file = path.join(tempDir("autopilot-state-"), "autopilot.json");
-    const { deps, github, repo, reviewCalls } = setup({ file });
+    const { deps, github, repo, reviewCalls } = setup({ file, sameModelLabel });
     const earlier: Partial<Build> = savedBuild(repo, { models });
     delete earlier.builders;
     writeFileSync(file, JSON.stringify({ paused: false, started: [], builds: [earlier] }));
@@ -3096,6 +3111,17 @@ test("a build saved before builders were recorded has them worked out from its m
   assert.deepEqual(known.build.builders, ["same-model", "builder"]);
   assert.deepEqual(known.judged, ["other-model"]);
   assert.equal(known.build.state, "pr-open");
+
+  // Saved under a label the shipped config has since renamed, or one your own config still uses.
+  for (const [saved, now] of [
+    ["Claude Max · Opus 5.5", "Claude · Opus 5.5"],
+    ["Claude Pro · Opus 5.5", "Claude (second sign-in) · Opus 5.5"],
+    ["Claude Max · Opus 5.5", "Claude Max · Opus 5.5"],
+  ] as const) {
+    const renamed = await carryOn([saved], now);
+    assert.deepEqual(renamed.build.builders, ["same-model", "builder"], `${saved} as ${now}`);
+    assert.deepEqual(renamed.judged, ["other-model"]);
+  }
 
   // One that's gone from the config, or none at all, could have been any model.
   for (const models of [["same-model", "A model since removed"], []]) {
@@ -3696,11 +3722,16 @@ test("a finished build can be removed from the list, and stays removed after a r
 
 test("a goal handed back to refine is laid out as options, from its goal and why it came back", async () => {
   const failing = { ok: false, code: 2, output: "Error: broken theme" };
-  const { autopilot, adviceCalls, run } = setup({ checks: [failing, failing, failing] });
+  const { autopilot, adviceCalls, run } = setup({
+    checks: [failing, failing, failing],
+    builderEfforts: ["low", "medium", "high"],
+  });
   const build = await run();
   assert.equal(build.state, "refine-goal");
   assert.equal(adviceCalls().length, 1);
   assert.deepEqual(stagesOf(adviceCalls()), ["advice"]);
+  assert.equal(adviceCalls()[0]?.input.effort, "medium", "you choose from it");
+  assert.deepEqual(adviceCalls()[0]?.input.replySchema, HANDBACK_ADVICE_SCHEMA);
   const { by, ...laidOut } = build.advice ?? { by: "" };
   assert.deepEqual(laidOut, ADVICE);
   assert.ok(by, "it says which model laid them out");

@@ -96,6 +96,11 @@ const FAMILY_LIMIT =
   /\b(?:hit|reached) your ([a-z][\w.]*) limit\b|\b([a-z][\w.]*) limit reached\b/gi;
 /** A provider turning down the effort level rather than the prompt. */
 const EFFORT_REJECTED = /\beffort\b|thinking.?level/i;
+/**
+ * A CLI too old for the flag turning down the reply's schema, or a host that couldn't keep to it.
+ * Any bad request counts too: hosts word theirs in too many ways, and asking again costs little.
+ */
+const SCHEMA_REJECTED = /schema|response.?format|structured.?output|\bJSON\b/i;
 
 /**
  * The effort a call ran at: the level sent, "default" when a model with levels was sent none
@@ -163,6 +168,7 @@ interface Prepared {
   checks: string[];
   /** A rerun: the model you picked runs with no fallback. */
   alone: boolean;
+  replySchema?: RunRequest["replySchema"];
   tag?: CallTag;
   /** One agent's turns: see RunRequest's thread. */
   thread?: Thread;
@@ -741,6 +747,13 @@ export class Engine {
     if (hints.effortReason !== undefined && typeof hints.effortReason !== "string") {
       throw new RequestError("effortReason must be text");
     }
+    const { replySchema } = request;
+    if (
+      replySchema !== undefined &&
+      (typeof replySchema !== "object" || replySchema === null || Array.isArray(replySchema))
+    ) {
+      throw new RequestError("replySchema must be a JSON Schema object");
+    }
 
     // The decision model reads your own words apart from any library prompt framing them.
     const decisionInput: DecisionInput = {
@@ -788,6 +801,7 @@ export class Engine {
         ? request.checks.filter((check) => typeof check === "string")
         : [],
       alone: request.alone === true,
+      ...(folder === undefined && replySchema ? { replySchema } : {}),
       tag: checkTag(request.tag),
       ...(thread ? { thread: { ...thread } } : {}),
     };
@@ -1115,21 +1129,28 @@ export class Engine {
 
   /**
    * Runs one backend, records the call, and reports failures instead of throwing them. If the
-   * provider turns down the effort level, the call is retried once at the model's default.
+   * provider turns down the effort level, the call is retried once at the model's default, and if
+   * it turns down the reply's schema, once without it.
    */
   private async call(backend: RoutedBackend, input: RoutedInput, emit: Emit): Promise<CallResult> {
     let result = await this.callOnce(backend, input, emit);
-    const { failure } = result;
-    // An {effort} slot is part of the model id, so there is no setting to drop.
-    const effortRejected =
-      failure !== null &&
+    const turnedDown = (setting: RegExp) =>
+      result.failure !== null &&
       !result.hasOutput &&
-      input.effort !== undefined &&
-      !backend.model.includes(EFFORT_SLOT) &&
-      (failure.kind === "bad_request" || failure.kind === "unavailable") &&
-      EFFORT_REJECTED.test(failure.message);
-    if (effortRejected)
-      result = await this.callOnce(backend, { ...input, effort: undefined }, emit);
+      (result.failure.kind === "bad_request" || result.failure.kind === "unavailable") &&
+      setting.test(result.failure.message);
+    let request = input;
+    // An {effort} slot is part of the model id, so there is no setting to drop.
+    const hasEffort = input.effort !== undefined && !backend.model.includes(EFFORT_SLOT);
+    if (hasEffort && turnedDown(EFFORT_REJECTED)) {
+      request = { ...request, effort: undefined };
+      result = await this.callOnce(backend, request, emit);
+    }
+    // The prompt asks for the same format, so it can do without the schema.
+    const badRequest = result.failure?.kind === "bad_request" && !result.hasOutput;
+    if (input.replySchema && (badRequest || turnedDown(SCHEMA_REJECTED))) {
+      result = await this.callOnce(backend, { ...request, replySchema: undefined }, emit);
+    }
     if (result.failure) this.applyCooldown(backend, result.failure);
     if (result.failure?.kind === "rate_limit") await this.confirmLimit(backend, result.failure);
     return result;
@@ -1384,6 +1405,7 @@ export class Engine {
             ? unattendedSettings(prepared.checks, prepared.folder)
             : undefined,
         instructions: this.instructions || undefined,
+        ...(prepared.replySchema && { replySchema: prepared.replySchema }),
         tag: prepared.tag,
         ...(thread ? { session: resume ? { id: resume } : {} } : {}),
       };

@@ -11,10 +11,18 @@ import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { withoutSecrets } from "model-backends";
 import type { UsageLedger } from "model-backends";
-import { advicePrompt, parseAdvice } from "./advice.ts";
+import { advicePrompt, HANDBACK_ADVICE_SCHEMA, parseAdvice } from "./advice.ts";
 import type { QuestionAdvice } from "./advice.ts";
-import { askable, askModels, backendModels, message, modelMaker, runAgentTurn } from "./agents.ts";
-import type { AgentRun } from "./agents.ts";
+import {
+  ASK_EFFORT,
+  askable,
+  askModels,
+  backendModels,
+  message,
+  modelMaker,
+  runAgentTurn,
+} from "./agents.ts";
+import type { AgentRun, Schema } from "./agents.ts";
 import type { Alert, Alerts } from "./alerts.ts";
 import { EXEC_TIMEOUT_MS } from "./commands.ts";
 import type { Exec, RunCheck } from "./commands.ts";
@@ -236,6 +244,21 @@ function buildTag(build: Build, stage: string): CallTag {
 
 /** The most builds a day the config or the dashboard takes. */
 export const MAX_PER_DAY = 100;
+
+/**
+ * Labels the shipped config gave its Claude backends while they named a plan, and what each starts
+ * with now. Builds saved before builders were recorded know their models only by these.
+ */
+const RENAMED_LABELS = [
+  ["Claude Max · ", "Claude · "],
+  ["Claude Pro · ", "Claude (second sign-in) · "],
+] as const;
+
+/** A saved label as the shipped config has it now. */
+function currentLabel(label: string): string {
+  const renamed = RENAMED_LABELS.find(([old]) => label.startsWith(old));
+  return renamed ? renamed[1] + label.slice(renamed[0].length) : label;
+}
 
 function validCap(value: unknown): value is number {
   return Number.isInteger(value) && (value as number) >= 1 && (value as number) <= MAX_PER_DAY;
@@ -2052,6 +2075,7 @@ export class Autopilot {
         {
           accept: (text) => cleanDraft(text) || null,
           noAnswer: "no model gave a draft",
+          effort: ASK_EFFORT.youReview,
           tag: buildTag(build, "goal draft"),
         },
       );
@@ -2301,7 +2325,9 @@ export class Autopilot {
     const known = [...backendModels(this.deps.engine)];
     const builders: string[] = [];
     for (const label of labels) {
-      const backend = known.find(([, entry]) => entry.label === label);
+      // The label as saved comes first, since your own config may still use an old one.
+      const named = (wanted: string) => known.find(([, entry]) => entry.label === wanted);
+      const backend = named(label) ?? named(currentLabel(label));
       if (!backend) return null;
       if (!builders.includes(backend[0])) builders.push(backend[0]);
     }
@@ -3188,6 +3214,8 @@ export class Autopilot {
         {
           accept: parseAdvice,
           noAnswer: "no model laid out options",
+          effort: ASK_EFFORT.youReview,
+          replySchema: HANDBACK_ADVICE_SCHEMA,
           tag: buildTag(build, "advice"),
         },
       );
@@ -3407,6 +3435,7 @@ export class Autopilot {
     const answer = await this.ask(prompt, {
       accept: parseVerdict,
       noAnswer: "no model that didn't build it gave a verdict",
+      effort: ASK_EFFORT.decides,
       avoid: new Set(build.builders),
       tag: buildTag(build, "goal check"),
       // Asked first, so a fix is judged by the model that asked for it when it's free.
@@ -3491,6 +3520,8 @@ export class Autopilot {
     options: {
       accept: (text: string) => T | null;
       noAnswer: string;
+      effort: Effort;
+      replySchema?: Schema;
       avoid?: Set<string>;
       tag: CallTag;
       prefer?: string;
