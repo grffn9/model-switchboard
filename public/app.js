@@ -112,14 +112,17 @@ function el(tag, className, text) {
   return node;
 }
 
+/** Tells the server a dashboard page is asking, so npm start can reuse it: see src/reuse-tab.ts. */
+const PAGE = { "x-switchboard-page": "1" };
+
 async function api(url, body, method, signal) {
   const options = body
     ? {
         method: method ?? "POST",
-        headers: { "content-type": "application/json" },
+        headers: { ...PAGE, "content-type": "application/json" },
         body: JSON.stringify(body),
       }
-    : { method: method ?? "GET" };
+    : { method: method ?? "GET", headers: PAGE };
   const response = await fetch(url, { ...options, signal });
   const data = await response.json().catch(() => ({}));
   if (!response.ok) throw new Error(data.error || `Request failed (${response.status})`);
@@ -869,7 +872,9 @@ function renderOverride() {
 }
 
 function showStatusError(error) {
-  $("composer-status").textContent = error.message;
+  const status = $("composer-status");
+  // A poll that keeps failing the same way isn't read out again each time.
+  if (status.textContent !== error.message) status.textContent = error.message;
 }
 
 function autopilotButton(text, label, focus, onClick) {
@@ -1890,7 +1895,7 @@ let reloading = null;
 /**
  * Fetches the session list and redraws the sidebar. With `onlyIfChanged`, as on the timed poll, an
  * unchanged list isn't redrawn, so a click or hover in progress on a row isn't interrupted. When
- * the open session moved on without this page, it is loaded again.
+ * the open session moved on without this page, it is loaded again. False when the request failed.
  */
 async function refreshSessions({ onlyIfChanged = false } = {}) {
   try {
@@ -1910,8 +1915,10 @@ async function refreshSessions({ onlyIfChanged = false } = {}) {
         reloading = null;
       });
     }
+    return true;
   } catch (error) {
     showStatusError(error);
+    return false;
   }
 }
 
@@ -2261,5 +2268,14 @@ refreshSessions().then(async () => {
   await epics.refresh();
   epics.open(id.slice("epic/".length));
 });
-// Keeps every session's status dot current, including runs started in another tab.
-setInterval(() => refreshSessions({ onlyIfChanged: true }), 3_000);
+/**
+ * Keeps every session's status dot current, including runs started in another tab. Without an
+ * answer it asks again sooner, so a server that starts again hears from this page within the 2
+ * seconds it waits before it opens a new tab (src/reuse-tab.ts). Each wait starts after an answer,
+ * not on an interval, which Chrome holds to once a minute in a tab hidden for 5 minutes.
+ */
+async function pollSessions() {
+  const answered = await refreshSessions({ onlyIfChanged: true });
+  setTimeout(pollSessions, answered ? 3_000 : 1_000);
+}
+setTimeout(pollSessions, 3_000);

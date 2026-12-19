@@ -4,6 +4,7 @@
 import assert from "node:assert/strict";
 import { mock, test } from "node:test";
 import type { AppEntry } from "../src/orchestrator.ts";
+import { PAGE_HEADER } from "../src/reuse-tab.ts";
 import type { Session, StoredMessage } from "../src/sessions.ts";
 import type { Candidate, Decision } from "../src/types.ts";
 import {
@@ -760,4 +761,38 @@ test("an app's note that only repeats the decision below it is left out, in the 
   page.get('#apps [aria-label="Open Costs"]').click();
   await page.settled();
   assert.equal(page.get("#epic .epic-note").textContent, other.note);
+});
+
+test("the page marks its requests, and asks again a second after the server stops answering", async (t) => {
+  let up = true;
+  const page = await openDashboard(t, {
+    status,
+    routes: {
+      "GET /api/sessions": () => {
+        if (!up) throw new TypeError("Failed to fetch");
+        return { sessions: [] };
+      },
+    },
+  });
+  const polls = () => page.requests.filter(({ key }) => key === "GET /api/sessions").length;
+  const after = async (ms: number) => {
+    const before = polls();
+    mock.timers.tick(ms);
+    await page.settled();
+    return polls() - before;
+  };
+  assert.ok(
+    page.requests.every(({ headers }) => headers.has(PAGE_HEADER)),
+    "npm start can tell the page's requests from another program's",
+  );
+
+  assert.equal(await after(2_999), 0);
+  assert.equal(await after(1), 1, "asks every 3 seconds while the server answers");
+  up = false;
+  assert.equal(await after(3_000), 1);
+  assert.equal(await after(1_000), 1, "asks again after 1 second");
+  assert.equal(await after(1_000), 1, "and again, for as long as it takes");
+  up = true;
+  assert.equal(await after(1_000), 1);
+  assert.equal(await after(2_999), 0, "back to every 3 seconds");
 });
