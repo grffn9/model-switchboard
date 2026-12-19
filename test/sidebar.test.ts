@@ -250,6 +250,8 @@ test("the open session reloads when autopilot moves it on and the page isn't fol
   assert.equal(shouldReload({ ...same, status: "running" }, loaded, false), true);
   assert.equal(shouldReload({ ...same, updatedAt: 2 }, loaded, false), true);
   assert.equal(shouldReload({ ...same, held: "Over." }, loaded, false), true);
+  // The server dropped the latest prompt's attachments, as a restart does.
+  assert.equal(shouldReload(same, { ...loaded, attachmentsKept: true }, false), true);
   // Already following, sending or loading it, or another session: nothing to do.
   assert.equal(shouldReload({ ...same, status: "running" }, loaded, true), false);
   assert.equal(shouldReload({ ...same, id: "b", status: "running" }, loaded, false), false);

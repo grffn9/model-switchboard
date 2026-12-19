@@ -3,8 +3,9 @@
  * when you disagree with the router. No DOM, so tests can import it.
  */
 
+/** The same words as SessionStore.rerun() in src/sessions.ts. */
 const ATTACHMENTS_NOTE =
-  "This prompt had attachments, which aren't kept. Send it again with them to use another model.";
+  "This prompt had attachments the server no longer keeps. Send it again with them to use another model.";
 
 /**
  * @typedef {object} RerunOption
@@ -28,9 +29,10 @@ const ATTACHMENTS_NOTE =
 
 /**
  * Whether to show the override, and why it can't be used if so. It needs a routed prompt that
- * isn't running, and the server can't resend attachments, since their contents aren't kept.
+ * isn't running, in a session autopilot doesn't hold. The server keeps attachments only in memory,
+ * so it says whether it still has them: `attachmentsKept`.
  * @param {{ status: string, messages: { role: string, content: string, attachments?: string[] }[],
- *   decision: RoutedDecision | null } | null} session
+ *   decision: RoutedDecision | null, held?: string, attachmentsKept?: boolean } | null} session
  * @returns {{ show: boolean, reason: string | null }}
  */
 export function rerunState(session) {
@@ -38,7 +40,9 @@ export function rerunState(session) {
   if (!session || !prompt || !session.decision || session.status === "running") {
     return { show: false, reason: null };
   }
-  return { show: true, reason: prompt.attachments?.length ? ATTACHMENTS_NOTE : null };
+  if (session.held) return { show: true, reason: session.held };
+  const gone = prompt.attachments?.length && !session.attachmentsKept;
+  return { show: true, reason: gone ? ATTACHMENTS_NOTE : null };
 }
 
 /**
