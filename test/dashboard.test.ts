@@ -530,6 +530,32 @@ test("Resume clears one model's pause, or all of an account's, and keeps keyboar
   assert.equal(page.all(resumeAll).length, 0);
 });
 
+test("an account says when the first of its models' pauses ends, until a model is ready", async (t) => {
+  const pausedFor = (minutes: number) => ({
+    ready: false,
+    reason: "Provider limit reached",
+    pausedUntil: Date.now() + minutes * 60_000,
+  });
+  const [opus, haiku, gpt] = status.backends as [StatusBackend, StatusBackend, StatusBackend];
+  const live = {
+    ...status,
+    backends: [{ ...opus, ...pausedFor(180) }, { ...haiku, ...pausedFor(30) }, gpt],
+  };
+  const page = await openDashboard(t, { status: live });
+  const row = () => page.get('#usage .account[data-account="claude"]');
+  const note = "No model is ready. The first pause ends in 30 min.";
+  assert.equal(page.get(".status", row()).textContent, "Models paused");
+  assert.ok(row().textContent?.includes(note), "the row says when the first pause ends");
+  const other = page.get('#usage .account[data-account="openai"]');
+  assert.equal(page.get(".status", other).textContent, "Available");
+
+  live.backends = [{ ...opus, ...pausedFor(180) }, haiku, gpt];
+  mock.timers.tick(10_000);
+  await page.settled();
+  assert.equal(page.get(".status", row()).textContent, "Available");
+  assert.ok(!row().textContent?.includes("No model is ready"));
+});
+
 /** Two Copilot accounts read from GitHub: one with usage left, and one used up. */
 function copilotUsage(): Status {
   const read = {
