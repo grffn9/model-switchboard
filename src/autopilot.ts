@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import {
   existsSync,
   mkdirSync,
@@ -137,6 +138,12 @@ export interface Build {
    */
   noJudge?: string | null;
   /**
+   * The last verdict a model gave on its branch's work, earlier builds included, with the start of
+   * its findings: the next goal check is told it. Kept only while a build may still carry on from
+   * it, and never sent to the panel. `goalHash` says which goal it judged without keeping its text.
+   */
+  lastVerdict?: (Review & { goalHash: string }) | null;
+  /**
    * An issue update still to make, kept until GitHub takes it: the label to set ("" clears every
    * autopilot label), then the comment. Each is null once done.
    */
@@ -262,7 +269,7 @@ export interface AutopilotView {
 }
 
 /** A build as the panel shows it, with the tokens the ledger has for it. */
-export interface BuildEntry extends Build {
+export interface BuildEntry extends Omit<Build, "lastVerdict"> {
   /** Reported numbers only; null until a call of the build has been recorded. */
   tokens: TokenSummary | null;
 }
@@ -312,8 +319,6 @@ interface Run {
    * judged twice and a later check is told what changed since.
    */
   met: { diff: string; review: Review; sha: string } | null;
-  /** The last verdict a model gave, so the next check of the build is told what it found. */
-  last: Review | null;
   /**
    * What came of asking Copilot to review the pull request before it merges, for the build's
    * note; null until it has been asked, or found not to be worth asking. It's asked once a build.
@@ -542,6 +547,11 @@ export function nestHeadings(text: string, level: number): string {
 /** The issue's goal: what its first Goal section with anything in it says, or null. */
 export function goalOf(body: string): string | null {
   return goalSections(body.split(/\r?\n/)).find((section) => section.text)?.text ?? null;
+}
+
+/** Stands for a goal's text, so a saved verdict can tell whether the goal was edited since. */
+export function goalHash(goal: string): string {
+  return createHash("sha256").update(goal).digest("hex");
 }
 
 /** The issue's text without its Goal sections, which prompts give on their own. */
@@ -1071,7 +1081,7 @@ export function goalCheckPrompt(input: {
   diff: string;
   /** Changed files left out of the diff, which the judge is told about. */
   leftOut?: LeftOutFile[];
-  /** The last verdict on this build, met or not, whose findings the judge goes through again. */
+  /** The last verdict on this work, whose findings the judge goes through again. */
   previous?: Review | null;
   /**
    * The commit last judged to meet the goal, when the diff changed since, such as for Copilot's
@@ -1081,8 +1091,7 @@ export function goalCheckPrompt(input: {
 }): string {
   const { repo, issue, goal, checks, diff, leftOut = [], previous, metAt } = input;
   const background = withoutGoal(issue.body);
-  const earlier =
-    previous && (previous.verdict === "met" || previous.verdict === "unmet") ? previous : null;
+  const earlier = previous && previous.verdict !== "none" ? previous : null;
   return [
     `Check whether a pull request that an AI agent made meets its goal. The goal was agreed for GitHub issue #${issue.number} in ${repo}, and the issue is background.${checks.length ? ` The repo's checks (${quoted(checks)}) pass.` : ""}`,
     "",
@@ -1092,8 +1101,8 @@ export function goalCheckPrompt(input: {
     ...(earlier
       ? [
           "",
-          earlier.verdict === "met"
-            ? `An earlier check of this pull request, by ${earlier.reviewer ?? "another model"}, gave VERDICT: MET. For each of its findings, say whether it still holds.`
+          earlier.verdict !== "unmet"
+            ? `An earlier check of this pull request, by ${earlier.reviewer ?? "another model"}, gave VERDICT: ${earlier.verdict.toUpperCase()}. For each of its findings, say whether it still holds.`
             : `An earlier check of this pull request, by ${earlier.reviewer ?? "another model"}, gave VERDICT: NOT MET, and the agent was asked to fix what it found. For each of its findings, say whether it's met now.`,
           "Still judge every point of the goal against the whole diff, not only those findings. You may raise a finding the earlier check didn't, but only for a real bug or a point of the goal that isn't met.",
         ]
@@ -1459,6 +1468,10 @@ export class Autopilot {
         build.cleanup ||
         resumable(build),
     );
+    // Nothing is judged again after a verdict no build carries on from.
+    for (const build of this.saved.builds) {
+      if (!ACTIVE.includes(build.state) && !resumable(build)) delete build.lastVerdict;
+    }
     if (!this.deps.file) return;
     try {
       mkdirSync(path.dirname(this.deps.file), { recursive: true });
@@ -1554,7 +1567,9 @@ export class Autopilot {
     const rows = this.deps.ledger?.jobUsage(builds.map(buildJob)) ?? [];
     return builds.map((build) => {
       const job = buildJob(build);
-      return { ...build, tokens: summarize(rows.filter((row) => row.job === job)) };
+      const entry = { ...build, tokens: summarize(rows.filter((row) => row.job === job)) };
+      delete entry.lastVerdict;
+      return entry;
     });
   }
 
@@ -1891,7 +1906,8 @@ export class Autopilot {
   /** Turns down an issue whose ready label came from someone not allowed to start builds. */
   /**
    * A new record for the issue that keeps what the next build carries on from: the branch of
-   * the last build that left one to carry on from, why that build stopped, and who worked on it.
+   * the last build that left one to carry on from, why that build stopped, who worked on it, and
+   * the last verdict on it.
    */
   private fresh(info: RepoInfo, repo: AutopilotRepo, issue: Issue, now: number): Build {
     const build = this.blank(info, repo, issue, now);
@@ -1906,6 +1922,7 @@ export class Autopilot {
         handback: earlier.handback,
         models: [...earlier.models],
         builders: earlier.builders && [...earlier.builders],
+        lastVerdict: earlier.lastVerdict,
       });
     }
     return build;
@@ -2119,6 +2136,7 @@ export class Autopilot {
         Object.assign(build, {
           models: [],
           builders: [],
+          lastVerdict: null,
           prUrl: null,
           reuse: null,
           sessionId: null,
@@ -2160,7 +2178,6 @@ export class Autopilot {
         effort: null,
         round: 0,
         met: null,
-        last: null,
         copilot: null,
         ask: null,
         published: null,
@@ -3375,7 +3392,6 @@ export class Autopilot {
       const fits = diff.length + since.diff.length <= MAX_REVIEW_DIFF;
       metAt = { sha: run.met.sha, changes: fits ? since.diff : null };
     }
-    const previous = run.last;
     const prompt = goalCheckPrompt({
       repo: info.name,
       issue,
@@ -3383,7 +3399,7 @@ export class Autopilot {
       checks,
       diff,
       leftOut,
-      previous,
+      previous: this.previousVerdict(build, goal),
       metAt,
     });
     const answer = await this.ask(prompt, {
@@ -3392,15 +3408,26 @@ export class Autopilot {
       avoid: new Set(build.builders),
       tag: buildTag(build, "goal check"),
       // Asked first, so a fix is judged by the model that asked for it when it's free.
-      ...(previous?.backend && { prefer: previous.backend }),
+      ...(build.lastVerdict?.backend && { prefer: build.lastVerdict.backend }),
     });
     if ("why" in answer) {
       return { ...none(answer.why), askAgain: true, ...(answer.blocked && { blocked: true }) };
     }
     const review: Review = { ...answer.result, reviewer: answer.label, backend: answer.backend };
-    run.last = review;
+    const findings = head(review.findings, MAX_EARLIER_FINDINGS);
+    this.update(build, { lastVerdict: { ...review, findings, goalHash: goalHash(goal) } });
     if (review.verdict === "met") run.met = { diff, review, sha };
     return review;
+  }
+
+  /**
+   * The last verdict on the branch's work, for its next goal check, or null when the goal was
+   * edited since: its findings may be on points that are gone, which a judge shown only the new
+   * goal can't tell from ones that still count.
+   */
+  private previousVerdict(build: Build, goal: string): Review | null {
+    const { lastVerdict } = build;
+    return lastVerdict?.goalHash === goalHash(goal) ? lastVerdict : null;
   }
 
   /**
@@ -3422,7 +3449,16 @@ export class Autopilot {
         `origin/${info.base}...refs/heads/${build.branch}`,
       );
       const checks = repo.checks;
-      const prompt = goalCheckPrompt({ repo: info.name, issue, goal, checks, diff, leftOut });
+      const previous = this.previousVerdict(build, goal);
+      const prompt = goalCheckPrompt({
+        repo: info.name,
+        issue,
+        goal,
+        checks,
+        diff,
+        leftOut,
+        previous,
+      });
       const picked = await askable(
         this.deps.engine,
         prompt,
