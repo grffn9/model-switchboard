@@ -81,7 +81,24 @@ Install the [Codex CLI](https://github.com/openai/codex) (`npm install -g @opena
 
 Keep that sign-in in `auth.json`, where Codex puts it by default. The dashboard doesn't support one in your system's keyring, which is where Codex puts it when `cli_auth_credentials_store` in its `config.toml` is `keyring`, or `auto` with a keyring available. Chats ignore `config.toml`, so they look in `auth.json` and fail as signed out, and live usage reads only that file too; just agent runs in a folder still work. Set it to `file`, then run `codex login` again.
 
-The Codex card shows percent used of each plan window and your credit balance. Routing follows the plan windows only: once any window is used up, Codex is skipped until it resets, and a window running low counts as low however many credits are left. The dashboard never routes prompts just to spend credits; the Codex CLI can still spend them when you run it yourself.
+The Codex card shows percent used of each plan window and your credit balance. Routing follows the plan windows only: once any window is used up, Codex is skipped until it resets, and a window running low counts as low however many credits are left. By default the dashboard never routes a prompt to a Codex account whose plan is used up, or that reports a balance and no plan window; the Codex CLI can still spend credits when you run it yourself.
+
+To let routing spend credits once the plan runs out, add `spendCredits: true` to the account's `liveUsage` in the config:
+
+```yaml
+codex:
+  label: ChatGPT (Codex)
+  kind: subscription
+  liveUsage: { source: codex, configDir: "${CODEX_HOME}", spendCredits: true }
+```
+
+With it on, and only while a plan window is used up and OpenAI reports credits left:
+
+- **Ranking:** Codex counts as having no quota left and ranks after every account that has some, so routing spends credits only when nothing else can take the prompt, or when you pick a Codex model yourself. Agent work already on Codex moves to another account too if it can.
+- **Visibility:** the Codex card reads **Spending credits**, the routing decision is tagged the same, and the decision model is told. The card shows the balance OpenAI reports and no cost per call, since OpenAI doesn't give one.
+- **Stopping:** Codex is skipped again as soon as the balance is gone or missing, or the latest usage read failed. **Pause** always wins.
+
+The setting decides which prompts are sent to Codex, not what happens inside a run: if a window runs out partway through one, Codex itself may carry on with credits, with the setting on or off. A plan last seen used up stays stopped while OpenAI can't be read, until its window resets. But if no usage has been read since the dashboard started, Codex counts as available, like any account with no numbers, and may then spend credits. Only Codex reports a credit balance, so the config is rejected if another provider's account sets `spendCredits`.
 
 Some Codex models also have a limit of their own, which the card lists under the model's name. When one is used up, only that model is skipped and Codex's other models stay routable; a "usage limit for {model}" error from the CLI likewise pauses only that model, not the whole account.
 

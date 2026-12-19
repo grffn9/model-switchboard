@@ -70,6 +70,26 @@ export function credentialNote(credential) {
     : `ant sign-in: ${credential.profile}`;
 }
 
+/** True when the account can take prompts: it has quota left, or routing may spend its credits. */
+const hasUsageLeft = (account) => account.headroom > 0 || account.credits === "spending";
+
+/** What routing does with a credit balance, to show beside it. */
+export function creditBalanceLabel(account) {
+  if (account.credits === "off") return "Credit balance, not used for routing";
+  if (account.credits === "spending" && !account.cooldownUntil) {
+    return "Credit balance, in use: the plan is used up";
+  }
+  return account.headroom <= 0 && account.liveError
+    ? "Credit balance, not used until it can be read again"
+    : "Credit balance, used once the plan runs out";
+}
+
+/** Says that prompts sent to the account spend credits, or null when none can right now. */
+export function creditNote(account) {
+  if (account.credits !== "spending" || account.cooldownUntil) return null;
+  return "No plan usage left: prompts sent here spend credits.";
+}
+
 /** True when the account has a backend set up here. */
 export function isSetUp(account, backends) {
   return backends.some((backend) => backend.account === account.id && backend.available);
@@ -86,7 +106,7 @@ export function usageGroups(accounts, backends) {
   for (const account of accounts) {
     if (!isSetUp(account, backends)) continue;
     const paused = account.cooldownReason === "Paused by you";
-    const gives = account.cooldownUntil ? paused : account.headroom > 0;
+    const gives = account.cooldownUntil ? paused : hasUsageLeft(account);
     (gives ? shown : usedUp).push(account);
   }
   return { shown, usedUp };
@@ -113,7 +133,7 @@ export function hasPausedModel(account, backends) {
  * account's own pause or used-up usage is what stops it, since a model's pause ending won't help.
  */
 export function modelsPausedUntil(account, backends) {
-  if (account.headroom <= 0 || !hasPausedModel(account, backends)) return null;
+  if (!hasUsageLeft(account) || !hasPausedModel(account, backends)) return null;
   const own = backends.filter((backend) => backend.account === account.id);
   if (own.some((backend) => backend.ready)) return null;
   const paused = own.filter((backend) => isModelPaused(backend, account));
@@ -126,8 +146,9 @@ export function accountStatus(account, backends) {
     return ["critical", account.cooldownReason === "Paused by you" ? "Paused" : "Blocked"];
   }
   if (!isSetUp(account, backends)) return ["off", "Not set up"];
-  if (account.headroom <= 0) return ["critical", "Limit reached"];
+  if (!hasUsageLeft(account)) return ["critical", "Limit reached"];
   if (modelsPausedUntil(account, backends)) return ["critical", "Models paused"];
+  if (account.credits === "spending") return ["warning", "Spending credits"];
   if (account.headroom < 0.2) return ["warning", "Running low"];
   return ["good", "Available"];
 }

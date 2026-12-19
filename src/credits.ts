@@ -1,0 +1,38 @@
+import { providerHeadroom } from "model-backends";
+import type { CreditUse, LimitUsage, LiveUsageSource } from "./types.ts";
+
+/** The providers that report a prepaid credit balance, which pays once a plan window is used up. */
+export const CREDIT_SOURCES: readonly LiveUsageSource[] = ["codex"];
+
+/**
+ * What an account's provider limits leave to route with. Headroom is plan quota only, so it is 0
+ * once a window is used up, whatever the balance. Credits are real money, so they are spent only
+ * when the account opted in and the latest read succeeded and shows some left. A missing, zero or
+ * unreadable balance, or one from before a failed read, counts as none.
+ */
+export function creditUse(
+  limits: LimitUsage[],
+  optedIn: boolean,
+  latestReadFailed: boolean,
+): { headroom: number; credits: CreditUse } {
+  const own = limits.filter((limit) => limit.model === undefined);
+  const balance = own.find((limit) => limit.window === "balance");
+  const hasPlanWindow = own.some((limit) => limit.window !== "balance");
+  // With a balance and no plan window, every call would spend credits, so no plan quota is left.
+  const headroom = balance && !hasPlanWindow ? 0 : providerHeadroom(limits);
+  if (!optedIn) return { headroom, credits: "off" };
+  const creditsLeft = !latestReadFailed && balance !== undefined && balance.limit > 0;
+  return { headroom, credits: headroom <= 0 && creditsLeft ? "spending" : "standby" };
+}
+
+/**
+ * When a used-up plan has quota again: once its last used-up window resets, or Infinity when the
+ * provider gave no reset time, so that only a new reading can tell.
+ */
+export function planBackAt(limits: LimitUsage[]): number {
+  const usedUp = limits.filter(
+    (limit) => limit.model === undefined && limit.window !== "balance" && limit.remaining <= 0,
+  );
+  if (!usedUp.length) return Infinity;
+  return Math.max(...usedUp.map((limit) => limit.resetsAt ?? Infinity));
+}

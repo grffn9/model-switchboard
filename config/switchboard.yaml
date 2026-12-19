@@ -8,7 +8,10 @@
 #            skips only that family's models.
 #   codex    percent of the plan's usage windows, any per-model limits, and the credit balance,
 #            with the ChatGPT sign-in in CODEX_HOME. Routing follows the windows; a model's own
-#            limit skips only that model; credits are never routed to.
+#            limit skips only that model. Credits are never spent unless you add
+#            spendCredits: true, beside source, on a Codex account. Once a window is used up, that
+#            account then stays routable on its credit balance, after every account with usage
+#            left. It stops when the balance is gone or can't be read. Off by default.
 #   antigravity  percent of each model group's 5-hour and weekly limits, from `agy usage` (agy
 #            1.5.22 or later). Each group's limits steer only its own models.
 # limits are caps YOU choose, such as a monthly API budget. The ledger counts only calls made
@@ -135,7 +138,7 @@ accounts:
   # ChatGPT, reached through Codex: ChatGPT has no API of its own for a subscription, and
   # Codex's ChatGPT sign-in is how its models run here. Plan usage and credits belong to the
   # sign-in in CODEX_HOME (~/.codex when unset); an API key never spends them. Routing skips Codex
-  # once a plan window is used up. The label names no plan: the card adds the one OpenAI reports.
+  # once a plan window is used up, unless liveUsage has spendCredits: true (see the top). The label names no plan: the card adds the one OpenAI reports.
   codex:
     label: ChatGPT (Codex)
     kind: subscription
@@ -608,7 +611,7 @@ backends:
   # them and says they retire from Codex on 2026-12-23, naming gpt-6.2-sol and gpt-6.1-terra as
   # their replacements. On a plan without some of these, a model the plan lacks is skipped for 6
   # hours and the prompt fails over. Runs spend plan usage; routing stops at the plan's limit
-  # rather than spending credits.
+  # rather than spending credits, unless the account sets spendCredits.
   # Each takes image input ("input_modalities" in the same list), sent with `codex exec --image`.
   # Vision is rated in line with the other skills, but Terra "excels at visual understanding".
   - <<: [*codex, *gpt-6-3-astra]

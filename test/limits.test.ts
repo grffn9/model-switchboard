@@ -4,6 +4,8 @@ import {
   accountName,
   accountStatus,
   costGapNote,
+  creditBalanceLabel,
+  creditNote,
   credentialNote,
   hasPausedModel,
   isModelPaused,
@@ -156,6 +158,43 @@ test("an account's own pause or used-up limit is shown over its models' pauses",
   for (const account of [yours, blocked, spent]) {
     assert.equal(modelsPausedUntil(account, [paused]), null);
   }
+});
+
+const spending = { ...roomy, headroom: 0, credits: "spending", liveError: null };
+
+test("an account spending credits stays in view and says so, unless it's paused", () => {
+  assert.deepEqual(accountStatus(spending, [ready]), ["warning", "Spending credits"]);
+  assert.match(creditNote(spending) ?? "", /prompts sent here spend credits/);
+  assert.deepEqual(usageGroups([spending], [ready]), { shown: [spending], usedUp: [] });
+  const yours = { ...spending, cooldownUntil: 2_000, cooldownReason: "Paused by you" };
+  assert.deepEqual(accountStatus(yours, [ready]), ["critical", "Paused"]);
+  assert.equal(creditNote(yours), null);
+  assert.deepEqual(accountStatus(spending, [paused]), ["critical", "Models paused"]);
+  for (const credits of ["off", "standby"]) {
+    const stopped = { ...spending, credits };
+    assert.deepEqual(accountStatus(stopped, [ready]), ["critical", "Limit reached"]);
+    assert.deepEqual(usageGroups([stopped], [ready]), { shown: [], usedUp: [stopped] });
+    assert.equal(creditNote(stopped), null);
+  }
+});
+
+test("a credit balance is labelled by what routing does with it", () => {
+  const standby = { ...roomy, credits: "standby", liveError: null };
+  assert.equal(
+    creditBalanceLabel({ ...standby, credits: "off" }),
+    "Credit balance, not used for routing",
+  );
+  assert.equal(creditBalanceLabel(standby), "Credit balance, used once the plan runs out");
+  assert.equal(creditBalanceLabel(spending), "Credit balance, in use: the plan is used up");
+  // A pause wins, so nothing is being spent meanwhile.
+  assert.equal(
+    creditBalanceLabel({ ...spending, cooldownUntil: 2_000 }),
+    creditBalanceLabel(standby),
+  );
+  assert.equal(
+    creditBalanceLabel({ ...standby, headroom: 0, liveError: "OpenAI returned HTTP 500" }),
+    "Credit balance, not used until it can be read again",
+  );
 });
 
 test("a group whose only model is paused stays listed, so the model can be resumed", () => {
