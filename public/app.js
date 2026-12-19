@@ -50,6 +50,7 @@ import {
   groupSessions,
   keepSelected,
   newSessionLabel,
+  selectRange,
   selectableIds,
   sessionsChanged,
   shouldReload,
@@ -1636,11 +1637,24 @@ function sessionItem(session) {
     row.setAttribute("aria-checked", String(state.selected.includes(session.id)));
     if (running) {
       row.setAttribute("aria-disabled", "true");
-      row.title = "Stop this session to delete it";
+      row.title = "Stop this session to archive or delete it";
     }
     row.prepend(el("span", "session-check"));
-    row.addEventListener("click", () => {
-      if (!running) toggleSelected(session.id);
+    row.addEventListener("mousedown", (event) => {
+      if (!event.shiftKey) return;
+      // Shift-click would select the page's text up to here. Stopping that stops focus too.
+      event.preventDefault();
+      row.focus();
+    });
+    row.addEventListener("click", (event) => {
+      if (event.shiftKey) selectRangeTo(session.id);
+      else if (!running) toggleSelected(session.id);
+    });
+    row.addEventListener("keydown", (event) => {
+      if (event.key !== " " || !event.shiftKey) return;
+      // Handled here, since the click a key press makes isn't sure to say Shift was held.
+      event.preventDefault();
+      selectRangeTo(session.id);
     });
     item.append(row);
     return item;
@@ -1676,10 +1690,11 @@ async function deleteSession(session) {
   }
 }
 
-/** Starts or stops picking sessions to delete together. Stopping clears the ticks. */
+/** Starts or stops picking sessions to archive or delete together. Stopping clears the ticks. */
 function setSelecting(on) {
   state.selecting = on;
   state.selected = [];
+  $("select-result").textContent = "";
   renderSessions();
   if (on) {
     const first = $("session-list").querySelector(".session-row:not([aria-disabled])");
@@ -1696,32 +1711,65 @@ function toggleSelected(id) {
   renderSessions();
 }
 
+/** Ticks the rows from the last one ticked to this one, for Shift-click and Shift+Space. */
+function selectRangeTo(id) {
+  state.selected = selectRange(shownSessions(), state.selected, id);
+  renderSessions();
+}
+
 /** The sessions the sidebar shows on screen now, which are all a selection can hold. */
 function shownSessions() {
   const query = $("session-filter").value.trim();
   return visibleSessions(state.sessions, query, state.showArchived, collapsed);
 }
 
-/** Ticks every session on screen that can be deleted, or clears them if all are ticked. */
+/** Ticks every session on screen that can be archived or deleted, or clears them if all are ticked. */
 function selectAll() {
   const all = selectableIds(shownSessions());
   state.selected = state.selected.length === all.length ? [] : all;
   renderSessions();
 }
 
-async function deleteSelected() {
-  const chosen = state.sessions.filter((session) => state.selected.includes(session.id));
-  if (!chosen.length || !confirm(deleteManyPrompt(chosen))) return;
+const SELECTION_DONE = { archive: "Archived", restore: "Restored", delete: "Deleted" };
+
+function selectedSessions() {
+  return state.sessions.filter((session) => state.selected.includes(session.id));
+}
+
+/**
+ * Archives, restores or deletes the ticked sessions together, then stops selecting and says what
+ * was done. If the server refuses, none were changed and the ticks are kept.
+ * @param {"archive" | "restore" | "delete"} action
+ */
+async function changeSelected(action, chosen) {
   try {
-    await api("/api/sessions/delete", { ids: chosen.map((session) => session.id) });
-    if (chosen.some((session) => session.id === state.activeId)) newSession();
+    await api(`/api/sessions/${action}`, { ids: chosen.map((session) => session.id) });
+    if (action !== "restore" && chosen.some((session) => session.id === state.activeId)) {
+      newSession();
+    }
     state.selecting = false;
     state.selected = [];
     await refreshSessions();
-    $("select-sessions").focus();
+    // Select is disabled when that emptied the list.
+    $($("select-sessions").disabled ? "new-session" : "select-sessions").focus();
+    const count = `${chosen.length} session${chosen.length === 1 ? "" : "s"}`;
+    // For screen readers: the list shows the rest. The composer's status line may be saying how a
+    // run is going or why the open session is read-only.
+    $("select-result").textContent = `${SELECTION_DONE[action]} ${count}`;
   } catch (error) {
     showStatusError(error);
   }
+}
+
+function deleteSelected() {
+  const chosen = selectedSessions();
+  if (chosen.length && confirm(deleteManyPrompt(chosen))) changeSelected("delete", chosen);
+}
+
+/** Archives the ticked sessions, or restores them in the Archived view. */
+function archiveSelected() {
+  const chosen = selectedSessions();
+  if (chosen.length) changeSelected(state.showArchived ? "restore" : "archive", chosen);
 }
 
 /** The Select button and the bar it opens, which say how many are ticked. */
@@ -1733,6 +1781,8 @@ function renderSelectBar(shown) {
   $("select-count").textContent = `${state.selected.length} selected`;
   $("select-all").textContent = all.length && state.selected.length === all.length ? "None" : "All";
   $("select-all").disabled = !all.length;
+  $("archive-selected").textContent = state.showArchived ? "Restore" : "Archive";
+  $("archive-selected").disabled = !state.selected.length;
   $("delete-selected").disabled = !state.selected.length;
 }
 
@@ -2217,6 +2267,7 @@ $("session-filter").addEventListener("input", renderSessions);
 $("select-sessions").addEventListener("click", () => setSelecting(true));
 $("select-done").addEventListener("click", () => setSelecting(false));
 $("select-all").addEventListener("click", selectAll);
+$("archive-selected").addEventListener("click", archiveSelected);
 $("delete-selected").addEventListener("click", deleteSelected);
 // Escape leaves selecting from the list or its bar; in the filter box it still clears the text.
 for (const id of ["session-list", "select-bar"]) {

@@ -417,6 +417,52 @@ test("several sessions can be deleted in one request, and a running one stops it
   }
 });
 
+test("several sessions can be archived or restored in one request, and a running one stops it", async () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "switchboard-roots-"));
+  const { call, release, sessions, close } = await sessionServer(dir);
+  try {
+    const create = async () => String((await call("POST", "/api/sessions", {})).body.id);
+    const [a, b, c] = [await create(), await create(), await create()];
+    const archived = async () => {
+      const listed = (await call("GET", "/api/sessions")).body.sessions as {
+        id: string;
+        archived: boolean;
+      }[];
+      return [a, b, c].filter((id) => listed.find((session) => session.id === id)?.archived);
+    };
+    const shelved = await call("POST", "/api/sessions/archive", { ids: [a, b] });
+    assert.deepEqual([shelved.status, shelved.body], [200, { ok: true }]);
+    assert.deepEqual(await archived(), [a, b]);
+    const restored = await call("POST", "/api/sessions/restore", { ids: [a] });
+    assert.deepEqual([restored.status, restored.body], [200, { ok: true }]);
+    assert.deepEqual(await archived(), [b]);
+
+    for (const route of ["/api/sessions/archive", "/api/sessions/restore"]) {
+      for (const body of [{}, { ids: [] }, { ids: "x" }, { ids: [5] }]) {
+        assert.equal((await call("POST", route, body)).status, 400);
+      }
+      assert.equal((await call("POST", route, { ids: ["nope"] })).status, 404);
+    }
+
+    await call("POST", `/api/sessions/${c}/messages`, { text: "hi" });
+    const refused = await call("POST", "/api/sessions/archive", { ids: [a, c] });
+    assert.equal(refused.status, 409);
+    assert.equal(refused.body.error, "Stop the running sessions before archiving them");
+    assert.equal(
+      (await call("POST", "/api/sessions/restore", { ids: [b, c] })).status,
+      409,
+      "restoring is refused too",
+    );
+    assert.deepEqual(await archived(), [b]);
+    release();
+    await sessions.idle();
+  } finally {
+    release();
+    await close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("a session can be renamed, archived and restored over the API", async () => {
   const dir = mkdtempSync(path.join(os.tmpdir(), "switchboard-roots-"));
   const { call, release, sessions, close } = await sessionServer(dir);

@@ -399,6 +399,79 @@ test("an archived session stays saved and marked as archived until it is restore
   assert.equal(new SessionStore(engine, dir).get(session.id).archived, false);
 });
 
+test("several sessions can be archived and restored at once, and stay that way when saved", () => {
+  const dir = tempDir("switchboard-sessions-");
+  const { engine } = setup({ api: replies("ok") });
+  const store = new SessionStore(engine, dir);
+  const [a, b, c] = [store.create(null), store.create(null), store.create(null)];
+  /** Which of the three are archived, in this store and in one that loads the saved files. */
+  const archived = () =>
+    [store, new SessionStore(engine, dir)].map((from) =>
+      [a, b, c].map(({ id }) => from.get(id).archived),
+    );
+  store.setArchivedMany([a.id, c.id], true);
+  assert.deepEqual(archived(), [
+    [true, false, true],
+    [true, false, true],
+  ]);
+  store.setArchivedMany([a.id, c.id], false);
+  assert.deepEqual(archived(), [
+    [false, false, false],
+    [false, false, false],
+  ]);
+});
+
+test("archiving or restoring several sessions changes none if one is running or unknown", async () => {
+  const { script, release } = gated();
+  const { store } = setup({ api: script });
+  const [idle, shelved, busy] = [store.create(null), store.create(null), store.create(null)];
+  store.setArchived(shelved.id, true);
+  store.send(busy.id, { text: "go" });
+  const refusal = (ids: string[], archived: boolean) => {
+    try {
+      store.setArchivedMany(ids, archived);
+      return "allowed";
+    } catch (error) {
+      assert.ok(error instanceof SessionError);
+      return `${error.status} ${error.message}`;
+    }
+  };
+  // The one that stops it comes last, so a change made before the check would show.
+  assert.deepEqual(
+    [
+      refusal([idle.id, busy.id], true),
+      refusal([shelved.id, busy.id], false),
+      refusal([busy.id], true),
+      refusal([idle.id, "nope"], true),
+      refusal([shelved.id, "nope"], false),
+    ],
+    [
+      "409 Stop the running sessions before archiving them",
+      "409 Stop the running sessions before restoring them",
+      "409 Stop this session before archiving it",
+      "404 Session not found",
+      "404 Session not found",
+    ],
+  );
+  assert.equal(store.get(idle.id).archived, false);
+  assert.equal(store.get(shelved.id).archived, true);
+  release();
+  await store.idle();
+});
+
+test("a session autopilot holds is archived with the rest, as it is on its own", () => {
+  const { store } = setup({});
+  const [held, other] = [store.create(null), store.create(null)];
+  store.hold(held.id, "Autopilot is building here.");
+  store.setArchived(held.id, true);
+  store.setArchived(held.id, false);
+  store.setArchivedMany([held.id, other.id], true);
+  assert.deepEqual(
+    store.list().map((session) => session.archived),
+    [true, true],
+  );
+});
+
 test("sessions saved before archiving existed load as not archived", () => {
   const dir = tempDir("switchboard-sessions-");
   const { engine } = setup({});

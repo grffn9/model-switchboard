@@ -8,6 +8,7 @@ import {
   groupSessions,
   keepSelected,
   newSessionLabel,
+  selectRange,
   selectableIds,
   sessionsChanged,
   shouldReload,
@@ -217,6 +218,51 @@ test("a selection keeps only sessions still shown and not running", () => {
   // "d" is archived, so not in this view; "b" started running; "gone" was deleted elsewhere.
   assert.deepEqual(keepSelected(["c", "b", "d", "gone", "a"], shown), ["c", "a"]);
   assert.deepEqual(keepSelected([], shown), []);
+});
+
+// Ranges. The list is newest first, so the groups' sessions are mixed: on screen, "app" holds
+// a, c and e, then Chats holds b and d.
+const MIXED = [
+  entry("a", APP),
+  entry("b", null),
+  entry("c", APP),
+  entry("d", null),
+  entry("e", APP),
+];
+
+test("a range runs from the last ticked row to this one, in the order on screen", () => {
+  assert.deepEqual(selectRange(MIXED, ["c"], "b"), ["c", "e", "b"], "down, across folders");
+  assert.deepEqual(selectRange(MIXED, ["b"], "c"), ["b", "e", "c"], "up");
+  // "e" was ticked after "a", so it is where the range starts.
+  assert.deepEqual(selectRange(MIXED, ["a", "e"], "d"), ["a", "e", "b", "d"]);
+});
+
+test("a range ends on the row picked, so the next range carries on from there", () => {
+  const first = selectRange(MIXED, ["e"], "a");
+  assert.deepEqual(first, ["e", "c", "a"]);
+  assert.deepEqual(selectRange(MIXED, first, "c"), ["e", "a", "c"]);
+});
+
+test("a range skips running sessions, and can't end on one", () => {
+  const list = [entry("a", APP), entry("b", APP, "running"), entry("c", APP)];
+  assert.deepEqual(selectRange(list, ["a"], "c"), ["a", "c"]);
+  assert.deepEqual(selectRange(list, ["a"], "b"), ["a"]);
+  assert.deepEqual(selectRange(list, [], "b"), []);
+});
+
+test("with no row ticked, a range is just the row picked", () => {
+  assert.deepEqual(selectRange(MIXED, [], "c"), ["c"]);
+});
+
+test("a range starts from the last ticked row still on screen, never from one that left it", () => {
+  // "gone" was filtered out, folded away or is in the other view.
+  assert.deepEqual(selectRange(MIXED, ["a", "gone"], "e"), ["a", "c", "e"]);
+  assert.deepEqual(selectRange(MIXED, ["gone"], "e"), ["e"]);
+});
+
+test("a range only ever ticks: one ending on a ticked row fills the gap and keeps it ticked", () => {
+  assert.deepEqual(selectRange(MIXED, ["e", "a"], "e"), ["a", "c", "e"]);
+  assert.deepEqual(selectRange(MIXED, ["c"], "c"), ["c"]);
 });
 
 test("deleting one selected session names it, and several are counted", () => {
