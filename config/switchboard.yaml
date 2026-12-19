@@ -185,8 +185,12 @@ templates:
   # Effort levels per model family, from each provider's docs as of 2026-11.
   claude-efforts: &claude-efforts [low, medium, high, xhigh, max]
   claude-4-6-efforts: &claude-4-6-efforts [low, medium, high, max]
-  # Copilot's model catalog lists these for its GPT models.
+  # GPT models on the OpenAI API. Copilot and Codex backends set their own levels.
   gpt-efforts: &gpt-efforts [low, medium, high, xhigh]
+  # GPT models on Copilot: supportedReasoningEfforts in GitHub's model catalog for the signed-in
+  # account, read 2026-12-18 (see the Copilot backends).
+  copilot-efforts: &copilot-efforts [low, medium, high, xhigh, max]
+  copilot-none-efforts: &copilot-none-efforts [none, low, medium, high, xhigh, max]
   gemini-efforts: &gemini-efforts [low, medium, high]
   gemini-xhigh-efforts: &gemini-xhigh-efforts [low, medium, high, xhigh]
   gemini-lite-efforts: &gemini-lite-efforts [minimal, low, medium, high]
@@ -344,8 +348,8 @@ templates:
     model: claude-haiku-4-5
     speed: 9
     skills: &haiku-4-5-skills { chat: 6, code: 6, reasoning: 5, writing: 6, summarize: 7 }
-  # GPT models that Copilot, Codex or the OpenAI API offer, at the effort levels Copilot lists.
-  # Codex backends take Codex's own levels from the codex template.
+  # GPT models that Copilot, Codex or the OpenAI API offer, at the levels used for the OpenAI API.
+  # Codex backends take Codex's own levels from the codex template, and Copilot backends set theirs.
   # Ratings follow OpenAI's own words in Codex's model catalog (`codex debug models --bundled`,
   # CLI 0.172.0, quoted above each model) and its API prices per million tokens (2026-11-25):
   # Astra is the capable, slower model and Sol the fast everyday one, and a "previous
@@ -483,88 +487,112 @@ templates:
 
 backends:
   # GitHub Copilot: every model in `copilot help config`. Model ids use dots.
+  # efforts are the supportedReasoningEfforts in GitHub's model catalog for the signed-in account,
+  # read 2026-12-18 with listModels() in the Copilot SDK (@microsoft/copilot-sdk 2.0.16); the CLI's
+  # own list (`copilot --acp`, CLI 1.0.122) gives the same. "efforts: []" marks a model with no
+  # entry in that catalog, so its levels aren't known and it runs at its default.
   - <<: [*copilot, *gpt-6-2-sol]
     id: copilot-gpt-6.2-sol
     label: Copilot · GPT-6.2 Sol
+    efforts: *copilot-efforts
   - <<: [*copilot, *gpt-6-2-astra]
     id: copilot-gpt-6.2-astra
     label: Copilot · GPT-6.2 Astra
+    efforts: *copilot-efforts
   - <<: [*copilot, *gpt-6-1-sol]
     id: copilot-gpt-6.1-sol
     label: Copilot · GPT-6.1 Sol
+    efforts: *copilot-efforts
   - <<: [*copilot, *gpt-6-1-terra]
     id: copilot-gpt-6.1-terra
     label: Copilot · GPT-6.1 Terra
+    efforts: *copilot-efforts
   - <<: [*copilot, *gpt-6-sol]
     id: copilot-gpt-6-sol
     label: Copilot · GPT-6 Sol
+    efforts: *copilot-none-efforts
   - <<: [*copilot, *gpt-6-astra]
     id: copilot-gpt-6-astra
     label: Copilot · GPT-6 Astra
+    efforts: *copilot-efforts
   - <<: [*copilot, *gpt-6-luna]
     id: copilot-gpt-6-luna
     label: Copilot · GPT-6 Luna
+    efforts: *copilot-none-efforts
   - <<: [*copilot, *gpt-5-6-sol]
     id: copilot-gpt-5.6-sol
     label: Copilot · GPT-5.6 Sol
+    efforts: *copilot-none-efforts
   - <<: [*copilot, *gpt-5-6-terra]
     id: copilot-gpt-5.6-terra
     label: Copilot · GPT-5.6 Terra
+    efforts: []
   - <<: [*copilot, *gpt-5-6-luna]
     id: copilot-gpt-5.6-luna
     label: Copilot · GPT-5.6 Luna
+    efforts: *copilot-none-efforts
   - <<: *copilot
     id: copilot-gpt-5.3-codex
     label: Copilot · GPT-5.3-Codex
     model: gpt-5.3-codex
-    efforts: *gpt-efforts
+    efforts: [low, medium, high, xhigh]
     speed: 6
     skills: { chat: 5, code: 8, reasoning: 7, writing: 4, summarize: 6 }
   - <<: [*copilot, *fable-5-2]
     id: copilot-claude-fable-5.2
     label: Copilot · Claude Fable 5.2
     model: claude-fable-5.2
+    efforts: []
   - <<: [*copilot, *fable-5-1]
     id: copilot-claude-fable-5.1
     label: Copilot · Claude Fable 5.1
     model: claude-fable-5.1
+    efforts: []
   - <<: [*copilot, *fable-5]
     id: copilot-claude-fable-5
     label: Copilot · Claude Fable 5
     model: claude-fable-5
+    efforts: []
   - <<: [*copilot, *opus-5-5]
     id: copilot-claude-opus-5.5
     label: Copilot · Claude Opus 5.5
     model: claude-opus-5.5
+    efforts: []
   - <<: [*copilot, *opus-5]
     id: copilot-claude-opus-5
     label: Copilot · Claude Opus 5
     model: claude-opus-5
+    efforts: []
   - <<: [*copilot, *opus-4-8]
     id: copilot-claude-opus-4.8
     label: Copilot · Claude Opus 4.8
     model: claude-opus-4.8
+    efforts: []
   - <<: [*copilot, *sonnet-5-5]
     id: copilot-claude-sonnet-5.5
     label: Copilot · Claude Sonnet 5.5
     model: claude-sonnet-5.5
+    efforts: []
   - <<: [*copilot, *sonnet-5]
     id: copilot-claude-sonnet-5
     label: Copilot · Claude Sonnet 5
     model: claude-sonnet-5
+    efforts: []
   - <<: [*copilot, *sonnet-4-6]
     id: copilot-claude-sonnet-4.6
     label: Copilot · Claude Sonnet 4.6
     model: claude-sonnet-4.6
+    efforts: []
   - <<: [*copilot, *haiku-5-5]
     id: copilot-claude-haiku-5.5
     label: Copilot · Claude Haiku 5.5
     model: claude-haiku-5.5
+    efforts: []
   - <<: [*copilot, *haiku-4-5]
     id: copilot-claude-haiku-4.5
     label: Copilot · Claude Haiku 4.5
     model: claude-haiku-4.5
-  # Fast mode takes no effort setting.
+    efforts: []
   - <<: [*copilot, *opus-4-8]
     id: copilot-claude-opus-4.8-fast
     label: Copilot · Claude Opus 4.8 Fast
@@ -574,10 +602,11 @@ backends:
   - <<: [*copilot, *gemini-4-carbon]
     id: copilot-gemini-4-carbon
     label: Copilot · Gemini 4 Carbon
+    efforts: []
   - <<: [*copilot, *gemini-4-argon]
     id: copilot-gemini-4-argon
     label: Copilot · Gemini 4 Argon
-  # Copilot lists no effort setting for these.
+    efforts: []
   - <<: [*copilot, *gemini-3-8-flash]
     id: copilot-gemini-3.8-flash
     label: Copilot · Gemini 3.8 Flash
@@ -586,22 +615,25 @@ backends:
     id: copilot-mai-code-1.1-flash
     label: Copilot · MAI-Code-1.1-Flash
     model: mai-code-1.1-flash
+    efforts: []
     speed: 9
     skills: { chat: 5, code: 6, reasoning: 5, writing: 5, summarize: 6 }
   - <<: [*copilot, *grok-4-7]
     id: copilot-grok-4.7
     label: Copilot · Grok 4.7
+    efforts: [low, medium, high, xhigh]
   - <<: *copilot
     id: copilot-grok-4.6
     label: Copilot · Grok 4.6
     model: grok-4.6
+    efforts: []
     speed: 6
     skills: { chat: 7, code: 8, reasoning: 8, writing: 7, summarize: 7 }
   - <<: *copilot
     id: copilot-kimi-k3
     label: Copilot · Kimi K3
     model: kimi-k3
-    efforts: [low, medium, high]
+    efforts: []
     speed: 6
     skills: { chat: 8, code: 9, reasoning: 8, writing: 7, summarize: 8 }
 
