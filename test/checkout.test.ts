@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { after, test } from "node:test";
-import { mainCheckoutRoot } from "../src/checkout.ts";
+import { findMainCheckoutRoot, mainCheckoutRoot } from "../src/checkout.ts";
 
 // realpath, so a short (8.3) temp path on Windows matches the long one git prints.
 const base = realpathSync.native(mkdtempSync(path.join(os.tmpdir(), "switchboard-checkout-")));
@@ -86,5 +86,42 @@ test("git that is stopped before it answers is an error, not a sign there is no 
   assert.throws(
     () => mainCheckoutRoot(worktree, killed),
     (error: Error) => error.message.includes(worktree),
+  );
+});
+
+test("the lookup that doesn't block finds the same main checkout", async () => {
+  assert.equal(await findMainCheckoutRoot(main), main);
+  assert.equal(await findMainCheckoutRoot(worktree), main);
+  const plain = path.join(base, "plain-async");
+  mkdirSync(plain);
+  const env = { ...process.env, GIT_CEILING_DIRECTORIES: base };
+  assert.equal(await findMainCheckoutRoot(plain, undefined, env), plain);
+});
+
+test("other work goes on while git is asked for the main checkout", async () => {
+  let ranMeanwhile = false;
+  setImmediate(() => {
+    ranMeanwhile = true;
+  });
+  // A lookup that held the event loop would finish before the callback above had its turn.
+  assert.equal(await findMainCheckoutRoot(worktree), main);
+  assert.equal(ranMeanwhile, true);
+});
+
+test("the lookup that doesn't block reads git's answers as the blocking one does", async () => {
+  const fails = (error: object) => () => Promise.reject(Object.assign(new Error("git"), error));
+  assert.equal(await findMainCheckoutRoot(worktree, fails({ code: "ENOENT" })), worktree);
+  assert.equal(await findMainCheckoutRoot(worktree, fails({ status: 128 })), worktree);
+  assert.equal(
+    await findMainCheckoutRoot(worktree, () => Promise.resolve(path.join(base, "bare.git"))),
+    worktree,
+  );
+  await assert.rejects(
+    findMainCheckoutRoot(worktree, fails({ code: "ETIMEDOUT", status: null })),
+    (error: Error) => error.message.includes(worktree) && /in time/.test(error.message),
+  );
+  await assert.rejects(
+    findMainCheckoutRoot(worktree, fails({ signal: "SIGKILL", status: null })),
+    (error: Error) => error.message.includes(worktree) && /failed/.test(error.message),
   );
 });

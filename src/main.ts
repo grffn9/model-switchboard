@@ -14,7 +14,14 @@ import { Autopilot } from "./autopilot.ts";
 import { CallEfforts } from "./call-efforts.ts";
 import { credentialLine } from "./claude-credentials.ts";
 import { execText, gitInTurn, shellCheck } from "./commands.ts";
-import { checkoutRoot, ConfigError, loadConfig, REPO_ROOT, USER_ROOT } from "./config.ts";
+import {
+  checkoutRoot,
+  ConfigError,
+  loadConfig,
+  loadConfigAsync,
+  REPO_ROOT,
+  USER_ROOT,
+} from "./config.ts";
 import { Engine } from "./engine.ts";
 import { EnvFile } from "./env-file.ts";
 import { PriceList } from "./pricing.ts";
@@ -24,6 +31,7 @@ import { INSTALL_ROOT } from "./installed/root.ts";
 import { updatesOn, Updater } from "./installed/update.ts";
 import { pathRefresher } from "./installed/user-path.ts";
 import { McpHub } from "./mcp.ts";
+import { ProviderModelLists } from "./model-lists.ts";
 import { openBrowser, shouldOpenBrowser } from "./open-browser.ts";
 import { createServer } from "./server.ts";
 import { SessionStore } from "./sessions.ts";
@@ -68,7 +76,8 @@ async function main(): Promise<void> {
   // Reads ARTIFICIAL_ANALYSIS_API_KEY on each refresh, so a key added later needs no restart.
   const benchmarks = new Benchmarks();
   // Each provider's own model list, read hourly, so new models appear without editing the config.
-  const modelLists = new ModelLists(defaultListers());
+  // Ollama and LM Studio are asked every 15 seconds, so models you pull there show up at once.
+  const modelLists = new ProviderModelLists(new ModelLists(defaultListers()));
   // Ollama, LM Studio and the like: usable only while they run.
   const localServers = new LocalServers();
   const engine = new Engine({
@@ -94,7 +103,7 @@ async function main(): Promise<void> {
       process.env,
       path.join(REPO_ROOT, ".env.example"),
     ),
-    loadConfig: () => loadConfig(),
+    loadConfig: () => loadConfigAsync(),
     env: process.env,
     hasCommand: (command) => findCommand(command) !== null,
     platform: process.platform,

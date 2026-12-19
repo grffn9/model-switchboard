@@ -27,7 +27,7 @@ import {
   slugify,
   taggedReply,
 } from "./autopilot.ts";
-import { mainCheckoutRoot } from "./checkout.ts";
+import { findMainCheckoutRoot } from "./checkout.ts";
 import { ExecError } from "./commands.ts";
 import type { CheckOutcome, Exec, RunCheck } from "./commands.ts";
 import type { Engine } from "./engine.ts";
@@ -317,6 +317,8 @@ export interface OrchestratorDeps {
    * merge there could change the rules autopilot runs by.
    */
   ownFolder?: string;
+  /** Finds the main checkout of the repo a folder is in. findMainCheckoutRoot if unset. */
+  findCheckout?: (folder: string) => Promise<string>;
 }
 
 /**
@@ -1175,11 +1177,14 @@ export class Orchestrator {
     return this.apps.find((app) => app.step !== "draft" && sameFolder(app.folder, folder));
   }
 
-  /** The main checkout of a repo of yours that an app can be built in. */
-  private ownRepo(folder: unknown): string {
+  /**
+   * The main checkout of a repo of yours that an app can be built in. Git may be slow to answer,
+   * so this doesn't hold up other requests while it waits.
+   */
+  private async ownRepo(folder: unknown): Promise<string> {
     const found = firstExistingFolder([folder]);
     if (!found) throw new AppError(400, "Give the full path of a folder that exists");
-    const root = mainCheckoutRoot(found);
+    const root = await (this.deps.findCheckout ?? findMainCheckoutRoot)(found);
     if (!existsSync(path.join(root, ".git"))) {
       throw new AppError(400, `${found} isn't in a git repo`);
     }
@@ -1207,15 +1212,23 @@ export class Orchestrator {
     return charter;
   }
 
-  /** The id and folder of an app with this name, taken by neither another app nor a folder. */
+  /** The repo of yours that `folder` names, or null for a new one. */
+  private async repoFor(folder: unknown): Promise<string | null> {
+    return folder === undefined || folder === null ? null : this.ownRepo(folder);
+  }
+
+  /**
+   * The id and folder of an app with this name, taken by neither another app nor a folder. `repo`
+   * is repoFor's answer, worked out first so nothing changes between this check and its use.
+   */
   private place(
     name: string,
-    folder: unknown,
+    repo: string | null,
     self?: App,
   ): Pick<App, "id" | "folder"> & { existing: boolean } {
     const id = slugify(name);
-    const existing = folder !== undefined && folder !== null;
-    const where = existing ? this.ownRepo(folder) : path.join(this.deps.config.folder, id);
+    const existing = repo !== null;
+    const where = repo ?? path.join(this.deps.config.folder, id);
     const taken = this.apps.some((app) => app !== self && app.id === id);
     if (taken || (!existing && existsSync(where))) {
       throw new AppError(409, `There is already a folder or app called ${id}`);
@@ -1227,12 +1240,13 @@ export class Orchestrator {
    * Starts an app from your charter, or with `draft` only saves it for you to go on with. With
    * `folder`, the app is built in the repo of yours there instead of a new one.
    */
-  create(input: AppInput & { draft?: unknown }): AppsView {
+  async create(input: AppInput & { draft?: unknown }): Promise<AppsView> {
     const { name, charter } = this.readInput(input);
     if (!charter && !input.draft) throw new AppError(400, "Write the app's charter");
+    const repo = await this.repoFor(input.folder);
     const now = this.now();
     const app: App = {
-      ...this.place(name, input.folder),
+      ...this.place(name, repo),
       name,
       repo: null,
       url: null,
@@ -1255,7 +1269,7 @@ export class Orchestrator {
       createdAt: now,
       updatedAt: now,
     };
-    if (!input.draft) this.begin(app);
+    if (!input.draft) this.begin(app, repo);
     this.apps.unshift(app);
     this.save();
     this.tick();
@@ -1266,11 +1280,10 @@ export class Orchestrator {
    * Takes a draft to its first step, with nothing made until that runs but a new app's folder:
    * one for its repo under the apps folder, with the charter in it.
    */
-  private begin(app: App): void {
+  private begin(app: App, repo: string | null): void {
     const { charter } = app;
     if (!charter) throw new AppError(400, "Write the app's charter");
-    // Looked at again, since a draft may have waited a while.
-    Object.assign(app, this.place(app.name, app.existing ? app.folder : null, app));
+    Object.assign(app, this.place(app.name, repo, app));
     const other = this.builtIn(app.folder);
     if (other) {
       throw new AppError(409, `${other.name} is built in that repo: remove it from the list first`);
@@ -1300,10 +1313,16 @@ export class Orchestrator {
    * Saves a draft's name, charter and repo. Its id follows its name, so the view comes with the
    * id it has now. `was` is the draft you changed, so what another tab saved since isn't lost.
    */
-  saveDraft(id: string, input: AppInput & { was?: unknown }): AppsView & { id: string } {
-    const app = this.findDraft(id);
+  async saveDraft(
+    id: string,
+    input: AppInput & { was?: unknown },
+  ): Promise<AppsView & { id: string }> {
+    this.findDraft(id);
     const { name, charter } = this.readInput(input);
-    const place = this.place(name, input.folder, app);
+    const repo = await this.repoFor(input.folder);
+    // Found again, since it may have been started or removed while git answered.
+    const app = this.findDraft(id);
+    const place = this.place(name, repo, app);
     if (!this.unchanged(app, input.was)) {
       throw new AppError(
         409,
@@ -1326,9 +1345,17 @@ export class Orchestrator {
   }
 
   /** Starts a draft. */
-  startDraft(id: string): AppsView {
+  async startDraft(id: string): Promise<AppsView> {
+    const draft = this.findDraft(id);
+    const { existing, folder } = draft;
+    // Looked at again, since a draft may have waited a while.
+    const repo = await this.repoFor(existing ? folder : null);
+    // Found again, since it may have been saved, started or removed while git answered.
     const app = this.findDraft(id);
-    this.begin(app);
+    if (app !== draft || app.existing !== existing || app.folder !== folder) {
+      throw new AppError(409, "This draft changed while it was starting: try again");
+    }
+    this.begin(app, repo);
     this.update(app, {});
     this.tick();
     return this.view();

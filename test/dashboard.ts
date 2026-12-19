@@ -87,6 +87,10 @@ export class Dashboard {
   private readonly requests: SentRequest[] = [];
   private readonly unstubbed: string[] = [];
   private readonly options: DashboardOptions;
+  /** What the page asked with confirm(), oldest first. */
+  readonly asked: string[] = [];
+  /** How confirm() is answered: true for OK. Cancel unless a test says otherwise. */
+  confirmAnswer = false;
 
   constructor(window: Window, options: DashboardOptions) {
     this.window = window;
@@ -108,6 +112,12 @@ export class Dashboard {
     }
     const reply = route(body, init.signal ?? undefined);
     return reply instanceof Response ? reply : Response.json(reply);
+  };
+
+  /** Stands in for the browser's confirm: notes the question and answers with confirmAnswer. */
+  readonly confirm = (message: string): boolean => {
+    this.asked.push(message);
+    return this.confirmAnswer;
   };
 
   private pageRoute(key: string): Route | undefined {
@@ -174,6 +184,35 @@ export class Dashboard {
   }
 }
 
+/**
+ * happy-dom 21 has no popovers, so each one on the page gets the parts app.js uses: showPopover,
+ * hidePopover, a :popover-open that matches while it is shown, and the toggle event.
+ */
+function standInForPopovers(window: Window): void {
+  for (const popover of window.document.querySelectorAll("[popover]")) {
+    let open = false;
+    const matches = popover.matches.bind(popover);
+    const toggle = (show: boolean) => {
+      open = show;
+      const states = show
+        ? { oldState: "closed", newState: "open" }
+        : { oldState: "open", newState: "closed" };
+      popover.dispatchEvent(Object.assign(new window.Event("toggle"), states));
+    };
+    Object.assign(popover, {
+      matches: (selector: string) => (selector === ":popover-open" ? open : matches(selector)),
+      showPopover: () => {
+        // As in a browser, showing a popover that is already open is a mistake.
+        if (open) throw new window.DOMException("The popover is already open", "InvalidStateError");
+        toggle(true);
+      },
+      hidePopover: () => {
+        if (open) toggle(false);
+      },
+    });
+  }
+}
+
 let opened = 0;
 
 /**
@@ -192,6 +231,7 @@ export async function openDashboard(t: TestContext, options: DashboardOptions): 
     history: window.history,
     localStorage: window.localStorage,
     fetch: page.fetch,
+    confirm: page.confirm,
   };
   const before = Object.keys(globals).map(
     (name) => [name, Object.getOwnPropertyDescriptor(globalThis, name)] as const,
@@ -213,6 +253,7 @@ export async function openDashboard(t: TestContext, options: DashboardOptions): 
     Object.defineProperty(globalThis, name, { value, configurable: true, writable: true });
   }
   window.document.write(readFileSync(PAGE, "utf8"));
+  standInForPopovers(window);
   // app.js sets the page up as it is imported, so each page needs its own copy of the module.
   await import(`../public/app.js?page=${++opened}`);
   await page.settled();

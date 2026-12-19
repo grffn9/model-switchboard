@@ -131,14 +131,17 @@ export function hasPausedModel(account, backends) {
 }
 
 /**
- * Keeps the backend groups with a backend that is ready, or paused on its own, so its Resume
- * button stays in view.
- * @template {{ account: object, backends: { ready: boolean }[] }} T
+ * Keeps the backend groups with a backend that is ready, paused on its own, or missing from its
+ * local server, so its Resume or Check again button stays in view.
+ * @template {{ account: object, backends: { ready: boolean, localModelMissing?: boolean }[] }} T
  * @param {T[]} groups
  * @returns {T[]}
  */
 export function readyGroups(groups) {
   return groups.filter((group) =>
-    group.backends.some((backend) => backend.ready || isModelPaused(backend, group.account)),
+    group.backends.some(
+      (backend) =>
+        backend.ready || backend.localModelMissing || isModelPaused(backend, group.account),
+    ),
   );
 }

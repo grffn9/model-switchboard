@@ -3,6 +3,7 @@
 
 import assert from "node:assert/strict";
 import { mock, test } from "node:test";
+import type { AppEntry } from "../src/orchestrator.ts";
 import type { Session, StoredMessage } from "../src/sessions.ts";
 import type { Candidate, Decision } from "../src/types.ts";
 import {
@@ -30,6 +31,7 @@ function backend(id: string, label: string, account: string, efforts: StatusBack
     benchmark: null,
     credential: null,
     pausedUntil: null,
+    localModelMissing: false,
   } satisfies StatusBackend;
 }
 
@@ -283,6 +285,29 @@ test("the routing decision shows as it is made, and the reply as it streams", as
   assert.equal(page.get("#send").textContent, "Send");
 });
 
+test("an all-backends-failed error shows each failure on its own line, live and reopened", async (t) => {
+  const { page, run, session } = await openToSend(t);
+  promptBox(page).value = "Sort a list";
+  page.get("#send").click();
+  await page.settled();
+  const message = "All backends failed:\n- Opus: Prompt is too long\n- GPT: Out of quota";
+  run.send({ type: "error", message, kind: "rate_limit" });
+  await page.settled();
+  const shown = () => {
+    const reply = page.get("#thread .message.assistant.error");
+    assert.equal(page.get(".meta", reply).textContent, "Not completed");
+    // One paragraph, whose line breaks the page keeps, so the list reads as a list.
+    return page.all(".body p", reply).map((paragraph) => paragraph.textContent);
+  };
+  assert.deepEqual(shown(), [message]);
+
+  Object.assign(session, { status: "idle", updatedAt: 2 });
+  session.messages.push({ role: "assistant", content: "", error: message, failed: true });
+  run.end();
+  await page.settled();
+  assert.deepEqual(shown(), [message]);
+});
+
 test("Disagree? Rerun on is hidden while a prompt runs, and shown once it has an answer", async (t) => {
   const run = new RunStream();
   // Routed before, so only the run itself keeps the form away.
@@ -526,4 +551,241 @@ test("Resume clears one model's pause, or all of an account's, and keeps keyboar
   assert.deepEqual(page.posted("/api/accounts/claude/cooldown"), [{ minutes: null }]);
   assert.equal(page.all('[aria-label^="Resume"]', page.get("#backends")).length, 0);
   assert.equal(page.all(resumeAll).length, 0);
+});
+
+/** Checks which element has focus. On a mismatch, assert.equal would print the whole page. */
+function assertFocused(page: Dashboard, element: Element | null, message: string) {
+  assert.ok(page.document.activeElement === element, message);
+}
+
+/** Two Copilot accounts read from GitHub: one with usage left, and one used up. */
+function copilotUsage(): Status {
+  const read = {
+    liveSource: "copilot" as const,
+    source: "provider" as const,
+    checkedAt: Date.now(),
+  };
+  return {
+    ...status,
+    accounts: [
+      { ...account("ghcp", "GitHub Copilot"), ...read },
+      { ...account("ghcp-team", "Copilot Business"), ...read, headroom: 0 },
+    ],
+    backends: [
+      backend("sol", "Copilot · GPT-6.2 Sol", "ghcp", []),
+      backend("luna", "Copilot · GPT-6 Luna", "ghcp-team", []),
+    ],
+  };
+}
+
+test("focus on a usage panel control stays on it across a refresh, without scrolling", async (t) => {
+  const page = await openDashboard(t, { status: copilotUsage() });
+  page.get<HTMLDetailsElement>("#usage details").open = true;
+  const controls: Record<string, () => HTMLElement> = {
+    Pause: () => page.get('#usage [aria-label="Pause GitHub Copilot"]'),
+    "Check now": () => page.get('#usage [aria-label="Check GitHub Copilot usage now"]'),
+    "the billing link": () => page.all("#usage a")[0] as HTMLElement,
+    "the Out of usage group": () => page.get("#usage details > summary"),
+    "Check now in the group": () =>
+      page.get('#usage [aria-label="Check Copilot Business usage now"]'),
+  };
+  const focus = t.mock.method(page.window.HTMLElement.prototype, "focus");
+  for (const [name, find] of Object.entries(controls)) {
+    const drawn = find();
+    drawn.focus();
+    focus.mock.resetCalls();
+    mock.timers.tick(10_000);
+    await page.settled();
+    const redrawn = find();
+    assert.ok(redrawn !== drawn, `${name} is drawn again`);
+    assertFocused(page, redrawn, `${name} keeps focus`);
+    assert.ok(focus.mock.calls.length > 0, `${name} is focused again`);
+    for (const call of focus.mock.calls) {
+      assert.deepEqual(call.arguments, [{ preventScroll: true }], "a refresh never scrolls");
+    }
+  }
+});
+
+test("Pause, Resume and Check now leave focus on that account's controls", async (t) => {
+  const live = copilotUsage();
+  const [left, spent] = live.accounts as [Status["accounts"][number], Status["accounts"][number]];
+  let mine = left;
+  const show = () => {
+    live.accounts = [mine, spent];
+  };
+  // What each Check now finds, in turn.
+  const reads: (() => void)[] = [];
+  const page = await openDashboard(t, {
+    status: live,
+    routes: {
+      "POST /api/accounts/ghcp/cooldown": (body) => {
+        const { minutes } = body as { minutes: number | null };
+        mine = minutes
+          ? {
+              ...mine,
+              cooldownUntil: Date.now() + minutes * 60_000,
+              cooldownReason: "Paused by you",
+            }
+          : { ...mine, cooldownUntil: null, cooldownReason: null };
+        show();
+        return { ok: true };
+      },
+      "POST /api/accounts/ghcp/usage": () => {
+        reads.shift()?.();
+        show();
+        return { ok: true };
+      },
+    },
+  });
+  const pause = '#usage [aria-label="Pause GitHub Copilot"]';
+  const resume = '#usage [aria-label="Resume GitHub Copilot"]';
+  const check = '#usage [aria-label="Check GitHub Copilot usage now"]';
+  async function press(selector: string) {
+    const button = page.get(selector);
+    button.focus();
+    button.click();
+    await page.settled();
+  }
+
+  await press(pause);
+  assert.deepEqual(page.posted("/api/accounts/ghcp/cooldown"), [{ minutes: 60 }]);
+  assertFocused(page, page.get(resume), "Pause hands focus to Resume");
+  await press(resume);
+  assertFocused(page, page.get(pause), "Resume hands focus back to Pause");
+
+  // A browser drops focus to the page when the button it is on is disabled for the read.
+  reads.push(() => page.document.body.focus());
+  await press(check);
+  assert.equal(page.posted("/api/accounts/ghcp/usage").length, 1);
+  assertFocused(page, page.get(check), "Check now keeps focus once the read is back");
+
+  // Moving on while the read runs keeps focus where you moved it.
+  reads.push(() => promptBox(page).focus());
+  await press(check);
+  assertFocused(page, promptBox(page), "the prompt box keeps focus");
+
+  // A read that finds the account used up folds it into the closed group, which takes focus.
+  reads.push(() => {
+    mine = { ...mine, headroom: 0 };
+  });
+  await press(check);
+  const group = page.get<HTMLDetailsElement>("#usage details");
+  assert.ok(!group.open && group.contains(page.get(check)), "the account is in the closed group");
+  assertFocused(page, page.get("#usage details > summary"), "the closed group takes focus");
+
+  // A Check now the provider turns away comes back disabled, so focus goes to Pause beside it.
+  group.open = true;
+  reads.push(() => {
+    mine = { ...mine, liveRetryAt: Date.now() + 60_000 };
+  });
+  await press(check);
+  assert.ok(page.get<HTMLButtonElement>(check).disabled);
+  assertFocused(page, page.get(pause), "Pause takes focus from the disabled Check now");
+});
+
+test("Check again looks again for a model a local server didn't have", async (t) => {
+  const [opus, haiku, gpt] = status.backends as [StatusBackend, StatusBackend, StatusBackend];
+  const missing = {
+    ...gpt,
+    ready: false,
+    reason: "Ollama doesn't have qwen3",
+    localModelMissing: true,
+  };
+  const live = { ...status, backends: [opus, haiku, missing] };
+  const page = await openDashboard(t, {
+    status: live,
+    routes: {
+      "POST /api/local/recheck": () => {
+        live.backends = [opus, haiku, gpt];
+        return live;
+      },
+    },
+  });
+  const group = `#backends details[data-account="${gpt.account}"]`;
+  page.get<HTMLDetailsElement>(group).open = true;
+  const button = `#backends [aria-label="Check again for ${gpt.label}"]`;
+  assert.match(page.get(group).textContent ?? "", /Ollama doesn't have qwen3/);
+  page.get(button).click();
+  await page.settled();
+  assert.deepEqual(page.posted("/api/local/recheck"), [{}]);
+  assert.equal(page.all(button).length, 0);
+});
+
+function makeApp(id: string, name: string, note: string): AppEntry {
+  return {
+    id,
+    name,
+    folder: `/apps/${id}`,
+    repo: `me/${id}`,
+    url: null,
+    base: "main",
+    step: "build",
+    paused: false,
+    note,
+    checks: [],
+    acceptance: null,
+    goals: [],
+    maxGoals: 5,
+    questions: [
+      {
+        id: `${id}-q`,
+        text: "Should trip costs be shown in one currency, or each stop's own?",
+        kind: "charter",
+        blocking: true,
+        issue: null,
+        answered: false,
+        askedAt: 0,
+        advice: {
+          decision: "Which currency trip costs are shown in",
+          options: [
+            { label: "Euros", detail: "Every cost in EUR." },
+            { label: "Each stop's own", detail: "No conversion." },
+          ],
+          recommended: 0,
+          why: "The trips are in France.",
+          by: "Claude",
+        },
+      },
+    ],
+    decisions: [],
+    findings: null,
+    failures: 0,
+    retryAt: 0,
+    sessionId: null,
+    createdAt: 0,
+    updatedAt: 0,
+    charterWaiting: false,
+    tokens: null,
+  };
+}
+
+test("an app's note that only repeats the decision below it is left out, in the rail and on its page", async (t) => {
+  const repeats = makeApp(
+    "trips",
+    "Trips",
+    "Waiting for you: `Which currency trip costs are shown in`",
+  );
+  const other = makeApp("costs", "Costs", "Waiting for you on #4. The last build said: tests fail");
+  const page = await openDashboard(t, {
+    status,
+    routes: {
+      "GET /api/apps": () => ({ folder: "/apps", apps: [repeats, other] }),
+      "GET /api/apps/trips/charter": () => ({ charter: "# Trips" }),
+      "GET /api/apps/costs/charter": () => ({ charter: "# Costs" }),
+    },
+  });
+  const [railRepeats, railOther] = page.all("#apps .autopilot-build");
+  assert.ok(railRepeats && railOther);
+  assert.equal(page.all(".build-note", railRepeats).length, 0, "no note above the decision");
+  assert.match(page.get(".app-decision", railRepeats).textContent ?? "", /Deciding.*currency/);
+  assert.equal(page.get(".build-note", railOther).textContent, other.note, "any other note shows");
+
+  page.get('#apps [aria-label="Open Trips"]').click();
+  await page.settled();
+  assert.equal(page.all("#epic .epic-note").length, 0);
+  assert.match(page.get("#epic legend.app-decision").textContent ?? "", /Deciding.*currency/);
+
+  page.get('#apps [aria-label="Open Costs"]').click();
+  await page.settled();
+  assert.equal(page.get("#epic .epic-note").textContent, other.note);
 });

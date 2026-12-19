@@ -1,7 +1,10 @@
 import { execFile, spawn } from "node:child_process";
-import type { ChildProcess } from "node:child_process";
+import type { ChildProcess, ChildProcessByStdio } from "node:child_process";
 import { readdirSync, readFileSync } from "node:fs";
+import type { Readable, Writable } from "node:stream";
 import { withoutSecrets } from "model-backends";
+import { holdInJob } from "./job.ts";
+import type { Job } from "./job.ts";
 
 type Env = Record<string, string | undefined>;
 
@@ -95,28 +98,32 @@ export type RunCheck = (command: string, cwd: string, signal: AbortSignal) => Pr
  */
 export type KillTree = (child: ChildProcess, signal: NodeJS.Signals) => Promise<void>;
 
+/** The job each running check's shell is held in on Windows, where it could be made. */
+const jobs = new WeakMap<ChildProcess, Job>();
+
 /**
  * Ends a check's shell and everything it started, such as npm and the test runner under it, so
- * nothing keeps changing the worktree or holding the output open. On Windows `taskkill /T` walks
- * the tree, and the signal counts as sent once taskkill has finished, which on a busy machine
- * can take seconds of its own. Elsewhere the shell leads its own process group, which is
- * signalled as a whole at once.
+ * nothing keeps changing the worktree or holding the output open. On Windows the check's job is
+ * ended, which reaches a process whose parent has already exited. Without a job, `taskkill /T`
+ * walks the tree by parent pid, which can't reach such a process, and the signal counts as sent
+ * once taskkill has finished, which on a busy machine can take seconds of its own. Elsewhere the
+ * shell leads its own process group, which is signalled as a whole at once.
  */
-export const killTree: KillTree = (child, signal) =>
-  new Promise((resolve) => {
-    if (child.pid === undefined) return resolve();
-    if (process.platform === "win32") {
-      const args = ["/pid", String(child.pid), "/T", "/F"];
+export const killTree: KillTree = async (child, signal) => {
+  if (child.pid === undefined) return;
+  if (process.platform === "win32") {
+    if (await jobs.get(child)?.end()) return;
+    const args = ["/pid", String(child.pid), "/T", "/F"];
+    return new Promise((resolve) => {
       execFile("taskkill", args, { windowsHide: true }, () => resolve());
-      return;
-    }
-    try {
-      process.kill(-child.pid, signal);
-    } catch {
-      // Already gone.
-    }
-    resolve();
-  });
+    });
+  }
+  try {
+    process.kill(-child.pid, signal);
+  } catch {
+    // Already gone.
+  }
+};
 
 /**
  * A process's group and whether it still runs, from Linux's `/proc/<pid>/stat`. One that has
@@ -157,11 +164,12 @@ function onlyEnded(group: number): boolean {
 }
 
 /**
- * Whether any process of the check's group is still running. On Windows there is no group to
- * ask, and `taskkill /T` has already ended the tree by the time the shell closes.
+ * Whether any process the check started is still running: in its group on macOS and Linux, or in
+ * its job on Windows. Without a job Windows can't say, so the answer is no.
  */
-function groupAlive(child: ChildProcess): boolean {
-  if (process.platform === "win32" || child.pid === undefined) return false;
+async function stillRunning(child: ChildProcess): Promise<boolean> {
+  if (child.pid === undefined) return false;
+  if (process.platform === "win32") return (await jobs.get(child)?.running()) ?? false;
   try {
     process.kill(-child.pid, 0);
     return !onlyEnded(child.pid);
@@ -169,6 +177,16 @@ function groupAlive(child: ChildProcess): boolean {
     // EPERM: it exists but belongs to someone else, which still counts as running.
     return (error as NodeJS.ErrnoException).code === "EPERM";
   }
+}
+
+/**
+ * On Windows the shell waits for a line on its stdin before it runs the command, so that it can
+ * be put in a job first: a process started before that wouldn't be in it. The line is read into a
+ * variable, which is cleared again so the command doesn't see it. `&` binds loosest in cmd, so
+ * the command runs as typed, `&&`, `||` and pipes included.
+ */
+function gated(command: string): string {
+  return `set /p SWITCHBOARD_GO=& set SWITCHBOARD_GO=& ${command}`;
 }
 
 function duration(ms: number): string {
@@ -183,8 +201,10 @@ function duration(ms: number): string {
  * no API keys or GitHub tokens. On a timeout or abort the whole process tree is ended, forcibly
  * after `graceMs`. The check resolves once every process it started has stopped, including any
  * left running after the shell exits, or reports that some didn't three grace periods after the
- * tree was told to stop. On Windows that is once taskkill has finished, which a busy machine
- * slows, so the report comes within six grace periods.
+ * tree was told to stop. On Windows the check's processes are held in a job, so one whose parent
+ * has exited is still ended; where no job could be made, taskkill ends the tree instead, and the
+ * grace periods count once it has finished, which a busy machine slows, so the report comes
+ * within six grace periods.
  */
 export function shellCheck(
   env: Env,
@@ -200,21 +220,27 @@ export function shellCheck(
       const keep = (chunk: Buffer) => {
         output = (output + chunk.toString("utf8")).slice(-MAX_OUTPUT);
       };
-      const child = spawn(command, {
+      const windows = process.platform === "win32";
+      const child = spawn(windows ? gated(command) : command, {
         cwd,
         env: withoutSecrets(env),
         shell: true,
-        // Its own process group, so the whole tree can be ended. Windows has no groups to make.
-        detached: process.platform !== "win32",
+        // Its own process group, so the whole tree can be ended. Windows has no groups to make,
+        // and holds the tree in a job instead.
+        detached: !windows,
         windowsHide: true,
-        stdio: ["ignore", "pipe", "pipe"],
-      });
+        stdio: [windows ? "pipe" : "ignore", "pipe", "pipe"],
+      }) as ChildProcessByStdio<Writable | null, Readable, Readable>;
       let done = false;
       const finish = (outcome: CheckOutcome) => {
         if (done) return;
         done = true;
         for (const timer of timers) clearTimeout(timer);
         signal.removeEventListener("abort", onAbort);
+        // Letting the job go ends anything still in it, such as a process that couldn't be ended
+        // in time.
+        jobs.get(child)?.close();
+        jobs.delete(child);
         resolve(outcome);
       };
       /**
@@ -245,6 +271,18 @@ export function shellCheck(
         endAll(`${why}, and it didn't stop.`);
       };
       const onAbort = () => end("Stopped");
+      if (windows && child.pid !== undefined) {
+        const job = holdInJob(child.pid, process.env);
+        jobs.set(child, job);
+        // The shell runs the command once it reads this line, whether or not the job was made:
+        // without one, taskkill ends the tree as it did before. A check stopped by then is ended
+        // before the command starts.
+        void job.ready.then(() => {
+          if (!stopped) child.stdin?.end("go\r\n");
+        });
+      }
+      // Nothing reads the shell's stdin once the command runs, and it may have closed by then.
+      child.stdin?.on("error", () => {});
       timers.push(setTimeout(() => end(`Timed out after ${duration(timeoutMs)}`), timeoutMs));
       if (signal.aborted) onAbort();
       else signal.addEventListener("abort", onAbort, { once: true });
@@ -253,11 +291,11 @@ export function shellCheck(
       child.on("error", (error) => {
         finish({ ok: false, code: null, output: `${output}\n${error.message}`.trim() });
       });
-      child.on("close", (code) => {
+      child.on("close", async (code) => {
         const outcome = stopped
           ? { ok: false, code: null, output: `${output}\n${stopped}.`.trim() }
           : { ok: code === 0, code, output };
-        if (!groupAlive(child)) return finish(outcome);
+        if (!(await stillRunning(child))) return finish(outcome);
         // The shell is gone, but something it started isn't, such as a process that ignored the
         // first signal or that its own output no longer ties to the shell. It could go on
         // changing the worktree, so it is ended too, and the check waits for that.
@@ -269,11 +307,12 @@ export function shellCheck(
         const ended = left
           ? { ...outcome, output: `${output}\nIt left processes running, which were ended.`.trim() }
           : outcome;
-        const wait = () => {
-          if (!groupAlive(child)) finish(ended);
-          else timers.push(setTimeout(wait, 50));
+        const wait = async () => {
+          if (done) return;
+          if (!(await stillRunning(child))) finish(ended);
+          else timers.push(setTimeout(() => void wait(), 50));
         };
-        wait();
+        void wait();
       });
     });
 }

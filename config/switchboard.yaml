@@ -55,8 +55,6 @@ autopilot:
   repos:
     - folder: "."
       checks: ["npm ci", "npm test", "npm run lint", "npm run typecheck"]
-    - folder: "../outfit-agent"
-      checks: ["uv sync", "uv run pytest", "uv run ruff check .", "uv run ruff format --check ."]
   pollMinutes: 5
   # Builds in progress at once, across every repo.
   maxRunning: 5
@@ -951,47 +949,58 @@ backends:
   #   skills: { chat: 5, code: 5, reasoning: 5, writing: 5, summarize: 5 }
 
   # OpenAI API: the current GPT-6 and GPT-5.6 models, at the prices on OpenAI's pricing page
-  # (2026-11, prompts under 272K tokens).
+  # (2026-11, prompts under 272K tokens). Each takes image input (its model page on OpenAI's API
+  # docs, checked 2026-12-18), sent as an image_url part, and is scored for vision as on Codex.
   - <<: [*openai-api, *gpt-6-2-sol]
     id: openai-gpt-6.2-sol
     label: OpenAI API · GPT-6.2 Sol
     price: { input: 2, output: 10 }
+    skills: { <<: *gpt-6-2-sol-skills, vision: 8 }
   - <<: [*openai-api, *gpt-6-2-astra]
     id: openai-gpt-6.2-astra
     label: OpenAI API · GPT-6.2 Astra
     price: { input: 8, output: 40 }
+    skills: { <<: *gpt-6-2-astra-skills, vision: 9 }
   - <<: [*openai-api, *gpt-6-1-sol]
     id: openai-gpt-6.1-sol
     label: OpenAI API · GPT-6.1 Sol
     price: { input: 2, output: 10 }
+    skills: { <<: *gpt-6-1-sol-skills, vision: 8 }
   - <<: [*openai-api, *gpt-6-1-terra]
     id: openai-gpt-6.1-terra
     label: OpenAI API · GPT-6.1 Terra
     price: { input: 1, output: 5 }
+    skills: { <<: *gpt-6-1-terra-skills, vision: 9 }
   - <<: [*openai-api, *gpt-6-sol]
     id: openai-gpt-6-sol
     label: OpenAI API · GPT-6 Sol
     price: { input: 2, output: 10 }
+    skills: { <<: *gpt-6-sol-skills, vision: 7 }
   - <<: [*openai-api, *gpt-6-astra]
     id: openai-gpt-6-astra
     label: OpenAI API · GPT-6 Astra
     price: { input: 10, output: 50 }
+    skills: { <<: *gpt-6-astra-skills, vision: 8 }
   - <<: [*openai-api, *gpt-6-luna]
     id: openai-gpt-6-luna
     label: OpenAI API · GPT-6 Luna
     price: { input: 0.1, output: 0.5 }
+    skills: { <<: *gpt-6-luna-skills, vision: 6 }
   - <<: [*openai-api, *gpt-5-6-sol]
     id: openai-gpt-5.6-sol
     label: OpenAI API · GPT-5.6 Sol
     price: { input: 4, output: 20 }
+    skills: { <<: *gpt-5-6-sol-skills, vision: 7 }
   - <<: [*openai-api, *gpt-5-6-terra]
     id: openai-gpt-5.6-terra
     label: OpenAI API · GPT-5.6 Terra
     price: { input: 2, output: 12 }
+    skills: { <<: *gpt-5-6-terra-skills, vision: 7 }
   - <<: [*openai-api, *gpt-5-6-luna]
     id: openai-gpt-5.6-luna
     label: OpenAI API · GPT-5.6 Luna
     price: { input: 0.2, output: 1.2 }
+    skills: { <<: *gpt-5-6-luna-skills, vision: 6 }
 
   # xAI: Grok 4.7, at xAI's price for prompts under 200K tokens.
   - <<: [*xai, *grok-4-7]

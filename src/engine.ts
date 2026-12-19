@@ -5,28 +5,24 @@ import {
   EFFORT_SLOT,
   findCommand,
   forgetCliSession,
+  isLocalBackend,
   limitCoversModel,
   lookupOnce,
   modelHeadroom,
   providerHeadroom,
   windowStart,
 } from "model-backends";
-import type {
-  CallRecord,
-  LiveUsage,
-  LocalServers,
-  ModelLists,
-  TokenUsage,
-  UsageLedger,
-} from "model-backends";
+import type { CallRecord, LiveUsage, LocalServers, TokenUsage, UsageLedger } from "model-backends";
 import { CallEfforts } from "./call-efforts.ts";
 import type { CallEffort } from "./call-efforts.ts";
 import { credentialInUse } from "./claude-credentials.ts";
 import { callsSince, costGap, isBilled } from "./costs.ts";
 import type { CostGaps } from "./costs.ts";
 import { chooseEffort } from "./effort.ts";
+import { LOCAL_MODEL_RECHECK_MS, missingLocalModel } from "./local-models.ts";
 import type { McpHub } from "./mcp.ts";
 import { applyModelLists } from "./model-lists.ts";
+import type { ModelListSource } from "./model-lists.ts";
 import { listPriceFor } from "./pricing.ts";
 import type { Benchmarks } from "./benchmarks.ts";
 import type { PriceList } from "./pricing.ts";
@@ -124,7 +120,7 @@ export interface EngineDeps {
   /** Model benchmarks from Artificial Analysis; routing keeps to the config's without them. */
   benchmarks?: Benchmarks;
   /** Each account's models as its provider lists them. Without it, the config's list stands. */
-  modelLists?: ModelLists;
+  modelLists?: ModelListSource;
   /** Which model servers on this computer answer. Without it, they are taken to be running. */
   localServers?: LocalServers;
   env?: Record<string, string | undefined>;
@@ -229,6 +225,53 @@ function limitedFamily(message: string, model: string): string | null {
   return null;
 }
 
+/** At most this many lines list the failures in an all-backends-failed error. */
+const MAX_FAILURE_LINES = 5;
+/** How many backends a line names before it counts the rest. */
+const MAX_NAMED = 3;
+/** How long one listed failure may be. */
+const MAX_FAILURE_CHARS = 300;
+
+/** Names, as in "A, B and C", naming at most MAX_NAMED and counting the rest, two or more. */
+function nameList(names: string[]): string {
+  if (names.length > MAX_NAMED + 1) {
+    return `${names.slice(0, MAX_NAMED).join(", ")} and ${names.length - MAX_NAMED} more`;
+  }
+  return names.length > 1 ? `${names.slice(0, -1).join(", ")} and ${names.at(-1)}` : names.join("");
+}
+
+/**
+ * The error for a run where every backend tried failed: each backend and its failure, with
+ * backends that failed the same way together. One shared failure is given in full; a list of them
+ * is kept short, one line each, so the reply's error block stays readable.
+ */
+function allFailedMessage(failures: { label: string; message: string }[]): string {
+  // Keyed on the failure on one line, so failures that differ only in spacing go together.
+  const groups = new Map<string, { message: string; names: string[] }>();
+  for (const { label, message } of failures) {
+    const key = message.replace(/\s+/g, " ").trim();
+    const group = groups.get(key) ?? { message, names: [] };
+    group.names.push(label);
+    groups.set(key, group);
+  }
+  const entries = [...groups];
+  if (entries.length === 1) {
+    const [, { message, names }] = entries[0]!;
+    return `All backends failed. ${nameList(names)}: ${message}`;
+  }
+  const shown =
+    entries.length > MAX_FAILURE_LINES ? entries.slice(0, MAX_FAILURE_LINES - 1) : entries;
+  const lines = shown.map(([line, { names }]) => {
+    const clipped =
+      line.length > MAX_FAILURE_CHARS ? `${line.slice(0, MAX_FAILURE_CHARS - 1).trimEnd()}…` : line;
+    return `- ${nameList(names)}: ${clipped}`;
+  });
+  // Only ever two or more, since a single one left over is listed in place of this line.
+  const rest = entries.slice(shown.length).reduce((sum, [, { names }]) => sum + names.length, 0);
+  if (rest) lines.push(`- ${rest} more backends failed in other ways`);
+  return ["All backends failed:", ...lines].join("\n");
+}
+
 const HANDOFF_NOTE =
   "Note from Model Switchboard: another agent started this task in this folder and stopped " +
   "partway through, so some of the work may already be done. Check the folder's current state " +
@@ -253,8 +296,10 @@ export class Engine {
   private byId = new Map<string, RoutedBackend>();
   /** Config backends whose provider no longer lists their model, with why. */
   private unlisted = new Map<string, string>();
-  /** Backends whose model the provider says this account cannot use. */
-  private readonly modelBlocks = new Map<string, number>();
+  /** Backends whose model the provider said it doesn't have, skipped until then, with why. */
+  private readonly modelBlocks = new Map<string, { until: number; reason: string }>();
+  /** When each local server's model list was last read, so a pulled model shows up soon. */
+  private readonly localListedAt = new Map<string, number>();
   /** Your custom instructions from setup, sent with every prompt. */
   private instructions = "";
 
@@ -313,9 +358,8 @@ export class Engine {
     backend: RoutedBackend,
     has: Lookup,
   ): { available: boolean; reason?: string } {
-    if ((this.modelBlocks.get(backend.id) ?? 0) > this.now()) {
-      return { available: false, reason: "Model not available on this account" };
-    }
+    const block = this.modelBlocks.get(backend.id);
+    if (block && block.until > this.now()) return { available: false, reason: block.reason };
     const unlisted = this.unlisted.get(backend.id);
     if (unlisted) return { available: false, reason: unlisted };
     return this.checkSetup(backend, has);
@@ -427,10 +471,50 @@ export class Engine {
   private async refreshModelLists(has: Lookup): Promise<void> {
     const lists = this.deps.modelLists;
     if (!lists) return;
-    await lists.refresh(
-      this.deps.config.backends.filter((backend) => this.checkSetup(backend, has).available),
+    const setUp = this.deps.config.backends.filter(
+      (backend) => this.checkSetup(backend, has).available,
+    );
+    // A local server lists a model once it's pulled, so its list is read each minute, not hourly.
+    const now = this.now();
+    const local = setUp.filter(
+      (backend) =>
+        isLocalBackend(backend) &&
+        now - (this.localListedAt.get(backend.account) ?? -Infinity) >= LOCAL_MODEL_RECHECK_MS,
+    );
+    await Promise.all([this.listLocal(local), lists.refresh(setUp)]);
+    this.mergeModelLists();
+  }
+
+  /** Reads these local backends' model lists now. */
+  private async listLocal(backends: RoutedBackend[]): Promise<void> {
+    if (!this.deps.modelLists || !backends.length) return;
+    for (const backend of backends) this.localListedAt.set(backend.account, this.now());
+    await this.deps.modelLists.refresh(backends, true);
+  }
+
+  /**
+   * Looks again at the models local servers have, so a model pulled since it was found missing
+   * is used at once rather than after its skip ends.
+   */
+  async recheckLocal(): Promise<void> {
+    for (const backend of this.all) {
+      if (isLocalBackend(backend)) this.modelBlocks.delete(backend.id);
+    }
+    await this.deps.localServers?.refresh(this.deps.config.backends, true);
+    const has = this.lookup();
+    await this.listLocal(
+      this.deps.config.backends.filter(
+        (backend) => isLocalBackend(backend) && this.checkSetup(backend, has).available,
+      ),
     );
     this.mergeModelLists();
+  }
+
+  /** Whether a local backend is skipped because its server doesn't have the model. */
+  private localModelMissing(backend: RoutedBackend): boolean {
+    if (!isLocalBackend(backend)) return false;
+    const block = this.modelBlocks.get(backend.id);
+    return (block !== undefined && block.until > this.now()) || this.unlisted.has(backend.id);
   }
 
   private async refreshLiveUsage(has: Lookup): Promise<void> {
@@ -501,6 +585,8 @@ export class Engine {
         benchmark: this.deps.benchmarks?.get(backend) ?? null,
         /** When a pause of this model alone ends, for accounts with per-model limits. */
         pausedUntil: this.deps.ledger.modelCooldown(backend.id, now)?.until ?? null,
+        /** A local server doesn't have its model, so Check again can look once it's pulled. */
+        localModelMissing: this.localModelMissing(backend),
       };
     });
     return {
@@ -1162,8 +1248,14 @@ export class Engine {
         "Sign-in or API key rejected",
       );
     } else if (failure.kind === "unavailable" && MODEL_MISSING.test(failure.message)) {
-      // Only this model is affected, so the rest of the account stays routable.
-      this.modelBlocks.set(backend.id, this.now() + MODEL_BLOCK_MS);
+      // Only this model is affected, so the rest of the account stays routable. A local server
+      // has the model as soon as it's pulled, so it's tried again within a minute.
+      this.modelBlocks.set(
+        backend.id,
+        isLocalBackend(backend)
+          ? { until: this.now() + LOCAL_MODEL_RECHECK_MS, reason: missingLocalModel(backend) }
+          : { until: this.now() + MODEL_BLOCK_MS, reason: "Model not available on this account" },
+      );
     }
   }
 
@@ -1202,6 +1294,7 @@ export class Engine {
     // Each CLI keeps its session for the thread's next turn; only its own backend carries one on.
     const thread = prepared.folder ? prepared.thread : undefined;
     let lastFailure: BackendError | null = null;
+    const failures: { label: string; message: string }[] = [];
     let attempt = 0;
     let counted = 0;
     let messages = prepared.messages;
@@ -1278,6 +1371,7 @@ export class Engine {
       }
 
       lastFailure = result.failure;
+      failures.push({ label: backend.label, message: result.failure.message });
       // Never shop a refusal around other providers. A reply cut off by a limit is dropped and
       // answered again in full by the next model, never spliced with it; one cut off by anything
       // else stops, since that failure could repeat partway through the next reply too.
@@ -1302,9 +1396,7 @@ export class Engine {
 
     yield {
       type: "error",
-      message: lastFailure
-        ? `All backends failed. Last error: ${lastFailure.message}`
-        : "No backend could take this prompt",
+      message: lastFailure ? allFailedMessage(failures) : "No backend could take this prompt",
       kind: lastFailure?.kind,
     };
   }
