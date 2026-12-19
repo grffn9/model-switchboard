@@ -1,0 +1,133 @@
+// The setup screens' wiring on the real page, against a stubbed server.
+
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import type { FoundServerView, McpServerView, SetupView } from "../src/setup.ts";
+import { openDashboard, type Status } from "./dashboard.ts";
+
+const status = {
+  now: 0,
+  accounts: [],
+  backends: [],
+  mcp: [],
+} as unknown as Status;
+
+const found: FoundServerView = {
+  id: "id-1",
+  name: "github",
+  command: "npx",
+  args: ["--token", "•••"],
+  envNames: ["GITHUB_TOKEN"],
+  from: [{ label: "Claude Desktop", file: "/cfg/claude_desktop_config.json" }],
+  blocked: null,
+};
+const blocked: FoundServerView = {
+  ...found,
+  id: "id-2",
+  name: "asks",
+  blocked: "It uses a thing.",
+};
+const connected = (name: string): McpServerView => ({
+  name,
+  command: "npx",
+  args: [],
+  envNames: ["GITHUB_TOKEN"],
+  source: "setup",
+  connected: true,
+  promptCount: 2,
+  error: null,
+});
+const view = (patch: Partial<SetupView>): SetupView => ({
+  complete: true,
+  instructions: "",
+  envFile: ".env",
+  providers: [],
+  mcpServers: [],
+  foundServers: [],
+  ...patch,
+});
+
+test("a server found in another app is added by its id, and one that can't be says why", async (t) => {
+  const page = await openDashboard(t, {
+    status,
+    routes: {
+      "GET /api/setup": () => view({ foundServers: [found, blocked] }),
+      "POST /api/setup/mcp/found": () =>
+        view({ mcpServers: [connected("github")], foundServers: [blocked] }),
+    },
+  });
+  page.get("#open-setup").click();
+  await page.settled();
+  const list = page.get("#setup-found");
+  assert.match(list.textContent, /github.*Claude Desktop.*npx --token •••.*GITHUB_TOKEN/);
+  assert.match(list.textContent, /It uses a thing\./);
+  const add = page.get<HTMLButtonElement>("button", list);
+  assert.equal(add.getAttribute("aria-label"), "Add github");
+  add.click();
+  assert.equal(add.disabled, true, "a second press can't add it twice");
+  await page.settled();
+  assert.deepEqual(page.posted("/api/setup/mcp/found"), [{ id: "id-1" }]);
+  assert.equal(page.get("#setup-found-status").textContent, "github: Connected, 2 prompts");
+  assert.equal(page.all("button", list).length, 0);
+  assert.match(page.get("#setup-mcp").textContent, /github.*values hidden: GITHUB_TOKEN/);
+  assert.equal(page.document.activeElement?.id, "setup-found-title");
+});
+
+test("when a found server can't be added, the reason shows over a fresh list", async (t) => {
+  let servers = [found];
+  const page = await openDashboard(t, {
+    status,
+    routes: {
+      "GET /api/setup": () => view({ foundServers: servers }),
+      "POST /api/setup/mcp/found": () => {
+        servers = [];
+        return Response.json({ error: "It changed" }, { status: 400 });
+      },
+    },
+  });
+  page.get("#open-setup").click();
+  await page.settled();
+  page.get("#setup-found button").click();
+  await page.settled();
+  assert.equal(page.get("#setup-found-status").textContent, "It changed");
+  assert.match(page.get("#setup-found").textContent, /No other servers found/);
+});
+
+test("the add form sends its variables, and clears them once the server is added", async (t) => {
+  let fails = true;
+  const page = await openDashboard(t, {
+    status,
+    routes: {
+      "GET /api/setup": () => view({}),
+      "POST /api/setup/mcp": () =>
+        fails
+          ? Response.json({ error: "No such file" }, { status: 400 })
+          : view({ mcpServers: [connected("gh")] }),
+    },
+  });
+  page.get("#open-setup").click();
+  await page.settled();
+  for (let row = 0; row < 2; row++) page.get("#mcp-env-add").click();
+  page.get('[aria-label="Remove variable 1"]').click();
+  const name = page.get<HTMLInputElement>('[aria-label="Variable 1 name"]');
+  const value = page.get<HTMLInputElement>('[aria-label="Variable 1 value"]');
+  assert.equal(value.type, "password");
+  name.value = "API_TOKEN";
+  value.value = "abc";
+  page.get<HTMLInputElement>("#mcp-name").value = "gh";
+  page.get<HTMLInputElement>("#mcp-location").value = "npx";
+  const submit = page.get("#setup-mcp-form button[type=submit]");
+  submit.click();
+  await page.settled();
+  assert.equal(value.value, "abc", "a refused form keeps what you typed");
+  fails = false;
+  submit.click();
+  await page.settled();
+  assert.deepEqual(page.posted("/api/setup/mcp").at(-1), {
+    name: "gh",
+    location: "npx",
+    args: "",
+    env: [{ name: "API_TOKEN", value: "abc" }],
+  });
+  assert.equal(page.get("#mcp-env-rows").children.length, 0);
+});

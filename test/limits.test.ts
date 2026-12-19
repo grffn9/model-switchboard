@@ -2,11 +2,13 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
   accountName,
+  accountStatus,
   costGapNote,
   credentialNote,
   hasPausedModel,
   isModelPaused,
   limitModelName,
+  modelsPausedUntil,
   readyGroups,
   usageGroups,
 } from "../public/limits.js";
@@ -104,6 +106,56 @@ test("an account has a paused model only when the model is its own", () => {
   const other = { ...paused, account: "other" };
   assert.equal(hasPausedModel(open, [other, paused]), true);
   assert.equal(hasPausedModel(open, [other, { ...paused, pausedUntil: null }]), false);
+});
+
+const roomy = { ...open, headroom: 1 };
+const ready = { ...paused, ready: true, pausedUntil: null };
+
+test("an account whose set-up models are all paused says so, not that it's available", () => {
+  const later = { ...paused, pausedUntil: 5_000 };
+  assert.deepEqual(accountStatus(roomy, [later, paused]), ["critical", "Models paused"]);
+  assert.equal(modelsPausedUntil(roomy, [later, paused]), 1_000, "when the first pause ends");
+});
+
+test("an account with a model ready beside paused ones still reads as available", () => {
+  assert.deepEqual(accountStatus(roomy, [paused, ready]), ["good", "Available"]);
+  assert.deepEqual(accountStatus({ ...roomy, headroom: 0.1 }, [paused, ready]), [
+    "warning",
+    "Running low",
+  ]);
+  assert.equal(modelsPausedUntil(roomy, [paused, ready]), null);
+});
+
+test("only the account's own set-up models decide whether its models are paused", () => {
+  const notSetUp = { ...paused, available: false, pausedUntil: null };
+  const elsewhere = { ...ready, account: "other" };
+  assert.deepEqual(accountStatus(roomy, [paused, notSetUp, elsewhere]), [
+    "critical",
+    "Models paused",
+  ]);
+  // With nothing set up there is nothing to resume, even if a pause is still on record.
+  assert.deepEqual(accountStatus(roomy, [{ ...paused, available: false }, elsewhere]), [
+    "off",
+    "Not set up",
+  ]);
+  assert.deepEqual(accountStatus(roomy, []), ["off", "Not set up"]);
+});
+
+test("an account isn't available when its models are either paused or at their own limit", () => {
+  const atOwnLimit = { ...ready, ready: false };
+  assert.deepEqual(accountStatus(roomy, [paused, atOwnLimit]), ["critical", "Models paused"]);
+});
+
+test("an account's own pause or used-up limit is shown over its models' pauses", () => {
+  const yours = { ...roomy, cooldownUntil: 2_000, cooldownReason: "Paused by you" };
+  const blocked = { ...yours, cooldownReason: "Provider limit reached" };
+  const spent = { ...roomy, headroom: 0 };
+  assert.deepEqual(accountStatus(yours, [paused]), ["critical", "Paused"]);
+  assert.deepEqual(accountStatus(blocked, [paused]), ["critical", "Blocked"]);
+  assert.deepEqual(accountStatus(spent, [paused]), ["critical", "Limit reached"]);
+  for (const account of [yours, blocked, spent]) {
+    assert.equal(modelsPausedUntil(account, [paused]), null);
+  }
 });
 
 test("a group whose only model is paused stays listed, so the model can be resumed", () => {
