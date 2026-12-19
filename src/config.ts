@@ -26,6 +26,11 @@ export const REPO_ROOT = path.resolve(import.meta.dirname, "..");
 /** Where .env and data/ are: the checkout, or the folder an installed copy never replaces. */
 export const USER_ROOT = INSTALL_ROOT ? path.join(INSTALL_ROOT, "user") : REPO_ROOT;
 
+/** The usage database: calls, caps and pauses. */
+export function usageDbPath(env: Record<string, string | undefined> = process.env): string {
+  return path.resolve(USER_ROOT, env.SWITCHBOARD_DB || "data/usage.sqlite");
+}
+
 /**
  * `find`, asked once it has an answer. A lookup that throws isn't kept, so the next call asks
  * again rather than failing for good.

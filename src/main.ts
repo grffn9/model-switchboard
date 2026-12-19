@@ -12,7 +12,7 @@ import {
 import { appAdapters } from "./adapters/index.ts";
 import { ALERT_URL, Alerts, AlertWatch, takeAlertChannel } from "./alerts.ts";
 import { Autopilot } from "./autopilot.ts";
-import { CallEfforts } from "./call-efforts.ts";
+import { importCallEfforts } from "./call-efforts.ts";
 import { credentialLine } from "./claude-credentials.ts";
 import { execText, gitInTurn, shellCheck } from "./commands.ts";
 import {
@@ -22,6 +22,7 @@ import {
   loadConfigAsync,
   REPO_ROOT,
   USER_ROOT,
+  usageDbPath,
 } from "./config.ts";
 import { Engine } from "./engine.ts";
 import { EnvFile } from "./env-file.ts";
@@ -61,10 +62,9 @@ async function main(): Promise<void> {
     throw new ConfigError("SWITCHBOARD_PORT must be a port number");
   }
 
-  const usageDb = path.resolve(USER_ROOT, process.env.SWITCHBOARD_DB || "data/usage.sqlite");
+  const usageDb = usageDbPath();
   const ledger = new UsageLedger(usageDb);
-  // The effort each call ran at, in a table of its own beside the ledger's.
-  const callEfforts = new CallEfforts(usageDb);
+  importCallEfforts(usageDb);
   // What setup saved: whether it is done, your instructions and the MCP servers you added.
   const settings = new SettingsStore(
     path.resolve(USER_ROOT, process.env.SWITCHBOARD_SETTINGS || "data/settings.json"),
@@ -92,7 +92,6 @@ async function main(): Promise<void> {
     benchmarks,
     modelLists,
     localServers,
-    callEfforts,
   });
   engine.setInstructions(saved.instructions);
   // Keys saved in setup go to the .env file npm start loads, and apply without a restart.
@@ -243,7 +242,6 @@ async function main(): Promise<void> {
       : null;
     void Promise.allSettled([mcp.close(), ended]).then(() => {
       ledger.close();
-      callEfforts.close();
       process.exit(0);
     });
   };
