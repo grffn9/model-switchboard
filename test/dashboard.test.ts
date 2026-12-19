@@ -7,6 +7,9 @@ import type { AppEntry } from "../src/orchestrator.ts";
 import type { Session, StoredMessage } from "../src/sessions.ts";
 import type { Candidate, Decision } from "../src/types.ts";
 import {
+  assertDifferentElement,
+  assertFocused,
+  assertSameElement,
   type Dashboard,
   openDashboard,
   RunStream,
@@ -395,7 +398,7 @@ test("an answer a rerun replaced is folded away above the one that replaced it",
   assert.equal(more.length, 0);
 
   const fold = page.get<HTMLDetailsElement>("details.replaced");
-  assert.equal(fold.parentElement, old);
+  assertSameElement(fold.parentElement, old, "the fold is in the old answer");
   assert.equal(old.childElementCount, 1, "nothing of the old answer is outside the fold");
   assert.equal(fold.open, false);
   assert.equal(page.get("summary", fold).textContent, "Replaced: Opus · High effort");
@@ -504,15 +507,15 @@ test("Resume clears one model's pause, or all of an account's, and keeps keyboar
   mock.timers.tick(10_000);
   await page.settled();
   const redrawn = page.get('#backends [aria-label="Resume Opus"]');
-  assert.notEqual(redrawn, drawn);
-  assert.equal(page.document.activeElement, redrawn);
+  assertDifferentElement(redrawn, drawn, "Resume is drawn again");
+  assertFocused(page, redrawn, "Resume keeps focus");
 
   redrawn.click();
   await page.settled();
   assert.deepEqual(page.posted("/api/backends/resume"), [{ backend: "opus" }]);
   assert.equal(page.all('#backends [aria-label="Resume Opus"]').length, 0);
   page.get('#backends [aria-label="Resume Haiku"]');
-  assert.equal(page.document.activeElement, page.get(`${group} > summary`));
+  assertFocused(page, page.get(`${group} > summary`), "the group takes focus from Resume");
 
   page.get(resumeAll).click();
   await page.settled();
@@ -520,11 +523,6 @@ test("Resume clears one model's pause, or all of an account's, and keeps keyboar
   assert.equal(page.all('[aria-label^="Resume"]', page.get("#backends")).length, 0);
   assert.equal(page.all(resumeAll).length, 0);
 });
-
-/** Checks which element has focus. On a mismatch, assert.equal would print the whole page. */
-function assertFocused(page: Dashboard, element: Element | null, message: string) {
-  assert.ok(page.document.activeElement === element, message);
-}
 
 /** Two Copilot accounts read from GitHub: one with usage left, and one used up. */
 function copilotUsage(): Status {
@@ -565,7 +563,7 @@ test("focus on a usage panel control stays on it across a refresh, without scrol
     mock.timers.tick(10_000);
     await page.settled();
     const redrawn = find();
-    assert.ok(redrawn !== drawn, `${name} is drawn again`);
+    assertDifferentElement(redrawn, drawn, `${name} is drawn again`);
     assertFocused(page, redrawn, `${name} keeps focus`);
     assert.ok(focus.mock.calls.length > 0, `${name} is focused again`);
     for (const call of focus.mock.calls) {
