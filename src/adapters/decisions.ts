@@ -1,5 +1,6 @@
 import { BackendError, errorFromFetch, errorFromStatus } from "model-backends";
 import type { Adapter } from "model-backends";
+import { redactKey } from "../redact.ts";
 import type { RoutedInput } from "../types.ts";
 
 interface DecisionsReply {
@@ -36,7 +37,9 @@ export const decisionsAdapter: Adapter = async function* (backend, input) {
     });
     const text = await response.text();
     if (!response.ok) {
-      throw errorFromStatus(response.status, text, response.headers.get("retry-after"));
+      // Before errorFromStatus shortens the text, which could cut a quoted key in half.
+      const detail = redactKey(text, apiKey);
+      throw errorFromStatus(response.status, detail, response.headers.get("retry-after"));
     }
     let reply: DecisionsReply;
     try {
@@ -51,6 +54,11 @@ export const decisionsAdapter: Adapter = async function* (backend, input) {
       outputTokens: reply.usage?.output_tokens ?? 0,
     };
   } catch (error) {
-    throw errorFromFetch(error, input.signal);
+    const failure = errorFromFetch(error, input.signal);
+    // fetch quotes a key it can't send, such as one with a line break in it.
+    const message = redactKey(failure.message, apiKey);
+    throw message === failure.message
+      ? failure
+      : new BackendError(failure.kind, message, failure.retryAfterMs);
   }
 };
