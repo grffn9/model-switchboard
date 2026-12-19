@@ -10,13 +10,13 @@ import {
   limitCoversModel,
   lookupOnce,
   modelHeadroom,
-  providerHeadroom,
   windowStart,
 } from "model-backends";
 import type { CallRecord, LiveUsage, LocalServers, TokenUsage, UsageLedger } from "model-backends";
 import { credentialInUse } from "./claude-credentials.ts";
 import { callsSince, costGap, isBilled } from "./costs.ts";
 import type { CostGaps } from "./costs.ts";
+import { CREDIT_SOURCES, creditUse, planBackAt } from "./credits.ts";
 import { chooseEffort } from "./effort.ts";
 import { LOCAL_MODEL_RECHECK_MS, missingLocalModel } from "./local-models.ts";
 import type { McpHub } from "./mcp.ts";
@@ -39,9 +39,11 @@ import {
   inputModes,
   parseDecisionAnswers,
   parseVerdict,
+  pickable,
   quotaFloor,
   rankCandidates,
   taskSize,
+  wouldWasteCredits,
 } from "./router.ts";
 import type { DecisionInput, RankInput, Verdict } from "./router.ts";
 import { BackendError, EFFORTS, PRIORITIES, TASKS } from "./types.ts";
@@ -288,6 +290,12 @@ export class Engine {
   private readonly modelBlocks = new Map<string, { until: number; reason: string }>();
   /** When each local server's model list was last read, so a pulled model shows up soon. */
   private readonly localListedAt = new Map<string, number>();
+  /**
+   * Accounts with credits whose plan was used up when last read, with when it has quota again.
+   * It outlasts the reading, so an account doesn't look unused, and spend credits, because its
+   * provider can't be read.
+   */
+  private readonly planUsedUp = new Map<string, number>();
   /** Your custom instructions from setup, sent with every prompt. */
   private instructions = "";
 
@@ -365,7 +373,7 @@ export class Engine {
     if (usage.cooldownUntil !== null) return usage.cooldownReason ?? "Cooling down";
     const paused = this.deps.ledger.modelCooldown(backend.id, this.now());
     if (paused) return paused.reason;
-    if (usage.headroom <= 0) return "Usage limit reached";
+    if (usage.headroom <= 0 && usage.credits !== "spending") return "Usage limit reached";
     const own = modelHeadroom(usage.limits, backend.model);
     if (own && own.remaining <= 0) return `Usage limit for ${own.model} reached`;
     return null;
@@ -403,23 +411,38 @@ export class Engine {
   /**
    * An account's usage. The provider's own numbers win when they can be read; otherwise the
    * ledger checks calls made here against any caps set in the config. Cooldowns apply either way.
+   * Credits are spent only on the provider's own numbers, never without a reading.
    */
   private usage(account: Account, now: number): AccountUsage {
     const ledger = this.deps.ledger.headroom(account, now);
     const live = account.liveUsage ? this.deps.liveUsage?.get(account.id) : undefined;
+    const optedIn = this.deps.config.creditAccounts.has(account.id);
     const base = {
       checkedAt: live?.checkedAt ?? null,
       liveError: live?.error ?? null,
       liveRetryAt: live?.retryAt ?? null,
       plan: live?.plan ?? null,
     };
-    if (!live?.limits) return { ...ledger, ...base, source: "config" };
+    if (!live?.limits) {
+      const usedUp = (this.planUsedUp.get(account.id) ?? 0) > now;
+      return {
+        ...ledger,
+        ...base,
+        source: "config",
+        credits: optedIn ? "standby" : "off",
+        ...(usedUp && { headroom: 0 }),
+      };
+    }
+    const left = creditUse(live.limits, optedIn, live.error !== null);
+    const hasCredits = account.liveUsage && CREDIT_SOURCES.includes(account.liveUsage.source);
+    if (hasCredits && left.headroom <= 0) this.planUsedUp.set(account.id, planBackAt(live.limits));
+    else this.planUsedUp.delete(account.id);
     return {
       ...ledger,
       ...base,
       source: "provider",
       limits: this.usedLimits(account, live.limits),
-      headroom: providerHeadroom(live.limits),
+      ...left,
     };
   }
 
@@ -784,6 +807,7 @@ export class Engine {
           account,
           headroom: this.headroom(backend, usage),
           quotaKnown,
+          spendingCredits: usage.credits === "spending",
           listPrice: listPriceFor(backend, this.all, this.deps.prices),
           benchmark: this.deps.benchmarks?.get(backend) ?? null,
         });
@@ -818,6 +842,8 @@ export class Engine {
       if (isPrivate && backend.trust !== "high") continue;
       const usage = this.usage(this.account(backend), now);
       if (this.blockedReason(backend, usage, has)) continue;
+      // Asked on every prompt, it would spend credits even on those routed elsewhere.
+      if (usage.credits === "spending") continue;
 
       // Decision models answer typed questions; chat models get the same question as a prompt.
       const typed = backend.adapter === "decisions";
@@ -935,7 +961,8 @@ export class Engine {
 
     if (carried) {
       const backend = this.byId.get(carried);
-      if (backend && ranked.some((entry) => entry.id === carried)) {
+      const eligible = ranked.some((entry) => entry.id === carried);
+      if (backend && eligible && !wouldWasteCredits(ranked, carried)) {
         return {
           task,
           complexity,
@@ -953,7 +980,9 @@ export class Engine {
         };
       }
       // Its backend is out, so the turn moves, still without the decision model's cost.
-      const why = excluded.find((entry) => entry.id === carried)?.reason ?? "Unavailable";
+      const why = eligible
+        ? "its plan is used up and it would spend credits"
+        : (excluded.find((entry) => entry.id === carried)?.reason ?? "Unavailable");
       reason = `${backend?.label ?? carried} can't carry on (${why}); top score for ${task}`;
     }
 
@@ -990,13 +1019,14 @@ export class Engine {
           // A large task needs more quota left than a small one, unless nothing has it.
           const floor = quotaFloor(taskSize(complexity, inFolder), this.deps.config.router.reserve);
           const pick = ranked.find((entry) => entry.id === verdict.backend);
-          const hasHealthy = ranked.some((entry) => entry.headroom >= floor);
           if (verdict.probabilities && verdict.confidence !== undefined) {
             // The decision model's full view, weighed against the scores by how sure it is.
             const shortlist = ranked.slice(0, DECISION_SHORTLIST);
-            const healthy = shortlist.filter((entry) => !hasHealthy || entry.headroom >= floor);
-            const pool = healthy.length ? healthy : shortlist;
-            chosen = blendPick(pool, verdict.probabilities, verdict.confidence);
+            chosen = blendPick(
+              pickable(shortlist, floor),
+              verdict.probabilities,
+              verdict.confidence,
+            );
             const sure = `${Math.round(verdict.confidence * 100)}% confident`;
             if (chosen.id === verdict.backend) {
               decidedBy = decider.id;
@@ -1005,10 +1035,12 @@ export class Engine {
               const label = pick?.label ?? verdict.backend;
               reason = `Top score for ${task}; ${decider.label} was only ${sure} in ${label}`;
             }
-          } else if (pick && (pick.headroom >= floor || !hasHealthy)) {
+          } else if (pick && pickable(ranked, floor).includes(pick)) {
             chosen = pick;
             decidedBy = decider.id;
             reason = verdict.reason || `Chosen by ${decider.label}`;
+          } else if (pick && wouldWasteCredits(ranked, pick.id)) {
+            reason = `Top score for ${task}; ${decider.label} picked a backend that would spend credits while others have quota left`;
           } else if (pick) {
             reason = `Top score for ${task}; ${decider.label} picked a backend running low on quota for a large task`;
           } else {

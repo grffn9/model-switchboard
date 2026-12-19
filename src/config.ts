@@ -6,9 +6,10 @@ import { parse, stringify } from "yaml";
 import { APP_ADAPTERS } from "./adapters/index.ts";
 import { lockedEntry, MAX_PER_DAY, sameFolder } from "./autopilot.ts";
 import { findMainCheckoutRoot, mainCheckoutRoot } from "./checkout.ts";
+import { CREDIT_SOURCES } from "./credits.ts";
 import { INSTALL_ROOT } from "./installed/root.ts";
 import { TASKS } from "./types.ts";
-import type { Backend } from "model-backends";
+import type { Account, Backend } from "model-backends";
 import type {
   AppsConfig,
   AutopilotConfig,
@@ -112,6 +113,32 @@ function routed(backend: Backend, extras: Raw): RoutedBackend {
   };
 }
 
+/**
+ * The accounts that may spend their provider's credit balance once their plan is used up. Read
+ * from the file itself, since model-backends leaves fields it doesn't know out of an account.
+ * Only a plain `true` counts, since this spends money.
+ */
+function parseCreditAccounts(root: Raw, accounts: Map<string, Account>): Set<string> {
+  const raw = asRecord(root.accounts, "accounts");
+  const spenders = new Set<string>();
+  for (const { id, liveUsage } of accounts.values()) {
+    if (!liveUsage) continue;
+    const where = `accounts.${id}.liveUsage`;
+    const { spendCredits } = asRecord(asRecord(raw[id], `accounts.${id}`).liveUsage, where);
+    if (spendCredits === undefined) continue;
+    if (typeof spendCredits !== "boolean") {
+      throw new ConfigError(`${where}.spendCredits must be true or false`);
+    }
+    if (!CREDIT_SOURCES.includes(liveUsage.source)) {
+      throw new ConfigError(
+        `${where}.spendCredits only works with source ${CREDIT_SOURCES.join(" or ")}: ${liveUsage.source} has no credit balance to spend`,
+      );
+    }
+    if (spendCredits) spenders.add(id);
+  }
+  return spenders;
+}
+
 function parseMcpServer(value: unknown, index: number): McpServerConfig {
   const raw = asRecord(value, `mcpServers[${index}]`);
   return {
@@ -192,6 +219,7 @@ function parseWithoutGit(source: string, env: Env, base: string): Config {
       maxFallbacks: Number(router.maxFallbacks ?? 3),
     },
     accounts,
+    creditAccounts: parseCreditAccounts(root, accounts),
     backends: backends.map((backend) => routed(backend, extras.get(backend.id) ?? {})),
     mcpServers: asList(root.mcpServers, "mcpServers").map(parseMcpServer),
     workspaces: parseWorkspaces(root.workspaces, base),
