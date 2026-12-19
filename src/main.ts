@@ -1,3 +1,4 @@
+import os from "node:os";
 import path from "node:path";
 import {
   defaultListers,
@@ -24,6 +25,7 @@ import {
 } from "./config.ts";
 import { Engine } from "./engine.ts";
 import { EnvFile } from "./env-file.ts";
+import { findMcpServers } from "./found-servers.ts";
 import { PriceList } from "./pricing.ts";
 import { Benchmarks } from "./benchmarks.ts";
 import { Orchestrator } from "./orchestrator.ts";
@@ -32,7 +34,8 @@ import { updatesOn, Updater } from "./installed/update.ts";
 import { pathRefresher } from "./installed/user-path.ts";
 import { McpHub } from "./mcp.ts";
 import { ProviderModelLists } from "./model-lists.ts";
-import { openBrowser, shouldOpenBrowser } from "./open-browser.ts";
+import { shouldOpenBrowser } from "./open-browser.ts";
+import { openUnlessTabReturns } from "./reuse-tab.ts";
 import { createServer } from "./server.ts";
 import { SessionStore } from "./sessions.ts";
 import { SettingsStore } from "./settings.ts";
@@ -109,6 +112,8 @@ async function main(): Promise<void> {
     platform: process.platform,
     localServers,
     refreshPath: INSTALL_ROOT ? refreshPath : undefined,
+    findServers: (roots) =>
+      findMcpServers({ home: os.homedir(), env: process.env, platform: process.platform, roots }),
   });
   // Read provider usage and model lists now, so the first page load does not wait on them.
   void engine.refreshUsage();
@@ -208,7 +213,9 @@ async function main(): Promise<void> {
     updater?.start();
     // The supervisor opens the browser itself, and takes this as the sign that the version works.
     if (INSTALL_ROOT) process.send?.({ ready: url });
-    if (shouldOpenBrowser(process.argv, process.env, process.platform)) openBrowser(url);
+    if (shouldOpenBrowser(process.argv, process.env, process.platform)) {
+      openUnlessTabReturns(server, url);
+    }
   });
   // Apps go on once autopilot has handed back the builds a restart cut short.
   void autopilot

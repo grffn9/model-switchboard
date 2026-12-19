@@ -12,9 +12,18 @@ import {
 import path from "node:path";
 import { withoutSecrets } from "model-backends";
 import type { UsageLedger } from "model-backends";
-import { advicePrompt, NO_HARM, parseAdvice } from "./advice.ts";
+import { advicePrompt, CHARTER_ADVICE_SCHEMA, NO_HARM, parseAdvice } from "./advice.ts";
 import type { QuestionAdvice } from "./advice.ts";
-import { askModels, jsonIn, message, runAgentTurn } from "./agents.ts";
+import {
+  ASK_EFFORT,
+  askModels,
+  jsonIn,
+  message,
+  nullable,
+  objectSchema,
+  runAgentTurn,
+} from "./agents.ts";
+import type { Schema } from "./agents.ts";
 import type { Alert, Alerts } from "./alerts.ts";
 import type { Autopilot, CopilotComment } from "./autopilot.ts";
 import {
@@ -602,6 +611,8 @@ export function readAppFile(folder: string): { checks: string[]; acceptance: str
 
 /** A goal's size in a reply, as plans and rewrites are asked for it. `goalSize` reads it. */
 const SIZE_FIELD = '"size": "small" | "medium" | "large"';
+/** The same field in their schemas. */
+const SIZE_SCHEMA: Schema = { type: "string", enum: [...GOAL_SIZES] };
 /** How a model is told to size a goal, when planning or rewriting one. */
 const SIZE_GUIDE =
   '- "size": how much work the goal is for the agent that builds it, which sets how hard it thinks: "small" for a change to one or two files with an obvious approach, such as a fix or a small addition; "medium" for a feature across a few files; "large" for work that needs design, such as a new subsystem or a change across many files. Size it by the work, not by how much it matters. A goal sized too small costs a fix round, so size up when unsure.';
@@ -695,6 +706,43 @@ export function planPrompt(input: {
       ? []
       : ['Leave "goals" empty only when no useful goal can start until the author answers.']),
   ].join("\n");
+}
+
+/**
+ * The reply `planPrompt` asks for, as `parsePlan` reads it. It offers only what the prompt does: a
+ * queue when goals may be queued, and keeping a queued goal when there are any.
+ */
+export function planSchema(input: { ahead: number; queued: number }): Schema {
+  const text = { type: "string" };
+  const needs = {
+    type: "array",
+    items: {
+      type: "string",
+      description: "#12 for a goal so far, or 1 for the first goal in this reply",
+    },
+  };
+  const goal = {
+    title: text,
+    goal: text,
+    size: SIZE_SCHEMA,
+    files: {
+      type: "array",
+      items: objectSchema({ path: text, new: { type: "boolean" } }),
+    },
+  };
+  const kept = objectSchema({
+    queued: { type: "integer", description: "The number of the queued goal to keep as it is" },
+    needs: { ...nullable(needs), description: "Null leaves the needs it has as they are" },
+  });
+  const list = (added: Schema): Schema => ({
+    type: "array",
+    items: input.ahead > 0 && input.queued > 0 ? { anyOf: [added, kept] } : added,
+  });
+  return objectSchema({
+    goals: list(objectSchema(goal)),
+    ...(input.ahead > 0 && { queue: list(objectSchema({ ...goal, needs })) }),
+    questions: { type: "array", items: text },
+  });
 }
 
 /**
@@ -889,6 +937,25 @@ export function rewritePrompt(input: {
  * question for you.
  */
 export type Rewrite = { goal: string; size?: GoalSize } | { question: string };
+
+/**
+ * The reply `rewritePrompt` asks for, as `parseRewrite` reads it. Providers take no union at the
+ * top, so what isn't given is null: the question, or the goal and its size.
+ */
+export const REWRITE_SCHEMA = objectSchema({
+  goal: {
+    ...nullable({ type: "string" }),
+    description: "The rewritten goal, or null to ask the author",
+  },
+  size: {
+    ...nullable(SIZE_SCHEMA),
+    description: "How big the rewritten goal is, or null to ask the author",
+  },
+  question: {
+    ...nullable({ type: "string" }),
+    description: "The question for the author, or null when the goal is rewritten",
+  },
+});
 
 /** The rewritten goal, or the question for you, or null when the reply has neither. */
 export function parseRewrite(text: string): Rewrite | null {
@@ -1410,6 +1477,7 @@ export class Orchestrator {
         charterPrompt({ name: app.name, idea, charter: app.charter, repo }),
         {
           accept: parseCharter,
+          effort: ASK_EFFORT.youReview,
           noAnswer: "no model wrote a charter that says what done means",
           signal: this.controller.signal,
           live: () => this.live(),
@@ -1709,6 +1777,8 @@ export class Orchestrator {
         }),
         {
           accept: parseAdvice,
+          effort: ASK_EFFORT.youReview,
+          replySchema: CHARTER_ADVICE_SCHEMA,
           noAnswer: "no model laid out options",
           signal: this.controller.signal,
           live: () => this.live(),
@@ -2762,6 +2832,7 @@ export class Orchestrator {
         appCheckPrompt({ charter: await this.charterText(app), goals: app.goals, output, files }),
         {
           accept: parseAppVerdict,
+          effort: ASK_EFFORT.decides,
           noAnswer: "no model gave a verdict",
           signal: this.controller.signal,
           live: () => this.live(),
@@ -2876,6 +2947,8 @@ export class Orchestrator {
       }),
       {
         accept: parsePlan,
+        effort: ASK_EFFORT.decides,
+        replySchema: planSchema({ ahead, queued: queued.length }),
         noAnswer: "no model gave a plan",
         signal: this.controller.signal,
         live: () => this.live(),
@@ -3264,6 +3337,8 @@ export class Orchestrator {
       }),
       {
         accept: parseRewrite,
+        effort: ASK_EFFORT.decides,
+        replySchema: REWRITE_SCHEMA,
         noAnswer: "no model rewrote the goal",
         signal: this.controller.signal,
         live: () => this.live(),

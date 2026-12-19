@@ -171,7 +171,10 @@ export interface ServerExtras {
   /** First-run setup: linking accounts, instructions and MCP servers. */
   setup?: SetupService;
   /** Builds issues labelled ready into pull requests. */
-  autopilot?: Pick<Autopilot, "view" | "setPaused" | "setMaxPerDay" | "remove" | "poll">;
+  autopilot?: Pick<
+    Autopilot,
+    "view" | "setPaused" | "setMaxPerDay" | "remove" | "labelReady" | "poll"
+  >;
   /** Holds the runs started with POST /api/run, each until it has ended. */
   runs?: Set<Promise<void>>;
   /** Builds whole apps from a charter you write. */
@@ -283,6 +286,16 @@ export function createServer(
         throw error;
       }
     }
+    if (key === "POST /api/autopilot/ready") {
+      const { id, startedAt, option } = await readJson(req);
+      if (typeof id !== "string") throw new HttpError(400, "id must be a build's id");
+      try {
+        return sendJson(res, 200, await autopilot.labelReady(id, startedAt, option));
+      } catch (error) {
+        if (error instanceof RangeError) throw new HttpError(400, error.message);
+        throw error;
+      }
+    }
     if (key === "POST /api/autopilot/poll") {
       await autopilot.poll();
       return sendJson(res, 200, autopilot.view());
@@ -306,8 +319,12 @@ export function createServer(
           name: String(body.name ?? ""),
           location: String(body.location ?? ""),
           args: typeof body.args === "string" ? body.args : "",
+          env: body.env,
         }),
       );
+    }
+    if (key === "POST /api/setup/mcp/found") {
+      return sendJson(res, 200, await setup.addFoundServer((await readJson(req)).id));
     }
     const server = url.match(/^\/api\/setup\/mcp\/([\w-]+)$/);
     if (server && req.method === "DELETE") {

@@ -3,6 +3,8 @@ import {
   autopilotSummary,
   capsText,
   lastChecked,
+  readyNote,
+  readyPrompt,
   removable,
   handbackAdvice,
   removePrompt,
@@ -14,12 +16,16 @@ import { ARTIFICIAL_ANALYSIS_SITE, benchmarkNote, benchmarkSummary } from "./ben
 import { createEpics } from "./epics.js";
 import {
   accountName,
+  accountStatus,
   costGapNote,
+  creditBalanceLabel,
+  creditNote,
   credentialNote,
   hasPausedModel,
   isModelPaused,
   isSetUp,
   limitModelName,
+  modelsPausedUntil,
   readyGroups,
   usageGroups,
 } from "./limits.js";
@@ -112,14 +118,17 @@ function el(tag, className, text) {
   return node;
 }
 
+/** Tells the server a dashboard page is asking, so npm start can reuse it: see src/reuse-tab.ts. */
+const PAGE = { "x-switchboard-page": "1" };
+
 async function api(url, body, method, signal) {
   const options = body
     ? {
         method: method ?? "POST",
-        headers: { "content-type": "application/json" },
+        headers: { ...PAGE, "content-type": "application/json" },
         body: JSON.stringify(body),
       }
-    : { method: method ?? "GET" };
+    : { method: method ?? "GET", headers: PAGE };
   const response = await fetch(url, { ...options, signal });
   const data = await response.json().catch(() => ({}));
   if (!response.ok) throw new Error(data.error || `Request failed (${response.status})`);
@@ -269,7 +278,6 @@ const PROVIDER_WINDOWS = {
   "5h": "5-hour limit",
   week: "Weekly limit",
   month: "This month",
-  balance: "Credit balance, not used for routing",
 };
 
 function formatAmount(value, metric) {
@@ -299,8 +307,9 @@ function limitAmount(limit) {
 }
 
 /** A limit on one model says which, such as "GPT-5.3-Codex-Spark · 5-hour limit". */
-function limitWindow(limit, source, model) {
-  if (source !== "provider") {
+function limitWindow(limit, account, model) {
+  if (limit.window === "balance") return creditBalanceLabel(account);
+  if (account.source !== "provider") {
     return `${formatWindow(limit.window)}, your ${limit.metric === "usd" ? "budget" : "limit"}`;
   }
   const length = PROVIDER_WINDOWS[limit.window] ?? formatWindow(limit.window);
@@ -337,16 +346,6 @@ function setBar(bar, share, tone) {
   const fill = el("span", tone);
   fill.style.width = `${Math.max(0, Math.min(100, share * 100))}%`;
   bar.replaceChildren(fill);
-}
-
-function accountStatus(account, usable) {
-  if (account.cooldownUntil) {
-    return ["critical", account.cooldownReason === "Paused by you" ? "Paused" : "Blocked"];
-  }
-  if (!usable) return ["off", "Not set up"];
-  if (account.headroom <= 0) return ["critical", "Limit reached"];
-  if (account.headroom < 0.2) return ["warning", "Running low"];
-  return ["good", "Available"];
 }
 
 /**
@@ -414,7 +413,7 @@ function restoreUsageFocus(container, { key, account }) {
 
 function accountRow(account, status) {
   const usable = isSetUp(account, status.backends);
-  const [tone, label] = accountStatus(account, usable);
+  const [tone, label] = accountStatus(account, status.backends);
   const row = el("div", "account");
   row.dataset.account = account.id;
   const head = el("div", "account-head");
@@ -442,7 +441,7 @@ function accountRow(account, status) {
       el(
         "span",
         "",
-        limitWindow(limit, account.source, limitModelName(limit, status.backends, account.id)),
+        limitWindow(limit, account, limitModelName(limit, status.backends, account.id)),
       ),
     );
     // A balance has no total to measure against, so it gets no bar.
@@ -461,6 +460,8 @@ function accountRow(account, status) {
     if (note) line.append(el("div", "limit-note", note));
     row.append(line);
   }
+  const spending = creditNote(account);
+  if (spending) row.append(el("div", "cooldown", spending));
   if (account.cooldownUntil) {
     row.append(
       el(
@@ -468,6 +469,12 @@ function accountRow(account, status) {
         "cooldown",
         `${account.cooldownReason}. Back in ${formatTime(account.cooldownUntil)}.`,
       ),
+    );
+  }
+  const pauseEnds = modelsPausedUntil(account, status.backends);
+  if (pauseEnds) {
+    row.append(
+      el("div", "cooldown", `No model is ready. The first pause ends in ${formatTime(pauseEnds)}.`),
     );
   }
   const source = usable ? usageSource(account) : null;
@@ -715,10 +722,11 @@ function renderEffortOptions() {
 function renderRecent(status) {
   const body = $("recent");
   body.replaceChildren();
+  const labels = new Map(status.backends.map((backend) => [backend.id, backend.label]));
   for (const call of status.recent) {
     const row = el("tr");
     row.append(
-      el("td", "", call.backend),
+      el("td", "", labels.get(call.backend) ?? call.backend),
       el("td", "", call.task),
       el("td", "", call.status),
       recentEffortCell(call),
@@ -763,6 +771,8 @@ function renderDecision(decision) {
     tags.append(el("span", "tag", text));
   }
   if (decision.private) tags.append(el("span", "tag", "private"));
+  const routed = decision.candidates.find((candidate) => candidate.id === decision.backend);
+  if (routed?.costClass === "credits") tags.append(el("span", "tag", "spending credits"));
   container.append(tags);
   if (decision.privateReasons.length) {
     container.append(
@@ -783,9 +793,12 @@ function renderDecision(decision) {
       el("span", "value", candidate.score.toFixed(2)),
       bar,
     );
-    const quota = candidate.quotaKnown
-      ? `${Math.round(candidate.headroom * 100)}% quota left`
-      : "usage not reported";
+    const quota =
+      candidate.costClass === "credits"
+        ? "plan used up, spending credits"
+        : candidate.quotaKnown
+          ? `${Math.round(candidate.headroom * 100)}% quota left`
+          : "usage not reported";
     const measured = benchmarkSummary(candidate.benchmark);
     row.title =
       `Estimated skill ${candidate.skill}/10, ${quota}, ${candidate.costClass}` +
@@ -869,7 +882,9 @@ function renderOverride() {
 }
 
 function showStatusError(error) {
-  $("composer-status").textContent = error.message;
+  const status = $("composer-status");
+  // A poll that keeps failing the same way isn't read out again each time.
+  if (status.textContent !== error.message) status.textContent = error.message;
 }
 
 function autopilotButton(text, label, focus, onClick) {
@@ -891,10 +906,44 @@ function autopilotButton(text, label, focus, onClick) {
 }
 
 /**
+ * The button on an option that only labels the issue ready again. It asks first, since a build
+ * starts from it. The press says which option it was; the server decides whether it may.
+ */
+function readyButton(build, view, index) {
+  const button = el("button", "quiet mini build-ready", "Label it ready");
+  button.type = "button";
+  const { label } = build.advice.options[index];
+  button.setAttribute("aria-label", `Label it ready: issue ${build.issue}, ${label}`);
+  button.dataset.focus = `ready:${build.id}:${index}`;
+  button.addEventListener("click", async () => {
+    if (!confirm(readyPrompt(build, view))) return;
+    button.disabled = true;
+    // The button goes, so focus moves to the line saying how it went.
+    const focus = `ready:${build.id}`;
+    const { id, startedAt } = build;
+    try {
+      renderAutopilot(await api("/api/autopilot/ready", { id, startedAt, option: index }), focus);
+    } catch (error) {
+      showStatusError(error);
+      // The issue has moved on, so what the panel shows is out of date.
+      await refreshAutopilot(focus);
+    }
+    // There's no such line when the press never got there, or a new build took the issue up.
+    if ($("autopilot").contains(document.activeElement)) return;
+    const controls = [...$("autopilot").querySelectorAll("[data-focus]")];
+    const at = (key) => controls.find((node) => node.dataset.focus === key);
+    (at(`${focus}:${index}`) ?? at(`issue:${id}`) ?? $("autopilot-cap-input")).focus();
+  });
+  return button;
+}
+
+/**
  * An issue handed back to you laid out as a choice: what you're deciding, each option with what
  * picking it means, the recommended one and why, and the hand-back as autopilot gave it in a fold.
+ * An option that only labels the issue ready has a button; the others are done on the issue.
  */
-function handbackChoice(advice, note) {
+function handbackChoice(build, note, view) {
+  const { id, advice } = build;
   const box = el("div", "build-choice");
   const decision = el("p", "app-decision");
   decision.append(el("span", "app-decision-label", "Deciding"), el("strong", "", advice.decision));
@@ -906,20 +955,32 @@ function handbackChoice(advice, note) {
     if (index === advice.recommended) head.append(el("span", "tag", "Recommended"));
     row.append(head);
     if (option.detail) row.append(el("span", "app-option-detail", option.detail));
+    if (option.action === "ready" && build.relabel !== "done" && !build.pending) {
+      row.append(readyButton(build, view, index));
+    }
     options.append(row);
   });
   const why = el("p", "footnote app-why");
   why.append(el("strong", "", "Why recommended: "), advice.why, ` Suggested by ${advice.by}.`);
   box.append(decision, options, why);
+  const standing = readyNote(build, view);
+  if (standing) {
+    const line = el("p", "footnote build-note", standing);
+    line.tabIndex = -1;
+    line.dataset.focus = `ready:${id}`;
+    box.append(line);
+  }
   if (note) {
     const asked = el("details", "app-asked");
-    asked.append(el("summary", "", "Why it came back"), el("p", "", note));
+    const summary = el("summary", "", "Why it came back");
+    asked.dataset.fold = summary.dataset.focus = `asked:${id}`;
+    asked.append(summary, el("p", "", note));
     box.append(asked);
   }
   return box;
 }
 
-function buildItem(build) {
+function buildItem(build, view) {
   const item = el("li", "autopilot-build");
   const head = el("div", "build-head");
   const title = el("span", "build-title");
@@ -935,12 +996,12 @@ function buildItem(build) {
   // Notes are also posted on GitHub, where backticks mark code; here they are plain text.
   const note = build.note ? build.note.replaceAll("`", "") : "";
   const advised = handbackAdvice(build);
-  if (advised === "ready") item.append(handbackChoice(build.advice, note));
+  if (advised === "ready") item.append(handbackChoice(build, note, view));
   else if (note) item.append(el("p", "footnote build-note", note));
   if (advised === "waiting") {
     item.append(el("p", "footnote muted build-note", "Laying out your options…"));
   }
-  const tokens = tokensBlock(el, build.tokens, true);
+  const tokens = tokensBlock(el, build.tokens, `tokens:${build.id}`);
   if (tokens) item.append(tokens);
   const actions = el("div", "account-actions");
   if (build.sessionId && state.sessions.some((session) => session.id === build.sessionId)) {
@@ -999,6 +1060,7 @@ let autopilotDrawn = "";
 /**
  * Draws the Autopilot panel when what it shows has changed. Focus stays on the same control
  * across a redraw: the one that had it, or `focus`, the key of a button that was just pressed.
+ * Anything you had folded open stays open.
  */
 function renderAutopilot(view, focus = null) {
   state.builds = view.builds;
@@ -1049,21 +1111,24 @@ function renderAutopilot(view, focus = null) {
   }
   if (view.builds.length) {
     const list = el("ul", "autopilot-builds");
-    list.append(...view.builds.map(buildItem));
+    list.append(...view.builds.map((build) => buildItem(build, view)));
     nodes.push(list);
   } else if (view.enabled) {
     nodes.push(el("p", "muted autopilot-empty", "No builds yet."));
   }
+  const open = new Set([...container.querySelectorAll("details[open]")].map((n) => n.dataset.fold));
   container.replaceChildren(...nodes);
+  for (const node of container.querySelectorAll("details")) node.open = open.has(node.dataset.fold);
   if (!focused) return;
   for (const node of container.querySelectorAll("[data-focus]")) {
-    if (node.dataset.focus === focused) node.focus();
+    // Only a press may scroll to its control: you may have scrolled on since you focused this one.
+    if (node.dataset.focus === focused) node.focus({ preventScroll: !focus });
   }
 }
 
-async function refreshAutopilot() {
+async function refreshAutopilot(focus = null) {
   try {
-    renderAutopilot(await api("/api/autopilot"));
+    renderAutopilot(await api("/api/autopilot"), focus);
   } catch (error) {
     autopilotDrawn = "";
     $("autopilot").replaceChildren(el("p", "muted", `Couldn't load autopilot: ${error.message}`));
@@ -1890,7 +1955,7 @@ let reloading = null;
 /**
  * Fetches the session list and redraws the sidebar. With `onlyIfChanged`, as on the timed poll, an
  * unchanged list isn't redrawn, so a click or hover in progress on a row isn't interrupted. When
- * the open session moved on without this page, it is loaded again.
+ * the open session moved on without this page, it is loaded again. False when the request failed.
  */
 async function refreshSessions({ onlyIfChanged = false } = {}) {
   try {
@@ -1910,8 +1975,10 @@ async function refreshSessions({ onlyIfChanged = false } = {}) {
         reloading = null;
       });
     }
+    return true;
   } catch (error) {
     showStatusError(error);
+    return false;
   }
 }
 
@@ -2261,5 +2328,14 @@ refreshSessions().then(async () => {
   await epics.refresh();
   epics.open(id.slice("epic/".length));
 });
-// Keeps every session's status dot current, including runs started in another tab.
-setInterval(() => refreshSessions({ onlyIfChanged: true }), 3_000);
+/**
+ * Keeps every session's status dot current, including runs started in another tab. Without an
+ * answer it asks again sooner, so a server that starts again hears from this page within the 2
+ * seconds it waits before it opens a new tab (src/reuse-tab.ts). Each wait starts after an answer,
+ * not on an interval, which Chrome holds to once a minute in a tab hidden for 5 minutes.
+ */
+async function pollSessions() {
+  const answered = await refreshSessions({ onlyIfChanged: true });
+  setTimeout(pollSessions, answered ? 3_000 : 1_000);
+}
+setTimeout(pollSessions, 3_000);

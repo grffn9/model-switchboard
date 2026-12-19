@@ -110,6 +110,15 @@ export function serverState(server) {
 }
 
 /**
+ * The variables a server is given, by name. The server never sends their values.
+ * @param {{ envNames: string[] }} server
+ * @returns {string | null}
+ */
+export function envNote(server) {
+  return server.envNames.length ? `Variables, values hidden: ${server.envNames.join(", ")}` : null;
+}
+
+/**
  * Whether the Model menu offers a backend. One with no tasks only makes routing decisions,
  * unless its provider listed it and the config hasn't scored it yet.
  * @param {{ id?: string, available: boolean, tasks: string[], fromProvider?: boolean }} backend
@@ -159,6 +168,7 @@ export function createSetup({ api, el, onChange }) {
     $("setup-env-file").title = view.envFile;
     renderProviders();
     renderServers();
+    renderFound();
   }
 
   function renderProviders() {
@@ -334,6 +344,8 @@ export function createSetup({ api, el, onChange }) {
         el("span", `status ${state.tone}`, state.text),
       );
       row.append(head, el("code", "mcp-command", commandLine(server)));
+      const variables = envNote(server);
+      if (variables) row.append(el("p", "field-note", variables));
       if (server.source === "config") {
         row.append(el("p", "field-note", "From config/switchboard.yaml; edit it there."));
       } else {
@@ -349,6 +361,88 @@ export function createSetup({ api, el, onChange }) {
         row.append(remove);
       }
       container.append(row);
+    }
+  }
+
+  /** Servers other apps have set up. Only their ids go back: the server reads the rest again. */
+  function renderFound() {
+    const container = $("setup-found");
+    container.replaceChildren();
+    if (!view.foundServers.length) {
+      container.append(el("p", "muted", "No other servers found in those apps."));
+    }
+    for (const server of view.foundServers) {
+      const row = el("div", "mcp-server");
+      const head = el("div", "provider-head");
+      const from = el("span", "field-note", server.from.map(({ label }) => label).join(", "));
+      from.title = server.from.map(({ file }) => file).join("\n");
+      head.append(el("h4", "provider-name", server.name), from);
+      row.append(head, el("code", "mcp-command", commandLine(server)));
+      const variables = envNote(server);
+      if (variables) row.append(el("p", "field-note", variables));
+      if (server.blocked) {
+        row.append(el("p", "field-note", server.blocked));
+      } else {
+        const add = el("button", "quiet", "Add");
+        add.type = "button";
+        add.setAttribute("aria-label", `Add ${server.name}`);
+        add.addEventListener("click", () => addFound(server));
+        row.append(add);
+      }
+      container.append(row);
+    }
+  }
+
+  async function addFound(server) {
+    const status = $("setup-found-status");
+    const buttons = $("setup-found").querySelectorAll("button");
+    for (const button of buttons) button.disabled = true;
+    status.textContent = `Connecting ${server.name}…`;
+    try {
+      render(await api("/api/setup/mcp/found", { id: server.id }));
+      const added = view.mcpServers.find((entry) => entry.name === server.name);
+      status.textContent = added ? `${added.name}: ${serverState(added).text}` : "";
+    } catch (error) {
+      status.textContent = error.message;
+      // The list may be out of date, so show what is there now.
+      await load().catch(() => renderFound());
+    }
+    // The button pressed is gone or was disabled, so focus would fall back to the page's start.
+    $("setup-found-title").focus();
+  }
+
+  /** A name and value for the add form. Rows are numbered afresh when one goes. */
+  function addEnvRow() {
+    const row = el("div", "field-row");
+    const name = el("input");
+    name.type = "text";
+    name.placeholder = "Name, such as API_TOKEN";
+    const value = el("input");
+    value.type = "password";
+    value.placeholder = "Value";
+    for (const input of [name, value]) {
+      input.autocomplete = "off";
+      input.spellcheck = false;
+    }
+    const remove = el("button", "quiet", "Remove");
+    remove.type = "button";
+    remove.addEventListener("click", () => {
+      row.remove();
+      labelEnvRows();
+      $("mcp-env-add").focus();
+    });
+    row.append(name, value, remove);
+    $("mcp-env-rows").append(row);
+    labelEnvRows();
+    name.focus();
+  }
+
+  function labelEnvRows() {
+    for (const [index, row] of [...$("mcp-env-rows").children].entries()) {
+      const [name, value, remove] = row.children;
+      name.setAttribute("aria-label", `Variable ${index + 1} name`);
+      value.setAttribute("aria-label", `Variable ${index + 1} value`);
+      remove.setAttribute("aria-label", `Remove variable ${index + 1}`);
     }
   }
 
@@ -369,6 +463,9 @@ export function createSetup({ api, el, onChange }) {
     } catch (error) {
       $("setup-providers").replaceChildren(
         el("p", "muted", `Could not load setup: ${error.message}`),
+      );
+      $("setup-found").replaceChildren(
+        el("p", "muted", `Could not look for servers: ${error.message}`),
       );
     }
     setStep(step);
@@ -393,6 +490,7 @@ export function createSetup({ api, el, onChange }) {
       $("setup-summary").textContent = error.message;
     }
   });
+  $("mcp-env-add").addEventListener("click", addEnvRow);
   $("setup-mcp-form").addEventListener("submit", async (event) => {
     event.preventDefault();
     const status = $("setup-mcp-status");
@@ -403,11 +501,16 @@ export function createSetup({ api, el, onChange }) {
           name: $("mcp-name").value,
           location: $("mcp-location").value,
           args: $("mcp-args").value,
+          env: [...$("mcp-env-rows").children].map(({ children: [name, value] }) => ({
+            name: name.value,
+            value: value.value,
+          })),
         }),
       );
       const added = view.mcpServers.find((server) => server.name === $("mcp-name").value.trim());
       status.textContent = added ? `${added.name}: ${serverState(added).text}` : "";
       event.target.reset();
+      $("mcp-env-rows").replaceChildren();
     } catch (error) {
       status.textContent = error.message;
     }

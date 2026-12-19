@@ -12,26 +12,52 @@ export function limitModelName(limit, backends, accountId) {
   return backend ? backend.label.split(" · ").at(-1) : limit.model;
 }
 
-/** OpenAI's names for the ChatGPT plans a Codex sign-in can be on, as its usage reply gives them. */
-const CODEX_PLANS = {
-  free: "Free",
-  go: "Go",
-  plus: "Plus",
-  pro: "Pro",
-  team: "Team",
-  business: "Business",
-  enterprise: "Enterprise",
-  edu: "Edu",
+/**
+ * Each provider's names for the plans its usage source reports, by the account's liveSource:
+ * OpenAI's plan_type for a Codex sign-in, GitHub's copilot_plan, and the subscriptionType Claude
+ * Code stores with its sign-in.
+ */
+const PLAN_NAMES = {
+  codex: {
+    free: "Free",
+    go: "Go",
+    plus: "Plus",
+    pro: "Pro",
+    team: "Team",
+    business: "Business",
+    enterprise: "Enterprise",
+    edu: "Edu",
+  },
+  copilot: {
+    free: "Free",
+    // Sent for Pro, for some students and for an account with no paid plan, so it isn't shown as Pro.
+    individual: "Individual",
+    individual_edu: "Student",
+    individual_pro: "Pro+",
+    individual_max: "Max",
+    business: "Business",
+    enterprise: "Enterprise",
+  },
+  claude: {
+    pro: "Pro",
+    max: "Max",
+    team: "Team",
+    enterprise: "Enterprise",
+  },
 };
 
 /**
- * Names an account with the plan its provider reports, such as "ChatGPT (Codex) · Pro plan".
- * A plan this app doesn't know is shown as the provider wrote it; with no plan read, the
- * account's own label stands alone, so it never names a plan the account may not be on.
+ * Names an account with the plan its provider reports, such as "ChatGPT (Codex) · Pro plan" or
+ * "GitHub Copilot · Pro+ plan". A plan this app doesn't know is shown as the provider wrote it;
+ * with no plan read, the account's own label stands alone, so it never names a plan the account
+ * may not be on.
  */
 export function accountName(account) {
   if (!account.plan) return account.label;
-  const plan = Object.hasOwn(CODEX_PLANS, account.plan) ? CODEX_PLANS[account.plan] : account.plan;
+  const names = Object.hasOwn(PLAN_NAMES, account.liveSource ?? "")
+    ? PLAN_NAMES[account.liveSource]
+    : {};
+  const plan = Object.hasOwn(names, account.plan) ? names[account.plan] : account.plan;
   return `${account.label} · ${plan} plan`;
 }
 
@@ -70,6 +96,26 @@ export function credentialNote(credential) {
     : `ant sign-in: ${credential.profile}`;
 }
 
+/** True when the account can take prompts: it has quota left, or routing may spend its credits. */
+const hasUsageLeft = (account) => account.headroom > 0 || account.credits === "spending";
+
+/** What routing does with a credit balance, to show beside it. */
+export function creditBalanceLabel(account) {
+  if (account.credits === "off") return "Credit balance, not used for routing";
+  if (account.credits === "spending" && !account.cooldownUntil) {
+    return "Credit balance, in use: the plan is used up";
+  }
+  return account.headroom <= 0 && account.liveError
+    ? "Credit balance, not used until it can be read again"
+    : "Credit balance, used once the plan runs out";
+}
+
+/** Says that prompts sent to the account spend credits, or null when none can right now. */
+export function creditNote(account) {
+  if (account.credits !== "spending" || account.cooldownUntil) return null;
+  return "No plan usage left: prompts sent here spend credits.";
+}
+
 /** True when the account has a backend set up here. */
 export function isSetUp(account, backends) {
   return backends.some((backend) => backend.account === account.id && backend.available);
@@ -86,7 +132,7 @@ export function usageGroups(accounts, backends) {
   for (const account of accounts) {
     if (!isSetUp(account, backends)) continue;
     const paused = account.cooldownReason === "Paused by you";
-    const gives = account.cooldownUntil ? paused : account.headroom > 0;
+    const gives = account.cooldownUntil ? paused : hasUsageLeft(account);
     (gives ? shown : usedUp).push(account);
   }
   return { shown, usedUp };
@@ -105,6 +151,32 @@ export function hasPausedModel(account, backends) {
   return backends.some(
     (backend) => backend.account === account.id && isModelPaused(backend, account),
   );
+}
+
+/**
+ * When the first model pause ends, for an account kept from working by its models' own pauses:
+ * at least one is paused and no set-up model is ready. Null when one is ready, or when the
+ * account's own pause or used-up usage is what stops it, since a model's pause ending won't help.
+ */
+export function modelsPausedUntil(account, backends) {
+  if (!hasUsageLeft(account) || !hasPausedModel(account, backends)) return null;
+  const own = backends.filter((backend) => backend.account === account.id);
+  if (own.some((backend) => backend.ready)) return null;
+  const paused = own.filter((backend) => isModelPaused(backend, account));
+  return Math.min(...paused.map((backend) => backend.pausedUntil));
+}
+
+/** An account's status light and label in the usage panel. */
+export function accountStatus(account, backends) {
+  if (account.cooldownUntil) {
+    return ["critical", account.cooldownReason === "Paused by you" ? "Paused" : "Blocked"];
+  }
+  if (!isSetUp(account, backends)) return ["off", "Not set up"];
+  if (!hasUsageLeft(account)) return ["critical", "Limit reached"];
+  if (modelsPausedUntil(account, backends)) return ["critical", "Models paused"];
+  if (account.credits === "spending") return ["warning", "Spending credits"];
+  if (account.headroom < 0.2) return ["warning", "Running low"];
+  return ["good", "Available"];
 }
 
 /**

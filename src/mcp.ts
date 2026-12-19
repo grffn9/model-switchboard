@@ -4,6 +4,7 @@ import {
   getDefaultEnvironment,
   StdioClientTransport,
 } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { scrubbed } from "./mcp-secrets.ts";
 import type { McpServerConfig } from "./types.ts";
 
 const MAX_RETRY_MS = 60_000;
@@ -56,6 +57,11 @@ function newConnection(config: McpServerConfig): Connection {
   };
 }
 
+/** An error's message, without any token the server was given: it is logged and shown. */
+function errorText(error: unknown, config: McpServerConfig, fallback: string): string {
+  return error instanceof Error ? scrubbed(error.message, config) : fallback;
+}
+
 /** Connects to MCP servers over stdio and exposes their prompts for injection. */
 export class McpHub {
   private connections: Connection[];
@@ -88,6 +94,25 @@ export class McpHub {
     await Promise.all(added.map((connection) => this.connect(connection)));
   }
 
+  /**
+   * The servers as an agent's CLI starts them (see GenerateInput's `mcpServers`). It runs them
+   * from the folder the agent works in, so relative paths become full ones. A server that isn't
+   * connected here is included, since a CLI starts its own copy.
+   */
+  agentServers(): McpServerConfig[] {
+    return this.connections.map(({ config }) => ({ ...config, ...this.launch(config) }));
+  }
+
+  /** How to start a server, with the paths it names, relative to the hub's folder, in full. */
+  private launch({ command, args }: McpServerConfig): { command: string; args: string[] } {
+    const full = (text: string, isPath: RegExp) =>
+      isPath.test(text) && !path.isAbsolute(text) ? path.resolve(this.cwd, text) : text;
+    return {
+      command: command === "node" ? process.execPath : full(command, /^\.{1,2}[\\/]/),
+      args: args.map((arg) => full(arg, /^\.{1,2}[\\/]|\.(?:[cm]?[jt]s|py)$/)),
+    };
+  }
+
   private async disconnect(connection: Connection): Promise<void> {
     connection.removed = true;
     if (connection.timer) clearTimeout(connection.timer);
@@ -102,10 +127,7 @@ export class McpHub {
     const { config } = connection;
     const client = new Client({ name: "model-switchboard", version: "0.1.0" });
     const transport = new StdioClientTransport({
-      command: config.command === "node" ? process.execPath : config.command,
-      args: config.args.map((arg) =>
-        /\.[cm]?[jt]s$/.test(arg) && !path.isAbsolute(arg) ? path.resolve(this.cwd, arg) : arg,
-      ),
+      ...this.launch(config),
       cwd: this.cwd,
       // Only the safe default variables, so API keys never reach MCP servers.
       env: { ...getDefaultEnvironment(), ...config.env },
@@ -130,7 +152,7 @@ export class McpHub {
       connection.retryMs = 2000;
     } catch (error) {
       connection.client = null;
-      connection.error = error instanceof Error ? error.message : "Connection failed";
+      connection.error = errorText(error, config, "Connection failed");
       await client.close().catch(() => {});
       this.scheduleRetry(connection);
     }
@@ -174,7 +196,7 @@ export class McpHub {
             })),
           }));
         } catch (error) {
-          connection.error = error instanceof Error ? error.message : "Could not list prompts";
+          connection.error = errorText(error, connection.config, "Could not list prompts");
           return [];
         }
       }),
@@ -190,7 +212,11 @@ export class McpHub {
     const connection = this.connections.find((entry) => entry.config.name === server);
     if (!connection) throw new Error(`Unknown MCP server: ${server}`);
     if (!connection.client) throw new Error(`MCP server ${server} is not connected`);
-    const result = await connection.client.getPrompt({ name, arguments: args });
+    const result = await connection.client
+      .getPrompt({ name, arguments: args })
+      .catch((error: unknown) => {
+        throw new Error(errorText(error, connection.config, "Could not read the prompt"));
+      });
     return result.messages
       .map((message) => (message.content.type === "text" ? message.content.text : ""))
       .filter(Boolean)

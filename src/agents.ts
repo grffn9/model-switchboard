@@ -4,6 +4,7 @@
  */
 import type { Engine } from "./engine.ts";
 import type { SessionStore } from "./sessions.ts";
+import { EFFORTS } from "./types.ts";
 import type { CallTag, ChatMessage, Decision, Effort, FailureKind, RunHints } from "./types.ts";
 
 /** Which company made a model, read from its id, since one maker's models tend to be as slow. */
@@ -32,13 +33,41 @@ const MAX_ASKED = 3;
 export const ASK_TIMEOUT_MS = 3 * 60_000;
 
 /**
- * The effort a question runs at. Left to the prompt's length it would be the highest there is, at
+ * The efforts questions run at. Left to the prompt's length it would be the highest there is, at
  * which Claude models spent the whole limit thinking about a diff and never answered.
  */
-const ASK_EFFORT: Effort = "high";
+export const ASK_EFFORT = {
+  /** An answer that decides what gets built or merged: a goal or app check, a plan or a rewrite. */
+  decides: "high",
+  /** A draft or a choice you read before anything comes of it: a goal, a charter or options. */
+  youReview: "medium",
+} as const satisfies Record<string, Effort>;
 
-/** The effort once a model has run out of time on the question. */
-const ASK_EFFORT_AFTER_TIMEOUT: Effort = "medium";
+/** The next effort down, for once a model has run out of time on the question. */
+function lowerEffort(effort: Effort): Effort {
+  return EFFORTS[Math.max(EFFORTS.indexOf(effort) - 1, 0)] as Effort;
+}
+
+/** Part of a JSON Schema. */
+export type Schema = Record<string, unknown>;
+
+/**
+ * An object in a reply's schema. Providers that hold a reply to a schema want every property
+ * required and no others allowed, so one that may be missing is made `nullable` instead.
+ */
+export function objectSchema(properties: Record<string, Schema>): Schema {
+  return {
+    type: "object",
+    properties,
+    required: Object.keys(properties),
+    additionalProperties: false,
+  };
+}
+
+/** A schema that also takes null. */
+export function nullable(schema: Schema): Schema {
+  return { anyOf: [schema, { type: "null" }] };
+}
 
 /**
  * Failures that mean a model couldn't take the question at all, such as one your plan doesn't
@@ -173,12 +202,14 @@ export async function askable(
 /**
  * Asks models for a tool-free answer, best ranked for a quality code task first and none that
  * `askable` rules out for `avoid`, until one finishes a reply that `accept` takes. Returns what it
- * took and who gave it, or why none did. `live` runs before each model is asked and may throw to
- * stop. A model gets `timeoutMs` to answer; one that takes longer is stopped, and counts as a try.
- * The models after it think less, and its maker's other models go to the back of the line, since
- * they tend to be as slow. `prefer` names a backend to ask before the rest, such as the one that
- * answered last time, when it's one that may take the question; otherwise it's left out. Every
- * model asked is tagged with `tag`, for the ledger.
+ * took and who gave it, or why none did. It runs at `effort`, and `replySchema` holds the reply to
+ * a JSON Schema on backends that can; the others go by the prompt, which must ask for the same
+ * format. `live` runs before each model is asked and may throw to stop. A model gets `timeoutMs`
+ * to answer; one that takes longer is stopped, and counts as a try. The models after it think a
+ * level less, and its maker's other models go to the back of the line, since they tend to be as
+ * slow. `prefer` names a backend to ask before the rest, such as the one that answered last time,
+ * when it's one that may take the question; otherwise it's left out. Every model asked is tagged
+ * with `tag`, for the ledger.
  */
 export async function askModels<T>(
   engine: Pick<Engine, "route" | "run" | "status">,
@@ -187,6 +218,8 @@ export async function askModels<T>(
     accept: (text: string) => T | null;
     noAnswer: string;
     signal: AbortSignal;
+    effort: Effort;
+    replySchema?: Schema;
     avoid?: Set<string>;
     live?: () => void;
     timeoutMs?: number;
@@ -198,6 +231,8 @@ export async function askModels<T>(
     accept,
     noAnswer,
     signal,
+    effort: asksAt,
+    replySchema,
     avoid = new Set<string>(),
     live = () => {},
     timeoutMs = ASK_TIMEOUT_MS,
@@ -220,7 +255,7 @@ export async function askModels<T>(
     live();
     const quicker = others.findIndex((candidate) => !slow.has(makerOf(candidate.id)));
     const [candidate] = others.splice(Math.max(quicker, 0), 1) as [(typeof others)[number]];
-    const effort = slow.size ? ASK_EFFORT_AFTER_TIMEOUT : ASK_EFFORT;
+    const effort = slow.size ? lowerEffort(asksAt) : asksAt;
     let text = "";
     let finished = false;
     let started = false;
@@ -228,7 +263,13 @@ export async function askModels<T>(
     // The model's own limit, beside the dashboard's: either stops it.
     const limit = AbortSignal.timeout(timeoutMs);
     for await (const event of engine.run(
-      { messages, hints: { ...hints, backend: candidate.id, effort }, alone: true, tag },
+      {
+        messages,
+        hints: { ...hints, backend: candidate.id, effort },
+        alone: true,
+        tag,
+        ...(replySchema && { replySchema }),
+      },
       AbortSignal.any([signal, limit]),
     )) {
       if (event.type === "attempt") started = true;

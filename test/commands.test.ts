@@ -181,9 +181,16 @@ async function assertEnded(files: string[], what: string): Promise<void> {
 
 /**
  * A check whose shell starts node, which starts another node. Each writes its pid to a file and
- * runs until it is killed, the grandchild last. Ending only the shell leaves both running.
+ * runs until it is killed, the grandchild last. Ending only the shell leaves both running, and
+ * ending only the child leaves the grandchild: on Windows, where Node otherwise ends the processes
+ * it started when it exits, the grandchild is detached.
  */
-function treeCheck(name: string): { command: string; files: string[]; grandchild: string } {
+function treeCheck(name: string): {
+  command: string;
+  script: string;
+  files: string[];
+  grandchild: string;
+} {
   const child = path.join(dir, `${name}-child.pid`);
   const grandchild = path.join(dir, `${name}-grandchild.pid`);
   const script = path.join(dir, `${name}.cjs`);
@@ -194,11 +201,12 @@ function treeCheck(name: string): { command: string; files: string[]; grandchild
     [
       writePid(child),
       `const { spawn } = require("node:child_process");`,
-      `spawn(process.execPath, ["-e", ${JSON.stringify(`${writePid(grandchild)} setInterval(() => {}, 1000)`)}], { stdio: "inherit" });`,
+      `spawn(process.execPath, ["-e", ${JSON.stringify(`${writePid(grandchild)} setInterval(() => {}, 1000)`)}], { stdio: "inherit", detached: process.platform === "win32" });`,
       `setInterval(() => {}, 1000);`,
     ].join("\n"),
   );
-  return { command: `"${process.execPath}" "${script}"`, files: [child, grandchild], grandchild };
+  const command = `"${process.execPath}" "${script}"`;
+  return { command, script, files: [child, grandchild], grandchild };
 }
 
 /**
@@ -261,6 +269,32 @@ test("a check that times out is ended along with everything it started", async (
     assert.equal(result.code, null);
     assert.match(result.output, /Timed out after 5 seconds\.$/);
     await assertEnded(files, "the check's node processes");
+  });
+});
+
+test("a program that runs past its time limit is ended, and fails saying so", async () => {
+  // On the mock clock for the same reason as above: it moves on once the program is up.
+  const { script, files, grandchild } = treeCheck("exec-timeout");
+  await killingAfter(files, async () => {
+    let failed: Promise<unknown>;
+    mock.timers.enable({ apis: ["setTimeout"] });
+    try {
+      const running = execText(process.execPath, [script], { cwd: dir, timeoutMs: 4_000 });
+      failed = running.then(
+        () => null,
+        (error: unknown) => error,
+      );
+      await until(() => pidsIn([grandchild]).length > 0, 30_000, "the grandchild started");
+    } finally {
+      mock.timers.tick(4_000);
+      mock.timers.reset();
+    }
+    const error = await failed;
+    assert.ok(error instanceof ExecError);
+    assert.match(error.message, /timed out after 4 seconds$/);
+    // On Windows a program on the PATH can be a shim that runs the real one, which is ended too.
+    const ended = process.platform === "win32" ? files : files.filter((f) => f !== grandchild);
+    await assertEnded(ended, "the program");
   });
 });
 

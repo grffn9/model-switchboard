@@ -2,9 +2,12 @@
 // Logic that needs no page is tested in the module it lives in.
 
 import assert from "node:assert/strict";
-import { mock, test } from "node:test";
+import { mock, test, type TestContext } from "node:test";
+import type { AutopilotView, BuildEntry } from "../src/autopilot.ts";
 import type { AppEntry } from "../src/orchestrator.ts";
+import { PAGE_HEADER } from "../src/reuse-tab.ts";
 import type { Session, StoredMessage } from "../src/sessions.ts";
+import type { TokenSummary } from "../src/token-usage.ts";
 import type { Candidate, Decision } from "../src/types.ts";
 import {
   assertDifferentElement,
@@ -54,13 +57,14 @@ function account(id: string, label: string): Status["accounts"][number] {
     liveError: null,
     liveRetryAt: null,
     plan: null,
+    credits: "off",
     costGaps: {},
   };
 }
 
 const status: Status = {
   now: 0,
-  accounts: [account("claude", "Claude Max"), account("openai", "ChatGPT Plus")],
+  accounts: [account("claude", "Claude"), account("openai", "ChatGPT Plus")],
   backends: [
     backend("opus", "Opus", "claude", ["low", "medium", "high"]),
     backend("haiku", "Haiku", "claude", []),
@@ -480,6 +484,126 @@ test("the Codex card names the plan OpenAI reports, and no plan before it's read
   );
 });
 
+test("Copilot and Claude cards name the plan their provider reports, and none before it's read", async (t) => {
+  const copilot = { ...account("ghcp", "GitHub Copilot"), liveSource: "copilot" as const };
+  const claude = { ...account("claude", "Claude"), liveSource: "claude" as const };
+  const read = { source: "provider" as const, checkedAt: Date.now() };
+  const page = await openDashboard(t, {
+    status: {
+      ...status,
+      accounts: [
+        { ...copilot, ...read, plan: "individual_pro" },
+        { ...claude, ...read, plan: "max" },
+        { ...claude, ...read, id: "claude-new", plan: "max_ultra" },
+        { ...copilot, id: "ghcp-unread" },
+      ],
+      backends: [
+        backend("gpt", "Copilot · GPT-6.2 Sol", "ghcp", []),
+        backend("opus", "Claude · Opus 5.5", "claude", []),
+        backend("fable", "Claude · Fable 5.2", "claude-new", []),
+        backend("luna", "Copilot · GPT-6 Luna", "ghcp-unread", []),
+      ],
+    },
+  });
+  assert.deepEqual(
+    page.all("#usage .account .label").map((label) => label.textContent),
+    [
+      "GitHub Copilot · Pro+ plan",
+      "Claude · Max plan",
+      "Claude · max_ultra plan",
+      "GitHub Copilot",
+    ],
+  );
+});
+
+test("Recent calls names each backend by its label, or by its id once it's gone from the config", async (t) => {
+  const call: Status["recent"][number] = {
+    ts: 1,
+    backend: "claude-max-opus-5-5",
+    account: "claude",
+    task: "code",
+    status: "ok",
+    inputTokens: 10,
+    outputTokens: 5,
+    usd: 0,
+    weight: 1,
+    estimated: false,
+    latencyMs: 1,
+    usageUnknown: false,
+    effort: null,
+    effortKnown: true,
+  };
+  const page = await openDashboard(t, {
+    status: {
+      ...status,
+      backends: [backend("claude-max-opus-5-5", "Claude · Opus 5.5", "claude", [])],
+      recent: [call, { ...call, backend: "removed-model" }],
+    },
+  });
+  assert.deepEqual(
+    page.all("#recent td:first-child").map((cell) => cell.textContent),
+    ["Claude · Opus 5.5", "removed-model"],
+  );
+});
+
+test("the Codex card says when routing spends credits, showing only the balance OpenAI reports", async (t) => {
+  const codex = {
+    ...account("codex", "ChatGPT (Codex)"),
+    liveSource: "codex" as const,
+    source: "provider" as const,
+    checkedAt: Date.now(),
+    headroom: 0,
+    limits: [
+      { window: "5h", metric: "percent", used: 100, limit: 100, remaining: 0, resetsAt: null },
+      { window: "balance", metric: "credits", used: 0, limit: 12.5, remaining: 1, resetsAt: null },
+    ] satisfies Status["accounts"][number]["limits"],
+  };
+  const page = await openDashboard(t, {
+    status: {
+      ...status,
+      accounts: [
+        { ...codex, credits: "spending" },
+        { ...codex, id: "off", credits: "off" },
+      ],
+      backends: [
+        backend("sol", "Codex · GPT-6.2 Sol", "codex", []),
+        backend("luna", "Codex · GPT-6 Luna", "off", []),
+      ],
+    },
+  });
+  const [spending, off] = page.all("#usage .account").map((card) => ({
+    text: card.textContent ?? "",
+    label: card.querySelector(".status")?.textContent,
+    inUsedUp: card.closest("details") !== null,
+  }));
+  assert.equal(spending?.inUsedUp, false);
+  assert.equal(spending?.label, "Spending credits");
+  assert.match(spending?.text ?? "", /12\.5 credits left/);
+  assert.match(spending?.text ?? "", /prompts sent here spend credits/);
+  assert.doesNotMatch(spending?.text ?? "", /\$|per call/);
+
+  assert.equal(off?.inUsedUp, true);
+  assert.equal(off?.label, "Limit reached");
+  assert.match(off?.text ?? "", /Credit balance, not used for routing/);
+  assert.doesNotMatch(off?.text ?? "", /spend credits/);
+});
+
+test("a prompt routed to credits says so in its routing decision", async (t) => {
+  const { page, run } = await openToSend(t);
+  promptBox(page).value = "Sort a list";
+  page.get("#send").click();
+  await page.settled();
+  const opus = { ...candidate("opus", "Opus", "claude", 0.4), headroom: 0, quotaKnown: true };
+  run.send({
+    type: "decision",
+    decision: { ...decision, candidates: [{ ...opus, costClass: "credits" }] },
+  });
+  await page.settled();
+  assert.ok(page.all("#route .tag").some((tag) => tag.textContent === "spending credits"));
+  assert.match(page.get("#route .rank").title, /plan used up, spending credits/);
+  assert.doesNotMatch(page.get("#route .rank").title, /quota left/);
+});
+
 test("Resume clears one model's pause, or all of an account's, and keeps keyboard focus", async (t) => {
   const paused = {
     ready: false,
@@ -501,9 +625,9 @@ test("Resume clears one model's pause, or all of an account's, and keeps keyboar
       },
     },
   });
-  const resumeAll = '#usage [aria-label="Resume all paused models on Claude Max"]';
+  const resumeAll = '#usage [aria-label="Resume all paused models on Claude"]';
   page.get(resumeAll);
-  page.get('#usage [aria-label="Pause Claude Max"]');
+  page.get('#usage [aria-label="Pause Claude"]');
   assert.equal(page.all('#usage [aria-label*="Resume"]').length, 1);
 
   const group = '#backends details[data-account="claude"]';
@@ -528,6 +652,32 @@ test("Resume clears one model's pause, or all of an account's, and keeps keyboar
   assert.deepEqual(page.posted("/api/accounts/claude/cooldown"), [{ minutes: null }]);
   assert.equal(page.all('[aria-label^="Resume"]', page.get("#backends")).length, 0);
   assert.equal(page.all(resumeAll).length, 0);
+});
+
+test("an account says when the first of its models' pauses ends, until a model is ready", async (t) => {
+  const pausedFor = (minutes: number) => ({
+    ready: false,
+    reason: "Provider limit reached",
+    pausedUntil: Date.now() + minutes * 60_000,
+  });
+  const [opus, haiku, gpt] = status.backends as [StatusBackend, StatusBackend, StatusBackend];
+  const live = {
+    ...status,
+    backends: [{ ...opus, ...pausedFor(180) }, { ...haiku, ...pausedFor(30) }, gpt],
+  };
+  const page = await openDashboard(t, { status: live });
+  const row = () => page.get('#usage .account[data-account="claude"]');
+  const note = "No model is ready. The first pause ends in 30 min.";
+  assert.equal(page.get(".status", row()).textContent, "Models paused");
+  assert.ok(row().textContent?.includes(note), "the row says when the first pause ends");
+  const other = page.get('#usage .account[data-account="openai"]');
+  assert.equal(page.get(".status", other).textContent, "Available");
+
+  live.backends = [{ ...opus, ...pausedFor(180) }, haiku, gpt];
+  mock.timers.tick(10_000);
+  await page.settled();
+  assert.equal(page.get(".status", row()).textContent, "Available");
+  assert.ok(!row().textContent?.includes("No model is ready"));
 });
 
 /** Two Copilot accounts read from GitHub: one with usage left, and one used up. */
@@ -760,4 +910,361 @@ test("an app's note that only repeats the decision below it is left out, in the 
   page.get('#apps [aria-label="Open Costs"]').click();
   await page.settled();
   assert.equal(page.get("#epic .epic-note").textContent, other.note);
+});
+
+test("the page marks its requests, and asks again a second after the server stops answering", async (t) => {
+  let up = true;
+  const page = await openDashboard(t, {
+    status,
+    routes: {
+      "GET /api/sessions": () => {
+        if (!up) throw new TypeError("Failed to fetch");
+        return { sessions: [] };
+      },
+    },
+  });
+  const polls = () => page.requests.filter(({ key }) => key === "GET /api/sessions").length;
+  const after = async (ms: number) => {
+    const before = polls();
+    mock.timers.tick(ms);
+    await page.settled();
+    return polls() - before;
+  };
+  assert.ok(
+    page.requests.every(({ headers }) => headers.has(PAGE_HEADER)),
+    "npm start can tell the page's requests from another program's",
+  );
+
+  assert.equal(await after(2_999), 0);
+  assert.equal(await after(1), 1, "asks every 3 seconds while the server answers");
+  up = false;
+  assert.equal(await after(3_000), 1);
+  assert.equal(await after(1_000), 1, "asks again after 1 second");
+  assert.equal(await after(1_000), 1, "and again, for as long as it takes");
+  up = true;
+  assert.equal(await after(1_000), 1);
+  assert.equal(await after(2_999), 0, "back to every 3 seconds");
+});
+
+test("an app's note that only repeats a question shown without options is left out, in the rail and on its page", async (t) => {
+  const asking = (id: string, asked: Partial<AppEntry["questions"][number]>, more = "") => {
+    const app = makeApp(id, id, "");
+    const [question] = app.questions;
+    assert.ok(question);
+    delete question.advice;
+    const questions = [{ ...question, ...asked }];
+    return { ...app, questions, note: `Waiting for you: ${questions[0]?.text}${more}` };
+  };
+  const retry = "The plan step failed: `gh` timed out, 3 times in a row. Answer to try again.";
+  const repeats = [
+    asking("waiting", {}),
+    asking("none", { advice: null }),
+    asking("retry", { kind: "retry", text: retry }),
+    asking("goals", { kind: "goals", text: "It has filed 5 goals. Answer to allow 5 more." }),
+  ];
+  const adds = asking("adds", {}, " #4 failed too.");
+  const apps = [...repeats, adds];
+  const page = await openDashboard(t, {
+    status,
+    routes: {
+      "GET /api/apps": () => ({ folder: "/apps", apps }),
+      ...Object.fromEntries(
+        apps.map(({ id }) => [`GET /api/apps/${id}/charter`, () => ({ charter: "# App" })]),
+      ),
+    },
+  });
+  const rail = page.all("#apps .autopilot-build");
+  assert.equal(rail.length, apps.length);
+  for (const [index, app] of apps.entries()) {
+    const item = rail[index];
+    assert.ok(item);
+    const notes = app === adds ? [adds.note] : [];
+    const text = app.questions[0]?.text;
+    const texts = (selector: string, within?: Element) =>
+      page.all(selector, within).map((node) => node.textContent);
+    assert.deepEqual(texts(".build-note", item), notes, `${app.id} in the rail`);
+    assert.equal(texts(".app-question p", item)[0], text, "the question stays");
+
+    page.get(`#apps [aria-label="Open ${app.name}"]`).click();
+    await page.settled();
+    assert.deepEqual(texts("#epic .epic-note"), notes, `${app.id} on its page`);
+    assert.equal(texts("#epic .app-question p")[0], text, "the question stays");
+  }
+});
+
+/** Tokens as reported by one stage, so the total and its breakdown have the same number in. */
+function tokensIn(inputTokens: number): TokenSummary {
+  const counts = {
+    calls: 1,
+    unreported: 0,
+    inputTokens,
+    cachedInputTokens: 0,
+    cacheWriteTokens: 0,
+    outputTokens: 10,
+    reasoningTokens: 0,
+    costUsd: null,
+    credits: null,
+  };
+  return { ...counts, stages: [{ ...counts, stage: "build" }] };
+}
+
+function makeBuild(issue: number, inputTokens: number): BuildEntry {
+  return {
+    id: `me/trips#${issue}`,
+    repo: "me/trips",
+    folder: "/code/trips",
+    issue,
+    title: `Goal ${issue}`,
+    url: `https://github.com/me/trips/issues/${issue}`,
+    state: "needs-you",
+    branch: `switchboard/${issue}-goal`,
+    worktree: `/worktrees/${issue}`,
+    sessionId: null,
+    prUrl: null,
+    reuse: null,
+    note: "The last check failed",
+    round: 0,
+    models: [],
+    builders: [],
+    pending: null,
+    handoffError: null,
+    cleanup: false,
+    handback: null,
+    startedAt: 0,
+    updatedAt: 0,
+    advice: {
+      decision: "Which stops to show",
+      options: [
+        { label: "All", detail: "" },
+        { label: "Some", detail: "" },
+      ],
+      recommended: 0,
+      why: "It is simpler.",
+      by: "Claude",
+    },
+    tokens: tokensIn(inputTokens),
+  };
+}
+
+/** Redraws both panels, as the page does every ten seconds when what they show has changed. */
+async function redraw(t: TestContext, page: Dashboard): Promise<void> {
+  const focus = t.mock.method(page.window.HTMLElement.prototype, "focus");
+  mock.timers.tick(10_000);
+  await page.settled();
+  for (const call of focus.mock.calls) {
+    assert.deepEqual(call.arguments, [{ preventScroll: true }], "a refresh never scrolls");
+  }
+  focus.mock.restore();
+}
+
+test("a build's folds stay as you left them when the Autopilot panel redraws, and keep focus", async (t) => {
+  const view: AutopilotView = {
+    enabled: true,
+    paused: false,
+    checking: false,
+    lastPollAt: null,
+    error: null,
+    repos: ["me/trips"],
+    running: 0,
+    maxRunning: 1,
+    startedToday: 0,
+    maxPerDay: 5,
+    builds: [makeBuild(1, 100), makeBuild(2, 200)],
+  };
+  const page = await openDashboard(t, {
+    status,
+    routes: { "GET /api/autopilot": () => view },
+  });
+  const item = (issue: number) => {
+    const link = page.get(`#autopilot [aria-label="Issue ${issue} on GitHub"]`);
+    return link.closest(".autopilot-build") as HTMLElement;
+  };
+  const fold = (issue: number, name: string) =>
+    page.get<HTMLDetailsElement>(`details.${name}`, item(issue));
+
+  for (const name of ["token-details", "app-asked"]) {
+    const drawn = fold(1, name);
+    drawn.open = true;
+    page.get("summary", drawn).focus();
+    // A new build goes first, so the open one moves down the list.
+    view.builds = [makeBuild(3, 300), makeBuild(1, 150), makeBuild(2, 250)];
+    await redraw(t, page);
+    const redrawn = fold(1, name);
+    assertDifferentElement(redrawn, drawn, "the fold is drawn again");
+    assert.equal(redrawn.open, true, `${name} stays open`);
+    assertFocused(page, page.get("summary", redrawn), `${name} keeps focus`);
+    assert.equal(fold(2, name).open, false, "another build's stays closed");
+    assert.equal(fold(3, name).open, false, "a new build's starts closed");
+    assert.match(page.get(".token-details", item(1)).textContent ?? "", /150 in.*build 150 in/);
+
+    redrawn.open = false;
+    view.builds = [makeBuild(1, 175), makeBuild(2, 275)];
+    await redraw(t, page);
+    assert.equal(fold(1, name).open, false, `${name} stays closed once you close it`);
+    assertFocused(page, page.get("summary", fold(1, name)), `${name} keeps focus when closed`);
+  }
+
+  fold(1, "token-details").open = true;
+  view.builds = [makeBuild(2, 275)];
+  await redraw(t, page);
+  view.builds = [makeBuild(1, 175), makeBuild(2, 275)];
+  await redraw(t, page);
+  assert.equal(fold(1, "token-details").open, false, "a build that left the list is forgotten");
+});
+
+/** A panel with issue 1 handed back, whose second option only labels it ready. */
+async function openHandback(t: TestContext, ready: (view: AutopilotView) => unknown) {
+  const build = makeBuild(1, 100);
+  build.startedAt = 5;
+  build.advice!.options = [
+    { label: "Narrow it", detail: "Edit the Goal, then label it ready." },
+    { label: "Try again", detail: "Label it ready as it is.", action: "ready" },
+  ];
+  const view: AutopilotView = {
+    enabled: true,
+    paused: false,
+    checking: false,
+    lastPollAt: null,
+    error: null,
+    repos: ["me/trips"],
+    running: 0,
+    maxRunning: 1,
+    startedToday: 0,
+    maxPerDay: 5,
+    builds: [build],
+  };
+  const page = await openDashboard(t, {
+    status,
+    routes: {
+      "GET /api/autopilot": () => view,
+      "POST /api/autopilot/ready": () => ready(view),
+    },
+  });
+  const buttons = () => page.all<HTMLButtonElement>("#autopilot .build-ready");
+  const change = (fields: Partial<BuildEntry>) => {
+    view.builds = [{ ...view.builds[0]!, ...fields }];
+  };
+  const line = () => page.get('#autopilot [data-focus="ready:me/trips#1"]');
+  return { page, view, buttons, change, line };
+}
+
+test("an option that only labels the issue ready has a button, which asks before it does", async (t) => {
+  const waiting = Promise.withResolvers<void>();
+  const { page, view, buttons, change, line } = await openHandback(t, async () => {
+    await waiting.promise;
+    change({ relabel: "done", pending: null });
+    return view;
+  });
+  const [button] = buttons();
+  assert.equal(buttons().length, 1, "the option that needs a goal edit has none");
+  assert.match(button!.closest("li")!.textContent ?? "", /^Try again/);
+  assert.equal(button!.getAttribute("aria-label"), "Label it ready: issue 1, Try again");
+
+  button!.focus();
+  button!.click();
+  await page.settled();
+  assert.match(page.asked[0] ?? "", /^Label #1 Goal 1 .*An unattended build starts/s);
+  assert.deepEqual(page.posted("/api/autopilot/ready"), [], "Cancel sends nothing");
+  assertFocused(page, button!, "focus stays on the button after Cancel");
+  change({ updatedAt: 1 });
+  await redraw(t, page);
+  assertDifferentElement(buttons()[0]!, button!, "the panel is drawn again");
+  assertFocused(page, buttons()[0]!, "the button keeps focus across a redraw");
+
+  page.confirmAnswer = true;
+  buttons()[0]!.click();
+  // A refresh while GitHub is still answering shows it being labelled, with no button to press.
+  change({ relabel: "asked", pending: { label: "autopilot: ready", comment: null } });
+  mock.timers.tick(10_000);
+  await page.settled();
+  assert.equal(buttons().length, 0);
+  assert.match(line().textContent ?? "", /^Labelling it ready on GitHub/);
+
+  waiting.resolve();
+  await page.settled();
+  assert.deepEqual(page.posted("/api/autopilot/ready"), [
+    { id: "me/trips#1", startedAt: 5, option: 1 },
+  ]);
+  assert.match(line().textContent ?? "", /^Labelled ready\./);
+  assertFocused(page, line(), "focus moves to how it went");
+  assert.equal(buttons().length, 0);
+});
+
+test("a ready label GitHub hasn't taken yet shows as waiting, with why", async (t) => {
+  const { page, view, buttons, change, line } = await openHandback(t, () => {
+    const pending = { label: "autopilot: ready", comment: null };
+    change({ relabel: "asked", pending, handoffError: "offline" });
+    return view;
+  });
+  page.confirmAnswer = true;
+  buttons()[0]!.click();
+  await page.settled();
+  assert.match(line().textContent ?? "", /^Waiting to label it ready: .*offline/);
+  assertFocused(page, line(), "focus moves to how it went");
+  assert.equal(buttons().length, 0);
+});
+
+test("a press the server turns down says why, and focus stays in the panel", async (t) => {
+  const replies: (() => Partial<BuildEntry>)[] = [
+    () => ({ relabel: "refused", handoffError: "#1 is closed on GitHub" }),
+    () => ({ relabel: undefined, handoffError: null }),
+    () => ({ relabel: undefined, state: "building", advice: undefined }),
+  ];
+  const { page, buttons, change, line } = await openHandback(t, () => {
+    change(replies.shift()!());
+    return Response.json({ error: "#1 has moved on" }, { status: 400 });
+  });
+  page.confirmAnswer = true;
+  const press = async () => {
+    buttons()[0]!.click();
+    await page.settled();
+    assert.equal(page.get("#composer-status").textContent, "#1 has moved on");
+  };
+  await press();
+  assert.equal(line().textContent, "Not labelled ready: #1 is closed on GitHub.");
+  assertFocused(page, line(), "focus moves to why");
+  await press();
+  assertFocused(page, buttons()[0]!, "with nothing said, focus goes back to the button");
+  await press();
+  assert.equal(buttons().length, 0, "a new build took the issue up");
+  const issue = page.get('#autopilot [aria-label="Issue 1 on GitHub"]');
+  assertFocused(page, issue, "focus moves to its issue link");
+});
+
+test("an epic page's folds stay as you left them when it redraws, and keep focus", async (t) => {
+  const app = { ...makeApp("trips", "Trips", ""), findings: "None", tokens: tokensIn(100) };
+  const page = await openDashboard(t, {
+    status,
+    routes: {
+      "GET /api/apps": () => ({ folder: "/apps", apps: [app] }),
+      "GET /api/apps/trips/charter": () => ({ charter: "# Trips" }),
+    },
+  });
+  page.get('#apps [aria-label="Open Trips"]').click();
+  await page.settled();
+
+  const names = ["token-details", "app-asked", "epic-fold"];
+  const fold = (name: string) => page.get<HTMLDetailsElement>(`#epic details.${name}`);
+  let used = 100;
+  for (const name of names) {
+    const drawn = fold(name);
+    drawn.open = true;
+    page.get("summary", drawn).focus();
+    app.tokens = tokensIn(++used);
+    await redraw(t, page);
+    assertDifferentElement(fold(name), drawn, "the fold is drawn again");
+    assert.deepEqual(
+      names.filter((other) => fold(other).open),
+      [name],
+      "only the fold you opened is open",
+    );
+    assertFocused(page, page.get("summary", fold(name)), `${name} keeps focus`);
+    assert.ok(fold("token-details").textContent?.includes(`build ${used} in`), "new numbers show");
+
+    fold(name).open = false;
+    app.tokens = tokensIn(++used);
+    await redraw(t, page);
+    assert.equal(fold(name).open, false, `${name} stays closed once you close it`);
+    assertFocused(page, page.get("summary", fold(name)), `${name} keeps focus when closed`);
+  }
 });

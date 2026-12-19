@@ -23,6 +23,7 @@ interface SentRequest {
   /** Method and path, without the query, such as "POST /api/sessions". */
   key: string;
   body: unknown;
+  headers: Headers;
 }
 
 const IDLE_AUTOPILOT: AutopilotView = {
@@ -45,6 +46,7 @@ const SETUP_DONE: SetupView = {
   envFile: ".env",
   providers: [],
   mcpServers: [],
+  foundServers: [],
 };
 
 /** A run's events, which the test sends one at a time as the server would stream them. */
@@ -84,7 +86,8 @@ export interface DashboardOptions {
 export class Dashboard {
   readonly document: Document;
   readonly window: Window;
-  private readonly requests: SentRequest[] = [];
+  /** Every request the page made, oldest first. */
+  readonly requests: SentRequest[] = [];
   private readonly unstubbed: string[] = [];
   private readonly options: DashboardOptions;
   /** What the page asked with confirm(), oldest first. */
@@ -104,13 +107,13 @@ export class Dashboard {
     const { pathname } = new URL(url, this.window.location.href);
     const key = `${init.method ?? "GET"} ${pathname}`;
     const body: unknown = typeof init.body === "string" ? JSON.parse(init.body) : undefined;
-    this.requests.push({ key, body });
+    this.requests.push({ key, body, headers: new Headers(init.headers) });
     const route = this.options.routes?.[key] ?? this.pageRoute(key);
     if (!route) {
       this.unstubbed.push(key);
       return Response.json({ error: `No route for ${key}` }, { status: 404 });
     }
-    const reply = route(body, init.signal ?? undefined);
+    const reply = await route(body, init.signal ?? undefined);
     return reply instanceof Response ? reply : Response.json(reply);
   };
 
@@ -142,11 +145,13 @@ export class Dashboard {
   /**
    * Waits until the page has handled every answer. The stubbed server answers from memory, so
    * the page is done once a turn of the event loop passes without it asking for anything more.
+   * Attached files are read on the window's own timers, so it waits for those too.
    */
   async settled(): Promise<void> {
     let seen: number;
     do {
       seen = this.requests.length;
+      await this.window.happyDOM.waitUntilComplete();
       await nextTurn();
     } while (this.requests.length !== seen);
     assert.deepEqual(this.unstubbed, [], "every request the page makes has a route");
@@ -284,12 +289,15 @@ export async function openDashboard(t: TestContext, options: DashboardOptions): 
     localStorage: window.localStorage,
     fetch: page.fetch,
     confirm: page.confirm,
+    // A pair: this FileReader reads only this File, not Node's.
+    File: window.File,
+    FileReader: window.FileReader,
   };
   const before = Object.keys(globals).map(
     (name) => [name, Object.getOwnPropertyDescriptor(globalThis, name)] as const,
   );
   // app.js polls from the moment it loads. Mocked, the polls never fire or keep the test alive.
-  mock.timers.enable({ apis: ["setInterval"] });
+  mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
   t.after(async () => {
     // Whatever the page is still doing needs the globals, so it finishes before they go.
     await page.settled().finally(async () => {

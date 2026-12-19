@@ -237,6 +237,31 @@ test("Claude backends offer the effort levels each Claude model accepts", () => 
   }
 });
 
+/**
+ * `supportedReasoningEfforts` from GitHub's model catalog for the signed-in account, read with the
+ * Copilot SDK's `listModels()` on 2026-12-18. A configured model missing here isn't in the catalog.
+ */
+const COPILOT_EFFORTS: Record<string, string[]> = {
+  "gpt-6.2-sol": ["low", "medium", "high", "xhigh", "max"],
+  "gpt-6.2-astra": ["low", "medium", "high", "xhigh", "max"],
+  "gpt-6.1-sol": ["low", "medium", "high", "xhigh", "max"],
+  "gpt-6.1-terra": ["low", "medium", "high", "xhigh", "max"],
+  "gpt-6-sol": ["none", "low", "medium", "high", "xhigh", "max"],
+  "gpt-6-astra": ["low", "medium", "high", "xhigh", "max"],
+  "gpt-6-luna": ["none", "low", "medium", "high", "xhigh", "max"],
+  "gpt-5.6-sol": ["none", "low", "medium", "high", "xhigh", "max"],
+  "gpt-5.6-luna": ["none", "low", "medium", "high", "xhigh", "max"],
+  "gpt-5.3-codex": ["low", "medium", "high", "xhigh"],
+  "grok-4.7": ["low", "medium", "high", "xhigh"],
+};
+
+test("Copilot backends offer the effort levels GitHub's catalog lists, and none it doesn't", () => {
+  for (const backend of parseConfig(shipped, {}).backends) {
+    if (backend.adapter !== "copilot") continue;
+    assert.deepEqual(backend.efforts, COPILOT_EFFORTS[backend.model] ?? [], backend.id);
+  }
+});
+
 /** A backend's scores apart from vision, which depends on whether its adapter can send images. */
 function textSkills(backend?: RoutedBackend) {
   const skills = { ...backend?.skills };
@@ -576,6 +601,34 @@ test("the shipped Codex account names no ChatGPT plan of its own", () => {
   const codex = parseConfig(shipped, {}).accounts.get("codex");
   assert.equal(codex?.label, "ChatGPT (Codex)");
   assert.equal(codex?.kind, "subscription");
+});
+
+// Their cards add the plan GitHub or Claude reports, so the labels name none of their own.
+test("the shipped Copilot and Claude accounts name no plan of their own", () => {
+  const accounts = parseConfig(shipped, {}).accounts;
+  assert.equal(accounts.get("ghcp-pro")?.label, "GitHub Copilot");
+  assert.equal(accounts.get("claude-max")?.label, "Claude");
+  assert.equal(accounts.get("claude-pro")?.label, "Claude (second sign-in)");
+});
+
+test("shipped Claude backends are named after their account, with no plan, in both configs", () => {
+  for (const name of ["switchboard.yaml", "starter.yaml"]) {
+    const config = parseConfig(readConfigSource(path.join(configFolder, name)), {});
+    for (const id of ["claude-max", "claude-pro"]) {
+      const account = config.accounts.get(id)?.label;
+      const labels = config.backends.filter((entry) => entry.account === id).map((b) => b.label);
+      assert.equal(labels.length, CLAUDE_MODELS.length, `${name}: ${id}`);
+      for (const label of labels) {
+        assert.ok(label.startsWith(`${account} · `), `${name}: ${label} isn't under ${account}`);
+        assert.doesNotMatch(label, /\b(Max|Pro)\b/);
+      }
+    }
+    for (const { label } of config.backends.filter((entry) => entry.account === "ghcp-pro")) {
+      assert.match(label, /^Copilot · /);
+    }
+    const all = config.backends.map((entry) => entry.label);
+    assert.equal(new Set(all).size, all.length, `${name}: two backends share a label`);
+  }
 });
 
 test("the shipped config reads live usage for every subscription", () => {

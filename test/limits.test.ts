@@ -2,11 +2,15 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
   accountName,
+  accountStatus,
   costGapNote,
+  creditBalanceLabel,
+  creditNote,
   credentialNote,
   hasPausedModel,
   isModelPaused,
   limitModelName,
+  modelsPausedUntil,
   readyGroups,
   usageGroups,
 } from "../public/limits.js";
@@ -32,9 +36,7 @@ test("a model limit with no backend here keeps the provider's name for it", () =
 });
 
 test("a model family's limit is named by the provider's family name", () => {
-  const claude = [
-    { account: "claude", model: "claude-fable-5-2", label: "Claude Max · Fable 5.2" },
-  ];
+  const claude = [{ account: "claude", model: "claude-fable-5-2", label: "Claude · Fable 5.2" }];
   const fable = { window: "week", model: "Fable", modelFamily: true };
   assert.equal(limitModelName(fable, claude, "claude"), "Fable");
 });
@@ -106,6 +108,93 @@ test("an account has a paused model only when the model is its own", () => {
   assert.equal(hasPausedModel(open, [other, { ...paused, pausedUntil: null }]), false);
 });
 
+const roomy = { ...open, headroom: 1 };
+const ready = { ...paused, ready: true, pausedUntil: null };
+
+test("an account whose set-up models are all paused says so, not that it's available", () => {
+  const later = { ...paused, pausedUntil: 5_000 };
+  assert.deepEqual(accountStatus(roomy, [later, paused]), ["critical", "Models paused"]);
+  assert.equal(modelsPausedUntil(roomy, [later, paused]), 1_000, "when the first pause ends");
+});
+
+test("an account with a model ready beside paused ones still reads as available", () => {
+  assert.deepEqual(accountStatus(roomy, [paused, ready]), ["good", "Available"]);
+  assert.deepEqual(accountStatus({ ...roomy, headroom: 0.1 }, [paused, ready]), [
+    "warning",
+    "Running low",
+  ]);
+  assert.equal(modelsPausedUntil(roomy, [paused, ready]), null);
+});
+
+test("only the account's own set-up models decide whether its models are paused", () => {
+  const notSetUp = { ...paused, available: false, pausedUntil: null };
+  const elsewhere = { ...ready, account: "other" };
+  assert.deepEqual(accountStatus(roomy, [paused, notSetUp, elsewhere]), [
+    "critical",
+    "Models paused",
+  ]);
+  // With nothing set up there is nothing to resume, even if a pause is still on record.
+  assert.deepEqual(accountStatus(roomy, [{ ...paused, available: false }, elsewhere]), [
+    "off",
+    "Not set up",
+  ]);
+  assert.deepEqual(accountStatus(roomy, []), ["off", "Not set up"]);
+});
+
+test("an account isn't available when its models are either paused or at their own limit", () => {
+  const atOwnLimit = { ...ready, ready: false };
+  assert.deepEqual(accountStatus(roomy, [paused, atOwnLimit]), ["critical", "Models paused"]);
+});
+
+test("an account's own pause or used-up limit is shown over its models' pauses", () => {
+  const yours = { ...roomy, cooldownUntil: 2_000, cooldownReason: "Paused by you" };
+  const blocked = { ...yours, cooldownReason: "Provider limit reached" };
+  const spent = { ...roomy, headroom: 0 };
+  assert.deepEqual(accountStatus(yours, [paused]), ["critical", "Paused"]);
+  assert.deepEqual(accountStatus(blocked, [paused]), ["critical", "Blocked"]);
+  assert.deepEqual(accountStatus(spent, [paused]), ["critical", "Limit reached"]);
+  for (const account of [yours, blocked, spent]) {
+    assert.equal(modelsPausedUntil(account, [paused]), null);
+  }
+});
+
+const spending = { ...roomy, headroom: 0, credits: "spending", liveError: null };
+
+test("an account spending credits stays in view and says so, unless it's paused", () => {
+  assert.deepEqual(accountStatus(spending, [ready]), ["warning", "Spending credits"]);
+  assert.match(creditNote(spending) ?? "", /prompts sent here spend credits/);
+  assert.deepEqual(usageGroups([spending], [ready]), { shown: [spending], usedUp: [] });
+  const yours = { ...spending, cooldownUntil: 2_000, cooldownReason: "Paused by you" };
+  assert.deepEqual(accountStatus(yours, [ready]), ["critical", "Paused"]);
+  assert.equal(creditNote(yours), null);
+  assert.deepEqual(accountStatus(spending, [paused]), ["critical", "Models paused"]);
+  for (const credits of ["off", "standby"]) {
+    const stopped = { ...spending, credits };
+    assert.deepEqual(accountStatus(stopped, [ready]), ["critical", "Limit reached"]);
+    assert.deepEqual(usageGroups([stopped], [ready]), { shown: [], usedUp: [stopped] });
+    assert.equal(creditNote(stopped), null);
+  }
+});
+
+test("a credit balance is labelled by what routing does with it", () => {
+  const standby = { ...roomy, credits: "standby", liveError: null };
+  assert.equal(
+    creditBalanceLabel({ ...standby, credits: "off" }),
+    "Credit balance, not used for routing",
+  );
+  assert.equal(creditBalanceLabel(standby), "Credit balance, used once the plan runs out");
+  assert.equal(creditBalanceLabel(spending), "Credit balance, in use: the plan is used up");
+  // A pause wins, so nothing is being spent meanwhile.
+  assert.equal(
+    creditBalanceLabel({ ...spending, cooldownUntil: 2_000 }),
+    creditBalanceLabel(standby),
+  );
+  assert.equal(
+    creditBalanceLabel({ ...standby, headroom: 0, liveError: "OpenAI returned HTTP 500" }),
+    "Credit balance, not used until it can be read again",
+  );
+});
+
 test("a group whose only model is paused stays listed, so the model can be resumed", () => {
   const groups = [
     { account: open, backends: [paused] },
@@ -148,11 +237,47 @@ test("a backend with no credential to name gets no note", () => {
 });
 
 test("an account is named with the plan its provider reports, as written when it's new", () => {
-  const codex = { label: "ChatGPT (Codex)" };
+  const codex = { label: "ChatGPT (Codex)", liveSource: "codex" };
   assert.equal(accountName({ ...codex, plan: "plus" }), "ChatGPT (Codex) · Plus plan");
   assert.equal(
     accountName({ ...codex, plan: "constructor" }),
     "ChatGPT (Codex) · constructor plan",
   );
   assert.equal(accountName({ ...codex, plan: null }), "ChatGPT (Codex)");
+});
+
+test("Copilot and Claude accounts are named with the plan each provider reports", () => {
+  const copilot = { label: "GitHub Copilot", liveSource: "copilot" };
+  // GitHub sends "individual" for Pro, for students and for an account with no plan alike.
+  assert.equal(accountName({ ...copilot, plan: "individual" }), "GitHub Copilot · Individual plan");
+  assert.equal(
+    accountName({ ...copilot, plan: "individual_edu" }),
+    "GitHub Copilot · Student plan",
+  );
+  assert.equal(accountName({ ...copilot, plan: "individual_max" }), "GitHub Copilot · Max plan");
+  assert.equal(accountName({ ...copilot, plan: "individual_pro" }), "GitHub Copilot · Pro+ plan");
+  assert.equal(accountName({ ...copilot, plan: "enterprise" }), "GitHub Copilot · Enterprise plan");
+  assert.equal(
+    accountName({ ...copilot, plan: "student_2027" }),
+    "GitHub Copilot · student_2027 plan",
+  );
+  assert.equal(accountName({ ...copilot, plan: null }), "GitHub Copilot");
+
+  const claude = { label: "Claude", liveSource: "claude" };
+  assert.equal(accountName({ ...claude, plan: "max" }), "Claude · Max plan");
+  assert.equal(accountName({ ...claude, plan: "pro" }), "Claude · Pro plan");
+  assert.equal(accountName({ ...claude, plan: "max_ultra" }), "Claude · max_ultra plan");
+  assert.equal(accountName({ ...claude, plan: null }), "Claude");
+});
+
+test("one provider's plan names never rename another provider's plan", () => {
+  // "individual" is GitHub's name; from any other source it stays as written.
+  assert.equal(
+    accountName({ label: "Claude", liveSource: "claude", plan: "individual" }),
+    "Claude · individual plan",
+  );
+  assert.equal(
+    accountName({ label: "Mystery", liveSource: null, plan: "plus" }),
+    "Mystery · plus plan",
+  );
 });

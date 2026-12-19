@@ -94,6 +94,7 @@ export function createEpics({ api, el, renderMarkdown, sessions, builds, openSes
   /**
    * Replaces what's in a container. Focus stays on the same control, or goes to the one with the
    * key `focus`; answers you were typing and anything you had folded open are kept.
+   * Only a press, which gives `focus`, may scroll to its control.
    */
   function redraw(container, nodes, focus = null) {
     const active = document.activeElement;
@@ -113,7 +114,7 @@ export function createEpics({ api, el, renderMarkdown, sessions, builds, openSes
     if (focused)
       all("[data-focus]")
         .find((node) => node.dataset.focus === focused)
-        ?.focus();
+        ?.focus({ preventScroll: !focus });
   }
 
   /** A button that calls the server and shows what comes back. `place` is "rail" or "page". */
@@ -240,8 +241,9 @@ export function createEpics({ api, el, renderMarkdown, sessions, builds, openSes
     const row = el("div", "field-row");
     row.append(box, send);
     const asked = el("details", "app-asked");
-    asked.dataset.fold = `asked:${question.id}`;
-    asked.append(el("summary", "", "The question as asked"), el("p", "", question.text));
+    const summary = el("summary", "", "The question as asked");
+    asked.dataset.fold = summary.dataset.focus = `asked:${question.id}`;
+    asked.append(summary, el("p", "", question.text));
     form.append(options, why, row, asked);
     onAnswer(
       form,
@@ -341,7 +343,7 @@ export function createEpics({ api, el, renderMarkdown, sessions, builds, openSes
   /** Notes are also posted on GitHub, where backticks mark code; here they are plain text. */
   const plain = (note) => note.replaceAll("`", "");
 
-  /** The app's note, or nothing when it only repeats the decision of a question shown below. */
+  /** The app's note, or nothing when it only repeats a question shown below. */
   const noteShown = (app) => (app.note && !noteRepeatsDecision(app) ? plain(app.note) : "");
 
   /**
@@ -390,7 +392,7 @@ export function createEpics({ api, el, renderMarkdown, sessions, builds, openSes
     actions.append(opener);
     if (!draft) {
       item.append(el("p", "footnote", goalsText(app)), ...queueNodes(app));
-      const tokens = tokensBlock(el, app.tokens, false);
+      const tokens = tokensBlock(el, app.tokens, null);
       if (tokens) item.append(tokens);
       if (openQuestions(app).length) item.append(questionList("rail", app));
       actions.append(...finalLink("rail", app), ...appActions("rail", app));
@@ -768,7 +770,7 @@ export function createEpics({ api, el, renderMarkdown, sessions, builds, openSes
 
     const goals = section("Goals", el("p", "footnote", goalsText(app)));
     // The app's own steps and its goals' builds, by stage.
-    const tokens = tokensBlock(el, app.tokens, true);
+    const tokens = tokensBlock(el, app.tokens, "tokens");
     if (tokens) goals.append(tokens);
     if (app.goals.length) {
       const list = el("ul", "autopilot-builds");
@@ -784,8 +786,9 @@ export function createEpics({ api, el, renderMarkdown, sessions, builds, openSes
     nodes.push(goals);
     if (app.findings) {
       const fold = el("details", "epic-fold");
-      fold.dataset.fold = "findings";
-      fold.append(el("summary", "", "What the last check found"), el("pre", "", app.findings));
+      const summary = el("summary", "", "What the last check found");
+      fold.dataset.fold = summary.dataset.focus = "findings";
+      fold.append(summary, el("pre", "", app.findings));
       nodes.push(fold);
     }
     return nodes;

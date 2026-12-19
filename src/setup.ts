@@ -4,7 +4,10 @@ import path from "node:path";
 import { RequestError } from "./engine.ts";
 import type { Engine } from "./engine.ts";
 import type { EnvFile } from "./env-file.ts";
+import { launchKey } from "./found-servers.ts";
+import type { FoundServer } from "./found-servers.ts";
 import type { McpHub } from "./mcp.ts";
+import { shownArgs, shownCommand } from "./mcp-secrets.ts";
 import { describeProviders, settableEnv } from "model-backends";
 import type { LocalServers, Provider } from "model-backends";
 import { MAX_INSTRUCTIONS } from "./settings.ts";
@@ -83,6 +86,33 @@ export interface McpServerInput {
   location: string;
   /** Extra arguments, as typed. */
   args?: string;
+  /** Environment variables, as a list of `{ name, value }` from the page. */
+  env?: unknown;
+}
+
+/** The form's variables, its empty rows left out. Errors never repeat a value. */
+function envFromPairs(pairs: unknown): Record<string, string> {
+  if (pairs === undefined || pairs === null) return {};
+  if (!Array.isArray(pairs)) throw new RequestError("env must be a list of names and values");
+  const env = new Map<string, string>();
+  for (const pair of pairs as { name?: unknown; value?: unknown }[]) {
+    if (typeof pair?.name !== "string" || typeof pair.value !== "string") {
+      throw new RequestError("Each environment variable needs a name and a value, as text");
+    }
+    const name = pair.name.trim();
+    const value = pair.value.trim();
+    if (!name && !value) continue;
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) {
+      throw new RequestError(
+        "An environment variable's name can use letters, numbers and _ only, and can't start with a number",
+      );
+    }
+    if (!value) throw new RequestError("Enter a value for each environment variable");
+    if (value.includes("\0")) throw new RequestError("A value can't hold a null character");
+    if (env.has(name)) throw new RequestError("Each environment variable can be given once");
+    env.set(name, value);
+  }
+  return Object.fromEntries(env);
 }
 
 /**
@@ -101,6 +131,8 @@ export function mcpServerFromLocation(
   const raw = expandHome(String(input.location ?? "").trim());
   if (!raw) throw new RequestError("Enter the server's location");
   const extra = splitArgs(String(input.args ?? ""));
+  const vars = envFromPairs(input.env);
+  const env = Object.keys(vars).length ? { env: vars } : {};
 
   const looksLikePath = path.isAbsolute(raw) || /[\\/]/.test(raw);
   let target = raw;
@@ -110,14 +142,34 @@ export function mcpServerFromLocation(
     if (!stat) throw new RequestError(`File or folder not found: ${target}`);
     if (stat.isDirectory()) target = folderEntry(target);
   }
-  if (NODE_SCRIPT.test(target)) return { name, command: "node", args: [target, ...extra] };
+  if (NODE_SCRIPT.test(target)) return { name, command: "node", args: [target, ...extra], ...env };
   if (/\.py$/i.test(target)) {
-    return { name, command: platform === "win32" ? "python" : "python3", args: [target, ...extra] };
+    const command = platform === "win32" ? "python" : "python3";
+    return { name, command, args: [target, ...extra], ...env };
   }
-  return { name, command: target, args: extra };
+  return { name, command: target, args: extra, ...env };
 }
 
-export interface McpServerView extends McpServerConfig {
+/** How a server starts, as the page may show it: variables by name only, likely tokens hidden. */
+interface ShownServer {
+  name: string;
+  command: string;
+  args: string[];
+  envNames: string[];
+}
+
+const shown = (server: McpServerConfig): ShownServer => ({
+  name: server.name,
+  command: shownCommand(server),
+  args: shownArgs(server),
+  envNames: Object.keys(server.env ?? {}),
+});
+
+/** A server another app has set up, which you can add here by its id. */
+export interface FoundServerView
+  extends ShownServer, Pick<FoundServer, "id" | "from" | "blocked"> {}
+
+export interface McpServerView extends ShownServer {
   /** config: from config/switchboard.yaml, edited there. setup: added here, and removable. */
   source: "config" | "setup";
   connected: boolean;
@@ -132,6 +184,7 @@ export interface SetupView {
   envFile: string;
   providers: Provider[];
   mcpServers: McpServerView[];
+  foundServers: FoundServerView[];
 }
 
 export interface SetupDeps {
@@ -148,6 +201,8 @@ export interface SetupDeps {
   localServers?: LocalServers;
   /** Looks up PATH again, so a CLI installed since the dashboard started is found. */
   refreshPath?: () => Promise<void>;
+  /** Reads the MCP servers other apps have set up, given the folders your projects are in. */
+  findServers?: (roots: string[]) => Promise<FoundServer[]>;
 }
 
 /**
@@ -159,6 +214,8 @@ export class SetupService {
   private config: Config;
   /** Counts config reloads, so one that finishes after a newer one isn't applied over it. */
   private reloads = 0;
+  /** Other apps' servers, as last read. They hold tokens, so only view() describes them. */
+  private found: FoundServer[] = [];
   private readonly deps: SetupDeps;
 
   constructor(config: Config, deps: SetupDeps) {
@@ -178,8 +235,23 @@ export class SetupService {
       this.deps.localServers?.refresh(this.config.backends, true),
       this.deps.engine.recheckLocal(),
       this.deps.refreshPath?.(),
+      this.lookForServers(),
     ]);
     return this.view();
+  }
+
+  private async lookForServers(): Promise<void> {
+    this.found = (await this.deps.findServers?.(this.config.workspaces.roots)) ?? [];
+  }
+
+  /** Found servers not set up here yet, by name or by what they run. */
+  private notSetUp(): FoundServer[] {
+    const servers = this.servers();
+    const names = new Set(servers.map((server) => server.name.toLowerCase()));
+    const launches = new Set(servers.map(launchKey));
+    return this.found.filter(
+      ({ config }) => !names.has(config.name.toLowerCase()) && !launches.has(launchKey(config)),
+    );
   }
 
   view(): SetupView {
@@ -188,9 +260,7 @@ export class SetupService {
     const entry = (server: McpServerConfig, source: McpServerView["source"]): McpServerView => {
       const live = status.get(server.name);
       return {
-        name: server.name,
-        command: server.command,
-        args: server.args,
+        ...shown(server),
         source,
         connected: live?.connected ?? false,
         promptCount: live?.promptCount ?? 0,
@@ -220,6 +290,12 @@ export class SetupService {
         ...this.config.mcpServers.map((server) => entry(server, "config")),
         ...settings.mcpServers.map((server) => entry(server, "setup")),
       ],
+      foundServers: this.notSetUp().map(({ id, config, from, blocked }) => ({
+        id,
+        ...shown(config),
+        from,
+        blocked,
+      })),
     };
   }
 
@@ -245,7 +321,25 @@ export class SetupService {
   }
 
   async addMcpServer(input: McpServerInput): Promise<SetupView> {
-    const server = mcpServerFromLocation(input, this.deps.platform);
+    return this.saveServer(mcpServerFromLocation(input, this.deps.platform));
+  }
+
+  /**
+   * Adds a server another app has set up. The page sends only its id: the command, arguments and
+   * variables are read again here, and an entry edited since it was listed no longer matches, so
+   * what starts is what was shown.
+   */
+  async addFoundServer(id: unknown): Promise<SetupView> {
+    await this.lookForServers();
+    const server = this.notSetUp().find((entry) => entry.id === id);
+    if (!server) {
+      throw new RequestError("That server is already set up, or changed since it was listed");
+    }
+    if (server.blocked) throw new RequestError(server.blocked);
+    return this.saveServer(server.config);
+  }
+
+  private async saveServer(server: McpServerConfig): Promise<SetupView> {
     if (this.servers().some((existing) => existing.name === server.name)) {
       throw new RequestError(`A server named ${server.name} is already set up`);
     }

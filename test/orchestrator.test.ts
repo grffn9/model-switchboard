@@ -12,8 +12,14 @@ import os from "node:os";
 import path from "node:path";
 import { after, test } from "node:test";
 import { UsageLedger } from "model-backends";
-import { advicePrompt, parseAdvice } from "../src/advice.ts";
+import {
+  advicePrompt,
+  CHARTER_ADVICE_SCHEMA,
+  HANDBACK_ADVICE_SCHEMA,
+  parseAdvice,
+} from "../src/advice.ts";
 import { jsonIn } from "../src/agents.ts";
+import type { Schema } from "../src/agents.ts";
 import type { Alert } from "../src/alerts.ts";
 import type { Build, CopilotComment } from "../src/autopilot.ts";
 import { ExecError } from "../src/commands.ts";
@@ -30,14 +36,16 @@ import {
   parsePlan,
   parseRewrite,
   planPrompt,
+  planSchema,
   readAppFile,
+  REWRITE_SCHEMA,
   rewritePrompt,
   startFiles,
   withDecisions,
 } from "../src/orchestrator.ts";
 import type { App, OrchestratorDeps, PlanGoal } from "../src/orchestrator.ts";
 import { SessionStore } from "../src/sessions.ts";
-import type { AppsConfig, AutopilotRepo, GoalSize, RoutedInput } from "../src/types.ts";
+import type { AppsConfig, AutopilotRepo, Effort, GoalSize, RoutedInput } from "../src/types.ts";
 import { makeBackend, makeConfig, scriptedAdapters } from "./helpers.ts";
 import type { Script } from "./helpers.ts";
 
@@ -90,9 +98,12 @@ function models(options: Models) {
   const advised: string[] = [];
   /** What each call was tagged with, by the first words of its prompt. */
   const tags: { start: string; job?: string; stage?: string }[] = [];
+  /** The effort and the reply's schema each call was asked with, by its stage. */
+  const askedWith = new Map<string | undefined, { effort?: Effort; replySchema?: Schema }>();
   const script: Script = async function* (input) {
     const text = prompt(input);
     tags.push({ start: text.split(/\s+/).slice(0, 3).join(" "), ...input.tag });
+    askedWith.set(input.tag?.stage, { effort: input.effort, replySchema: input.replySchema });
     let reply = "";
     if (text.startsWith("Help the author of")) {
       advised.push(text);
@@ -147,7 +158,7 @@ function models(options: Models) {
     }
     yield { type: "text", text: reply };
   };
-  return { script, asked, advised, tags };
+  return { script, asked, advised, tags, askedWith };
 }
 
 const plan = (title: string, goal = "Stops exist.\n\nDone when:\n- A stop can be added.") =>
@@ -311,10 +322,11 @@ const clock = { now: 1_800_000_000_000 };
 
 function setup(options: Setup = {}) {
   const folder = tempDir("apps-");
-  const { script, asked, advised, tags } = models(options.models ?? {});
+  const efforts: Effort[] = ["low", "medium", "high", "xhigh"];
+  const { script, asked, advised, tags, askedWith } = models(options.models ?? {});
   const backends = [
-    makeBackend({ id: "builder", adapter: "claude-cli", model: "claude-opus-5-5" }),
-    makeBackend({ id: "other", adapter: "openai", model: "gpt-6" }),
+    makeBackend({ id: "builder", adapter: "claude-cli", model: "claude-opus-5-5", efforts }),
+    makeBackend({ id: "other", adapter: "openai", model: "gpt-6", efforts }),
   ];
   const { adapters } = scriptedAdapters({ builder: script, other: script });
   const ledger = new UsageLedger(":memory:");
@@ -407,6 +419,7 @@ function setup(options: Setup = {}) {
     asked,
     advised,
     tags,
+    askedWith,
     stages,
     ledger,
     built,
@@ -699,7 +712,7 @@ test("a question asked while alerts were off, or the app was paused, alerts once
 });
 
 test("once you answer, a goal that came back is rewritten from the charter and built again", async () => {
-  const { orchestrator, git, asked, built, settle, start, stages } = setup({
+  const { orchestrator, git, asked, askedWith, built, settle, start, stages } = setup({
     models: {
       plans: [plan("Add stops")],
       rewrites: [JSON.stringify({ goal: "Stops exist, without maps.\n\nDone when:\n- A stop." })],
@@ -717,6 +730,13 @@ test("once you answer, a goal that came back is rewritten from the charter and b
   assert.match(rewrite, /The goal of #1 Add stops:\n\nStops exist\./);
   assert.match(rewrite, /Leave maps out for now\./, "the rewrite reads your answer");
   assert.deepEqual(stages("An AI agent"), ["rewrite"]);
+  // What decides what gets built or merged is asked at high effort.
+  assert.deepEqual(askedWith.get("plan"), {
+    effort: "high",
+    replySchema: planSchema({ ahead: 0, queued: 0 }),
+  });
+  assert.deepEqual(askedWith.get("rewrite"), { effort: "high", replySchema: REWRITE_SCHEMA });
+  assert.deepEqual(askedWith.get("app check"), { effort: "high", replySchema: undefined });
   assert.match(git.issues.get(1)?.body ?? "", /## Goal\n\nStops exist, without maps\./);
   assert.equal(app.goals[0]?.tries, 1);
   assert.equal(app.goals[0]?.handback, null);
@@ -759,7 +779,7 @@ test("a rewritten goal's new size replaces the planner's, through a restart and 
 test("a rewrite with no size, or one it doesn't know, keeps the size the goal had", async () => {
   // A goal with no size is also what a version before sizes saved.
   for (const planned of ["large", undefined]) {
-    for (const size of [undefined, "huge"]) {
+    for (const size of [undefined, "huge", null]) {
       const { orchestrator, built, settle, start } = setup({
         models: {
           plans: [
@@ -1422,7 +1442,7 @@ const currencyPlan = JSON.stringify({
 });
 
 test("a question for you is laid out as options with a recommendation", async () => {
-  const { advised, start, stages } = setup({
+  const { advised, askedWith, start, stages } = setup({
     models: { plans: [currencyPlan], advice: [JSON.stringify(ADVICE)] },
     checks: { [ACCEPTANCE]: failing("not yet") },
   });
@@ -1435,6 +1455,10 @@ test("a question for you is laid out as options with a recommendation", async ()
   assert.match(advised[0] ?? "", /The question: Which currency\?/);
   assert.match(advised[0] ?? "", /A trip planner for two\./, "it reads the charter");
   assert.deepEqual(stages("Help the author"), ["advice"]);
+  assert.deepEqual(askedWith.get("advice"), {
+    effort: "medium",
+    replySchema: CHARTER_ADVICE_SCHEMA,
+  });
 });
 
 test("an app waiting on you says what you're deciding once the options are in", async () => {
@@ -1661,6 +1685,95 @@ test("the planner's, rewriter's and judge's replies are read strictly", () => {
 
   assert.deepEqual(jsonIn('Sure.\n```\n{"a": 1}\n```\nDone.'), { a: 1 });
   assert.equal(jsonIn("[1, 2]"), null);
+});
+
+/** Where a schema breaks a rule the providers' strict schemas share, as paths into it. */
+function notStrict(schema: Schema, at = "reply"): string[] {
+  const wrong: string[] = [];
+  if (schema.type === "object") {
+    const properties = schema.properties as Record<string, Schema>;
+    const required = schema.required as string[];
+    if (schema.additionalProperties !== false) wrong.push(`${at}: allows other properties`);
+    for (const [key, value] of Object.entries(properties)) {
+      if (!required.includes(key)) wrong.push(`${at}.${key}: not required`);
+      wrong.push(...notStrict(value, `${at}.${key}`));
+    }
+  }
+  if (schema.anyOf && (schema.type || schema.properties)) wrong.push(`${at}: a union with a type`);
+  for (const option of (schema.anyOf as Schema[] | undefined) ?? []) {
+    wrong.push(...notStrict(option, `${at}|`));
+  }
+  if (schema.items) wrong.push(...notStrict(schema.items as Schema, `${at}[]`));
+  const taken = ["type", "properties", "required", "additionalProperties"];
+  taken.push("anyOf", "items", "enum", "description");
+  const other = Object.keys(schema).filter((key) => !taken.includes(key));
+  return other.length ? [...wrong, `${at}: ${other.join(", ")} isn't taken by all`] : wrong;
+}
+
+test("the plan's, rewrite's and advice's schemas keep to what every provider takes", () => {
+  for (const schema of [
+    planSchema({ ahead: 0, queued: 0 }),
+    planSchema({ ahead: 3, queued: 0 }),
+    planSchema({ ahead: 3, queued: 2 }),
+    REWRITE_SCHEMA,
+    CHARTER_ADVICE_SCHEMA,
+    HANDBACK_ADVICE_SCHEMA,
+  ]) {
+    assert.equal(schema.type, "object", "none has a union at the top");
+    assert.deepEqual(notStrict(schema), []);
+  }
+  // A plan that may not queue goals isn't offered a queue, or goals to keep from one.
+  assert.deepEqual(planSchema({ ahead: 0, queued: 2 }), planSchema({ ahead: 0, queued: 0 }));
+});
+
+test("a rewrite's schema offers the sizes a plan's does, or null", () => {
+  const within = (schema: Schema, key: string) =>
+    (schema.properties as Record<string, Schema>)[key] as Schema;
+  const goals = within(planSchema({ ahead: 0, queued: 0 }), "goals");
+  const planned = within(goals.items as Schema, "size");
+  assert.deepEqual(planned.enum, ["small", "medium", "large"]);
+  assert.deepEqual(within(REWRITE_SCHEMA, "size")?.anyOf, [planned, { type: "null" }]);
+});
+
+test("replies that fit the schemas, with null for what isn't given, are read as before", () => {
+  const files = [{ path: "src/stops.ts", new: true }];
+  assert.deepEqual(
+    parsePlan(
+      JSON.stringify({
+        goals: [
+          { title: "Add stops", goal: "G", size: "small", files },
+          { queued: 1, needs: null },
+        ],
+        queue: [
+          { title: "Add costs", goal: "C", size: "large", files: [], needs: ["1", "#12"] },
+          { queued: 2, needs: [] },
+        ],
+        questions: [],
+      }),
+    ),
+    {
+      goals: [{ title: "Add stops", text: "G", size: "small", files }, { queued: 1 }],
+      queue: [
+        { title: "Add costs", text: "C", size: "large", needs: [{ goal: 1 }, { issue: 12 }] },
+        { queued: 2, needs: [] },
+      ],
+      questions: [],
+    },
+    "null needs leave a kept goal's as they are",
+  );
+  assert.deepEqual(parseRewrite('{"goal": "G", "question": null}'), { goal: "G" });
+  assert.deepEqual(parseRewrite('{"goal": null, "question": "Q?"}'), { question: "Q?" });
+  assert.deepEqual(parseRewrite('{"goal": "G", "size": "large", "question": null}'), {
+    goal: "G",
+    size: "large",
+  });
+  assert.deepEqual(
+    parseRewrite('{"goal": "G", "size": null, "question": null}'),
+    { goal: "G" },
+    "a null size is none",
+  );
+  assert.equal(parseRewrite('{"goal": null, "size": null, "question": null}'), null);
+  assert.equal(parseRewrite('{"goal": null, "question": null}'), null);
 });
 
 test("a goal's files keep only paths on the base branch and new files a build may add", () => {
@@ -2770,7 +2883,7 @@ test("a model writes a draft's charter, then changes it as asked", async () => {
 });
 
 test("a charter for a repo you have is written from what the repo says about itself", async () => {
-  const { orchestrator, git, asked, yours, settle } = setup({
+  const { orchestrator, git, asked, askedWith, yours, settle } = setup({
     models: { charters: [WRITTEN] },
     git: { files: "README.md\nsrc/app.ts\n" },
   });
@@ -2780,6 +2893,8 @@ test("a charter for a repo you have is written from what the repo says about its
   await settle();
   const text = asked[0]?.text ?? "";
   assert.match(text, /a repo that already holds a working app/);
+  // You read and revise it before anything starts, and it's Markdown rather than JSON.
+  assert.deepEqual(askedWith.get("charter"), { effort: "medium", replySchema: undefined });
   assert.match(text, /README\.md:\n\nThis is origin\/main:README\.md/);
   assert.match(text, /Its files:\n\nREADME\.md\nsrc\/app\.ts/);
   assert.doesNotMatch(text, /AGENTS\.md:/, "only files that are there are read");
