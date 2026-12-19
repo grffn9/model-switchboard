@@ -23,6 +23,8 @@ export interface ExecOptions {
   env?: Env;
   /** How long it may run before it is ended and fails: five minutes unless given. */
   timeoutMs?: number;
+  /** Takes secrets out of what it printed, before that is shortened for the error it fails with. */
+  clean?: (text: string) => string;
 }
 
 /** Runs a program, such as git or gh, with arguments and no shell, and returns what it prints. */
@@ -43,7 +45,11 @@ function lastLines(text: string, count = 3): string {
   return text.trim().split(/\r?\n/).slice(-count).join(" ").slice(-500);
 }
 
-export const execText: Exec = (file, args, { cwd, input, env, timeoutMs = EXEC_TIMEOUT_MS }) =>
+export const execText: Exec = (
+  file,
+  args,
+  { cwd, input, env, timeoutMs = EXEC_TIMEOUT_MS, clean = (text) => text },
+) =>
   new Promise((resolve, reject) => {
     let timedOut = false;
     const child = execFile(
@@ -59,7 +65,7 @@ export const execText: Exec = (file, args, { cwd, input, env, timeoutMs = EXEC_T
       (error, stdout, stderr) => {
         clearTimeout(timer);
         if (!error) return resolve(stdout);
-        const output = (stderr || stdout || error.message).trim();
+        const output = clean((stderr || stdout || error.message).trim());
         const why = timedOut
           ? `timed out after ${duration(timeoutMs)}`
           : `failed: ${lastLines(output)}`;
@@ -107,6 +113,24 @@ export function gitInTurn(exec: Exec): Exec {
   };
 }
 
+/**
+ * Runs commands with `clean` applied to whatever gh or git would publish: a title, a body or a
+ * commit message. An agent writes most of those, and can quote a secret it was given. What a
+ * failed command printed is cleaned too, since a repo's hooks can print anything.
+ */
+export function cleaningPosts(clean: (text: string) => string, exec: Exec): Exec {
+  return (file, args, options) => {
+    const commits = file === "git" && args[0] === "commit";
+    if (file !== "gh" && !commits) return exec(file, args, { ...options, clean });
+    const flag = commits ? "-m" : "--title";
+    return exec(
+      file,
+      args.map((arg, index) => (args[index - 1] === flag ? clean(arg) : arg)),
+      { ...options, clean, ...(options.input !== undefined && { input: clean(options.input) }) },
+    );
+  };
+}
+
 export interface CheckOutcome {
   ok: boolean;
   /** The exit code, or null when the command could not start or was stopped. */
@@ -117,6 +141,14 @@ export interface CheckOutcome {
 
 /** Runs one of a repo's check commands, such as `npm test`, in a folder. */
 export type RunCheck = (command: string, cwd: string, signal: AbortSignal) => Promise<CheckOutcome>;
+
+/** Runs checks with `clean` applied to what they print, the end of which may be posted. */
+export function cleaningOutput(clean: (text: string) => string, runCheck: RunCheck): RunCheck {
+  return async (...given) => {
+    const outcome = await runCheck(...given);
+    return { ...outcome, output: clean(outcome.output) };
+  };
+}
 
 /**
  * Ends a check's shell and everything it started, resolving once the signal has been sent. It

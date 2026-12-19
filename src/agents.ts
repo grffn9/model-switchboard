@@ -209,13 +209,14 @@ export async function askable(
  * level less, and its maker's other models go to the back of the line, since they tend to be as
  * slow. `prefer` names a backend to ask before the rest, such as the one that answered last time,
  * when it's one that may take the question; otherwise it's left out. Every model asked is tagged
- * with `tag`, for the ledger.
+ * with `tag`, for the ledger. `clean` takes secrets out of a reply before `accept` sees it.
  */
 export async function askModels<T>(
   engine: Pick<Engine, "route" | "run" | "status">,
   prompt: string,
   options: {
     accept: (text: string) => T | null;
+    clean?: (text: string) => string;
     noAnswer: string;
     signal: AbortSignal;
     effort: Effort;
@@ -229,6 +230,7 @@ export async function askModels<T>(
 ): Promise<Answer<T>> {
   const {
     accept,
+    clean = (text) => text,
     noAnswer,
     signal,
     effort: asksAt,
@@ -286,7 +288,7 @@ export async function askModels<T>(
     // It never took the question, so the next model is asked in its place.
     if (refused) continue;
     asked += 1;
-    const result = finished ? accept(text) : null;
+    const result = finished ? accept(clean(text)) : null;
     if (result !== null) return { result, label: candidate.label, backend: candidate.id };
     if (!finished && limit.aborted) slow.add(makerOf(candidate.id));
   }

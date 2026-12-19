@@ -220,6 +220,17 @@ async function askWithSchema(scripts: [string, Script][]) {
   return { answer, asked: asked(), schemas };
 }
 
+test("a reply is cleaned before it is taken", async () => {
+  const answer = await askModels(engineFor([["one", answers("use s3cret")]]).engine, "Go on?", {
+    accept: (text) => text,
+    clean: (text) => text.replaceAll("s3cret", "[key]"),
+    noAnswer: "none",
+    signal: new AbortController().signal,
+    effort: "high",
+  });
+  assert.equal("result" in answer && answer.result, "use [key]");
+});
+
 test("a reply's schema reaches the adapter", async () => {
   const { answer, schemas } = await askWithSchema([["a", answers('{"goal": "G"}')]]);
   assert.ok("result" in answer);

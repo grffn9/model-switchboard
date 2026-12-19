@@ -188,6 +188,20 @@ test("servers can be added and removed while running", async () => {
   }
 });
 
+test("a server's secrets are taken out of a text, also once it has been removed", async () => {
+  const token = "Ab3dEf6hIj9kLm2nOp5q";
+  const env = { NOTES_PASSWORD: "letmeinplease", GITHUB_REPOSITORY: "acme2/web-shop" };
+  const hub = new McpHub(
+    [{ name: "notes", command: "notes", args: ["--token", token], env }],
+    root,
+  );
+  const text = `notes --token ${token} with letmeinplease in acme2/web-shop`;
+  const cleaned = "notes --token [key] with [key] in acme2/web-shop";
+  assert.equal(hub.withoutSecrets(text), cleaned);
+  await hub.setServers([]);
+  assert.equal(hub.withoutSecrets(text), cleaned);
+});
+
 test("a server whose command changes is reconnected with the new one", async () => {
   const missing = path.join(root, "test", "fixtures", "does-not-exist.mjs");
   const hub = new McpHub([{ name: "library", command: "node", args: [missing] }], root);

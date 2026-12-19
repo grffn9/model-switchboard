@@ -305,6 +305,8 @@ export interface OrchestratorDeps {
   autopilot: Pick<Autopilot, "buildIssue" | "reviewByCopilot">;
   /** Runs git and gh. */
   exec: Exec;
+  /** Takes out the secrets a model may quote, before its reply is shortened, kept or posted. */
+  clean?: (text: string) => string;
   runCheck: RunCheck;
   /** Where apps are kept; null keeps them in memory. */
   file: string | null;
@@ -1477,6 +1479,7 @@ export class Orchestrator {
         charterPrompt({ name: app.name, idea, charter: app.charter, repo }),
         {
           accept: parseCharter,
+          clean: this.deps.clean,
           effort: ASK_EFFORT.youReview,
           noAnswer: "no model wrote a charter that says what done means",
           signal: this.controller.signal,
@@ -1594,7 +1597,10 @@ export class Orchestrator {
     const answer = typeof text === "string" ? text.trim() : "";
     if (question.kind === "charter" && !answer) throw new AppError(400, "Write an answer");
     question.answered = true;
-    if (question.kind === "charter") app.decisions.push({ question: question.text, answer });
+    if (question.kind === "charter") {
+      // The charter is pushed as it is.
+      app.decisions.push({ question: this.clean(question.text), answer: this.clean(answer) });
+    }
     if (question.kind === "goals") app.maxGoals += this.deps.config.maxGoals;
     const goal = app.goals.find((entry) => entry.issue === question.issue);
     if (goal) Object.assign(goal, { tries: 0, failures: 0, retryAt: 0 });
@@ -1777,6 +1783,7 @@ export class Orchestrator {
         }),
         {
           accept: parseAdvice,
+          clean: this.deps.clean,
           effort: ASK_EFFORT.youReview,
           replySchema: CHARTER_ADVICE_SCHEMA,
           noAnswer: "no model laid out options",
@@ -1894,6 +1901,10 @@ export class Orchestrator {
   /** Notes what a goal is at, unless the app is also being checked or planned, and says that. */
   private say(app: App, note: string): void {
     this.update(app, app.step === "build" ? { note } : {});
+  }
+
+  private clean(text: string): string {
+    return this.deps.clean?.(text) ?? text;
   }
 
   private ask(
@@ -2393,7 +2404,8 @@ export class Orchestrator {
       this.live();
       if (run.stopped) throw new Error("the setup agent was stopped");
       if (run.error) throw new Error(`the setup agent's run failed: ${run.error}`);
-      const question = charterQuestion(run.reply);
+      const reply = this.clean(run.reply);
+      const question = charterQuestion(reply);
       if (question) return { question };
       const setup = readAppFile(folder);
       let wrong: { why: string; detail: string };
@@ -2401,7 +2413,7 @@ export class Orchestrator {
         wrong = { why: `${APP_FILE.replaceAll("\\", "/")} ${setup}`, detail: "" };
       } else {
         const found = await verify(setup.checks);
-        if (!found) return { ...setup, reply: run.reply };
+        if (!found) return { ...setup, reply };
         wrong = found;
       }
       if (round >= 1) throw new Error(wrong.why);
@@ -2833,6 +2845,7 @@ export class Orchestrator {
         appCheckPrompt({ charter: await this.charterText(app), goals: app.goals, output, files }),
         {
           accept: parseAppVerdict,
+          clean: this.deps.clean,
           effort: ASK_EFFORT.decides,
           noAnswer: "no model gave a verdict",
           signal: this.controller.signal,
@@ -2948,6 +2961,7 @@ export class Orchestrator {
       }),
       {
         accept: parsePlan,
+        clean: this.deps.clean,
         effort: ASK_EFFORT.decides,
         replySchema: planSchema({ ahead, queued: queued.length }),
         noAnswer: "no model gave a plan",
@@ -3338,6 +3352,7 @@ export class Orchestrator {
       }),
       {
         accept: parseRewrite,
+        clean: this.deps.clean,
         effort: ASK_EFFORT.decides,
         replySchema: REWRITE_SCHEMA,
         noAnswer: "no model rewrote the goal",
