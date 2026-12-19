@@ -14,12 +14,14 @@ import { ARTIFICIAL_ANALYSIS_SITE, benchmarkNote, benchmarkSummary } from "./ben
 import { createEpics } from "./epics.js";
 import {
   accountName,
+  accountStatus,
   costGapNote,
   credentialNote,
   hasPausedModel,
   isModelPaused,
   isSetUp,
   limitModelName,
+  modelsPausedUntil,
   readyGroups,
   usageGroups,
 } from "./limits.js";
@@ -339,16 +341,6 @@ function setBar(bar, share, tone) {
   bar.replaceChildren(fill);
 }
 
-function accountStatus(account, usable) {
-  if (account.cooldownUntil) {
-    return ["critical", account.cooldownReason === "Paused by you" ? "Paused" : "Blocked"];
-  }
-  if (!usable) return ["off", "Not set up"];
-  if (account.headroom <= 0) return ["critical", "Limit reached"];
-  if (account.headroom < 0.2) return ["warning", "Running low"];
-  return ["good", "Available"];
-}
-
 /**
  * Lists the accounts that are set up and have usage left. Accounts that aren't set up are left
  * out (Setup covers them); used-up ones fold into one closed group, so you can still check them
@@ -414,7 +406,7 @@ function restoreUsageFocus(container, { key, account }) {
 
 function accountRow(account, status) {
   const usable = isSetUp(account, status.backends);
-  const [tone, label] = accountStatus(account, usable);
+  const [tone, label] = accountStatus(account, status.backends);
   const row = el("div", "account");
   row.dataset.account = account.id;
   const head = el("div", "account-head");
@@ -468,6 +460,12 @@ function accountRow(account, status) {
         "cooldown",
         `${account.cooldownReason}. Back in ${formatTime(account.cooldownUntil)}.`,
       ),
+    );
+  }
+  const pauseEnds = modelsPausedUntil(account, status.backends);
+  if (pauseEnds) {
+    row.append(
+      el("div", "cooldown", `No model is ready. The first pause ends in ${formatTime(pauseEnds)}.`),
     );
   }
   const source = usable ? usageSource(account) : null;
