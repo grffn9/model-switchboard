@@ -224,6 +224,21 @@ function buildTag(build: Build, stage: string): CallTag {
 /** The most builds a day the config or the dashboard takes. */
 export const MAX_PER_DAY = 100;
 
+/**
+ * Labels the shipped config gave its Claude backends while they named a plan, and what each starts
+ * with now. Builds saved before builders were recorded know their models only by these.
+ */
+const RENAMED_LABELS = [
+  ["Claude Max · ", "Claude · "],
+  ["Claude Pro · ", "Claude (second sign-in) · "],
+] as const;
+
+/** A saved label as the shipped config has it now. */
+function currentLabel(label: string): string {
+  const renamed = RENAMED_LABELS.find(([old]) => label.startsWith(old));
+  return renamed ? renamed[1] + label.slice(renamed[0].length) : label;
+}
+
 function validCap(value: unknown): value is number {
   return Number.isInteger(value) && (value as number) >= 1 && (value as number) <= MAX_PER_DAY;
 }
@@ -2244,7 +2259,9 @@ export class Autopilot {
     const known = [...backendModels(this.deps.engine)];
     const builders: string[] = [];
     for (const label of labels) {
-      const backend = known.find(([, entry]) => entry.label === label);
+      // The label as saved comes first, since your own config may still use an old one.
+      const named = (wanted: string) => known.find(([, entry]) => entry.label === wanted);
+      const backend = named(label) ?? named(currentLabel(label));
       if (!backend) return null;
       if (!builders.includes(backend[0])) builders.push(backend[0]);
     }

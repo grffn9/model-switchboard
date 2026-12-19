@@ -317,6 +317,8 @@ interface Setup {
   file?: string | null;
   /** The effort levels the builder's model takes; none unless given. */
   builderEfforts?: Effort[];
+  /** The label of the backend that runs the builder's model; its id unless given. */
+  sameModelLabel?: string;
 }
 
 /** A clock tests can move on. */
@@ -333,7 +335,12 @@ function setup(options: Setup = {}) {
       efforts: options.builderEfforts ?? [],
     }),
     // Ranks first for the review, but runs the builder's model on the builder's account.
-    makeBackend({ id: "same-model", adapter: "claude-cli", model: "claude-opus-5-5" }),
+    makeBackend({
+      id: "same-model",
+      adapter: "claude-cli",
+      model: "claude-opus-5-5",
+      label: options.sameModelLabel ?? "same-model",
+    }),
     ...(options.noOtherJudge
       ? []
       : [
@@ -2847,9 +2854,9 @@ test("a carried-on build is never judged by a model that worked on the branch be
 });
 
 test("a build saved before builders were recorded has them worked out from its models, or isn't judged", async () => {
-  const carryOn = async (models: string[]) => {
+  const carryOn = async (models: string[], sameModelLabel?: string) => {
     const file = path.join(tempDir("autopilot-state-"), "autopilot.json");
-    const { deps, github, repo, reviewCalls } = setup({ file });
+    const { deps, github, repo, reviewCalls } = setup({ file, sameModelLabel });
     const earlier: Partial<Build> = savedBuild(repo, { models });
     delete earlier.builders;
     writeFileSync(file, JSON.stringify({ paused: false, started: [], builds: [earlier] }));
@@ -2864,6 +2871,17 @@ test("a build saved before builders were recorded has them worked out from its m
   assert.deepEqual(known.build.builders, ["same-model", "builder"]);
   assert.deepEqual(known.judged, ["other-model"]);
   assert.equal(known.build.state, "pr-open");
+
+  // Saved under a label the shipped config has since renamed, or one your own config still uses.
+  for (const [saved, now] of [
+    ["Claude Max · Opus 5.5", "Claude · Opus 5.5"],
+    ["Claude Pro · Opus 5.5", "Claude (second sign-in) · Opus 5.5"],
+    ["Claude Max · Opus 5.5", "Claude Max · Opus 5.5"],
+  ] as const) {
+    const renamed = await carryOn([saved], now);
+    assert.deepEqual(renamed.build.builders, ["same-model", "builder"], `${saved} as ${now}`);
+    assert.deepEqual(renamed.judged, ["other-model"]);
+  }
 
   // One that's gone from the config, or none at all, could have been any model.
   for (const models of [["same-model", "A model since removed"], []]) {
