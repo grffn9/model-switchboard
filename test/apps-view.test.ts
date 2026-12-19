@@ -150,6 +150,55 @@ test("an app's note is left out when it only repeats the decision of a question 
   );
 });
 
+test("an app's note is left out when it only repeats a question shown without options", () => {
+  const charter = question("a", true);
+  const retry = {
+    ...question("b", true),
+    kind: "retry" as const,
+    text: "The build step of #3 failed:  `npm test`\nexited 1, 3 times in a row. Answer to try again.",
+  };
+  const goals = { ...question("c", true), kind: "goals" as const };
+  const shown = {
+    "options still being laid out": charter,
+    "no model could lay them out": { ...charter, advice: null },
+    "a retry, with a command and a line break in it": retry,
+    "allowing more goals": goals,
+  };
+  for (const [why, asked] of Object.entries(shown)) {
+    // As the orchestrator's `ask` writes it.
+    const waiting = { ...app, note: `Waiting for you: ${asked.text}`, questions: [asked] };
+    assert.equal(noteRepeatsDecision(waiting), true, why);
+    assert.equal(
+      noteRepeatsDecision({ ...waiting, questions: [{ ...asked, answered: true }] }),
+      false,
+      `${why}: answered, so it isn't shown`,
+    );
+    assert.equal(
+      noteRepeatsDecision({ ...waiting, questions: [question("other", true)] }),
+      false,
+      `${why}: only a different question is shown`,
+    );
+    assert.equal(
+      noteRepeatsDecision({ ...waiting, note: `${waiting.note} #4 failed too.` }),
+      false,
+      `${why}: the note adds something`,
+    );
+    assert.equal(
+      noteRepeatsDecision({ ...waiting, step: "draft" }),
+      false,
+      `${why}: a draft shows no questions`,
+    );
+  }
+});
+
+test("an app's note with the full question still shows once only its decision is below", () => {
+  const laidOut = { ...question("a", true), advice };
+  assert.equal(
+    noteRepeatsDecision({ ...app, note: `Waiting for you: ${laidOut.text}`, questions: [laidOut] }),
+    false,
+  );
+});
+
 test("an app's note that says anything else still shows", () => {
   const laidOut = { ...question("a", true), advice };
   const waiting = { ...app, note: `Waiting for you: ${advice.decision}`, questions: [laidOut] };
@@ -168,7 +217,7 @@ test("an app's note that says anything else still shows", () => {
   assert.equal(
     noteRepeatsDecision({ ...waiting, questions: [{ ...laidOut, advice: null }] }),
     false,
-    "no options were laid out, so there's no decision line",
+    "no options were laid out, so it shows the question, not a decision",
   );
   assert.equal(
     noteRepeatsDecision({ ...waiting, questions: [question("a", true)] }),
