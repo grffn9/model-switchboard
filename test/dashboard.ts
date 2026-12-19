@@ -111,7 +111,7 @@ export class Dashboard {
       this.unstubbed.push(key);
       return Response.json({ error: `No route for ${key}` }, { status: 404 });
     }
-    const reply = route(body, init.signal ?? undefined);
+    const reply = await route(body, init.signal ?? undefined);
     return reply instanceof Response ? reply : Response.json(reply);
   };
 

@@ -3,6 +3,8 @@ import {
   autopilotSummary,
   capsText,
   lastChecked,
+  readyNote,
+  readyPrompt,
   removable,
   handbackAdvice,
   removePrompt,
@@ -889,10 +891,44 @@ function autopilotButton(text, label, focus, onClick) {
 }
 
 /**
+ * The button on an option that only labels the issue ready again. It asks first, since a build
+ * starts from it. The press says which option it was; the server decides whether it may.
+ */
+function readyButton(build, view, index) {
+  const button = el("button", "quiet mini build-ready", "Label it ready");
+  button.type = "button";
+  const { label } = build.advice.options[index];
+  button.setAttribute("aria-label", `Label it ready: issue ${build.issue}, ${label}`);
+  button.dataset.focus = `ready:${build.id}:${index}`;
+  button.addEventListener("click", async () => {
+    if (!confirm(readyPrompt(build, view))) return;
+    button.disabled = true;
+    // The button goes, so focus moves to the line saying how it went.
+    const focus = `ready:${build.id}`;
+    const { id, startedAt } = build;
+    try {
+      renderAutopilot(await api("/api/autopilot/ready", { id, startedAt, option: index }), focus);
+    } catch (error) {
+      showStatusError(error);
+      // The issue has moved on, so what the panel shows is out of date.
+      await refreshAutopilot(focus);
+    }
+    // There's no such line when the press never got there, or a new build took the issue up.
+    if ($("autopilot").contains(document.activeElement)) return;
+    const controls = [...$("autopilot").querySelectorAll("[data-focus]")];
+    const at = (key) => controls.find((node) => node.dataset.focus === key);
+    (at(`${focus}:${index}`) ?? at(`issue:${id}`) ?? $("autopilot-cap-input")).focus();
+  });
+  return button;
+}
+
+/**
  * An issue handed back to you laid out as a choice: what you're deciding, each option with what
  * picking it means, the recommended one and why, and the hand-back as autopilot gave it in a fold.
+ * An option that only labels the issue ready has a button; the others are done on the issue.
  */
-function handbackChoice({ id, advice }, note) {
+function handbackChoice(build, note, view) {
+  const { id, advice } = build;
   const box = el("div", "build-choice");
   const decision = el("p", "app-decision");
   decision.append(el("span", "app-decision-label", "Deciding"), el("strong", "", advice.decision));
@@ -904,11 +940,21 @@ function handbackChoice({ id, advice }, note) {
     if (index === advice.recommended) head.append(el("span", "tag", "Recommended"));
     row.append(head);
     if (option.detail) row.append(el("span", "app-option-detail", option.detail));
+    if (option.action === "ready" && build.relabel !== "done" && !build.pending) {
+      row.append(readyButton(build, view, index));
+    }
     options.append(row);
   });
   const why = el("p", "footnote app-why");
   why.append(el("strong", "", "Why recommended: "), advice.why, ` Suggested by ${advice.by}.`);
   box.append(decision, options, why);
+  const standing = readyNote(build);
+  if (standing) {
+    const line = el("p", "footnote build-note", standing);
+    line.tabIndex = -1;
+    line.dataset.focus = `ready:${id}`;
+    box.append(line);
+  }
   if (note) {
     const asked = el("details", "app-asked");
     const summary = el("summary", "", "Why it came back");
@@ -919,7 +965,7 @@ function handbackChoice({ id, advice }, note) {
   return box;
 }
 
-function buildItem(build) {
+function buildItem(build, view) {
   const item = el("li", "autopilot-build");
   const head = el("div", "build-head");
   const title = el("span", "build-title");
@@ -935,7 +981,7 @@ function buildItem(build) {
   // Notes are also posted on GitHub, where backticks mark code; here they are plain text.
   const note = build.note ? build.note.replaceAll("`", "") : "";
   const advised = handbackAdvice(build);
-  if (advised === "ready") item.append(handbackChoice(build, note));
+  if (advised === "ready") item.append(handbackChoice(build, note, view));
   else if (note) item.append(el("p", "footnote build-note", note));
   if (advised === "waiting") {
     item.append(el("p", "footnote muted build-note", "Laying out your options…"));
@@ -1050,7 +1096,7 @@ function renderAutopilot(view, focus = null) {
   }
   if (view.builds.length) {
     const list = el("ul", "autopilot-builds");
-    list.append(...view.builds.map(buildItem));
+    list.append(...view.builds.map((build) => buildItem(build, view)));
     nodes.push(list);
   } else if (view.enabled) {
     nodes.push(el("p", "muted autopilot-empty", "No builds yet."));
@@ -1065,9 +1111,9 @@ function renderAutopilot(view, focus = null) {
   }
 }
 
-async function refreshAutopilot() {
+async function refreshAutopilot(focus = null) {
   try {
-    renderAutopilot(await api("/api/autopilot"));
+    renderAutopilot(await api("/api/autopilot"), focus);
   } catch (error) {
     autopilotDrawn = "";
     $("autopilot").replaceChildren(el("p", "muted", `Couldn't load autopilot: ${error.message}`));

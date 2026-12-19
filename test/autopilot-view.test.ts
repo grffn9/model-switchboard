@@ -6,6 +6,8 @@ import {
   capsText,
   handbackAdvice,
   lastChecked,
+  readyNote,
+  readyPrompt,
   removable,
   removePrompt,
   renderKey,
@@ -121,4 +123,31 @@ test("an issue handed back shows its options once a model has laid them out", ()
   assert.equal(handbackAdvice({ state: "skipped" }), null);
   // An app's goal is asked about in the Apps panel.
   assert.equal(handbackAdvice({ state: "refine-goal", forApp: true }), null);
+});
+
+test("labelling an issue ready asks first, naming it and the build that will start", () => {
+  const build = { issue: 12, title: "Add dark mode", repo: "me/app" };
+  const asked = readyPrompt(build, view);
+  assert.match(asked, /^Label #12 Add dark mode “autopilot: ready” as it is\?/);
+  assert.match(asked, /unattended build starts at autopilot's next check/);
+  assert.match(asked, /merge .*without asking you again/);
+  assert.match(readyPrompt(build, { ...view, paused: true }), /build starts once you resume/);
+  assert.match(
+    readyPrompt(build, { ...view, enabled: false }),
+    /build starts once you turn autopilot on/,
+  );
+});
+
+test("a hand-back says how labelling it ready stands", () => {
+  const build = { handoffError: null as string | null };
+  assert.equal(readyNote(build), null, "nothing was pressed");
+  assert.equal(readyNote({ handoffError: "offline" }), null, "another update's error isn't its");
+  assert.match(readyNote({ ...build, relabel: "asked" }) ?? "", /^Labelling it ready on GitHub/);
+  const waiting = readyNote({ handoffError: "offline", relabel: "asked" }) ?? "";
+  assert.match(waiting, /^Waiting to label it ready: .*\(offline\).*next check/);
+  assert.match(readyNote({ ...build, relabel: "done" }) ?? "", /^Labelled ready/);
+  const held = readyNote({ ...build, relabel: "done", noJudge: "none is free" }) ?? "";
+  assert.match(held, /once a model that didn't build it is free/);
+  const refused = readyNote({ handoffError: "#12 is closed on GitHub", relabel: "refused" });
+  assert.equal(refused, "Not labelled ready: #12 is closed on GitHub.");
 });
