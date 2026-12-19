@@ -17,8 +17,9 @@ import {
   killTree,
   processStat,
   shellCheck,
+  withoutPublishing,
 } from "../src/commands.ts";
-import type { CheckOutcome, KillTree } from "../src/commands.ts";
+import type { CheckOutcome, Exec, KillTree } from "../src/commands.ts";
 
 // A real path, since macOS reports its temp folder's /private path as the cwd.
 const dir = realpathSync(mkdtempSync(path.join(os.tmpdir(), "switchboard-commands-")));
@@ -514,4 +515,32 @@ test("git commands that lock what worktrees share run in turn, and others as the
   assert.ok(log.indexOf("start git push") > log.indexOf("end git fetch"));
   assert.ok(log.indexOf("start git diff") < log.indexOf("end git fetch"));
   assert.ok(log.indexOf("start gh fetch") < log.indexOf("end git fetch"));
+});
+
+test("a secret is taken out of what gh and git publish, and out of nothing else", async () => {
+  const secret = "Ab3dEf6hIj9kLm2nOp5q";
+  const calls: { file: string; args: string[]; input?: string }[] = [];
+  const run: Exec = async (file, args, { input }) => {
+    calls.push({ file, args, input });
+    return secret;
+  };
+  const exec = withoutPublishing(() => [secret], run);
+  const said = `notes --token ${secret} failed`;
+  const create = ["pr", "create", "--head", secret, "--title", said, "--body-file", "-"];
+  // What a command prints is still given back as it is.
+  assert.equal(await exec("gh", create, { cwd: dir, input: said }), secret);
+  await exec("git", ["commit", "-m", said], { cwd: dir });
+  await exec("git", ["check-attr", "--stdin"], { cwd: dir, input: secret });
+  await exec("git", ["branch", "-m", secret], { cwd: dir });
+  const clean = "notes --token [key] failed";
+  assert.deepEqual(calls, [
+    {
+      file: "gh",
+      args: ["pr", "create", "--head", secret, "--title", clean, "--body-file", "-"],
+      input: clean,
+    },
+    { file: "git", args: ["commit", "-m", clean], input: undefined },
+    { file: "git", args: ["check-attr", "--stdin"], input: secret },
+    { file: "git", args: ["branch", "-m", secret], input: undefined },
+  ]);
 });

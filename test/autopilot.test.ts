@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import os from "node:os";
 import path from "node:path";
 import { after, test } from "node:test";
-import { UsageLedger } from "model-backends";
+import { mcpSecrets, UsageLedger } from "model-backends";
 import { HANDBACK_ADVICE_SCHEMA } from "../src/advice.ts";
 import {
   Autopilot,
@@ -33,7 +33,7 @@ import {
 } from "../src/autopilot.ts";
 import type { Alert } from "../src/alerts.ts";
 import type { AutopilotDeps, Build, Issue, Review } from "../src/autopilot.ts";
-import { EXEC_TIMEOUT_MS, ExecError } from "../src/commands.ts";
+import { EXEC_TIMEOUT_MS, ExecError, withoutPublishing } from "../src/commands.ts";
 import type { CheckOutcome, Exec } from "../src/commands.ts";
 import { Engine } from "../src/engine.ts";
 import { SessionStore } from "../src/sessions.ts";
@@ -2936,6 +2936,23 @@ const withBranch =
     args[3] === "refs/heads/switchboard/12-add-dark-mode"
       ? ""
       : github.exec(file, args, options);
+
+test("an MCP server's token an agent quotes is not in what autopilot posts", async () => {
+  const secret = "Ab3dEf6hIj9kLm2nOp5q";
+  const server = { name: "notes", command: "npx", args: ["notes-mcp", "--token", secret] };
+  for (const reply of [
+    `Closes #12\n\nAdds a dark theme. This failed: npx notes-mcp --token ${secret}`,
+    `GOAL QUESTION: Should npx notes-mcp --token ${secret} work?`,
+  ]) {
+    const { deps, github, run } = setup({ builder: inTurn([reply]) });
+    // As src/main.ts does.
+    deps.exec = withoutPublishing(() => mcpSecrets(server), github.exec);
+    await run();
+    const posted = [...github.prs, ...github.comments].map(({ body }) => body).join("\n");
+    assert.match(posted, /npx notes-mcp --token \[key\]/);
+    assert.ok(!JSON.stringify(github.calls).includes(secret));
+  }
+});
 
 test("a carried-on build is never judged by a model that worked on the branch before", async () => {
   const file = path.join(tempDir("autopilot-state-"), "autopilot.json");

@@ -6,6 +6,7 @@ import {
   findCommand,
   LiveUsage,
   LocalServers,
+  mcpSecrets,
   ModelLists,
   UsageLedger,
 } from "model-backends";
@@ -14,7 +15,7 @@ import { ALERT_URL, Alerts, AlertWatch, takeAlertChannel } from "./alerts.ts";
 import { Autopilot } from "./autopilot.ts";
 import { importCallEfforts } from "./call-efforts.ts";
 import { credentialLine } from "./claude-credentials.ts";
-import { execText, gitInTurn, shellCheck } from "./commands.ts";
+import { execText, gitInTurn, shellCheck, withoutPublishing } from "./commands.ts";
 import {
   checkoutRoot,
   ConfigError,
@@ -122,7 +123,8 @@ async function main(): Promise<void> {
     path.resolve(USER_ROOT, process.env.SWITCHBOARD_SESSIONS || "data/sessions"),
   );
   // Shared, since builds and apps work on the same repos at the same time.
-  const exec = gitInTurn(execText);
+  const mcpKeys = () => mcp.agentServers().flatMap(mcpSecrets);
+  const exec = gitInTurn(withoutPublishing(mcpKeys, execText));
   // Kept per checkout under data/, like sessions, so worktrees of this repo don't share builds.
   const autopilot = new Autopilot({
     config: config.autopilot,

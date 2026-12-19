@@ -170,7 +170,7 @@ If you disagree with the router's pick once you see it, **Disagree? Rerun on** u
 
 ### MCP servers for agents
 
-The MCP servers you add in setup or in `config/switchboard.yaml` also go to the agents that work in a folder, so you don't set each one up again in every CLI. That includes autopilot and Apps runs. Each agent starts its own copy, and nothing is written to the folder or to the CLI's settings. Chats get none.
+The MCP servers you add in setup or in `config/switchboard.yaml` also go to the agents that work in a folder, so you don't set each one up again in every CLI. That includes autopilot and Apps runs. Each agent starts its own copy, and nothing is written to the folder or to the CLI's settings. Chats get none. A password or token in a server's arguments or environment is replaced with `[key]` in an agent's errors and in everything autopilot and Apps post to GitHub. Files an agent commits are pushed as they are.
 
 | CLI         | Gets them | How                                                                                         |
 | ----------- | --------- | ------------------------------------------------------------------------------------------- |

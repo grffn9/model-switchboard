@@ -2,7 +2,7 @@ import { execFile, spawn } from "node:child_process";
 import type { ChildProcess, ChildProcessByStdio } from "node:child_process";
 import { readdirSync, readFileSync } from "node:fs";
 import type { Readable, Writable } from "node:stream";
-import { withoutSecrets } from "model-backends";
+import { redactKeys, withoutSecrets } from "model-backends";
 import { holdInJob } from "./job.ts";
 import type { Job } from "./job.ts";
 
@@ -104,6 +104,25 @@ export function gitInTurn(exec: Exec): Exec {
     const mine = last.then(() => exec(file, args, options));
     last = mine.catch(() => {});
     return mine;
+  };
+}
+
+/**
+ * Runs commands with [key] in place of each secret wherever gh or git would publish it: in a title,
+ * a body or a commit message. An agent writes most of those, and can quote what it was given.
+ */
+export function withoutPublishing(secrets: () => string[], exec: Exec): Exec {
+  return (file, args, options) => {
+    const commits = file === "git" && args[0] === "commit";
+    if (file !== "gh" && !commits) return exec(file, args, options);
+    const found = secrets();
+    const clean = (text: string) => redactKeys(text, found);
+    const flag = commits ? "-m" : "--title";
+    return exec(
+      file,
+      args.map((arg, index) => (args[index - 1] === flag ? clean(arg) : arg)),
+      { ...options, ...(options.input !== undefined && { input: clean(options.input) }) },
+    );
   };
 }
 
