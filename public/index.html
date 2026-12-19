@@ -149,12 +149,14 @@
           hidden
         >
           <span id="select-count" class="select-count" aria-live="polite">0 selected</span>
-          <button id="select-all" type="button" class="quiet mini">All</button>
-          <button id="archive-selected" type="button" class="quiet mini" disabled>Archive</button>
-          <button id="delete-selected" type="button" class="quiet mini danger" disabled>
-            Delete
-          </button>
           <button id="select-done" type="button" class="quiet mini">Cancel</button>
+          <div class="select-actions">
+            <button id="select-all" type="button" class="quiet mini">All</button>
+            <button id="archive-selected" type="button" class="quiet mini" disabled>Archive</button>
+            <button id="delete-selected" type="button" class="quiet mini danger" disabled>
+              Delete
+            </button>
+          </div>
         </div>
         <p id="select-result" class="visually-hidden" role="status"></p>
         <input

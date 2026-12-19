@@ -495,9 +495,16 @@ h1::before {
   display: none;
 }
 
-/* The count gets its own line, so the buttons below it stay together in a narrow sidebar. */
-.select-count {
+/* The actions get their own line below the count and Cancel, so they stay together in a narrow
+   sidebar. */
+.select-actions {
+  display: flex;
   flex: 1 0 100%;
+  gap: var(--space-1);
+}
+
+.select-count {
+  flex: 1;
   color: var(--ink-muted);
   font-family: var(--font-mono);
   font-size: var(--text-label);

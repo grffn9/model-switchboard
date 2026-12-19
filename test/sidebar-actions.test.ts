@@ -181,7 +181,7 @@ test("Select archives the ticked sessions together, and restores them in the Arc
   page.get("#select-sessions").click();
   assert.deepEqual(
     page.all("#select-bar button").map((each) => each.textContent?.trim()),
-    ["All", "Archive", "Delete", "Cancel"],
+    ["Cancel", "All", "Archive", "Delete"],
   );
   assert.equal(button.disabled, true, "there is nothing to archive until a row is ticked");
   row(page, "s1").click();
