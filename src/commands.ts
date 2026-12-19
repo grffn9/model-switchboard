@@ -23,6 +23,8 @@ export interface ExecOptions {
   env?: Env;
   /** How long it may run before it is ended and fails: five minutes unless given. */
   timeoutMs?: number;
+  /** Takes secrets out of what it printed, before that is shortened for the error it fails with. */
+  clean?: (text: string) => string;
 }
 
 /** Runs a program, such as git or gh, with arguments and no shell, and returns what it prints. */
@@ -43,7 +45,11 @@ function lastLines(text: string, count = 3): string {
   return text.trim().split(/\r?\n/).slice(-count).join(" ").slice(-500);
 }
 
-export const execText: Exec = (file, args, { cwd, input, env, timeoutMs = EXEC_TIMEOUT_MS }) =>
+export const execText: Exec = (
+  file,
+  args,
+  { cwd, input, env, timeoutMs = EXEC_TIMEOUT_MS, clean = (text) => text },
+) =>
   new Promise((resolve, reject) => {
     let timedOut = false;
     const child = execFile(
@@ -59,7 +65,7 @@ export const execText: Exec = (file, args, { cwd, input, env, timeoutMs = EXEC_T
       (error, stdout, stderr) => {
         clearTimeout(timer);
         if (!error) return resolve(stdout);
-        const output = (stderr || stdout || error.message).trim();
+        const output = clean((stderr || stdout || error.message).trim());
         const why = timedOut
           ? `timed out after ${duration(timeoutMs)}`
           : `failed: ${lastLines(output)}`;
@@ -109,17 +115,18 @@ export function gitInTurn(exec: Exec): Exec {
 
 /**
  * Runs commands with `clean` applied to whatever gh or git would publish: a title, a body or a
- * commit message. An agent writes most of those, and can quote a secret it was given.
+ * commit message. An agent writes most of those, and can quote a secret it was given. What a
+ * failed command printed is cleaned too, since a repo's hooks can print anything.
  */
 export function cleaningPosts(clean: (text: string) => string, exec: Exec): Exec {
   return (file, args, options) => {
     const commits = file === "git" && args[0] === "commit";
-    if (file !== "gh" && !commits) return exec(file, args, options);
+    if (file !== "gh" && !commits) return exec(file, args, { ...options, clean });
     const flag = commits ? "-m" : "--title";
     return exec(
       file,
       args.map((arg, index) => (args[index - 1] === flag ? clean(arg) : arg)),
-      { ...options, ...(options.input !== undefined && { input: clean(options.input) }) },
+      { ...options, clean, ...(options.input !== undefined && { input: clean(options.input) }) },
     );
   };
 }

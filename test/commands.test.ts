@@ -546,6 +546,17 @@ test("a secret is taken out of what gh and git publish, and out of nothing else"
   ]);
 });
 
+test("what a failed command printed is cleaned before its error is shortened", async () => {
+  const exec = cleaningPosts((text) => text.replaceAll("s3cret", "[key]"), execText);
+  // The error keeps the last 500 characters, which here start inside the secret.
+  const code = "console.error('s3cret' + 'x'.repeat(497)); process.exit(1)";
+  await assert.rejects(exec(process.execPath, ["-e", code], { cwd: dir }), (error: ExecError) => {
+    assert.match(error.message, /failed: ey\]x+$/);
+    assert.match(error.output, /^\[key\]x+$/);
+    return true;
+  });
+});
+
 test("what a check prints is cleaned, and its result kept", async () => {
   const clean = (text: string) => text.replaceAll("s3cret", "[key]");
   const check = cleaningOutput(clean, shellCheck(baseEnv));
