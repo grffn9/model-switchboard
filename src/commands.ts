@@ -135,6 +135,14 @@ export interface CheckOutcome {
 /** Runs one of a repo's check commands, such as `npm test`, in a folder. */
 export type RunCheck = (command: string, cwd: string, signal: AbortSignal) => Promise<CheckOutcome>;
 
+/** Runs checks with `clean` applied to what they print, the end of which may be posted. */
+export function cleaningOutput(clean: (text: string) => string, runCheck: RunCheck): RunCheck {
+  return async (...given) => {
+    const outcome = await runCheck(...given);
+    return { ...outcome, output: clean(outcome.output) };
+  };
+}
+
 /**
  * Ends a check's shell and everything it started, resolving once the signal has been sent. It
  * never rejects: a tree that is already gone has nothing left to end.

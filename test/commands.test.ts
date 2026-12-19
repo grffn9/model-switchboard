@@ -11,6 +11,7 @@ import os from "node:os";
 import path from "node:path";
 import { after, mock, test } from "node:test";
 import {
+  cleaningOutput,
   cleaningPosts,
   ExecError,
   execText,
@@ -543,4 +544,14 @@ test("a secret is taken out of what gh and git publish, and out of nothing else"
     { file: "git", args: ["check-attr", "--stdin"], input: secret },
     { file: "git", args: ["branch", "-m", secret], input: undefined },
   ]);
+});
+
+test("what a check prints is cleaned, and its result kept", async () => {
+  const clean = (text: string) => text.replaceAll("s3cret", "[key]");
+  const check = cleaningOutput(clean, shellCheck(baseEnv));
+  const outcome = await check(node("console.log('s3cret'); process.exit(3)"), dir, signal);
+  assert.deepEqual(
+    { ...outcome, output: outcome.output.trim() },
+    { ok: false, code: 3, output: "[key]" },
+  );
 });

@@ -370,7 +370,7 @@ export interface AutopilotDeps {
   engine: Pick<Engine, "route" | "run" | "status">;
   /** Runs git and gh. */
   exec: Exec;
-  /** Takes out the secrets an agent may quote, before its reply is shortened, kept or posted. */
+  /** Takes out the secrets a model may quote, before its reply is shortened, kept or posted. */
   clean?: (text: string) => string;
   runCheck: RunCheck;
   /** Where builds, the pause switch and start times are kept; null keeps them in memory. */
@@ -3532,6 +3532,7 @@ export class Autopilot {
   ) {
     return askModels(this.deps.engine, prompt, {
       ...options,
+      clean: this.deps.clean,
       signal: this.controller.signal,
       live: () => this.live(),
       timeoutMs: this.config.askMinutes * 60_000,

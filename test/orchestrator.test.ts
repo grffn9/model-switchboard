@@ -1113,7 +1113,7 @@ test("a setup that needs a decision asks you before going on", async () => {
   assert.equal(asked.filter((entry) => entry.kind === "setup").length, 2);
 });
 
-test("a secret that an agent's question quotes doesn't go into the charter", async () => {
+test("a secret in a charter question or its answer doesn't go into the charter", async () => {
   const { orchestrator, deps, git, settle, startInYours } = setup({
     models: {
       setup: [
@@ -1124,12 +1124,12 @@ test("a secret that an agent's question quotes doesn't go into the charter", asy
   });
   deps.clean = (text) => text.replaceAll("s3cret", "[key]");
   const waiting = await startInYours();
-  orchestrator.answer(waiting.id, waiting.questions[0]?.id, "It was down.");
+  orchestrator.answer(waiting.id, waiting.questions[0]?.id, "Drop s3cret.");
   const app = await settle();
   assert.equal(app.step, "done", app.note);
   assert.match(
     git.charter() ?? "",
-    /- \*\*Why did notes --token \[key\] fail\?\*\* It was down\.\n$/,
+    /- \*\*Why did notes --token \[key\] fail\?\*\* Drop \[key\]\.\n$/,
   );
   assert.ok(!JSON.stringify(app).includes("s3cret"));
 });

@@ -305,7 +305,7 @@ export interface OrchestratorDeps {
   autopilot: Pick<Autopilot, "buildIssue" | "reviewByCopilot">;
   /** Runs git and gh. */
   exec: Exec;
-  /** Takes out the secrets an agent may quote, before its reply is shortened, kept or posted. */
+  /** Takes out the secrets a model may quote, before its reply is shortened, kept or posted. */
   clean?: (text: string) => string;
   runCheck: RunCheck;
   /** Where apps are kept; null keeps them in memory. */
@@ -1479,6 +1479,7 @@ export class Orchestrator {
         charterPrompt({ name: app.name, idea, charter: app.charter, repo }),
         {
           accept: parseCharter,
+          clean: this.deps.clean,
           effort: ASK_EFFORT.youReview,
           noAnswer: "no model wrote a charter that says what done means",
           signal: this.controller.signal,
@@ -1596,7 +1597,10 @@ export class Orchestrator {
     const answer = typeof text === "string" ? text.trim() : "";
     if (question.kind === "charter" && !answer) throw new AppError(400, "Write an answer");
     question.answered = true;
-    if (question.kind === "charter") app.decisions.push({ question: question.text, answer });
+    if (question.kind === "charter") {
+      // The charter is pushed as it is.
+      app.decisions.push({ question: this.clean(question.text), answer: this.clean(answer) });
+    }
     if (question.kind === "goals") app.maxGoals += this.deps.config.maxGoals;
     const goal = app.goals.find((entry) => entry.issue === question.issue);
     if (goal) Object.assign(goal, { tries: 0, failures: 0, retryAt: 0 });
@@ -1779,6 +1783,7 @@ export class Orchestrator {
         }),
         {
           accept: parseAdvice,
+          clean: this.deps.clean,
           effort: ASK_EFFORT.youReview,
           replySchema: CHARTER_ADVICE_SCHEMA,
           noAnswer: "no model laid out options",
@@ -1904,11 +1909,9 @@ export class Orchestrator {
 
   private ask(
     app: App,
-    asked: string,
+    text: string,
     options: { kind: AppQuestion["kind"]; blocking: boolean; issue?: number },
   ): void {
-    // A question goes into the charter with its answer, and the charter is pushed as it is.
-    const text = this.clean(asked);
     app.questions.push({
       id: randomUUID(),
       text,
@@ -2842,6 +2845,7 @@ export class Orchestrator {
         appCheckPrompt({ charter: await this.charterText(app), goals: app.goals, output, files }),
         {
           accept: parseAppVerdict,
+          clean: this.deps.clean,
           effort: ASK_EFFORT.decides,
           noAnswer: "no model gave a verdict",
           signal: this.controller.signal,
@@ -2957,6 +2961,7 @@ export class Orchestrator {
       }),
       {
         accept: parsePlan,
+        clean: this.deps.clean,
         effort: ASK_EFFORT.decides,
         replySchema: planSchema({ ahead, queued: queued.length }),
         noAnswer: "no model gave a plan",
@@ -2968,7 +2973,7 @@ export class Orchestrator {
     );
     this.live();
     if ("why" in answer) throw new Error(answer.why);
-    const questions = answer.result.questions.map((question) => this.clean(question));
+    const { questions } = answer.result;
     const picked = this.resolvePlan(app, answer.result, queued, files);
     const goals = picked.now.slice(0, room);
     // Goals picked beyond the room go first in the queue, since they need nothing more.
@@ -3347,6 +3352,7 @@ export class Orchestrator {
       }),
       {
         accept: parseRewrite,
+        clean: this.deps.clean,
         effort: ASK_EFFORT.decides,
         replySchema: REWRITE_SCHEMA,
         noAnswer: "no model rewrote the goal",
