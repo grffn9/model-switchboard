@@ -713,10 +713,11 @@ function renderEffortOptions() {
 function renderRecent(status) {
   const body = $("recent");
   body.replaceChildren();
+  const labels = new Map(status.backends.map((backend) => [backend.id, backend.label]));
   for (const call of status.recent) {
     const row = el("tr");
     row.append(
-      el("td", "", call.backend),
+      el("td", "", labels.get(call.backend) ?? call.backend),
       el("td", "", call.task),
       el("td", "", call.status),
       recentEffortCell(call),

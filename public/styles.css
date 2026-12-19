@@ -1926,6 +1926,11 @@ td {
   padding-right: 0;
 }
 
+/* Backend labels run longer than the column, so they wrap rather than push the rest out. */
+.recent-calls td:first-child {
+  white-space: normal;
+}
+
 th {
   color: var(--ink-muted);
   font-family: var(--font-mono);

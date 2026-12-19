@@ -60,7 +60,7 @@ function account(id: string, label: string): Status["accounts"][number] {
 
 const status: Status = {
   now: 0,
-  accounts: [account("claude", "Claude Max"), account("openai", "ChatGPT Plus")],
+  accounts: [account("claude", "Claude"), account("openai", "ChatGPT Plus")],
   backends: [
     backend("opus", "Opus", "claude", ["low", "medium", "high"]),
     backend("haiku", "Haiku", "claude", []),
@@ -512,6 +512,36 @@ test("Copilot and Claude cards name the plan their provider reports, and none be
   );
 });
 
+test("Recent calls names each backend by its label, or by its id once it's gone from the config", async (t) => {
+  const call: Status["recent"][number] = {
+    ts: 1,
+    backend: "claude-max-opus-5-5",
+    account: "claude",
+    task: "code",
+    status: "ok",
+    inputTokens: 10,
+    outputTokens: 5,
+    usd: 0,
+    weight: 1,
+    estimated: false,
+    latencyMs: 1,
+    usageUnknown: false,
+    effort: null,
+    effortKnown: true,
+  };
+  const page = await openDashboard(t, {
+    status: {
+      ...status,
+      backends: [backend("claude-max-opus-5-5", "Claude · Opus 5.5", "claude", [])],
+      recent: [call, { ...call, backend: "removed-model" }],
+    },
+  });
+  assert.deepEqual(
+    page.all("#recent td:first-child").map((cell) => cell.textContent),
+    ["Claude · Opus 5.5", "removed-model"],
+  );
+});
+
 test("Resume clears one model's pause, or all of an account's, and keeps keyboard focus", async (t) => {
   const paused = {
     ready: false,
@@ -533,9 +563,9 @@ test("Resume clears one model's pause, or all of an account's, and keeps keyboar
       },
     },
   });
-  const resumeAll = '#usage [aria-label="Resume all paused models on Claude Max"]';
+  const resumeAll = '#usage [aria-label="Resume all paused models on Claude"]';
   page.get(resumeAll);
-  page.get('#usage [aria-label="Pause Claude Max"]');
+  page.get('#usage [aria-label="Pause Claude"]');
   assert.equal(page.all('#usage [aria-label*="Resume"]').length, 1);
 
   const group = '#backends details[data-account="claude"]';
