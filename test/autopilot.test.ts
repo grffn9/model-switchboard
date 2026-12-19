@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { after, test } from "node:test";
 import { UsageLedger } from "model-backends";
+import { HANDBACK_ADVICE_SCHEMA } from "../src/advice.ts";
 import {
   Autopilot,
   buildJob,
@@ -349,6 +350,7 @@ function setup(options: Setup = {}) {
             id: "other-model",
             adapter: "openai",
             model: "gpt-6",
+            efforts: ["low", "medium", "high", "xhigh"],
             skills: { code: 5, chat: 5 },
           }),
         ]),
@@ -573,6 +575,10 @@ test("each model call a build makes is tagged with the build and its stage", asy
   assert.equal(build.state, "pr-open");
   assert.deepEqual(stagesOf(agentCalls()), ["build", "fix round 1", "fix round 2"]);
   assert.deepEqual(stagesOf(reviewCalls()), ["goal check", "goal check"]);
+  assert.deepEqual(
+    reviewCalls().map((call) => call.input.effort),
+    ["high", "high"],
+  );
   const jobs = new Set([...agentCalls(), ...reviewCalls()].map((call) => call.input.tag?.job));
   assert.deepEqual([...jobs], [buildJob(build)]);
   assert.equal(buildJob(build), `build:me/app#12:${build.startedAt}`);
@@ -1519,12 +1525,14 @@ test("an issue without a goal gets one drafted into it and comes back to you to 
   const { autopilot, github, sessions, draftCalls, agentCalls, run } = setup({
     github: { issues },
     drafts: ["## Goal\n\nA dark theme.\n\n## Done when\n- It can be switched on."],
+    builderEfforts: ["low", "medium", "high"],
   });
   const build = await run();
 
   assert.equal(build.state, "refine-goal");
   assert.equal(draftCalls().length, 1);
   assert.deepEqual(stagesOf(draftCalls()), ["goal draft"]);
+  assert.equal(draftCalls()[0]?.input.effort, "medium", "you edit it before any build");
   const prompt = lastPrompt(draftCalls()[0]!.input);
   assert.match(prompt, /^Draft the goal for GitHub issue #12 in me\/app\./);
   assert.match(prompt, /don't list the repo's checks \(`npm test`\)/);
@@ -3710,11 +3718,16 @@ test("a finished build can be removed from the list, and stays removed after a r
 
 test("a goal handed back to refine is laid out as options, from its goal and why it came back", async () => {
   const failing = { ok: false, code: 2, output: "Error: broken theme" };
-  const { autopilot, adviceCalls, run } = setup({ checks: [failing, failing, failing] });
+  const { autopilot, adviceCalls, run } = setup({
+    checks: [failing, failing, failing],
+    builderEfforts: ["low", "medium", "high"],
+  });
   const build = await run();
   assert.equal(build.state, "refine-goal");
   assert.equal(adviceCalls().length, 1);
   assert.deepEqual(stagesOf(adviceCalls()), ["advice"]);
+  assert.equal(adviceCalls()[0]?.input.effort, "medium", "you choose from it");
+  assert.deepEqual(adviceCalls()[0]?.input.replySchema, HANDBACK_ADVICE_SCHEMA);
   const { by, ...laidOut } = build.advice ?? { by: "" };
   assert.deepEqual(laidOut, ADVICE);
   assert.ok(by, "it says which model laid them out");

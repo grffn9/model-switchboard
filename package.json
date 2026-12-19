@@ -24,7 +24,7 @@
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "1.32.2",
-    "model-backends": "github:grffn9/model-backends#v0.11.1",
+    "model-backends": "github:grffn9/model-backends#v0.14.0",
     "yaml": "2.9.1"
   },
   "devDependencies": {
