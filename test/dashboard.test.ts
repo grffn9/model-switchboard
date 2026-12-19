@@ -480,6 +480,38 @@ test("the Codex card names the plan OpenAI reports, and no plan before it's read
   );
 });
 
+test("Copilot and Claude cards name the plan their provider reports, and none before it's read", async (t) => {
+  const copilot = { ...account("ghcp", "GitHub Copilot"), liveSource: "copilot" as const };
+  const claude = { ...account("claude", "Claude"), liveSource: "claude" as const };
+  const read = { source: "provider" as const, checkedAt: Date.now() };
+  const page = await openDashboard(t, {
+    status: {
+      ...status,
+      accounts: [
+        { ...copilot, ...read, plan: "individual_pro" },
+        { ...claude, ...read, plan: "max" },
+        { ...claude, ...read, id: "claude-new", plan: "max_ultra" },
+        { ...copilot, id: "ghcp-unread" },
+      ],
+      backends: [
+        backend("gpt", "Copilot · GPT-6.2 Sol", "ghcp", []),
+        backend("opus", "Claude · Opus 5.5", "claude", []),
+        backend("fable", "Claude · Fable 5.2", "claude-new", []),
+        backend("luna", "Copilot · GPT-6 Luna", "ghcp-unread", []),
+      ],
+    },
+  });
+  assert.deepEqual(
+    page.all("#usage .account .label").map((label) => label.textContent),
+    [
+      "GitHub Copilot · Pro+ plan",
+      "Claude · Max plan",
+      "Claude · max_ultra plan",
+      "GitHub Copilot",
+    ],
+  );
+});
+
 test("Resume clears one model's pause, or all of an account's, and keeps keyboard focus", async (t) => {
   const paused = {
     ready: false,

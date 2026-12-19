@@ -88,8 +88,11 @@ apps:
   planAhead: 3
 
 accounts:
+  # Copilot and Claude cards add the plan the provider reports, as Codex's does, so these labels
+  # name no plan the account may not be on. The ids stay as they were, since usage history and
+  # settings are kept under them.
   ghcp-pro:
-    label: GitHub Copilot Pro
+    label: GitHub Copilot
     kind: subscription
     liveUsage: { source: copilot }
   # Antigravity keeps its own quota per model group, apart from the Gemini app's usage page, each
@@ -101,11 +104,11 @@ accounts:
     liveUsage: { source: antigravity }
     limitScope: model
   claude-max:
-    label: Claude Max
+    label: Claude
     kind: subscription
     liveUsage: { source: claude, configDir: "${CLAUDE_MAX_CONFIG_DIR}" }
   claude-pro:
-    label: Claude Pro
+    label: Claude (second sign-in)
     kind: subscription
     liveUsage: { source: claude, configDir: "${CLAUDE_PRO_CONFIG_DIR}" }
   # Monthly budgets you set for metered APIs, counted from calls made here.
