@@ -948,7 +948,7 @@ function handbackChoice(build, note, view) {
   const why = el("p", "footnote app-why");
   why.append(el("strong", "", "Why recommended: "), advice.why, ` Suggested by ${advice.by}.`);
   box.append(decision, options, why);
-  const standing = readyNote(build);
+  const standing = readyNote(build, view);
   if (standing) {
     const line = el("p", "footnote build-note", standing);
     line.tabIndex = -1;

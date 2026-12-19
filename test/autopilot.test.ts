@@ -3790,12 +3790,17 @@ const READY_ADVICE = {
 /** An autopilot with issue 12 handed back to refine, saved with its options, and not yet started. */
 function handedBack(github: GitHubOptions = {}, fields: Partial<Build> = {}) {
   const file = path.join(tempDir("autopilot-state-"), "autopilot.json");
-  const made = setup({ file, github });
-  const advice = { ...READY_ADVICE, by: "Judge" };
-  const build = savedBuild(made.repo, { state: "refine-goal", advice, ...fields });
-  const state = { paused: false, started: [], builds: [build], advises: true };
+  const made = setup({ file, github, secondJudge: ["VERDICT: MET\n- Saved now."] });
+  const build = savedBuild(made.repo, {
+    advice: { ...READY_ADVICE, by: "Judge" },
+    models: ["builder"],
+    builders: ["builder"],
+    ...fields,
+  });
+  const builds = [build];
+  const state = { paused: false, started: [], builds, tracksBuilders: true, advises: true };
   writeFileSync(file, JSON.stringify(state));
-  const autopilot = new Autopilot({ ...made.deps, file });
+  const autopilot = new Autopilot({ ...made.deps, file, exec: withBranch(made.github) });
   made.github.labels.set(12, new Set([LABELS.refineGoal.name]));
   const label = (option: unknown = 1, startedAt: unknown = build.startedAt) =>
     autopilot.labelReady(build.id, startedAt, option);
@@ -3820,6 +3825,29 @@ test("picking an option that only labels the issue ready does so, and the next c
   assert.equal(built?.relabel, undefined, "the new build starts with a clean record");
   await assert.rejects(label(), /#12 isn't handed back to you any more/);
   assert.equal(readied(), 1);
+});
+
+test("a build started from the panel carries on from the branch, with the earlier verdict", async () => {
+  const { autopilot, file, github, label, reviewCalls } = handedBack(
+    {},
+    { lastVerdict: leftVerdict() },
+  );
+  const [shown] = (await label()).builds;
+  assert.equal("lastVerdict" in shown!, false, "the panel has no use for it");
+  const saved = JSON.parse(readFileSync(file, "utf8")) as { builds: Build[] };
+  assert.deepEqual(saved.builds[0]?.lastVerdict, leftVerdict(), "kept for the next build");
+
+  await autopilot.poll();
+  await autopilot.idle();
+  const [add] = github.ran(/^git worktree add/);
+  assert.equal(add?.args.at(-1), "switchboard/12-add-dark-mode", "no new branch is made");
+  assert.equal(autopilot.view().builds[0]?.state, "pr-open");
+  const [check] = reviewCalls();
+  assert.equal(check?.backend, "second-judge", "the earlier judge is asked first");
+  assert.match(
+    lastPrompt(check!.input),
+    /The earlier check's findings:\n\n- The toggle isn't saved/,
+  );
 });
 
 test("two presses at once label the issue once", async () => {

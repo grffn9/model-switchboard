@@ -54,6 +54,17 @@ export function handbackAdvice(build) {
 }
 
 /**
+ * When a build of an issue labelled ready now would start.
+ * @param {{ enabled: boolean, paused: boolean }} view
+ * @returns {string}
+ */
+function nextStart(view) {
+  if (!view.enabled) return "once you turn autopilot on";
+  if (view.paused) return "once you resume autopilot";
+  return "at autopilot's next check that your caps allow";
+}
+
+/**
  * What you are asked before a hand-back is labelled ready again: which issue, and that a build
  * nobody watches starts from it.
  * @param {{ issue: number, title: string, repo: string }} build
@@ -61,20 +72,16 @@ export function handbackAdvice(build) {
  * @returns {string}
  */
 export function readyPrompt(build, view) {
-  const when = !view.enabled
-    ? "once you turn autopilot on"
-    : view.paused
-      ? "once you resume autopilot"
-      : "at autopilot's next check that your caps allow";
-  return `Label #${build.issue} ${build.title} “autopilot: ready” as it is?\n\nAn unattended build starts ${when}. It can open a pull request, and merge it if you let autopilot merge in ${build.repo}, without asking you again.`;
+  return `Label #${build.issue} ${build.title} “autopilot: ready” as it is?\n\nAn unattended build starts ${nextStart(view)}. It can open a pull request, and merge it if you let autopilot merge in ${build.repo}, without asking you again.`;
 }
 
 /**
  * How labelling a hand-back ready from the panel stands, or null when it wasn't asked for.
  * @param {{ relabel?: "asked" | "done" | "refused", handoffError: string | null, noJudge?: string | null }} build
+ * @param {{ enabled: boolean, paused: boolean }} view
  * @returns {string | null}
  */
-export function readyNote({ relabel, handoffError, noJudge }) {
+export function readyNote({ relabel, handoffError, noJudge }, view) {
   if (relabel === "refused") return `Not labelled ready: ${handoffError}.`;
   if (relabel === "asked") {
     return handoffError
@@ -84,7 +91,7 @@ export function readyNote({ relabel, handoffError, noJudge }) {
   if (relabel !== "done") return null;
   return noJudge
     ? "Labelled ready. Its build starts once a model that didn't build it is free to judge it."
-    : "Labelled ready. Its build starts at autopilot's next check that your caps allow.";
+    : `Labelled ready. Its build starts ${nextStart(view)}.`;
 }
 
 /**

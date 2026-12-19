@@ -140,14 +140,23 @@ test("labelling an issue ready asks first, naming it and the build that will sta
 
 test("a hand-back says how labelling it ready stands", () => {
   const build = { handoffError: null as string | null };
-  assert.equal(readyNote(build), null, "nothing was pressed");
-  assert.equal(readyNote({ handoffError: "offline" }), null, "another update's error isn't its");
-  assert.match(readyNote({ ...build, relabel: "asked" }) ?? "", /^Labelling it ready on GitHub/);
-  const waiting = readyNote({ handoffError: "offline", relabel: "asked" }) ?? "";
+  assert.equal(readyNote(build, view), null, "nothing was pressed");
+  assert.equal(
+    readyNote({ handoffError: "offline" }, view),
+    null,
+    "another update's error isn't its",
+  );
+  assert.match(
+    readyNote({ ...build, relabel: "asked" }, view) ?? "",
+    /^Labelling it ready on GitHub/,
+  );
+  const waiting = readyNote({ handoffError: "offline", relabel: "asked" }, view) ?? "";
   assert.match(waiting, /^Waiting to label it ready: .*\(offline\).*next check/);
-  assert.match(readyNote({ ...build, relabel: "done" }) ?? "", /^Labelled ready/);
-  const held = readyNote({ ...build, relabel: "done", noJudge: "none is free" }) ?? "";
+  assert.match(readyNote({ ...build, relabel: "done" }, view) ?? "", /^Labelled ready/);
+  const paused = readyNote({ ...build, relabel: "done" }, { ...view, paused: true }) ?? "";
+  assert.match(paused, /build starts once you resume autopilot/);
+  const held = readyNote({ ...build, relabel: "done", noJudge: "none is free" }, view) ?? "";
   assert.match(held, /once a model that didn't build it is free/);
-  const refused = readyNote({ handoffError: "#12 is closed on GitHub", relabel: "refused" });
+  const refused = readyNote({ handoffError: "#12 is closed on GitHub", relabel: "refused" }, view);
   assert.equal(refused, "Not labelled ready: #12 is closed on GitHub.");
 });
