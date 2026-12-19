@@ -214,3 +214,39 @@ test("a relative script path, such as a sibling repo's server, resolves from the
     await hub.close();
   }
 });
+
+test("an agent in another folder gets each server by full path, as it is set up now", async () => {
+  const inRoot = (...parts: string[]) => path.join(root, ...parts);
+  const hub = new McpHub([], root);
+  try {
+    assert.deepEqual(hub.agentServers(), []);
+    const env = { NOTES_TOKEN: "secret" };
+    const absolute = inRoot("server.py");
+    // Never connects: each command fails to start, and an agent gets it either way.
+    await hub.setServers([
+      { name: "node", command: "node", args: ["../library/server.js", "--port", "1"], env },
+      { name: "python", command: "./no-such-python", args: ["servers/notes.py", absolute] },
+      { name: "npx", command: "no-such-command", args: ["-y", "@scope/server", "./data"] },
+    ]);
+    assert.deepEqual(hub.agentServers(), [
+      {
+        name: "node",
+        command: process.execPath,
+        args: [inRoot("..", "library", "server.js"), "--port", "1"],
+        env,
+      },
+      {
+        name: "python",
+        command: inRoot("no-such-python"),
+        args: [inRoot("servers", "notes.py"), absolute],
+      },
+      {
+        name: "npx",
+        command: "no-such-command",
+        args: ["-y", "@scope/server", inRoot("data")],
+      },
+    ]);
+  } finally {
+    await hub.close();
+  }
+});

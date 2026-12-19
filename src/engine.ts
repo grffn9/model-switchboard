@@ -1337,6 +1337,8 @@ export class Engine {
         signal,
         folder: prepared.folder,
         unattended: prepared.unattended || undefined,
+        // Agents only: a chat stays tool-free.
+        mcpServers: prepared.folder ? this.deps.mcp?.agentServers() : undefined,
         instructions: this.instructions || undefined,
         tag: prepared.tag,
         ...(thread ? { session: resume ? { id: resume } : {} } : {}),
