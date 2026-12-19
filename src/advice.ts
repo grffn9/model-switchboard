@@ -15,8 +15,11 @@ export const NO_HARM =
 export interface QuestionAdvice {
   /** What you're deciding, in a line. */
   decision: string;
-  /** Two to four answers, each a short label and what choosing it means. */
-  options: { label: string; detail: string }[];
+  /**
+   * Two to four answers, each a short label and what choosing it means. "ready" marks one for a
+   * hand-back that only labels the issue ready again, which the Autopilot panel can do for you.
+   */
+  options: { label: string; detail: string; action?: "ready" }[];
   /** The index of the option the model recommends. */
   recommended: number;
   /** Why, from the charter or the goal. */
@@ -68,12 +71,16 @@ function replyFormat(input: {
   detail: string;
   basis: string;
   settles: string;
+  /** When an option's "action" is "ready", for a question whose options have one. */
+  ready?: string;
 }): string[] {
+  const action = input.ready ? ', "action": "none"' : "";
   return [
     "Reply with only a JSON object:",
-    '{"decision": "...", "options": [{"label": "...", "detail": "..."}], "recommended": 0, "why": "..."}',
+    `{"decision": "...", "options": [{"label": "...", "detail": "..."${action}}], "recommended": 0, "why": "..."}`,
     `- "decision": what the ${input.reader} is deciding, in one plain line under 120 characters, such as "${input.example}".`,
     `- "options": 2 to 4 distinct answers the ${input.reader} could give, most likely first. "label" is a few words; "detail" ${input.detail}`,
+    ...(input.ready ? [`- "action": "ready" only when ${input.ready}; otherwise "none".`] : []),
     `- "recommended": the index in "options" of the answer that best fits ${input.basis}.`,
     `- "why": one or two sentences on why, pointing to what in ${input.settles} settles it, or saying that ${input.settles === "the charter" ? "the charter doesn't" : "nothing there does"} and it is the simplest choice to change later.`,
     NO_HARM,
@@ -141,6 +148,7 @@ function handbackPrompt(input: Handback): string {
       detail: `says in one or two sentences what the owner does on GitHub to pick it and what follows, such as: label the issue \`${READY}\` again as it is to give the build another try; edit the Goal section in a way you state, then label it ready; split part of it into a new issue; or close the issue. Each must be complete enough to act on without asking again.`,
       basis: "the goal and why the build came back",
       settles: "the goal or why the build came back",
+      ready: `all the owner does to pick that option is add the \`${READY}\` label, with the issue and its goal left exactly as they are`,
     }),
   ].join("\n");
 }
@@ -170,10 +178,12 @@ export function parseAdvice(text: string): Omit<QuestionAdvice, "by"> | null {
   const listed: unknown[] = Array.isArray(data.options) ? data.options : [];
   const options = listed
     .map((entry) => {
-      const { label, detail } = (entry ?? {}) as Record<string, unknown>;
+      const { label, detail, action } = (entry ?? {}) as Record<string, unknown>;
       return {
         label: oneLine(label, ADVICE_LIMITS.label),
         detail: oneLine(detail, ADVICE_LIMITS.detail),
+        // Anything else a model gives is no action, so that option is only described.
+        ...(action === "ready" && { action: "ready" as const }),
       };
     })
     .filter((option) => option.label);

@@ -171,7 +171,10 @@ export interface ServerExtras {
   /** First-run setup: linking accounts, instructions and MCP servers. */
   setup?: SetupService;
   /** Builds issues labelled ready into pull requests. */
-  autopilot?: Pick<Autopilot, "view" | "setPaused" | "setMaxPerDay" | "remove" | "poll">;
+  autopilot?: Pick<
+    Autopilot,
+    "view" | "setPaused" | "setMaxPerDay" | "remove" | "labelReady" | "poll"
+  >;
   /** Holds the runs started with POST /api/run, each until it has ended. */
   runs?: Set<Promise<void>>;
   /** Builds whole apps from a charter you write. */
@@ -278,6 +281,16 @@ export function createServer(
       if (typeof id !== "string") throw new HttpError(400, "id must be a build's id");
       try {
         return sendJson(res, 200, autopilot.remove(id));
+      } catch (error) {
+        if (error instanceof RangeError) throw new HttpError(400, error.message);
+        throw error;
+      }
+    }
+    if (key === "POST /api/autopilot/ready") {
+      const { id, startedAt, option } = await readJson(req);
+      if (typeof id !== "string") throw new HttpError(400, "id must be a build's id");
+      try {
+        return sendJson(res, 200, await autopilot.labelReady(id, startedAt, option));
       } catch (error) {
         if (error instanceof RangeError) throw new HttpError(400, error.message);
         throw error;
