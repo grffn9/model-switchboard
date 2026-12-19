@@ -29,7 +29,9 @@ import {
   parseCharter,
   parsePlan,
   parseRewrite,
+  planPrompt,
   readAppFile,
+  rewritePrompt,
   startFiles,
   withDecisions,
 } from "../src/orchestrator.ts";
@@ -718,6 +720,79 @@ test("once you answer, a goal that came back is rewritten from the charter and b
   assert.match(git.issues.get(1)?.body ?? "", /## Goal\n\nStops exist, without maps\./);
   assert.equal(app.goals[0]?.tries, 1);
   assert.equal(app.goals[0]?.handback, null);
+});
+
+test("a rewritten goal's new size replaces the planner's, through a restart and into its next build", async () => {
+  const file = path.join(tempDir("apps-state-"), "apps.json");
+  const sized = (size: string) =>
+    JSON.stringify({ goals: [{ title: "Add stops", goal: "Stops exist.", size }] });
+  const first = setup({
+    file,
+    models: {
+      plans: [sized("large")],
+      rewrites: [JSON.stringify({ goal: "One stop exists.", size: "small" })],
+    },
+    // Built once and handed back, then rewritten while no build slot is free.
+    builds: [{ state: "refine-goal", handback: "It can't be met." }, null],
+    checks: { [ACCEPTANCE]: failing("not yet") },
+  });
+  const waiting = await first.start();
+  assert.equal(waiting.goals[0]?.size, "large");
+  first.orchestrator.answer(waiting.id, waiting.questions[0]?.id, "One stop will do.");
+  const rewritten = await first.settle();
+  assert.equal(rewritten.goals[0]?.handback, null);
+  assert.equal(rewritten.goals[0]?.size, "small");
+  first.orchestrator.stop();
+
+  clock.now += 2 * 60_000;
+  const restarted = new Orchestrator({ ...first.deps, file });
+  restarted.start();
+  await restarted.idle();
+  restarted.stop();
+  assert.equal(restarted.view().apps[0]?.step, "done");
+  assert.deepEqual(
+    first.built.map((build) => build.size),
+    ["large", "small", "small"],
+  );
+});
+
+test("a rewrite with no size, or one it doesn't know, keeps the size the goal had", async () => {
+  // A goal with no size is also what a version before sizes saved.
+  for (const planned of ["large", undefined]) {
+    for (const size of [undefined, "huge"]) {
+      const { orchestrator, built, settle, start } = setup({
+        models: {
+          plans: [
+            JSON.stringify({ goals: [{ title: "Add stops", goal: "Stops.", size: planned }] }),
+          ],
+          rewrites: [JSON.stringify({ goal: "One stop.", size })],
+        },
+        builds: [{ state: "refine-goal", handback: "It can't be met." }],
+        checks: { [ACCEPTANCE]: failing("not yet") },
+      });
+      const waiting = await start();
+      orchestrator.answer(waiting.id, waiting.questions[0]?.id, "One stop will do.");
+      const app = await settle();
+      const about = `planned ${planned}, rewritten ${size}`;
+      assert.equal(app.step, "done", about);
+      assert.equal(app.goals[0]?.size, planned, about);
+      assert.deepEqual(
+        built.map((build) => build.size),
+        [planned, planned],
+        about,
+      );
+    }
+  }
+});
+
+test("a rewrite is asked for the goal's size with the same guidance as a plan", () => {
+  const guidance = (prompt: string) =>
+    prompt.split("\n").filter((line) => line.startsWith('- "size":'));
+  const planned = planPrompt({ name: "A", charter: "C", goals: [], findings: null, files: "" });
+  const rewrite = rewritePrompt({ charter: "C", issue: 1, title: "T", goal: "G", reason: "R" });
+  assert.match(rewrite, /"size": "small" \| "medium" \| "large"/);
+  assert.equal(guidance(rewrite).length, 1);
+  assert.deepEqual(guidance(rewrite), guidance(planned));
 });
 
 test("a goal that comes back again after its rewrite waits for you again", async () => {
@@ -1570,6 +1645,10 @@ test("the planner's, rewriter's and judge's replies are read strictly", () => {
   );
 
   assert.deepEqual(parseRewrite('{"goal": " G "}'), { goal: "G" });
+  assert.deepEqual(parseRewrite('{"goal": "G", "size": " Small "}'), { goal: "G", size: "small" });
+  for (const size of ['"huge"', "3", "null"]) {
+    assert.deepEqual(parseRewrite(`{"goal": "G", "size": ${size}}`), { goal: "G" }, size);
+  }
   assert.deepEqual(parseRewrite('Here: {"question": "Q?"}'), { question: "Q?" });
   assert.equal(parseRewrite("{}"), null);
 
