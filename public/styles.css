@@ -482,7 +482,7 @@ h1::before {
   white-space: nowrap;
 }
 
-/* Shown while picking sessions to delete together, in place of each row's ×. */
+/* Shown while picking sessions to archive or delete together, in place of each row's ×. */
 .select-bar {
   display: flex;
   flex-wrap: wrap;

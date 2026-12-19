@@ -161,6 +161,144 @@ test("Select deletes the ticked sessions together once you confirm, and nothing 
   assert.deepEqual(titles(page), ["Plan a trip"]);
   assert.equal(page.get("#select-bar").hidden, true);
   assertFocused(page, page.get("#select-sessions"), "focus is on Select");
+  assert.equal(page.get("#select-result").textContent, "Deleted 2 sessions");
+});
+
+/** Routes that archive and restore sessions together in what the server has saved. */
+function bulkArchiveRoutes(sessions: Session[]) {
+  const mark = (archived: boolean) => (body: unknown) => {
+    const { ids } = body as { ids: string[] };
+    for (const session of sessions) if (ids.includes(session.id)) session.archived = archived;
+    return { ok: true };
+  };
+  return { "POST /api/sessions/archive": mark(true), "POST /api/sessions/restore": mark(false) };
+}
+
+test("Select archives the ticked sessions together, and restores them in the Archived view", async (t) => {
+  const sessions = threeSessions();
+  const page = await openDashboard(t, { status, sessions, routes: bulkArchiveRoutes(sessions) });
+  const button = page.get<HTMLButtonElement>("#archive-selected");
+  page.get("#select-sessions").click();
+  assert.deepEqual(
+    page.all("#select-bar button").map((each) => each.textContent?.trim()),
+    ["All", "Archive", "Delete", "Cancel"],
+  );
+  assert.equal(button.disabled, true, "there is nothing to archive until a row is ticked");
+  row(page, "s1").click();
+  row(page, "s3").click();
+  button.click();
+  await page.settled();
+  assert.deepEqual(page.posted("/api/sessions/archive"), [{ ids: ["s1", "s3"] }]);
+  assert.deepEqual(page.asked, [], "archiving can be undone, so it isn't confirmed");
+  assert.deepEqual(titles(page), ["Plan a trip"]);
+  assert.equal(page.get("#select-bar").hidden, true);
+  assert.equal(page.get("#select-result").textContent, "Archived 2 sessions");
+  assertFocused(page, page.get("#select-sessions"), "focus is on Select");
+
+  page.get("#archive-toggle").click();
+  page.get("#select-sessions").click();
+  assert.equal(button.textContent, "Restore");
+  row(page, "s3").click();
+  button.click();
+  await page.settled();
+  assert.deepEqual(page.posted("/api/sessions/restore"), [{ ids: ["s3"] }]);
+  assert.deepEqual(titles(page), ["Sort a list"]);
+  assert.equal(page.get("#select-result").textContent, "Restored 1 session");
+});
+
+test("archiving every session on screen closes the open one and leaves focus on New session", async (t) => {
+  const sessions = threeSessions();
+  const page = await openDashboard(t, {
+    status,
+    sessions,
+    hash: "s2",
+    routes: bulkArchiveRoutes(sessions),
+  });
+  assert.equal(row(page, "s2").getAttribute("aria-current"), "true");
+  page.get("#select-sessions").click();
+  page.get("#select-all").click();
+  page.get("#archive-selected").click();
+  await page.settled();
+  assert.equal(page.window.location.hash, "", "the archived session is no longer open");
+  assert.deepEqual(titles(page), []);
+  assert.equal(page.get("#select-result").textContent, "Archived 3 sessions");
+  // Select is disabled with nothing to pick, so it can't take focus.
+  assertFocused(page, page.get("#new-session"), "focus is on New session");
+});
+
+test("a refused bulk archive says why and keeps the ticks", async (t) => {
+  const error = "Stop the running sessions before archiving them";
+  const page = await openDashboard(t, {
+    status,
+    sessions: threeSessions(),
+    routes: { "POST /api/sessions/archive": () => Response.json({ error }, { status: 409 }) },
+  });
+  page.get("#select-sessions").click();
+  row(page, "s1").click();
+  row(page, "s2").click();
+  page.get("#archive-selected").click();
+  await page.settled();
+  assert.equal(page.get("#composer-status").textContent, error);
+  assert.equal(page.get("#select-bar").hidden, false);
+  assert.equal(page.get("#select-count").textContent, "2 selected");
+});
+
+/** Holds Shift and clicks a row: mouse down, then the click. Says if the browser may select text. */
+function shiftClick(page: Dashboard, id: string) {
+  const options = { bubbles: true, cancelable: true, shiftKey: true };
+  const down = new page.window.MouseEvent("mousedown", options);
+  const selectsText = row(page, id).dispatchEvent(down as unknown as Event);
+  const click = new page.window.MouseEvent("click", options);
+  row(page, id).dispatchEvent(click as unknown as Event);
+  return { selectsText };
+}
+
+const ticked = (page: Dashboard) =>
+  page
+    .all<HTMLElement>("#session-list .session-item")
+    .filter((each) => page.get(".session-row", each).getAttribute("aria-checked") === "true")
+    .map((each) => each.dataset.id);
+
+test("Shift-click and Shift+Space tick every session on screen from the last ticked one", async (t) => {
+  const sessions = [
+    makeSession("s1", "Sort a list"),
+    makeSession("s2", "Plan a trip", { status: "running" }),
+    makeSession("s3", "Fix the build"),
+    makeSession("s4", "Write a poem"),
+    makeSession("s5", "Budget chart"),
+  ];
+  const page = await openDashboard(t, { status, sessions });
+  page.get("#select-sessions").click();
+  row(page, "s1").click();
+  assert.equal(shiftClick(page, "s3").selectsText, false, "no page text is selected");
+  assert.deepEqual(ticked(page), ["s1", "s3"], "the running session between them is left out");
+  assertFocused(page, row(page, "s3"), "focus is on the row clicked");
+  shiftClick(page, "s2");
+  assert.deepEqual(ticked(page), ["s1", "s3"], "a running session can't end a range");
+
+  row(page, "s5").focus();
+  page.press(row(page, "s5"), " ", { shiftKey: true });
+  assert.deepEqual(ticked(page), ["s1", "s3", "s4", "s5"]);
+  assertFocused(page, row(page, "s5"), "focus stays on the row");
+  shiftClick(page, "s5");
+  assert.deepEqual(ticked(page), ["s1", "s3", "s4", "s5"], "Shift never clears a tick");
+  row(page, "s5").click();
+  assert.deepEqual(ticked(page), ["s1", "s3", "s4"], "a plain click still does");
+});
+
+test("a range never starts from a row the filter has hidden", async (t) => {
+  const page = await openDashboard(t, { status, sessions: threeSessions() });
+  const filter = (text: string) => {
+    page.get<HTMLInputElement>("#session-filter").value = text;
+    const input = new page.window.Event("input", { bubbles: true });
+    page.get("#session-filter").dispatchEvent(input as unknown as Event);
+  };
+  page.get("#select-sessions").click();
+  row(page, "s1").click();
+  filter("build");
+  filter("");
+  shiftClick(page, "s3");
+  assert.deepEqual(ticked(page), ["s3"]);
 });
 
 test("a running session can't be ticked or deleted", async (t) => {
