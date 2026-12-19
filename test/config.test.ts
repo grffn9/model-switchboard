@@ -138,9 +138,10 @@ const PROVIDER_MODELS: Record<string, string[]> = {
   ],
   "deepseek-api": ["deepseek-flash", "deepseek-v4-pro"],
   // The models the ChatGPT Pro sign-in lists (`codex debug models`, not `--bundled`), CLI 0.172.0,
-  // that answered a prompt on 2026-12-01. It also lists gpt-5.5, which Codex then rejects as
-  // "not supported when using Codex with a ChatGPT account", so that one is left out.
+  // each of which answered a prompt on 2026-12-18. Hidden ones are left out, among them
+  // gpt-5.6-sol and gpt-5.6-terra, which Codex retires on 2026-12-23.
   codex: [
+    "gpt-6.3-astra",
     "gpt-6.2-sol",
     "gpt-6.2-astra",
     "gpt-6-astra",
@@ -148,8 +149,6 @@ const PROVIDER_MODELS: Record<string, string[]> = {
     "gpt-6.1-terra",
     "gpt-6-sol",
     "gpt-6-luna",
-    "gpt-5.6-sol",
-    "gpt-5.6-terra",
     "gpt-5.6-luna",
   ],
   // The current GPT-6 and GPT-5.6 models on OpenAI's API pricing page, 2026-11.
@@ -245,12 +244,13 @@ function textSkills(backend?: RoutedBackend) {
   return skills;
 }
 
-test("Codex models run at every effort level Codex accepts, rated as on Copilot", () => {
+test("Codex models run at every effort level Codex accepts, rated as on Copilot if it has them", () => {
   const backends = parseConfig(shipped, {}).backends;
   const codex = backends.filter((backend) => backend.account === "codex");
   for (const backend of codex) {
     assert.equal(backend.adapter, "codex", backend.id);
     assert.deepEqual(backend.efforts, ["low", "medium", "high", "xhigh", "max"], backend.id);
+    if (!PROVIDER_MODELS["ghcp-pro"]?.includes(backend.model)) continue;
     const copilot = backends.find(
       (entry) => entry.adapter === "copilot" && entry.model === backend.model,
     );
@@ -287,6 +287,7 @@ test("Astra out-rates Sol and Sol runs faster, as OpenAI describes them", () => 
   // Codex's catalog: Astra is for "complex coding and professional work", Sol is the "fast,
   // go-to model" for "coding and everyday work".
   for (const [sol, astra] of [
+    ["gpt-6.2-sol", "gpt-6.3-astra"],
     ["gpt-6.2-sol", "gpt-6.2-astra"],
     ["gpt-6-sol", "gpt-6-astra"],
   ] as const) {
@@ -295,11 +296,17 @@ test("Astra out-rates Sol and Sol runs faster, as OpenAI describes them", () => 
   }
 });
 
+test("GPT-6.3 Astra runs faster than GPT-6.2 Astra, as OpenAI describes it", () => {
+  // OpenAI's announcement: "our fastest frontier model to date".
+  assert.ok(gptRating("gpt-6.3-astra").speed > gptRating("gpt-6.2-astra").speed);
+});
+
 /** Codex's catalog calls these "previous generation" or "legacy" next to their successors. */
 const SUCCESSORS = [
   ["gpt-6.1-sol", "gpt-6.2-sol"],
   ["gpt-6-sol", "gpt-6.1-sol"],
   ["gpt-5.6-sol", "gpt-6-sol"],
+  ["gpt-6.2-astra", "gpt-6.3-astra"],
   ["gpt-6-astra", "gpt-6.2-astra"],
   ["gpt-5.6-terra", "gpt-6.1-terra"],
   ["gpt-5.6-luna", "gpt-6-luna"],
@@ -312,23 +319,27 @@ test("Codex is the only CLI that takes images, and takes no other files", () => 
     assert.equal(vision > 0, backend.adapter === "codex", backend.id);
     assert.deepEqual([document, audio], [undefined, undefined], backend.id);
   }
+  // From Codex or the OpenAI API, since neither has every model.
   const vision = (model: string) =>
-    backends.find((backend) => backend.id === `codex-${model}`)?.skills.vision ?? 0;
+    backends.find((backend) => backend.model === model && backend.skills.vision)?.skills.vision ??
+    0;
   for (const [older, newer] of SUCCESSORS) {
+    assert.ok(vision(older) > 0, older);
     assert.ok(vision(older) <= vision(newer), `${older} vision > ${newer}`);
   }
 });
 
-test("OpenAI API models take images, scored for vision as the same model on Codex", () => {
+test("OpenAI API models take images, scored for vision as on Codex if it has the model", () => {
   const { backends } = parseConfig(shipped, {});
   const api = backends.filter((backend) => backend.account === "openai-api");
   assert.ok(api.length > 0);
   for (const backend of api) {
+    assert.ok((backend.skills.vision ?? 0) > 0, backend.id);
+    if (!PROVIDER_MODELS.codex?.includes(backend.model)) continue;
     const codex = backends.find(
       (entry) => entry.adapter === "codex" && entry.model === backend.model,
     );
     assert.ok(codex, `${backend.id} has no Codex twin`);
-    assert.ok((backend.skills.vision ?? 0) > 0, backend.id);
     assert.equal(backend.skills.vision, codex.skills.vision, backend.id);
   }
 });
