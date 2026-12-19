@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { rerunDefaults, rerunGroups, rerunState } from "../public/override.js";
 
 const accounts = [
-  { id: "max", label: "Claude Max" },
+  { id: "max", label: "Claude" },
   { id: "api", label: "Claude API" },
 ];
 const backends = [
@@ -33,7 +33,7 @@ test("only the models that could take the prompt are offered, grouped by account
   assert.deepEqual(
     groups.map((group) => [group.label, group.options.map((option) => option.id)]),
     [
-      ["Claude Max", ["opus", "haiku"]],
+      ["Claude", ["opus", "haiku"]],
       ["Claude API", ["sonnet-api"]],
     ],
   );

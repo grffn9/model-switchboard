@@ -611,6 +611,26 @@ test("the shipped Copilot and Claude accounts name no plan of their own", () => 
   assert.equal(accounts.get("claude-pro")?.label, "Claude (second sign-in)");
 });
 
+test("shipped Claude backends are named after their account, with no plan, in both configs", () => {
+  for (const name of ["switchboard.yaml", "starter.yaml"]) {
+    const config = parseConfig(readConfigSource(path.join(configFolder, name)), {});
+    for (const id of ["claude-max", "claude-pro"]) {
+      const account = config.accounts.get(id)?.label;
+      const labels = config.backends.filter((entry) => entry.account === id).map((b) => b.label);
+      assert.equal(labels.length, CLAUDE_MODELS.length, `${name}: ${id}`);
+      for (const label of labels) {
+        assert.ok(label.startsWith(`${account} · `), `${name}: ${label} isn't under ${account}`);
+        assert.doesNotMatch(label, /\b(Max|Pro)\b/);
+      }
+    }
+    for (const { label } of config.backends.filter((entry) => entry.account === "ghcp-pro")) {
+      assert.match(label, /^Copilot · /);
+    }
+    const all = config.backends.map((entry) => entry.label);
+    assert.equal(new Set(all).size, all.length, `${name}: two backends share a label`);
+  }
+});
+
 test("the shipped config reads live usage for every subscription", () => {
   const accounts = parseConfig(shipped, { CLAUDE_PRO_CONFIG_DIR: "profiles/pro" }).accounts;
   assert.deepEqual(accounts.get("codex")?.liveUsage, { source: "codex" });

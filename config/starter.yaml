@@ -19,8 +19,6 @@ apps:
 accounts:
   ghcp-pro: { label: GitHub Copilot }
   gemini-pro: { label: Gemini (Antigravity) }
-  claude-max: { label: Claude plan }
-  claude-pro: { label: Second Claude plan }
   claude-api: { limits: [] }
   gemini-api-paid: { limits: [] }
   deepseek-api: { limits: [] }
