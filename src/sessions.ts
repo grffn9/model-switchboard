@@ -27,6 +27,11 @@ const TITLE_LENGTH = 60;
 export const MAX_TITLE = 120;
 /** The latest steps a reply keeps, so an hours-long agent run stays a small file. */
 const MAX_STEPS = 500;
+/**
+ * How many characters of attachments, as base64, stay in memory for reruns across all sessions.
+ * Room for two of the largest prompts the server accepts.
+ */
+const MAX_KEPT_ATTACHMENTS = 64 * 1024 * 1024;
 const ID = /^[\w-]+$/;
 
 export class SessionError extends Error {
@@ -42,7 +47,7 @@ export class SessionError extends Error {
 export interface StoredMessage {
   role: "user" | "assistant";
   content: string;
-  /** User turns: the names of attached files. Their contents are not kept. */
+  /** User turns: the names of attached files. Their contents are never saved. */
   attachments?: string[];
   /** User turns: sent as Private, so a rerun stays on trusted backends too. */
   private?: boolean;
@@ -87,6 +92,11 @@ export interface SessionSummary {
    * Only autopilot, with the key it got, can send while it holds the session.
    */
   held?: string;
+  /**
+   * The files of its latest prompt are still in memory, so it can be rerun with them. Worked out
+   * when asked for, never saved; absent when that prompt had none or they are gone.
+   */
+  attachmentsKept?: true;
 }
 
 export interface Session extends SessionSummary {
@@ -145,6 +155,11 @@ interface ActiveRun {
   wake: Set<() => void>;
 }
 
+/** How much room a prompt's attachments take up in memory. */
+function sizeOf(attachments: Attachment[]): number {
+  return attachments.reduce((total, file) => total + (file?.data?.length ?? 0), 0);
+}
+
 function summary(session: Session): SessionSummary {
   const { id, title, folder, createdAt, updatedAt, status, unread, archived, group, held } =
     session;
@@ -195,12 +210,18 @@ export class SessionStore {
   private readonly engine: Pick<Engine, "run"> & Partial<Pick<Engine, "forgetCliSession">>;
   private readonly dir: string | null;
   private readonly now: () => number;
+  private readonly attachmentLimit: number;
   private readonly sessions = new Map<string, Session>();
   private readonly runs = new Map<string, ActiveRun>();
   /** The keys of sessions held for a build in progress. A restart forgets them. */
   private readonly keys = new Map<string, string>();
   /** Where each session's carried-on turns left off. A restart forgets them. */
   private readonly threads = new Map<string, Thread>();
+  /**
+   * Each session's latest prompt's attachments, for a rerun, used longest ago first. Only ever in
+   * memory, so a restart forgets them.
+   */
+  private readonly attachments = new Map<string, Attachment[]>();
   /** CLI sessions being deleted, so idle() waits for them. */
   private readonly forgetting = new Set<Promise<void>>();
 
@@ -209,10 +230,12 @@ export class SessionStore {
     engine: Pick<Engine, "run"> & Partial<Pick<Engine, "forgetCliSession">>,
     dir: string | null,
     now: () => number = Date.now,
+    attachmentLimit: number = MAX_KEPT_ATTACHMENTS,
   ) {
     this.engine = engine;
     this.dir = dir;
     this.now = now;
+    this.attachmentLimit = attachmentLimit;
     if (dir) {
       mkdirSync(dir, { recursive: true });
       this.load(dir);
@@ -263,12 +286,37 @@ export class SessionStore {
     return session;
   }
 
+  /**
+   * Keeps the latest prompt's attachments for a rerun, in place of the prompt before's. Past the
+   * limit, other sessions' go first, those used longest ago before the rest.
+   */
+  private keepAttachments(id: string, attachments: Attachment[]): void {
+    this.attachments.delete(id);
+    const size = sizeOf(attachments);
+    if (!attachments.length || size > this.attachmentLimit) return;
+    let total = size;
+    for (const kept of this.attachments.values()) total += sizeOf(kept);
+    for (const [oldest, kept] of this.attachments) {
+      if (total <= this.attachmentLimit) break;
+      this.attachments.delete(oldest);
+      total -= sizeOf(kept);
+    }
+    this.attachments.set(id, attachments);
+  }
+
+  /** Tells the page whether the files are still here, which rerun() goes by too. */
+  private withKept<T extends SessionSummary>(session: T): T {
+    return this.attachments.has(session.id) ? { ...session, attachmentsKept: true } : session;
+  }
+
   list(): SessionSummary[] {
-    return [...this.sessions.values()].sort((a, b) => b.updatedAt - a.updatedAt).map(summary);
+    return [...this.sessions.values()]
+      .sort((a, b) => b.updatedAt - a.updatedAt)
+      .map((session) => this.withKept(summary(session)));
   }
 
   get(id: string): Session {
-    return structuredClone(this.find(id));
+    return this.withKept(structuredClone(this.find(id)));
   }
 
   /**
@@ -397,6 +445,7 @@ export class SessionStore {
       session.title = titleFrom(user.content, names);
     }
     session.messages.push(user);
+    this.keepAttachments(id, attachments);
     this.start(session, user, {
       messages: history(session.messages),
       attachments,
@@ -425,17 +474,21 @@ export class SessionStore {
     if (typeof backend !== "string" || !backend || backend === "auto") {
       throw new RequestError("Pick a model to rerun this prompt on");
     }
-    if (user.attachments?.length) {
+    const attachments = this.attachments.get(id) ?? [];
+    if (user.attachments?.length && !attachments.length) {
+      // The page shows the same words, from rerunState in public/override.js.
       throw new SessionError(
         409,
-        "This prompt had attachments, which aren't kept. Send it again with them to use another model.",
+        "This prompt had attachments the server no longer keeps. Send it again with them to use another model.",
       );
     }
+    this.keepAttachments(id, attachments);
     this.start(session, user, {
       messages: [
         ...history(session.messages.slice(0, index)),
         { role: "user", content: user.content },
       ],
+      attachments,
       hints: { ...hints, private: Boolean(hints.private) || Boolean(user.private) },
       folder: session.folder ?? undefined,
       // You asked for this model's answer to compare, so no other model stands in for it.
@@ -633,7 +686,7 @@ export class SessionStore {
     session.title = clean;
     session.renamed = true;
     this.save(session);
-    return summary(session);
+    return this.withKept(summary(session));
   }
 
   /** Moves the session out of the main list, or back into it. A running one stays put. */
@@ -644,7 +697,7 @@ export class SessionStore {
     }
     session.archived = archived;
     this.save(session);
-    return summary(session);
+    return this.withKept(summary(session));
   }
 
   remove(id: string): void {
@@ -668,6 +721,7 @@ export class SessionStore {
     }
     for (const id of ids) {
       this.sessions.delete(id);
+      this.attachments.delete(id);
       if (this.dir) rmSync(path.join(this.dir, `${id}.json`), { force: true });
     }
   }

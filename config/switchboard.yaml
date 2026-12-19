@@ -341,12 +341,22 @@ templates:
     model: claude-haiku-4-5
     speed: 9
     skills: &haiku-4-5-skills { chat: 6, code: 6, reasoning: 5, writing: 6, summarize: 7 }
-  # GPT models Copilot, Codex and the OpenAI API all offer, at the effort levels Copilot lists.
+  # GPT models that Copilot, Codex or the OpenAI API offer, at the effort levels Copilot lists.
   # Codex backends take Codex's own levels from the codex template.
   # Ratings follow OpenAI's own words in Codex's model catalog (`codex debug models --bundled`,
   # CLI 0.172.0, quoted above each model) and its API prices per million tokens (2026-11-25):
   # Astra is the capable, slower model and Sol the fast everyday one, and a "previous
   # generation" or "legacy" model never rates above the one that replaced it.
+  # "Our most capable and intuitive model." $8 / $40, the same as GPT-6.2 Astra. From the sign-in's
+  # own list (`codex debug models`), since the bundled one doesn't have it yet. No published score
+  # compares it with GPT-6.2 Astra on these tasks, so it gets the same skills. It is one step
+  # faster: OpenAI calls it "our fastest frontier model to date", and Artificial Analysis measures
+  # 57 tokens a second at xhigh against GPT-6.2 Astra's 50 and GPT-6.2 Sol's 62 (2026-12-18).
+  gpt-6-3-astra: &gpt-6-3-astra
+    model: gpt-6.3-astra
+    efforts: *gpt-efforts
+    speed: 6
+    skills: &gpt-6-3-astra-skills { chat: 9, code: 10, reasoning: 10, writing: 9, summarize: 9 }
   # "Fast, go-to model for coding and everyday work." $2 / $10.
   gpt-6-2-sol: &gpt-6-2-sol
     model: gpt-6.2-sol
@@ -593,13 +603,18 @@ backends:
     skills: { chat: 8, code: 9, reasoning: 8, writing: 7, summarize: 8 }
 
   # Codex: every model this account's ChatGPT Pro sign-in lists (`codex debug models`, as of CLI
-  # 0.172.0) and runs, each checked with a prompt on 2026-12-01. Hidden models are left out, and
-  # so is gpt-5.5, which the list shows but Codex rejects as "not supported when using Codex with
-  # a ChatGPT account". On a plan without some of these, a model the plan lacks is skipped for 6
+  # 0.172.0) and runs, each checked with a prompt on 2026-12-18. Hidden models are left out. That
+  # includes gpt-5.6-sol and gpt-5.6-terra: they still answered that day, but the list now hides
+  # them and says they retire from Codex on 2026-12-23, naming gpt-6.2-sol and gpt-6.1-terra as
+  # their replacements. On a plan without some of these, a model the plan lacks is skipped for 6
   # hours and the prompt fails over. Runs spend plan usage; routing stops at the plan's limit
   # rather than spending credits.
   # Each takes image input ("input_modalities" in the same list), sent with `codex exec --image`.
   # Vision is rated in line with the other skills, but Terra "excels at visual understanding".
+  - <<: [*codex, *gpt-6-3-astra]
+    id: codex-gpt-6.3-astra
+    label: Codex · GPT-6.3 Astra
+    skills: { <<: *gpt-6-3-astra-skills, vision: 9 }
   - <<: [*codex, *gpt-6-2-sol]
     id: codex-gpt-6.2-sol
     label: Codex · GPT-6.2 Sol
@@ -628,14 +643,6 @@ backends:
     id: codex-gpt-6-luna
     label: Codex · GPT-6 Luna
     skills: { <<: *gpt-6-luna-skills, vision: 6 }
-  - <<: [*codex, *gpt-5-6-sol]
-    id: codex-gpt-5.6-sol
-    label: Codex · GPT-5.6 Sol
-    skills: { <<: *gpt-5-6-sol-skills, vision: 7 }
-  - <<: [*codex, *gpt-5-6-terra]
-    id: codex-gpt-5.6-terra
-    label: Codex · GPT-5.6 Terra
-    skills: { <<: *gpt-5-6-terra-skills, vision: 7 }
   - <<: [*codex, *gpt-5-6-luna]
     id: codex-gpt-5.6-luna
     label: Codex · GPT-5.6 Luna
@@ -947,7 +954,8 @@ backends:
 
   # OpenAI API: the current GPT-6 and GPT-5.6 models, at the prices on OpenAI's pricing page
   # (2026-11, prompts under 272K tokens). Each takes image input (its model page on OpenAI's API
-  # docs, checked 2026-12-18), sent as an image_url part, and is scored for vision as on Codex.
+  # docs, checked 2026-12-18), sent as an image_url part, and is scored for vision as on Codex
+  # where Codex has it.
   - <<: [*openai-api, *gpt-6-2-sol]
     id: openai-gpt-6.2-sol
     label: OpenAI API · GPT-6.2 Sol

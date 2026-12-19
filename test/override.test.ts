@@ -94,15 +94,29 @@ test("rerun is offered once a prompt has been routed, and not while it runs", ()
   });
 });
 
-test("a prompt with attachments says why it cannot be rerun", () => {
-  const state = rerunState({
+test("a prompt with attachments can be rerun while the server keeps them, and says why not after", () => {
+  const session = {
     status: "idle",
     decision: decision("opus", "high", ["opus"]),
     messages: [
       { role: "user", content: "what is this?", attachments: ["shot.png"] },
       { role: "assistant", content: "A cat." },
     ],
-  });
-  assert.equal(state.show, true);
-  assert.match(state.reason ?? "", /attachments/);
+  };
+  assert.deepEqual(rerunState({ ...session, attachmentsKept: true }), { show: true, reason: null });
+  const gone = rerunState(session);
+  assert.equal(gone.show, true);
+  assert.match(gone.reason ?? "", /had attachments/);
+});
+
+test("a held session says why its prompt cannot be rerun", () => {
+  assert.deepEqual(
+    rerunState({
+      status: "idle",
+      decision: decision("opus", "high", ["opus"]),
+      messages: [{ role: "user", content: "build it" }],
+      held: "The build is over.",
+    }),
+    { show: true, reason: "The build is over." },
+  );
 });
