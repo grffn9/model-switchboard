@@ -672,6 +672,7 @@ test("closing the page's request closes the folder picker", async () => {
 test("the autopilot routes show its view, pause it, remove a build and check now", async () => {
   const view = { enabled: true, paused: false, builds: [] as unknown[] };
   let polls = 0;
+  const readied: unknown[][] = [];
   const autopilot = {
     view: () => structuredClone(view),
     setPaused: (paused: boolean) => {
@@ -684,6 +685,11 @@ test("the autopilot routes show its view, pause it, remove a build and check now
     },
     remove: (id: string) => {
       if (id !== "me/app#1") throw new RangeError(`There's no build ${id} to remove`);
+      return structuredClone(view);
+    },
+    labelReady: async (...args: unknown[]) => {
+      if (args[0] !== "me/app#1") throw new RangeError("#2 isn't handed back to you any more");
+      readied.push(args);
       return structuredClone(view);
     },
     poll: async () => {
@@ -725,6 +731,23 @@ test("the autopilot routes show its view, pause it, remove a build and check now
     assert.equal(missing.status, 400);
     assert.match(String(missing.body.error), /no build me\/app#2/);
     assert.equal((await call("POST", "/api/autopilot/remove", { id: 1 })).status, 400);
+    // An action the page sends goes no further: autopilot looks the option up in its own record.
+    const press = { id: "me/app#1", startedAt: 5, option: 1, action: "ready" };
+    const ready = await call("POST", "/api/autopilot/ready", press);
+    assert.deepEqual([ready.status, ready.body.builds], [200, []]);
+    assert.deepEqual(readied, [["me/app#1", 5, 1]]);
+    const moved = await call("POST", "/api/autopilot/ready", { ...press, id: "me/app#2" });
+    assert.equal(moved.status, 400);
+    assert.match(String(moved.body.error), /isn't handed back/);
+    assert.equal((await call("POST", "/api/autopilot/ready", { ...press, id: 1 })).status, 400);
+    assert.equal((await call("GET", "/api/autopilot/ready")).status, 404);
+    const foreign = await fetch(`${base}/api/autopilot/ready`, {
+      method: "POST",
+      headers: { "content-type": "application/json", origin: "https://evil.test" },
+      body: JSON.stringify(press),
+    });
+    assert.equal(foreign.status, 403);
+    assert.equal(readied.length, 1, "none of those reached autopilot");
     const polled = await call("POST", "/api/autopilot/poll", {});
     assert.equal(polled.status, 200);
     assert.equal(polls, 1);
