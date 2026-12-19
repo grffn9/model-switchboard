@@ -61,7 +61,10 @@ npm start
 The first time it opens, the dashboard shows setup:
 
 1. **Link your accounts.** Every provider in the config is listed, grouped into subscriptions, API keys and free tiers, with whether it is linked and how many of its models are ready. Paste a key and press Save: it is written to `.env` (created from `.env.example` if you have none) and works straight away. Subscriptions sign in through their own CLI, so each one shows whether its CLI is installed and the commands to install it and sign in; Check again picks up a sign-in made since. The key itself never goes back to the page, only whether one is set and where.
-2. **Instructions and MCP servers.** Custom instructions are sent to every model you route a prompt to, as its system prompt (or at the top of the prompt for CLIs), but never to the decision models. Add an MCP server by its folder, its script, or a command such as `npx` with arguments: a folder runs the script its `package.json` names (or `server.js`, `index.js` and the like), `.js` and `.ts` files run with Node and `.py` files with Python. It connects straight away and its prompts appear under Prompts.
+2. **Instructions and MCP servers.** Custom instructions are sent to every model you route a prompt to, as its system prompt (or at the top of the prompt for CLIs), but never to the decision models. Add an MCP server by its folder, its script, or a command such as `npx` with arguments: a folder runs the script its `package.json` names (or `server.js`, `index.js` and the like), `.js` and `.ts` files run with Node and `.py` files with Python. It connects straight away and its prompts appear under Prompts. Give it environment variables, such as a token, in the same form.
+
+   Setup also lists the stdio servers you have in Claude Desktop, Claude Code (your own, per-project ones and the `.mcp.json` of each folder under `workspaces.roots`) and VS Code's user `mcp.json`, each with an **Add** button. Nothing in those files is changed, and nothing starts until you press Add. A server with the same name as one you have set up isn't listed. One that relies on the other app, such as VS Code's `${input:token}`, says why it can't be copied. An added server runs from the switchboard's folder, so relative paths in a project's config are made absolute.
+
 3. **Finish** opens the dashboard with every linked model in the Model menu.
 
 **Setup** in the top bar opens the same screens whenever you want to add a key, an account or an MCP server. You can still edit `.env` by hand instead; a backend with a missing key or CLI shows as unavailable and is never routed to.
@@ -187,7 +190,7 @@ Builds go through autopilot, so its pause and caps apply, the one on builds a da
 
 ## Configure
 
-Setup saves your instructions, the MCP servers you added and whether setup is done to `data/settings.json` (`SWITCHBOARD_SETTINGS` moves it). Keys never go there, only to `.env`.
+Setup saves your instructions, the MCP servers you added and whether setup is done to `data/settings.json` (`SWITCHBOARD_SETTINGS` moves it). API keys never go there, only to `.env`. Environment variables you give an MCP server are saved with it in that file, which on macOS and Linux only you can read; the dashboard shows their names, never their values, and hides arguments that may be a password or token.
 
 Everything else personal is in [`config/switchboard.yaml`](config/switchboard.yaml):
 
