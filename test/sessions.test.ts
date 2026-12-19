@@ -961,6 +961,40 @@ test("Copilot and Codex run lean for autopilot and with your full setup in your 
   }
 });
 
+test("autopilot's agents get their settings and chats their reply schema, never both", async () => {
+  const replySchema = { type: "object", properties: {}, required: [], additionalProperties: false };
+  for (const adapter of ["claude-cli", "codex"] as const) {
+    const args: string[][] = [];
+    const spawn: SpawnFn = (_command, argv, options) => {
+      args.push(argv);
+      return nodeSpawn(process.execPath, ["-e", ""], options);
+    };
+    const engine = new Engine({
+      config: makeConfig([makeBackend({ id: "cli", adapter })]),
+      ledger: new UsageLedger(":memory:"),
+      adapters: { [adapter]: createCliAdapter(spawn) as RoutedAdapter },
+      env: {},
+    });
+    const messages = [{ role: "user" as const, content: "Say hello" }];
+    const request = { messages, checks: ["npm test"], unattended: true, replySchema };
+    const folder = tempDir("switchboard-tree-");
+    const { signal } = new AbortController();
+    for (const run of [{ ...request, folder }, request]) {
+      for await (const event of engine.run(run, signal)) void event;
+    }
+
+    const [agent = [], chat = []] = args;
+    const ours = (argv: string[]) =>
+      argv.filter((arg) => arg === "--settings" || arg.startsWith("tool_output_token_limit="));
+    const schemas = (argv: string[]) =>
+      argv.filter((arg) => arg === "--json-schema" || arg === "--output-schema");
+    assert.equal(ours(agent).length, 1, adapter);
+    assert.deepEqual(schemas(agent), [], adapter);
+    assert.deepEqual(ours(chat), [], adapter);
+    assert.equal(schemas(chat).length, 1, adapter);
+  }
+});
+
 test("a hold is saved, so a session held when the server stopped stays shut", () => {
   const dir = tempDir("switchboard-sessions-");
   const folder = tempDir("switchboard-repo-");
