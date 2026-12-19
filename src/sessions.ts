@@ -692,12 +692,20 @@ export class SessionStore {
   /** Moves the session out of the main list, or back into it. A running one stays put. */
   setArchived(id: string, archived: boolean): SessionSummary {
     const session = this.find(id);
-    if (archived && this.runs.has(id)) {
-      throw new SessionError(409, "Stop this session before archiving it");
-    }
+    if (archived) this.refuseRunning([id], "archiving");
     session.archived = archived;
     this.save(session);
     return this.withKept(summary(session));
+  }
+
+  /** Archives or restores every session asked for, or none if any is unknown or still running. */
+  setArchivedMany(ids: string[], archived: boolean): void {
+    const asked = ids.map((id) => this.find(id));
+    this.refuseRunning(ids, archived ? "archiving" : "restoring");
+    for (const session of asked) {
+      session.archived = archived;
+      this.save(session);
+    }
   }
 
   remove(id: string): void {
@@ -711,19 +719,22 @@ export class SessionStore {
     if (asked.some((session) => session.held && !session.sealed)) {
       throw new SessionError(409, "Autopilot is still building in this session");
     }
-    if (ids.some((id) => this.runs.has(id))) {
-      throw new SessionError(
-        409,
-        ids.length === 1
-          ? "Stop this session before deleting it"
-          : "Stop the running sessions before deleting them",
-      );
-    }
+    this.refuseRunning(ids, "deleting");
     for (const id of ids) {
       this.sessions.delete(id);
       this.attachments.delete(id);
       if (this.dir) rmSync(path.join(this.dir, `${id}.json`), { force: true });
     }
+  }
+
+  private refuseRunning(ids: string[], doing: string): void {
+    if (!ids.some((id) => this.runs.has(id))) return;
+    throw new SessionError(
+      409,
+      ids.length === 1
+        ? `Stop this session before ${doing} it`
+        : `Stop the running sessions before ${doing} them`,
+    );
   }
 
   /** Resolves once no session is running and no kept CLI session is still being deleted. */

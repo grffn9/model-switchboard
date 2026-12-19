@@ -340,6 +340,15 @@ export function createServer(
       picking = false;
     }
   };
+  /** The session ids a request for several sessions names. */
+  const readIds = async (req: IncomingMessage): Promise<string[]> => {
+    const { ids } = await readJson(req);
+    if (!Array.isArray(ids) || !ids.length || !ids.every((id) => typeof id === "string")) {
+      throw new HttpError(400, "ids must be a non-empty list of session ids");
+    }
+    return ids;
+  };
+
   const sessionRoutes = async (req: IncomingMessage, res: ServerResponse, url: URL) => {
     if (!sessions) throw new HttpError(404, "Not found");
     const key = `${req.method} ${url.pathname}`;
@@ -350,11 +359,11 @@ export function createServer(
       return sendJson(res, 200, sessions.create(folder as string | null));
     }
     if (key === "POST /api/sessions/delete") {
-      const { ids } = await readJson(req);
-      if (!Array.isArray(ids) || !ids.length || !ids.every((id) => typeof id === "string")) {
-        throw new HttpError(400, "ids must be a non-empty list of session ids");
-      }
-      sessions.removeMany(ids);
+      sessions.removeMany(await readIds(req));
+      return sendJson(res, 200, { ok: true });
+    }
+    if (key === "POST /api/sessions/archive" || key === "POST /api/sessions/restore") {
+      sessions.setArchivedMany(await readIds(req), key === "POST /api/sessions/archive");
       return sendJson(res, 200, { ok: true });
     }
     const match = url.pathname.match(/^\/api\/sessions\/([\w-]+)(?:\/(\w+))?$/);
