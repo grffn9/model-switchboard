@@ -57,6 +57,7 @@ function account(id: string, label: string): Status["accounts"][number] {
     liveError: null,
     liveRetryAt: null,
     plan: null,
+    credits: "off",
     costGaps: {},
   };
 }
@@ -513,6 +514,64 @@ test("Copilot and Claude cards name the plan their provider reports, and none be
       "GitHub Copilot",
     ],
   );
+});
+
+test("the Codex card says when routing spends credits, showing only the balance OpenAI reports", async (t) => {
+  const codex = {
+    ...account("codex", "ChatGPT (Codex)"),
+    liveSource: "codex" as const,
+    source: "provider" as const,
+    checkedAt: Date.now(),
+    headroom: 0,
+    limits: [
+      { window: "5h", metric: "percent", used: 100, limit: 100, remaining: 0, resetsAt: null },
+      { window: "balance", metric: "credits", used: 0, limit: 12.5, remaining: 1, resetsAt: null },
+    ] satisfies Status["accounts"][number]["limits"],
+  };
+  const page = await openDashboard(t, {
+    status: {
+      ...status,
+      accounts: [
+        { ...codex, credits: "spending" },
+        { ...codex, id: "off", credits: "off" },
+      ],
+      backends: [
+        backend("sol", "Codex · GPT-6.2 Sol", "codex", []),
+        backend("luna", "Codex · GPT-6 Luna", "off", []),
+      ],
+    },
+  });
+  const [spending, off] = page.all("#usage .account").map((card) => ({
+    text: card.textContent ?? "",
+    label: card.querySelector(".status")?.textContent,
+    inUsedUp: card.closest("details") !== null,
+  }));
+  assert.equal(spending?.inUsedUp, false);
+  assert.equal(spending?.label, "Spending credits");
+  assert.match(spending?.text ?? "", /12\.5 credits left/);
+  assert.match(spending?.text ?? "", /prompts sent here spend credits/);
+  assert.doesNotMatch(spending?.text ?? "", /\$|per call/);
+
+  assert.equal(off?.inUsedUp, true);
+  assert.equal(off?.label, "Limit reached");
+  assert.match(off?.text ?? "", /Credit balance, not used for routing/);
+  assert.doesNotMatch(off?.text ?? "", /spend credits/);
+});
+
+test("a prompt routed to credits says so in its routing decision", async (t) => {
+  const { page, run } = await openToSend(t);
+  promptBox(page).value = "Sort a list";
+  page.get("#send").click();
+  await page.settled();
+  const opus = { ...candidate("opus", "Opus", "claude", 0.4), headroom: 0, quotaKnown: true };
+  run.send({
+    type: "decision",
+    decision: { ...decision, candidates: [{ ...opus, costClass: "credits" }] },
+  });
+  await page.settled();
+  assert.ok(page.all("#route .tag").some((tag) => tag.textContent === "spending credits"));
+  assert.match(page.get("#route .rank").title, /plan used up, spending credits/);
+  assert.doesNotMatch(page.get("#route .rank").title, /quota left/);
 });
 
 test("Resume clears one model's pause, or all of an account's, and keeps keyboard focus", async (t) => {

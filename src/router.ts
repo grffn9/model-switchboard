@@ -87,7 +87,8 @@ export function canWorkInFolder(backend: RoutedBackend): boolean {
   );
 }
 
-function costClass(backend: RoutedBackend, account: Account): Candidate["costClass"] {
+function costClass(account: Account, spendingCredits: boolean): Candidate["costClass"] {
+  if (spendingCredits) return "credits";
   if (account.kind === "free") return "free";
   if (account.kind === "subscription") return "subscription";
   return "metered";
@@ -107,7 +108,8 @@ const heaviness = ({ input, output }: Price, load: number) =>
  * What a backend costs to use, from 0 to 1, higher being cheaper. A subscription costs nothing
  * per token, but a heavier model uses more of what it allows, so its list price takes off up to
  * half. A model with no known price counts as halfway heavy, so it neither wins nor loses on cost.
- * Running at a higher effort than the prompt calls for makes either kind heavier.
+ * Running at a higher effort than the prompt calls for makes either kind heavier. Credits cost
+ * like a metered model at its list price, since the provider doesn't say what a call takes.
  */
 function costScore(
   backend: RoutedBackend,
@@ -116,9 +118,9 @@ function costScore(
   load: number,
 ) {
   if (kind === "free") return 1;
-  if (kind === "subscription") {
+  if (kind === "subscription" || kind === "credits") {
     const heavy = listPrice ? heaviness(listPrice, load) : Math.min(1, 0.5 * load);
-    return 0.85 * (1 - 0.5 * heavy);
+    return kind === "credits" ? 0.7 * (1 - heavy) : 0.85 * (1 - 0.5 * heavy);
   }
   return 0.7 * (1 - heaviness(backend.price, load));
 }
@@ -129,6 +131,8 @@ export interface RankInput {
   headroom: number;
   /** False when the account has no usage numbers; headroom is then 1. Defaults to true. */
   quotaKnown?: boolean;
+  /** Its plan is used up and it opted in to spending credits, so a call would. Defaults to false. */
+  spendingCredits?: boolean;
   /** The model's list price, from listPriceFor. Unset or null when unknown. */
   listPrice?: Price | null;
   /** The model's Artificial Analysis benchmark. Its measured speed replaces the config's. */
@@ -165,9 +169,37 @@ export function quotaFloor(size: Complexity, reserve: number): number {
   return size === 3 ? Math.max(reserve, RUNNING_LOW) : reserve;
 }
 
+/** The candidates with plan quota left, or all of them when every one would spend credits. */
+function withoutCredits(candidates: Candidate[]): Candidate[] {
+  const planned = candidates.filter((candidate) => candidate.costClass !== "credits");
+  return planned.length ? planned : candidates;
+}
+
 /**
- * Ranks backends best-first. Accounts under the reserve sort last regardless of score. Speed and
- * cost count the effort each backend would run at; `requested` is the one the user chose, if any.
+ * The candidates a decision model's pick may come from: those with the quota floor left, or if
+ * none has it, any. One that would spend credits is open to it only when they all would.
+ */
+export function pickable(candidates: Candidate[], floor: number): Candidate[] {
+  const planned = withoutCredits(candidates);
+  const healthy = planned.filter((candidate) => candidate.headroom >= floor);
+  return healthy.length ? healthy : planned;
+}
+
+/** Whether a backend would spend credits while another candidate still has plan quota. */
+export function wouldWasteCredits(candidates: Candidate[], id: string): boolean {
+  return !withoutCredits(candidates).some((candidate) => candidate.id === id);
+}
+
+/** Which group a candidate sorts in, whatever its score: under the reserve, then on credits. */
+function tier(candidate: Candidate, reserve: number): 0 | 1 | 2 {
+  if (candidate.costClass === "credits") return 2;
+  return candidate.headroom >= reserve ? 0 : 1;
+}
+
+/**
+ * Ranks backends best-first. Accounts under the reserve sort last regardless of score, and those
+ * that would spend credits sort after even them. Speed and cost count the effort each backend
+ * would run at; `requested` is the one the user chose, if any.
  */
 export function rankCandidates(
   inputs: RankInput[],
@@ -190,10 +222,11 @@ export function rankCandidates(
 
   const ranked = inputs.map((input) => {
     const { backend, account, headroom, quotaKnown = true, listPrice, benchmark } = input;
+    const { spendingCredits = false } = input;
     const skill = backend.skills[task] ?? 0;
     const load = effortLoad(backend, complexity, priority, requested);
     const speed = Math.min(10, (benchmark?.speed ?? backend.speed) / load);
-    const kind = costClass(backend, account);
+    const kind = costClass(account, spendingCredits);
     const price = listPrice ? { input: listPrice.input, output: listPrice.output } : null;
     const lowQuotaPenalty = headroom < quota.low ? quota.low - headroom : 0;
     const score =
@@ -225,16 +258,14 @@ export function rankCandidates(
     } satisfies Candidate;
   });
 
-  return ranked.sort((a, b) => {
-    const reserveOrder = Number(b.headroom >= reserve) - Number(a.headroom >= reserve);
-    return reserveOrder || b.score - a.score;
-  });
+  return ranked.sort((a, b) => tier(a, reserve) - tier(b, reserve) || b.score - a.score);
 }
 
 /**
  * The order to try the other candidates in if the chosen one fails. Most failures (a limit, a
  * sign-in, a broken CLI) take a whole account down, so the best of each other account comes
- * first, then the rest in rank order. Accounts under the reserve stay last.
+ * first, then the rest in rank order. Accounts under the reserve stay last, and those that would
+ * spend credits after them.
  */
 export function fallbackOrder(candidates: Candidate[], chosen: string, reserve: number): string[] {
   const chosenAccount = candidates.find((candidate) => candidate.id === chosen)?.account;
@@ -253,10 +284,9 @@ export function fallbackOrder(candidates: Candidate[], chosen: string, reserve: 
     }
     return [...first, ...rest];
   };
-  return [
-    ...spread(candidates.filter((candidate) => candidate.headroom >= reserve)),
-    ...spread(candidates.filter((candidate) => candidate.headroom < reserve)),
-  ];
+  return [0, 1, 2].flatMap((group) =>
+    spread(candidates.filter((candidate) => tier(candidate, reserve) === group)),
+  );
 }
 
 /** How many top-scored candidates the decision model chooses between, to keep its prompt short. */
@@ -366,6 +396,9 @@ function benchmarkNote(candidates: Candidate[], topIntelligence: number | null):
   );
 }
 
+/** What a decision model is told in place of quota when a backend would spend credits. */
+const SPENDING_CREDITS = "plan used up, spending credits";
+
 export function buildDecisionPrompt(
   input: DecisionInput,
   candidates: Candidate[],
@@ -381,9 +414,12 @@ export function buildDecisionPrompt(
     const skills = Object.entries(backends.get(candidate.id)?.skills ?? {})
       .map(([task, score]) => `${task}:${score}`)
       .join(" ");
-    const quota = candidate.quotaKnown
-      ? `quota left ${Math.round(candidate.headroom * 100)}%`
-      : "quota not reported";
+    const quota =
+      candidate.costClass === "credits"
+        ? SPENDING_CREDITS
+        : candidate.quotaKnown
+          ? `quota left ${Math.round(candidate.headroom * 100)}%`
+          : "quota not reported";
     const price = candidate.listPrice
       ? `${dollars(candidate.listPrice.input)}/${dollars(candidate.listPrice.output)}`
       : "price unknown";
@@ -476,6 +512,7 @@ const COST_TEXT: Record<Candidate["costClass"], string> = {
   free: "free",
   subscription: "included in a subscription, where heavier models use more of its quota",
   metered: "paid per token",
+  credits: "paid from the account's credit balance, since its plan is used up",
 };
 
 /** Dollars as a price list shows them: $8, $0.5, $0.075. */
@@ -553,9 +590,12 @@ export function optionGuides(
 
   const guides = new Map<string, OptionGuide>();
   for (const candidate of candidates) {
-    const quota = candidate.quotaKnown
-      ? `${Math.round(candidate.headroom * 100)}% quota left`
-      : "usage not reported, so how much quota is left is unknown";
+    const quota =
+      candidate.costClass === "credits"
+        ? SPENDING_CREDITS
+        : candidate.quotaKnown
+          ? `${Math.round(candidate.headroom * 100)}% quota left`
+          : "usage not reported, so how much quota is left is unknown";
     const strengths = Object.entries(skillsOf(candidate.id))
       .map(([task, score]) => `${task} ${score}`)
       .join(", ");

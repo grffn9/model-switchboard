@@ -16,6 +16,8 @@ import {
   accountName,
   accountStatus,
   costGapNote,
+  creditBalanceLabel,
+  creditNote,
   credentialNote,
   hasPausedModel,
   isModelPaused,
@@ -274,7 +276,6 @@ const PROVIDER_WINDOWS = {
   "5h": "5-hour limit",
   week: "Weekly limit",
   month: "This month",
-  balance: "Credit balance, not used for routing",
 };
 
 function formatAmount(value, metric) {
@@ -304,8 +305,9 @@ function limitAmount(limit) {
 }
 
 /** A limit on one model says which, such as "GPT-5.3-Codex-Spark · 5-hour limit". */
-function limitWindow(limit, source, model) {
-  if (source !== "provider") {
+function limitWindow(limit, account, model) {
+  if (limit.window === "balance") return creditBalanceLabel(account);
+  if (account.source !== "provider") {
     return `${formatWindow(limit.window)}, your ${limit.metric === "usd" ? "budget" : "limit"}`;
   }
   const length = PROVIDER_WINDOWS[limit.window] ?? formatWindow(limit.window);
@@ -437,7 +439,7 @@ function accountRow(account, status) {
       el(
         "span",
         "",
-        limitWindow(limit, account.source, limitModelName(limit, status.backends, account.id)),
+        limitWindow(limit, account, limitModelName(limit, status.backends, account.id)),
       ),
     );
     // A balance has no total to measure against, so it gets no bar.
@@ -456,6 +458,8 @@ function accountRow(account, status) {
     if (note) line.append(el("div", "limit-note", note));
     row.append(line);
   }
+  const spending = creditNote(account);
+  if (spending) row.append(el("div", "cooldown", spending));
   if (account.cooldownUntil) {
     row.append(
       el(
@@ -764,6 +768,8 @@ function renderDecision(decision) {
     tags.append(el("span", "tag", text));
   }
   if (decision.private) tags.append(el("span", "tag", "private"));
+  const routed = decision.candidates.find((candidate) => candidate.id === decision.backend);
+  if (routed?.costClass === "credits") tags.append(el("span", "tag", "spending credits"));
   container.append(tags);
   if (decision.privateReasons.length) {
     container.append(
@@ -784,9 +790,12 @@ function renderDecision(decision) {
       el("span", "value", candidate.score.toFixed(2)),
       bar,
     );
-    const quota = candidate.quotaKnown
-      ? `${Math.round(candidate.headroom * 100)}% quota left`
-      : "usage not reported";
+    const quota =
+      candidate.costClass === "credits"
+        ? "plan used up, spending credits"
+        : candidate.quotaKnown
+          ? `${Math.round(candidate.headroom * 100)}% quota left`
+          : "usage not reported";
     const measured = benchmarkSummary(candidate.benchmark);
     row.title =
       `Estimated skill ${candidate.skill}/10, ${quota}, ${candidate.costClass}` +
