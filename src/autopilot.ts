@@ -2305,6 +2305,7 @@ export class Autopilot {
     build: Build,
     issue: Issue,
     worktree: string,
+    checks: string[],
   ): { sessionId: string; key: string } {
     const session = this.deps.sessions.create(worktree, {
       group: build.folder,
@@ -2313,6 +2314,7 @@ export class Autopilot {
     const key = this.deps.sessions.hold(
       session.id,
       `Autopilot is building issue #${issue.number} here. You can stop the agent while it works; sending is off until the build is over.`,
+      checks,
     );
     this.update(build, { sessionId: session.id });
     return { sessionId: session.id, key };
@@ -2464,7 +2466,7 @@ export class Autopilot {
         // An agent new to the work is told all of it, not only what to fix.
         if (!run.session && (round || asked)) prompt = start(prompt);
         asked = null;
-        run.session ??= this.openSession(build, issue, worktree);
+        run.session ??= this.openSession(build, issue, worktree, repo.checks);
         const { sessionId, key } = run.session;
         const stage = round === firstRound ? first : `fix round ${round}`;
         const hints: RunHints = {

@@ -45,6 +45,7 @@ import type { FolderEntry } from "./folders.ts";
 import type { SessionStore } from "./sessions.ts";
 import { appJob, appTokens } from "./token-usage.ts";
 import type { TokenSummary } from "./token-usage.ts";
+import { APP_FILE } from "./trim-checks.ts";
 import { GOAL_SIZES } from "./types.ts";
 import type { AppsConfig, AutopilotRepo, GoalSize } from "./types.ts";
 
@@ -361,7 +362,6 @@ export const LOCKED = "acceptance/";
 /** Also locked: the app file, which names the command that runs the acceptance tests. */
 const LOCKED_SETUP = ".switchboard/";
 const CHARTER = "CHARTER.md";
-const APP_FILE = path.join(".switchboard", "app.json");
 /** Why no app is built in Model Switchboard's own repo. */
 const OWN =
   "Apps can't be built in Model Switchboard's own repo, since a merge there could change the rules autopilot runs by";
@@ -2324,6 +2324,7 @@ export class Orchestrator {
     const key = this.deps.sessions.hold(
       session.id,
       `The app orchestrator is setting up ${app.name} here. Sending is off while it works.`,
+      app.checks,
     );
     this.update(app, { sessionId: session.id });
     return { id: session.id, key };

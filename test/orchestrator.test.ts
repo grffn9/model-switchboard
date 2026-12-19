@@ -44,6 +44,7 @@ import {
 import type { App, OrchestratorDeps, PlanGoal } from "../src/orchestrator.ts";
 import { SessionStore } from "../src/sessions.ts";
 import type { AppsConfig, AutopilotRepo, Effort, GoalSize, RoutedInput } from "../src/types.ts";
+import { unattendedSettings } from "../src/trim-checks.ts";
 import { makeBackend, makeConfig, scriptedAdapters } from "./helpers.ts";
 import type { Script } from "./helpers.ts";
 
@@ -91,7 +92,7 @@ function models(options: Models) {
   const repairs = [...(options.repairs ?? [])];
   const advice = [...(options.advice ?? [])];
   const copilotFixes = [...(options.copilotFixes ?? [])];
-  const asked: { kind: string; text: string }[] = [];
+  const asked: { kind: string; text: string; settings?: RoutedInput["cliSettings"] }[] = [];
   /** The prompts that asked for options, kept apart so the steps' own order reads as before. */
   const advised: string[] = [];
   /** What each call was tagged with, by the first words of its prompt. */
@@ -107,7 +108,7 @@ function models(options: Models) {
       advised.push(text);
       reply = advice.shift() ?? "";
     } else if (text.startsWith("Set up this repo")) {
-      asked.push({ kind: "setup", text });
+      asked.push({ kind: "setup", text, settings: input.cliSettings });
       const turn = setup.shift() ?? { reply: "Done." };
       if (turn.writeAppFile !== false && input.folder) {
         mkdirSync(path.join(input.folder, ".switchboard"), { recursive: true });
@@ -125,7 +126,7 @@ function models(options: Models) {
       }
       reply = turn.reply;
     } else if (text.startsWith("Builds of")) {
-      asked.push({ kind: "repair", text });
+      asked.push({ kind: "repair", text, settings: input.cliSettings });
       // A throwaway checkout of the app's branch has the app file the setup wrote.
       if (input.folder) {
         mkdirSync(path.join(input.folder, ".switchboard"), { recursive: true });
@@ -787,6 +788,11 @@ test("a build that says a locked test is wrong has an agent fix it, and the goal
   assert.equal(asked.filter((entry) => entry.kind === "rewrite").length, 0);
   const repairs = asked.filter((entry) => entry.kind === "repair");
   assert.equal(repairs.length, 1);
+  // Its CLI cuts the output of the app's checks short, which the first setup only had to write.
+  const folder = app.folder ?? "";
+  const [first] = asked.filter((entry) => entry.kind === "setup");
+  assert.deepEqual(first?.settings, unattendedSettings([], folder));
+  assert.deepEqual(repairs[0]?.settings, unattendedSettings(APP_FILE.checks, folder));
   assert.match(repairs[0]?.text ?? "", /^Builds of Trip planner say that some of its acceptance/);
   assert.match(repairs[0]?.text ?? "", /- #1 Add stops: acceptance\/test_keys\.py: the ID regex/);
   assert.match(repairs[0]?.text ?? "", /in the repo's main checkout/);

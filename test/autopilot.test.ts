@@ -39,6 +39,7 @@ import { Engine } from "../src/engine.ts";
 import { SessionStore } from "../src/sessions.ts";
 import { BackendError } from "../src/types.ts";
 import type { AutopilotConfig, AutopilotRepo, Effort, RoutedInput } from "../src/types.ts";
+import { unattendedSettings } from "../src/trim-checks.ts";
 import { makeBackend, makeConfig, scriptedAdapters } from "./helpers.ts";
 import type { Script } from "./helpers.ts";
 
@@ -480,7 +481,10 @@ test("a ready issue with a goal becomes a pull request that meets it, built in i
     path.join(worktrees, WORKTREE),
     "origin/main",
   ]);
-  assert.equal(agentCalls()[0]?.input.folder, path.join(worktrees, WORKTREE));
+  const folder = path.join(worktrees, WORKTREE);
+  assert.equal(agentCalls()[0]?.input.folder, folder);
+  // Its CLI is told the repo's checks, to cut their output short.
+  assert.deepEqual(agentCalls()[0]?.input.cliSettings, unattendedSettings(["npm test"], folder));
   const prompt = lastPrompt(agentCalls()[0]!.input);
   // The goal and the issue come last, after the instructions, so the router can size them alone.
   assert.ok(prompt.endsWith(`Goal:\n\n${GOAL}\n\nIssue #12: Add dark mode\n\nAdd a dark theme.`));

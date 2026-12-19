@@ -215,6 +215,8 @@ export class SessionStore {
   private readonly runs = new Map<string, ActiveRun>();
   /** The keys of sessions held for a build in progress. A restart forgets them. */
   private readonly keys = new Map<string, string>();
+  /** The check commands of the repo each held session works in. A restart forgets them too. */
+  private readonly checks = new Map<string, string[]>();
   /** Where each session's carried-on turns left off. A restart forgets them. */
   private readonly threads = new Map<string, Thread>();
   /**
@@ -359,11 +361,13 @@ export class SessionStore {
   /**
    * Holds the session for autopilot, so only a send with the key returned runs, and it can't be
    * deleted. Nothing else can start a run in its folder while the build checks and reviews it.
+   * `checks` are the repo's check commands, whose output its agent gets cut short.
    */
-  hold(id: string, reason: string): string {
+  hold(id: string, reason: string, checks: string[] = []): string {
     const session = this.find(id);
     const key = randomUUID();
     this.keys.set(id, key);
+    this.checks.set(id, checks);
     session.held = reason;
     delete session.sealed;
     this.save(session);
@@ -394,6 +398,7 @@ export class SessionStore {
     const session = this.sessions.get(id);
     if (!session) return;
     this.keys.delete(id);
+    this.checks.delete(id);
     this.threads.delete(id);
     session.held = reason;
     session.sealed = true;
@@ -454,6 +459,7 @@ export class SessionStore {
       ...(input.tag && { tag: input.tag }),
       // A held session is an autopilot build or orchestrator run, which no one is reading.
       unattended: Boolean(session.held),
+      ...(session.held && { checks: this.checks.get(id) ?? [] }),
       ...(input.carryOn ? { thread: { ...this.threads.get(id) } } : {}),
     });
   }
