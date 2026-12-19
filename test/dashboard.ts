@@ -214,6 +214,58 @@ function standInForPopovers(window: Window): void {
   }
 }
 
+const TEXT_SHOWN = 60;
+
+/** An element in a few words: its tag, id, classes, and its aria-label or the start of its text. */
+function describeElement(element: Element | null): string {
+  if (!element) return "null";
+  const attributes = ["id", "class", "aria-label"]
+    .filter((name) => element.getAttribute(name))
+    .map((name) => ` ${name}="${element.getAttribute(name)}"`);
+  const tag = `<${element.localName}${attributes.join("")}>`;
+  const text = element.getAttribute("aria-label")
+    ? ""
+    : (element.textContent ?? "").replace(/\s+/g, " ").trim();
+  const shown = text.length > TEXT_SHOWN ? `${text.slice(0, TEXT_SHOWN)}…` : text;
+  return `${tag}${shown && ` "${shown}"`}${element.isConnected ? "" : " (not on the page)"}`;
+}
+
+/**
+ * Checks that two elements are the same one. Use this, assertDifferentElement or assertFocused
+ * rather than assert.equal, assert.notEqual or assert.deepEqual on elements: when one of those
+ * fails, Node prints the elements in full, which walks the whole page until memory runs out.
+ */
+export function assertSameElement(
+  actual: Element | null,
+  expected: Element,
+  message: string,
+): void {
+  if (actual === expected) return;
+  // Only the message describes the elements. Attached as actual and expected, they'd be printed.
+  throw new assert.AssertionError({
+    message: [
+      message,
+      `  expected: ${describeElement(expected)}`,
+      `  actual:   ${describeElement(actual)}`,
+    ].join("\n"),
+    stackStartFn: assertSameElement,
+  });
+}
+
+/** Checks that two elements aren't the same one, such as a control before and after a redraw. */
+export function assertDifferentElement(actual: Element, other: Element, message: string): void {
+  if (actual !== other) return;
+  throw new assert.AssertionError({
+    message: `${message}\n  both are: ${describeElement(actual)}`,
+    stackStartFn: assertDifferentElement,
+  });
+}
+
+/** Checks which element has focus. */
+export function assertFocused(page: Dashboard, element: Element, message: string): void {
+  assertSameElement(page.document.activeElement, element, message);
+}
+
 let opened = 0;
 
 /**
