@@ -96,6 +96,20 @@
             Give its folder or script, or a command such as <code>npx</code> with its arguments.
           </p>
           <div id="setup-mcp" class="setup-mcp"></div>
+
+          <section aria-labelledby="setup-found-title">
+            <h3 id="setup-found-title" class="setup-section" tabindex="-1">Found in other apps</h3>
+            <p class="setup-label">
+              Servers set up in Claude Desktop, Claude Code or VS Code. Nothing starts until you add
+              it, and parts that may be a password or token show as •••.
+            </p>
+            <div id="setup-found" class="setup-mcp">
+              <p class="muted">Looking for servers in other apps…</p>
+            </div>
+            <p id="setup-found-status" class="field-note" role="status"></p>
+          </section>
+
+          <h3 class="setup-section">Add a server</h3>
           <form id="setup-mcp-form" class="setup-mcp-form">
             <div class="mcp-fields">
               <div class="mcp-field">
@@ -117,6 +131,15 @@
                 <input id="mcp-args" type="text" spellcheck="false" />
               </div>
             </div>
+            <fieldset class="mcp-env">
+              <legend>Environment variables (optional)</legend>
+              <div id="mcp-env-rows"></div>
+              <button id="mcp-env-add" type="button" class="quiet">Add variable</button>
+              <p class="field-note">
+                For a server that needs a token or setting. Values are saved on this computer and
+                never shown here again.
+              </p>
+            </fieldset>
             <div class="mcp-form-actions">
               <button type="submit" class="quiet">Add server</button>
               <span id="setup-mcp-status" class="muted" role="status"></span>

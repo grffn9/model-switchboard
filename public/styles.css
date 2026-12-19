@@ -2390,6 +2390,25 @@ a.field-note {
   font-family: var(--font-sans);
 }
 
+.mcp-env {
+  min-width: 0;
+  margin: var(--space-3) 0 0;
+  padding: 0;
+  border: 0;
+}
+
+.mcp-env legend {
+  margin-bottom: var(--space-1);
+  padding: 0;
+  color: var(--ink-secondary);
+  font-family: var(--font-mono);
+  font-size: var(--text-meta);
+}
+
+.mcp-env .field-row {
+  margin-bottom: var(--space-2);
+}
+
 .mcp-form-actions {
   display: flex;
   flex-wrap: wrap;

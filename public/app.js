@@ -14,12 +14,14 @@ import { ARTIFICIAL_ANALYSIS_SITE, benchmarkNote, benchmarkSummary } from "./ben
 import { createEpics } from "./epics.js";
 import {
   accountName,
+  accountStatus,
   costGapNote,
   credentialNote,
   hasPausedModel,
   isModelPaused,
   isSetUp,
   limitModelName,
+  modelsPausedUntil,
   readyGroups,
   usageGroups,
 } from "./limits.js";
@@ -342,16 +344,6 @@ function setBar(bar, share, tone) {
   bar.replaceChildren(fill);
 }
 
-function accountStatus(account, usable) {
-  if (account.cooldownUntil) {
-    return ["critical", account.cooldownReason === "Paused by you" ? "Paused" : "Blocked"];
-  }
-  if (!usable) return ["off", "Not set up"];
-  if (account.headroom <= 0) return ["critical", "Limit reached"];
-  if (account.headroom < 0.2) return ["warning", "Running low"];
-  return ["good", "Available"];
-}
-
 /**
  * Lists the accounts that are set up and have usage left. Accounts that aren't set up are left
  * out (Setup covers them); used-up ones fold into one closed group, so you can still check them
@@ -417,7 +409,7 @@ function restoreUsageFocus(container, { key, account }) {
 
 function accountRow(account, status) {
   const usable = isSetUp(account, status.backends);
-  const [tone, label] = accountStatus(account, usable);
+  const [tone, label] = accountStatus(account, status.backends);
   const row = el("div", "account");
   row.dataset.account = account.id;
   const head = el("div", "account-head");
@@ -471,6 +463,12 @@ function accountRow(account, status) {
         "cooldown",
         `${account.cooldownReason}. Back in ${formatTime(account.cooldownUntil)}.`,
       ),
+    );
+  }
+  const pauseEnds = modelsPausedUntil(account, status.backends);
+  if (pauseEnds) {
+    row.append(
+      el("div", "cooldown", `No model is ready. The first pause ends in ${formatTime(pauseEnds)}.`),
     );
   }
   const source = usable ? usageSource(account) : null;
@@ -899,7 +897,7 @@ function autopilotButton(text, label, focus, onClick) {
  * An issue handed back to you laid out as a choice: what you're deciding, each option with what
  * picking it means, the recommended one and why, and the hand-back as autopilot gave it in a fold.
  */
-function handbackChoice(advice, note) {
+function handbackChoice({ id, advice }, note) {
   const box = el("div", "build-choice");
   const decision = el("p", "app-decision");
   decision.append(el("span", "app-decision-label", "Deciding"), el("strong", "", advice.decision));
@@ -918,7 +916,9 @@ function handbackChoice(advice, note) {
   box.append(decision, options, why);
   if (note) {
     const asked = el("details", "app-asked");
-    asked.append(el("summary", "", "Why it came back"), el("p", "", note));
+    const summary = el("summary", "", "Why it came back");
+    asked.dataset.fold = summary.dataset.focus = `asked:${id}`;
+    asked.append(summary, el("p", "", note));
     box.append(asked);
   }
   return box;
@@ -940,12 +940,12 @@ function buildItem(build) {
   // Notes are also posted on GitHub, where backticks mark code; here they are plain text.
   const note = build.note ? build.note.replaceAll("`", "") : "";
   const advised = handbackAdvice(build);
-  if (advised === "ready") item.append(handbackChoice(build.advice, note));
+  if (advised === "ready") item.append(handbackChoice(build, note));
   else if (note) item.append(el("p", "footnote build-note", note));
   if (advised === "waiting") {
     item.append(el("p", "footnote muted build-note", "Laying out your options…"));
   }
-  const tokens = tokensBlock(el, build.tokens, true);
+  const tokens = tokensBlock(el, build.tokens, `tokens:${build.id}`);
   if (tokens) item.append(tokens);
   const actions = el("div", "account-actions");
   if (build.sessionId && state.sessions.some((session) => session.id === build.sessionId)) {
@@ -1004,6 +1004,7 @@ let autopilotDrawn = "";
 /**
  * Draws the Autopilot panel when what it shows has changed. Focus stays on the same control
  * across a redraw: the one that had it, or `focus`, the key of a button that was just pressed.
+ * Anything you had folded open stays open.
  */
 function renderAutopilot(view, focus = null) {
   state.builds = view.builds;
@@ -1059,10 +1060,13 @@ function renderAutopilot(view, focus = null) {
   } else if (view.enabled) {
     nodes.push(el("p", "muted autopilot-empty", "No builds yet."));
   }
+  const open = new Set([...container.querySelectorAll("details[open]")].map((n) => n.dataset.fold));
   container.replaceChildren(...nodes);
+  for (const node of container.querySelectorAll("details")) node.open = open.has(node.dataset.fold);
   if (!focused) return;
   for (const node of container.querySelectorAll("[data-focus]")) {
-    if (node.dataset.focus === focused) node.focus();
+    // Only a press may scroll to its control: you may have scrolled on since you focused this one.
+    if (node.dataset.focus === focused) node.focus({ preventScroll: !focus });
   }
 }
 
