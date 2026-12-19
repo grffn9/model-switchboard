@@ -118,7 +118,7 @@ Then set `CLAUDE_PRO_CONFIG_DIR` in `.env` to that folder's full path, such as `
 npm start
 ```
 
-The dashboard opens at <http://localhost:4319> in your default browser. To stop that, set `SWITCHBOARD_OPEN_BROWSER=false` in `.env`. `npm run dev` restarts on every change, so it never opens a browser, and neither does Linux with no display, such as a VPS. Example prompts:
+The dashboard opens at <http://localhost:4319> in your default browser, unless a tab you left open from last time reconnects within about 2 seconds. To stop that, set `SWITCHBOARD_OPEN_BROWSER=false` in `.env`. `npm run dev` restarts on every change, so it never opens a browser, and neither does Linux with no display, such as a VPS. Example prompts:
 
 ```text
 Write a Python function that reverses a string.
