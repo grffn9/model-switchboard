@@ -237,6 +237,31 @@ test("Claude backends offer the effort levels each Claude model accepts", () => 
   }
 });
 
+/**
+ * `supportedReasoningEfforts` from GitHub's model catalog for the signed-in account, read with the
+ * Copilot SDK's `listModels()` on 2026-12-18. A configured model missing here isn't in the catalog.
+ */
+const COPILOT_EFFORTS: Record<string, string[]> = {
+  "gpt-6.2-sol": ["low", "medium", "high", "xhigh", "max"],
+  "gpt-6.2-astra": ["low", "medium", "high", "xhigh", "max"],
+  "gpt-6.1-sol": ["low", "medium", "high", "xhigh", "max"],
+  "gpt-6.1-terra": ["low", "medium", "high", "xhigh", "max"],
+  "gpt-6-sol": ["none", "low", "medium", "high", "xhigh", "max"],
+  "gpt-6-astra": ["low", "medium", "high", "xhigh", "max"],
+  "gpt-6-luna": ["none", "low", "medium", "high", "xhigh", "max"],
+  "gpt-5.6-sol": ["none", "low", "medium", "high", "xhigh", "max"],
+  "gpt-5.6-luna": ["none", "low", "medium", "high", "xhigh", "max"],
+  "gpt-5.3-codex": ["low", "medium", "high", "xhigh"],
+  "grok-4.7": ["low", "medium", "high", "xhigh"],
+};
+
+test("Copilot backends offer the effort levels GitHub's catalog lists, and none it doesn't", () => {
+  for (const backend of parseConfig(shipped, {}).backends) {
+    if (backend.adapter !== "copilot") continue;
+    assert.deepEqual(backend.efforts, COPILOT_EFFORTS[backend.model] ?? [], backend.id);
+  }
+});
+
 /** A backend's scores apart from vision, which depends on whether its adapter can send images. */
 function textSkills(backend?: RoutedBackend) {
   const skills = { ...backend?.skills };
