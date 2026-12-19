@@ -218,9 +218,13 @@ const MAC_SCRIPT = [
   "try",
   "current application's NSApplication's sharedApplication()'s activateIgnoringOtherApps:true",
   "end try",
-  `if (count of argv) is 0 then return POSIX path of (choose folder with prompt "${TITLE}")`,
-  // Without the alias the picker ignores the folder and opens wherever it likes.
+  // With AppKit loaded, a start folder that isn't an alias is ignored. With none, or one that is
+  // gone, the picker opens in its usual place.
+  "try",
   "set start to (POSIX file (item 1 of argv)) as alias",
+  "on error",
+  `return POSIX path of (choose folder with prompt "${TITLE}")`,
+  "end try",
   `return POSIX path of (choose folder with prompt "${TITLE}" default location start)`,
   "end run",
 ];

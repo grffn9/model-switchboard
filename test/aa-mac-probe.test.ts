@@ -73,10 +73,8 @@ test("probe", { skip: process.platform !== "darwin", timeout: 240000 }, async ()
     log("ours", act, d?.slice(root.length), "during", during, "=>", done, "left:", sh("pgrep", ["-f", "choose folder"]), windows());
     c.abort();
   };
-  await ours(ascii, "return");
-  for (const d of [ascii, space, accent]) await tryOriginal(d);
-  for (const d of [ascii, space, accent, slash, odd, link, "/", undefined]) await ours(d, "return");
-  await ours(ascii, "escape");
-  await ours(ascii, "abort");
-  await ours(path.join(root, "missing"), "escape");
+  for (const d of [ascii, accent, odd, path.join(root, "missing"), undefined]) await ours(d, "return");
+  await ours(undefined, "escape");
+  await ours(odd, "escape");
+  await ours(odd, "abort");
 });

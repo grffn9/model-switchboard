@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
 import type { ChildProcess, SpawnOptions } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import { EventEmitter } from "node:events";
+import { mkdtempSync, rmSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { test } from "node:test";
 import { canPickFolder, FolderPickerError, pickFolder } from "../src/folder-picker.ts";
 
@@ -104,8 +108,22 @@ test("macOS brings osascript forward first, and still opens the picker if it can
   const forward = /\ntry\n[^\n]*activateIgnoringOtherApps:true\nend try\n/.exec(script);
   assert.ok(forward, "the server runs in the background, so the dialog would open behind");
   assert.ok(forward.index < script.indexOf("choose folder"));
+  // With AppKit loaded, choose folder ignores a start folder that isn't an alias.
+  assert.match(script, /\(POSIX file \(item 1 of argv\)\) as alias/);
   // Activating another app, such as System Events, would ask for the Automation permission.
   assert.doesNotMatch(script, /tell application/);
+});
+
+test("macOS can compile the picker's script", { skip: process.platform !== "darwin" }, async () => {
+  const { calls, spawn } = fakeSpawn({ code: 0, stdout: "/\n" });
+  await pickFolder({ platform: "darwin", env: {}, spawn });
+  const dir = mkdtempSync(path.join(os.tmpdir(), "switchboard-picker-"));
+  try {
+    // Compiling shows no dialog. It throws, with the line at fault, if the script is wrong.
+    execFileSync("osacompile", ["-o", path.join(dir, "picker.scpt"), ...(calls[0]?.args ?? [])]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("cancelling the picker returns null on every platform", async () => {
