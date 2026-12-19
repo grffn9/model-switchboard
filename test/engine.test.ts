@@ -944,6 +944,7 @@ test("a run's job and stage and the usage details its CLI reported reach the led
       weight: 1,
       latencyMs: 0,
       estimated: false,
+      effort: "no-setting",
       ...tag,
     },
   );

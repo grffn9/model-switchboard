@@ -382,6 +382,16 @@ The connection layer (the adapters, availability checks, live usage, the usage l
 
 GitHub Actions runs `npm ci`, `npm test`, `npm run lint` and `npm run typecheck` on Windows, macOS and Linux with Node 24, for every pull request and every push to `main` ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)). Each OS shows as its own check on the PR. It needs no secrets.
 
+### Checking the effort weights
+
+Routing counts a higher effort as slower and heavier by a fixed weight per level (`TOKENS` in [`src/effort.ts`](src/effort.ts)). The usage database records the effort each call ran at, so you can set those weights beside real calls:
+
+```bash
+npm run efforts
+```
+
+For each model and kind of work it prints every level's median output tokens and latency, with the number of calls behind them, then each weight beside the measured one. It opens the database read-only (`SWITCHBOARD_DB`, or the file you name after `--`) and counts only finished calls whose provider reported its tokens. Calls made before efforts were recorded are counted as left out. A call retried at the model's default is listed as `default`, not at the level it was asked for. Harder prompts get higher effort, so part of any difference can be the prompts; the weights are changed by hand, never by the app.
+
 ### Releasing the installers
 
 Installed copies update to whatever is published as the latest release here, so publishing one puts code on other people's computers. Only a person does it:

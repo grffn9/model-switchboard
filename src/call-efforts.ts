@@ -1,64 +1,36 @@
-import { mkdirSync } from "node:fs";
-import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import type { CallRecord, Effort } from "model-backends";
+
+/** How long to wait for another process that is writing to the same file. */
+const BUSY_MS = 5_000;
 
 /**
- * The effort a call ran at: a level, "default" when the model turned the level down and ran at
- * its own default, or null when the model has no effort setting.
+ * Moves the efforts this app once kept in a table of its own, call_efforts, into the usage
+ * ledger, which records them itself since model-backends 0.12.0. Run it at startup, after the
+ * ledger has opened the file. Each row there was written right after its ledger row, so rows pair
+ * up by time and backend, in the order both were written. A null meant no effort setting. The
+ * table stays, since an earlier version put back by a deploy still writes to it, and what it
+ * writes is moved at the next start. Efforts the ledger already has are never changed.
  */
-export type CallEffort = Effort | "default" | null;
-
-/**
- * The effort each call ran at, kept beside model-backends' usage ledger, whose table this app
- * can't add a column to. Each row is written right after its ledger row, so rows pair up with
- * ledger calls by time and backend, in the order both were written. Labels only: never prompt text.
- */
-export class CallEfforts {
-  private readonly db: DatabaseSync;
-
-  constructor(file: string) {
-    if (file !== ":memory:") mkdirSync(path.dirname(file), { recursive: true });
-    this.db = new DatabaseSync(file);
-    this.db.exec(`
-      CREATE TABLE IF NOT EXISTS call_efforts (
-        id INTEGER PRIMARY KEY,
-        ts INTEGER NOT NULL,
-        backend TEXT NOT NULL,
-        effort TEXT
-      );
-      CREATE INDEX IF NOT EXISTS call_efforts_ts ON call_efforts (ts);
-    `);
-  }
-
-  record(ts: number, backend: string, effort: CallEffort): void {
-    this.db
-      .prepare("INSERT INTO call_efforts (ts, backend, effort) VALUES (?, ?, ?)")
-      .run(ts, backend, effort);
-  }
-
-  /**
-   * The effort of each call, newest first as the ledger lists them. Undefined for a call with no
-   * row here, such as one made before efforts were kept.
-   */
-  of(calls: Pick<CallRecord, "ts" | "backend">[]): (CallEffort | undefined)[] {
-    if (!calls.length) return [];
-    const oldest = Math.min(...calls.map((call) => call.ts));
-    const rows = this.db
-      .prepare("SELECT ts, backend, effort FROM call_efforts WHERE ts >= ? ORDER BY id DESC")
-      .all(oldest) as { ts: number; backend: string; effort: CallEffort }[];
-    const used = new Set<number>();
-    return calls.map((call) => {
-      const index = rows.findIndex(
-        (row, at) => !used.has(at) && row.ts === call.ts && row.backend === call.backend,
-      );
-      if (index < 0) return undefined;
-      used.add(index);
-      return rows[index]?.effort ?? null;
-    });
-  }
-
-  close(): void {
-    this.db.close();
+export function importCallEfforts(file: string): void {
+  const db = new DatabaseSync(file, { timeout: BUSY_MS });
+  try {
+    const kept = db
+      .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'call_efforts'")
+      .get();
+    if (!kept) return;
+    db.exec(`
+      WITH kept AS (
+        SELECT ts, backend, COALESCE(effort, 'no-setting') AS effort,
+               ROW_NUMBER() OVER (PARTITION BY ts, backend ORDER BY id) AS nth
+        FROM call_efforts),
+      made AS (
+        SELECT id, ts, backend,
+               ROW_NUMBER() OVER (PARTITION BY ts, backend ORDER BY id) AS nth
+        FROM calls WHERE ts >= (SELECT MIN(ts) FROM call_efforts))
+      UPDATE calls SET effort = kept.effort
+      FROM made JOIN kept USING (ts, backend, nth)
+      WHERE calls.id = made.id AND calls.effort IS NULL`);
+  } finally {
+    db.close();
   }
 }
