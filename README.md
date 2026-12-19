@@ -231,7 +231,7 @@ Paid overage is never used automatically: an account at its included allowance i
 
 #### macOS keychain prompts
 
-On macOS, Claude Code keeps each sign-in in your login keychain: `Claude Code-credentials` for the default folder, and `Claude Code-credentials-` plus 8 characters for a folder of its own, such as Claude Pro's. The dashboard reads them with Apple's `security` command. macOS may ask whether `security` can use that item, or for your login password if the keychain is locked. Choose **Always Allow**, or it may ask again at the next check. If you choose **Deny**, the card shows no numbers and names the item it couldn't read; press **Check now** to be asked again. Claude Code itself isn't affected.
+On macOS, Claude Code keeps each sign-in in your login keychain: `Claude Code-credentials` for the default folder, and `Claude Code-credentials-` plus 8 characters for a folder of its own, such as Claude Pro's. The dashboard reads them with Apple's `security` command. macOS may ask whether `security` can use that item, or for your login password if the keychain is locked. Choose **Always Allow**, or it may ask again at the next check. If you choose **Deny**, the card gets no new numbers and names the item it couldn't read; press **Check now** to be asked again. Claude Code itself isn't affected.
 
 ## How routing works
 
