@@ -1,3 +1,4 @@
+import os from "node:os";
 import path from "node:path";
 import {
   defaultListers,
@@ -24,6 +25,7 @@ import {
 } from "./config.ts";
 import { Engine } from "./engine.ts";
 import { EnvFile } from "./env-file.ts";
+import { findMcpServers } from "./found-servers.ts";
 import { PriceList } from "./pricing.ts";
 import { Benchmarks } from "./benchmarks.ts";
 import { Orchestrator } from "./orchestrator.ts";
@@ -109,6 +111,8 @@ async function main(): Promise<void> {
     platform: process.platform,
     localServers,
     refreshPath: INSTALL_ROOT ? refreshPath : undefined,
+    findServers: (roots) =>
+      findMcpServers({ home: os.homedir(), env: process.env, platform: process.platform, roots }),
   });
   // Read provider usage and model lists now, so the first page load does not wait on them.
   void engine.refreshUsage();

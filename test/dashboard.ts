@@ -45,6 +45,7 @@ const SETUP_DONE: SetupView = {
   envFile: ".env",
   providers: [],
   mcpServers: [],
+  foundServers: [],
 };
 
 /** A run's events, which the test sends one at a time as the server would stream them. */
