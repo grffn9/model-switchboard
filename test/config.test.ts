@@ -817,12 +817,6 @@ test("the shipped config has autopilot on with its caps, set up with each repo's
       locked: [],
       autoMerge: false,
     },
-    {
-      folder: path.join(path.dirname(checkoutRoot()), "outfit-agent"),
-      checks: ["uv sync", "uv run pytest", "uv run ruff check .", "uv run ruff format --check ."],
-      locked: [],
-      autoMerge: false,
-    },
   ]);
 });
 
