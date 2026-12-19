@@ -12,26 +12,52 @@ export function limitModelName(limit, backends, accountId) {
   return backend ? backend.label.split(" · ").at(-1) : limit.model;
 }
 
-/** OpenAI's names for the ChatGPT plans a Codex sign-in can be on, as its usage reply gives them. */
-const CODEX_PLANS = {
-  free: "Free",
-  go: "Go",
-  plus: "Plus",
-  pro: "Pro",
-  team: "Team",
-  business: "Business",
-  enterprise: "Enterprise",
-  edu: "Edu",
+/**
+ * Each provider's names for the plans its usage source reports, by the account's liveSource:
+ * OpenAI's plan_type for a Codex sign-in, GitHub's copilot_plan, and the subscriptionType Claude
+ * Code stores with its sign-in.
+ */
+const PLAN_NAMES = {
+  codex: {
+    free: "Free",
+    go: "Go",
+    plus: "Plus",
+    pro: "Pro",
+    team: "Team",
+    business: "Business",
+    enterprise: "Enterprise",
+    edu: "Edu",
+  },
+  copilot: {
+    free: "Free",
+    // Sent for Pro, for some students and for an account with no paid plan, so it isn't shown as Pro.
+    individual: "Individual",
+    individual_edu: "Student",
+    individual_pro: "Pro+",
+    individual_max: "Max",
+    business: "Business",
+    enterprise: "Enterprise",
+  },
+  claude: {
+    pro: "Pro",
+    max: "Max",
+    team: "Team",
+    enterprise: "Enterprise",
+  },
 };
 
 /**
- * Names an account with the plan its provider reports, such as "ChatGPT (Codex) · Pro plan".
- * A plan this app doesn't know is shown as the provider wrote it; with no plan read, the
- * account's own label stands alone, so it never names a plan the account may not be on.
+ * Names an account with the plan its provider reports, such as "ChatGPT (Codex) · Pro plan" or
+ * "GitHub Copilot · Pro+ plan". A plan this app doesn't know is shown as the provider wrote it;
+ * with no plan read, the account's own label stands alone, so it never names a plan the account
+ * may not be on.
  */
 export function accountName(account) {
   if (!account.plan) return account.label;
-  const plan = Object.hasOwn(CODEX_PLANS, account.plan) ? CODEX_PLANS[account.plan] : account.plan;
+  const names = Object.hasOwn(PLAN_NAMES, account.liveSource ?? "")
+    ? PLAN_NAMES[account.liveSource]
+    : {};
+  const plan = Object.hasOwn(names, account.plan) ? names[account.plan] : account.plan;
   return `${account.label} · ${plan} plan`;
 }
 
