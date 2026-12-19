@@ -159,7 +159,13 @@ test("an account is named with the plan its provider reports, as written when it
 
 test("Copilot and Claude accounts are named with the plan each provider reports", () => {
   const copilot = { label: "GitHub Copilot", liveSource: "copilot" };
-  assert.equal(accountName({ ...copilot, plan: "individual" }), "GitHub Copilot · Pro plan");
+  // GitHub sends "individual" for Pro, for students and for an account with no plan alike.
+  assert.equal(accountName({ ...copilot, plan: "individual" }), "GitHub Copilot · Individual plan");
+  assert.equal(
+    accountName({ ...copilot, plan: "individual_edu" }),
+    "GitHub Copilot · Student plan",
+  );
+  assert.equal(accountName({ ...copilot, plan: "individual_max" }), "GitHub Copilot · Max plan");
   assert.equal(accountName({ ...copilot, plan: "individual_pro" }), "GitHub Copilot · Pro+ plan");
   assert.equal(accountName({ ...copilot, plan: "enterprise" }), "GitHub Copilot · Enterprise plan");
   assert.equal(
@@ -176,7 +182,7 @@ test("Copilot and Claude accounts are named with the plan each provider reports"
 });
 
 test("one provider's plan names never rename another provider's plan", () => {
-  // "individual" is GitHub's name for Pro; from any other source it stays as written.
+  // "individual" is GitHub's name; from any other source it stays as written.
   assert.equal(
     accountName({ label: "Claude", liveSource: "claude", plan: "individual" }),
     "Claude · individual plan",

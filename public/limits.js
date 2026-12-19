@@ -30,8 +30,11 @@ const PLAN_NAMES = {
   },
   copilot: {
     free: "Free",
-    individual: "Pro",
+    // Sent for Pro, for some students and for an account with no paid plan, so it isn't shown as Pro.
+    individual: "Individual",
+    individual_edu: "Student",
     individual_pro: "Pro+",
+    individual_max: "Max",
     business: "Business",
     enterprise: "Enterprise",
   },
