@@ -239,9 +239,10 @@ export function adviceState(question) {
 const flat = (text) => text.replaceAll("`", "").replace(/\s+/g, " ").trim();
 
 /**
- * Whether the app's note only repeats what you're deciding in an open question shown below it,
- * as the orchestrator's "Waiting for you: <decision>" does once options are laid out, so it can
- * be left out. A note that says anything else isn't. Drafts show no questions.
+ * Whether the app's note only repeats what an open question below it shows, so it can be left
+ * out. The orchestrator writes "Waiting for you: " and the question's whole text, then what you're
+ * deciding once options are laid out, as the question itself does. A note that says anything else
+ * isn't a repeat. Drafts show no questions.
  * @param {App} app
  * @returns {boolean}
  */
@@ -249,8 +250,7 @@ export function noteRepeatsDecision(app) {
   if (!app.note || app.step === "draft") return false;
   const said = flat(app.note.replace(/^\s*Waiting for you:/, ""));
   return openQuestions(app).some(
-    (question) =>
-      adviceState(question) === "ready" && flat(question.advice?.decision ?? "") === said,
+    (question) => flat(question.advice?.decision ?? question.text) === said,
   );
 }
 

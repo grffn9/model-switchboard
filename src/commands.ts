@@ -11,12 +11,17 @@ type Env = Record<string, string | undefined>;
 /** The most of a check's output kept: its end, where the failure usually is. */
 const MAX_OUTPUT = 20_000;
 const CHECK_TIMEOUT_MS = 30 * 60_000;
+/** How long a program may run when its caller sets no limit. */
+export const EXEC_TIMEOUT_MS = 5 * 60_000;
+/** How long ending a timed-out program's whole tree on Windows may take before only it is ended. */
+const EXEC_KILL_MS = 3_000;
 
 export interface ExecOptions {
   cwd: string;
   /** Written to the command's stdin, such as a pull request body. */
   input?: string;
   env?: Env;
+  /** How long it may run before it is ended and fails: five minutes unless given. */
   timeoutMs?: number;
 }
 
@@ -38,8 +43,9 @@ function lastLines(text: string, count = 3): string {
   return text.trim().split(/\r?\n/).slice(-count).join(" ").slice(-500);
 }
 
-export const execText: Exec = (file, args, { cwd, input, env, timeoutMs = 5 * 60_000 }) =>
+export const execText: Exec = (file, args, { cwd, input, env, timeoutMs = EXEC_TIMEOUT_MS }) =>
   new Promise((resolve, reject) => {
+    let timedOut = false;
     const child = execFile(
       file,
       args,
@@ -48,15 +54,35 @@ export const execText: Exec = (file, args, { cwd, input, env, timeoutMs = 5 * 60
         env,
         encoding: "utf8",
         maxBuffer: 64 * 1024 * 1024,
-        timeout: timeoutMs,
         windowsHide: true,
       },
       (error, stdout, stderr) => {
+        clearTimeout(timer);
         if (!error) return resolve(stdout);
         const output = (stderr || stdout || error.message).trim();
-        reject(new ExecError(`${file} ${args[0] ?? ""} failed: ${lastLines(output)}`, output));
+        const why = timedOut
+          ? `timed out after ${duration(timeoutMs)}`
+          : `failed: ${lastLines(output)}`;
+        reject(new ExecError(`${file} ${args[0] ?? ""} ${why}`, output));
       },
     );
+    const timer = setTimeout(() => {
+      timedOut = true;
+      const end = () => {
+        child.kill();
+        // Something it started may still hold these open, which would keep the call from ending.
+        child.stdout?.destroy();
+        child.stderr?.destroy();
+      };
+      if (process.platform !== "win32") return end();
+      // On Windows the program can be a shim that runs the real one, as some installers put gh on
+      // the PATH, so its tree is ended first, while it can still be walked from the shim.
+      const slow = setTimeout(end, EXEC_KILL_MS);
+      void killTree(child, "SIGKILL").then(() => {
+        clearTimeout(slow);
+        end();
+      });
+    }, timeoutMs);
     // A program that ends without reading its input, such as a git command that doesn't read
     // stdin, closes the pipe under the write. That EPIPE (or the like) says nothing the program's
     // own exit code and output don't, and unhandled it would end the whole process.

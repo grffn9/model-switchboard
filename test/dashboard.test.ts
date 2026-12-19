@@ -2,9 +2,11 @@
 // Logic that needs no page is tested in the module it lives in.
 
 import assert from "node:assert/strict";
-import { mock, test } from "node:test";
+import { mock, test, type TestContext } from "node:test";
+import type { AutopilotView, BuildEntry } from "../src/autopilot.ts";
 import type { AppEntry } from "../src/orchestrator.ts";
 import type { Session, StoredMessage } from "../src/sessions.ts";
+import type { TokenSummary } from "../src/token-usage.ts";
 import type { Candidate, Decision } from "../src/types.ts";
 import {
   assertDifferentElement,
@@ -848,4 +850,208 @@ test("an app's note that only repeats the decision below it is left out, in the 
   page.get('#apps [aria-label="Open Costs"]').click();
   await page.settled();
   assert.equal(page.get("#epic .epic-note").textContent, other.note);
+});
+
+test("an app's note that only repeats a question shown without options is left out, in the rail and on its page", async (t) => {
+  const asking = (id: string, asked: Partial<AppEntry["questions"][number]>, more = "") => {
+    const app = makeApp(id, id, "");
+    const [question] = app.questions;
+    assert.ok(question);
+    delete question.advice;
+    const questions = [{ ...question, ...asked }];
+    return { ...app, questions, note: `Waiting for you: ${questions[0]?.text}${more}` };
+  };
+  const retry = "The plan step failed: `gh` timed out, 3 times in a row. Answer to try again.";
+  const repeats = [
+    asking("waiting", {}),
+    asking("none", { advice: null }),
+    asking("retry", { kind: "retry", text: retry }),
+    asking("goals", { kind: "goals", text: "It has filed 5 goals. Answer to allow 5 more." }),
+  ];
+  const adds = asking("adds", {}, " #4 failed too.");
+  const apps = [...repeats, adds];
+  const page = await openDashboard(t, {
+    status,
+    routes: {
+      "GET /api/apps": () => ({ folder: "/apps", apps }),
+      ...Object.fromEntries(
+        apps.map(({ id }) => [`GET /api/apps/${id}/charter`, () => ({ charter: "# App" })]),
+      ),
+    },
+  });
+  const rail = page.all("#apps .autopilot-build");
+  assert.equal(rail.length, apps.length);
+  for (const [index, app] of apps.entries()) {
+    const item = rail[index];
+    assert.ok(item);
+    const notes = app === adds ? [adds.note] : [];
+    const text = app.questions[0]?.text;
+    const texts = (selector: string, within?: Element) =>
+      page.all(selector, within).map((node) => node.textContent);
+    assert.deepEqual(texts(".build-note", item), notes, `${app.id} in the rail`);
+    assert.equal(texts(".app-question p", item)[0], text, "the question stays");
+
+    page.get(`#apps [aria-label="Open ${app.name}"]`).click();
+    await page.settled();
+    assert.deepEqual(texts("#epic .epic-note"), notes, `${app.id} on its page`);
+    assert.equal(texts("#epic .app-question p")[0], text, "the question stays");
+  }
+});
+
+/** Tokens as reported by one stage, so the total and its breakdown have the same number in. */
+function tokensIn(inputTokens: number): TokenSummary {
+  const counts = {
+    calls: 1,
+    unreported: 0,
+    inputTokens,
+    cachedInputTokens: 0,
+    cacheWriteTokens: 0,
+    outputTokens: 10,
+    reasoningTokens: 0,
+    costUsd: null,
+    credits: null,
+  };
+  return { ...counts, stages: [{ ...counts, stage: "build" }] };
+}
+
+function makeBuild(issue: number, inputTokens: number): BuildEntry {
+  return {
+    id: `me/trips#${issue}`,
+    repo: "me/trips",
+    folder: "/code/trips",
+    issue,
+    title: `Goal ${issue}`,
+    url: `https://github.com/me/trips/issues/${issue}`,
+    state: "needs-you",
+    branch: `switchboard/${issue}-goal`,
+    worktree: `/worktrees/${issue}`,
+    sessionId: null,
+    prUrl: null,
+    reuse: null,
+    note: "The last check failed",
+    round: 0,
+    models: [],
+    builders: [],
+    pending: null,
+    handoffError: null,
+    cleanup: false,
+    handback: null,
+    startedAt: 0,
+    updatedAt: 0,
+    advice: {
+      decision: "Which stops to show",
+      options: [
+        { label: "All", detail: "" },
+        { label: "Some", detail: "" },
+      ],
+      recommended: 0,
+      why: "It is simpler.",
+      by: "Claude",
+    },
+    tokens: tokensIn(inputTokens),
+  };
+}
+
+/** Redraws both panels, as the page does every ten seconds when what they show has changed. */
+async function redraw(t: TestContext, page: Dashboard): Promise<void> {
+  const focus = t.mock.method(page.window.HTMLElement.prototype, "focus");
+  mock.timers.tick(10_000);
+  await page.settled();
+  for (const call of focus.mock.calls) {
+    assert.deepEqual(call.arguments, [{ preventScroll: true }], "a refresh never scrolls");
+  }
+  focus.mock.restore();
+}
+
+test("a build's folds stay as you left them when the Autopilot panel redraws, and keep focus", async (t) => {
+  const view: AutopilotView = {
+    enabled: true,
+    paused: false,
+    checking: false,
+    lastPollAt: null,
+    error: null,
+    repos: ["me/trips"],
+    running: 0,
+    maxRunning: 1,
+    startedToday: 0,
+    maxPerDay: 5,
+    builds: [makeBuild(1, 100), makeBuild(2, 200)],
+  };
+  const page = await openDashboard(t, {
+    status,
+    routes: { "GET /api/autopilot": () => view },
+  });
+  const item = (issue: number) => {
+    const link = page.get(`#autopilot [aria-label="Issue ${issue} on GitHub"]`);
+    return link.closest(".autopilot-build") as HTMLElement;
+  };
+  const fold = (issue: number, name: string) =>
+    page.get<HTMLDetailsElement>(`details.${name}`, item(issue));
+
+  for (const name of ["token-details", "app-asked"]) {
+    const drawn = fold(1, name);
+    drawn.open = true;
+    page.get("summary", drawn).focus();
+    // A new build goes first, so the open one moves down the list.
+    view.builds = [makeBuild(3, 300), makeBuild(1, 150), makeBuild(2, 250)];
+    await redraw(t, page);
+    const redrawn = fold(1, name);
+    assertDifferentElement(redrawn, drawn, "the fold is drawn again");
+    assert.equal(redrawn.open, true, `${name} stays open`);
+    assertFocused(page, page.get("summary", redrawn), `${name} keeps focus`);
+    assert.equal(fold(2, name).open, false, "another build's stays closed");
+    assert.equal(fold(3, name).open, false, "a new build's starts closed");
+    assert.match(page.get(".token-details", item(1)).textContent ?? "", /150 in.*build 150 in/);
+
+    redrawn.open = false;
+    view.builds = [makeBuild(1, 175), makeBuild(2, 275)];
+    await redraw(t, page);
+    assert.equal(fold(1, name).open, false, `${name} stays closed once you close it`);
+    assertFocused(page, page.get("summary", fold(1, name)), `${name} keeps focus when closed`);
+  }
+
+  fold(1, "token-details").open = true;
+  view.builds = [makeBuild(2, 275)];
+  await redraw(t, page);
+  view.builds = [makeBuild(1, 175), makeBuild(2, 275)];
+  await redraw(t, page);
+  assert.equal(fold(1, "token-details").open, false, "a build that left the list is forgotten");
+});
+
+test("an epic page's folds stay as you left them when it redraws, and keep focus", async (t) => {
+  const app = { ...makeApp("trips", "Trips", ""), findings: "None", tokens: tokensIn(100) };
+  const page = await openDashboard(t, {
+    status,
+    routes: {
+      "GET /api/apps": () => ({ folder: "/apps", apps: [app] }),
+      "GET /api/apps/trips/charter": () => ({ charter: "# Trips" }),
+    },
+  });
+  page.get('#apps [aria-label="Open Trips"]').click();
+  await page.settled();
+
+  const names = ["token-details", "app-asked", "epic-fold"];
+  const fold = (name: string) => page.get<HTMLDetailsElement>(`#epic details.${name}`);
+  let used = 100;
+  for (const name of names) {
+    const drawn = fold(name);
+    drawn.open = true;
+    page.get("summary", drawn).focus();
+    app.tokens = tokensIn(++used);
+    await redraw(t, page);
+    assertDifferentElement(fold(name), drawn, "the fold is drawn again");
+    assert.deepEqual(
+      names.filter((other) => fold(other).open),
+      [name],
+      "only the fold you opened is open",
+    );
+    assertFocused(page, page.get("summary", fold(name)), `${name} keeps focus`);
+    assert.ok(fold("token-details").textContent?.includes(`build ${used} in`), "new numbers show");
+
+    fold(name).open = false;
+    app.tokens = tokensIn(++used);
+    await redraw(t, page);
+    assert.equal(fold(name).open, false, `${name} stays closed once you close it`);
+    assertFocused(page, page.get("summary", fold(name)), `${name} keeps focus when closed`);
+  }
 });

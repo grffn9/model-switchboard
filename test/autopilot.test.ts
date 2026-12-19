@@ -13,6 +13,7 @@ import {
   copilotCredits,
   fixChangedFilesPrompt,
   goalCheckPrompt,
+  goalHash,
   goalOf,
   goalQuestion,
   lockedTestReport,
@@ -30,8 +31,8 @@ import {
   withoutGoal,
 } from "../src/autopilot.ts";
 import type { Alert } from "../src/alerts.ts";
-import type { AutopilotDeps, Build, Issue } from "../src/autopilot.ts";
-import { ExecError } from "../src/commands.ts";
+import type { AutopilotDeps, Build, Issue, Review } from "../src/autopilot.ts";
+import { EXEC_TIMEOUT_MS, ExecError } from "../src/commands.ts";
 import type { CheckOutcome, Exec } from "../src/commands.ts";
 import { Engine } from "../src/engine.ts";
 import { SessionStore } from "../src/sessions.ts";
@@ -2350,6 +2351,104 @@ test("a look at Copilot's review that fails is tried again rather than ending th
   assert.deepEqual(slept, [30_000]);
 });
 
+/**
+ * Makes the looks at Copilot's review that match `slow` take `ms` on the pretend clock, or as long
+ * as they're allowed when that's less, which fails them the way a timed-out command fails. Returns
+ * how long those looks were allowed, and how long ago Copilot was asked.
+ */
+function slowLooks(deps: AutopilotDeps, slow: RegExp, ms: number, times = Infinity) {
+  const { exec } = deps;
+  const allowed: (number | undefined)[] = [];
+  let askedAt: number | null = null;
+  deps.exec = async (file, args, options) => {
+    const line = `${file} ${args.join(" ")}`;
+    if (line.includes("--add-reviewer")) askedAt = clock.now;
+    // The looks before Copilot is asked aren't part of the wait.
+    if (askedAt === null || !slow.test(line) || allowed.length >= times) {
+      return exec(file, args, options);
+    }
+    allowed.push(options.timeoutMs);
+    const limit = options.timeoutMs ?? EXEC_TIMEOUT_MS;
+    clock.now += Math.min(ms, limit);
+    if (ms > limit) throw new ExecError("gh api timed out", "");
+    return exec(file, args, options);
+  };
+  return { allowed, waited: () => clock.now - (askedAt ?? clock.now) };
+}
+
+const REVIEW_LOOK = /\/reviews\?/;
+const COMMENTS_LOOK = /\/reviews\/7\/comments/;
+/** The wait for Copilot, and the few seconds it may run over so that its last look can finish. */
+const WAIT_MS = 15 * 60_000;
+const OVERRUN_MS = 5_000;
+
+test("a GitHub that never answers can't stretch the wait for Copilot, and the PR still merges", async () => {
+  const { deps, run } = setup(withCopilot({ reviewAfter: 1 }));
+  const { allowed, waited } = slowLooks(deps, REVIEW_LOOK, Infinity);
+  const build = await run();
+  assert.equal(build.state, "merged");
+  assert.match(build.note, /Copilot didn't review it within 15 minutes\.$/);
+  assert.ok(waited() >= WAIT_MS && waited() <= WAIT_MS + OVERRUN_MS, `waited ${waited()} ms`);
+  // No look gets longer than any other command, and the last gets only the time that's left.
+  assert.deepEqual(allowed, [EXEC_TIMEOUT_MS, EXEC_TIMEOUT_MS, 4 * 60_000 + OVERRUN_MS]);
+});
+
+test("a look at Copilot's review that hangs early on is given up, and the next one finds it", async () => {
+  const { deps, slept, run } = setup(withCopilot({ reviewAfter: 1 }));
+  slowLooks(deps, REVIEW_LOOK, Infinity, 1);
+  const build = await run();
+  assert.match(build.note, /Copilot reviewed it and left no comments\.$/);
+  assert.deepEqual(slept, [30_000]);
+});
+
+test("when the time runs out reading the comments of Copilot's review, the note says so", async () => {
+  const { autopilot, deps, github, repo } = setup(
+    withCopilot({ reviewAfter: 1, comments: [{ path: "src/a.ts", line: 1, body: "Fix." }] }),
+  );
+  await pushSetup(deps.exec, repo);
+  const { waited } = slowLooks(deps, COMMENTS_LOOK, Infinity);
+  const review = await autopilot.reviewByCopilot(SETUP_PR, repo);
+  assert.deepEqual(review, {
+    comments: [],
+    note: "Copilot reviewed it, but its comments couldn't be read within 15 minutes.",
+  });
+  assert.ok(waited() >= WAIT_MS && waited() <= WAIT_MS + OVERRUN_MS, `waited ${waited()} ms`);
+  // Copilot does review here, so the next pull request asks it or finds its review.
+  const next = await autopilot.reviewByCopilot(SETUP_PR, repo);
+  assert.doesNotMatch(next.note, /wasn't asked/);
+  assert.equal(github.ran(/--add-reviewer/).length, 1, "its review is already there");
+});
+
+test("a review that shows up as the wait for Copilot ends still has its comments read", async () => {
+  // Looks every 30 seconds from 0:00 to 15:00, after the one before asking: the last finds it.
+  const { deps, autopilot, repo } = setup(
+    withCopilot({ reviewAfter: 31, comments: [{ path: "src/a.ts", line: 1, body: "Fix." }] }),
+  );
+  await pushSetup(deps.exec, repo);
+  const { allowed, waited } = slowLooks(deps, COMMENTS_LOOK, 2_000);
+  const review = await autopilot.reviewByCopilot(SETUP_PR, repo);
+  assert.equal(review.comments.length, 1);
+  assert.deepEqual(allowed, [OVERRUN_MS]);
+  assert.equal(waited(), WAIT_MS + 2_000);
+});
+
+test("with no time left once Copilot's review is found, its comments aren't asked for", async () => {
+  const { deps, autopilot, github, repo } = setup(withCopilot({ reviewAfter: 31 }));
+  await pushSetup(deps.exec, repo);
+  const { exec } = deps;
+  deps.exec = async (file, args, options) => {
+    const reviews = await exec(file, args, options);
+    // The look that finds the review takes all the time it has.
+    if (args.some((arg) => REVIEW_LOOK.test(arg)) && reviews.includes('"id":7')) {
+      clock.now += options.timeoutMs ?? 0;
+    }
+    return reviews;
+  };
+  const review = await autopilot.reviewByCopilot(SETUP_PR, repo);
+  assert.match(review.note, /its comments couldn't be read within 15 minutes\.$/);
+  assert.equal(github.ran(COMMENTS_LOOK).length, 0);
+});
+
 test("shutting down while it waits for Copilot leaves the build for the next start, unmerged", async () => {
   const { autopilot, deps, github } = setup(withCopilot());
   deps.sleep = async (_ms, signal) => {
@@ -2851,6 +2950,135 @@ test("a carried-on build is never judged by a model that worked on the branch be
     github.prs[0]?.body ?? "",
     /Built by Model Switchboard autopilot with other-model, builder/,
   );
+});
+
+/** The verdict a saved build's judge left, as it was given, on `goal`. */
+const leftVerdict = (fields: Partial<Review> = {}, goal = GOAL): Build["lastVerdict"] => ({
+  verdict: "unmet",
+  reviewer: "second-judge",
+  backend: "second-judge",
+  findings: "- The toggle isn't saved.",
+  goalHash: goalHash(goal),
+  ...fields,
+});
+
+/** A build that starts from one saved build of the issue, with two models that may judge it. */
+async function carriedOn(
+  fields: Partial<Build>,
+  { github: options, exec = withBranch }: { github?: GitHubOptions; exec?: typeof withBranch } = {},
+) {
+  const file = path.join(tempDir("autopilot-state-"), "autopilot.json");
+  const all = setup({ file, github: options, secondJudge: ["VERDICT: MET\n- Saved now."] });
+  const earlier = savedBuild(all.repo, { models: ["builder"], builders: ["builder"], ...fields });
+  writeFileSync(
+    file,
+    JSON.stringify({ paused: false, started: [], builds: [earlier], tracksBuilders: true }),
+  );
+  const autopilot = new Autopilot({ ...all.deps, file, exec: exec(all.github) });
+  await autopilot.poll();
+  await autopilot.idle();
+  const [check] = all.reviewCalls();
+  return { judge: check?.backend, prompt: check ? lastPrompt(check.input) : "" };
+}
+
+test("a carried-on build's first goal check is told the earlier build's verdict, and its judge is asked first", async () => {
+  const file = path.join(tempDir("autopilot-state-"), "autopilot.json");
+  const { deps, github, reviewCalls } = setup({
+    file,
+    config: { fixRounds: 0 },
+    // The first-ranked judge gives no verdict, so the second gives it.
+    reviews: ["Hmm.", "VERDICT: MET"],
+    secondJudge: ["VERDICT: NOT MET\n- The toggle isn't saved.", "VERDICT: MET\n- Saved now."],
+  });
+  const before = new Autopilot(deps);
+  await before.poll();
+  await before.idle();
+  assert.equal(before.view().builds[0]?.state, "refine-goal");
+  assert.equal("lastVerdict" in before.view().builds[0]!, false, "the panel has no use for it");
+
+  // The dashboard restarts, and you label the issue ready again with its goal as it was.
+  github.labels.get(12)?.add(READY);
+  clock.now += 60_000;
+  const restarted = new Autopilot({ ...deps, exec: withBranch(github) });
+  await restarted.poll();
+  await restarted.idle();
+  assert.equal(restarted.view().builds[0]?.state, "pr-open");
+  assert.deepEqual(
+    reviewCalls().map((call) => call.backend),
+    ["other-model", "second-judge", "second-judge"],
+  );
+  const prompt = lastPrompt(reviewCalls()[2]!.input);
+  assert.match(
+    prompt,
+    /An earlier check of this pull request, by second-judge, gave VERDICT: NOT MET, and the agent was asked to fix what it found\./,
+  );
+  assert.match(prompt, /The earlier check's findings:\n\n- The toggle isn't saved\./);
+  // With its pull request open, no build carries on from it, so its findings aren't kept.
+  const saved = JSON.parse(readFileSync(file, "utf8")) as { builds: Build[] };
+  assert.equal("lastVerdict" in saved.builds[0]!, false);
+});
+
+test("a verdict of impossible is carried on too, when you leave the goal as it was", async () => {
+  const { judge, prompt } = await carriedOn({
+    lastVerdict: leftVerdict({ verdict: "impossible", findings: "- Point 2 contradicts 3." }),
+  });
+  assert.equal(judge, "second-judge");
+  assert.match(prompt, /by second-judge, gave VERDICT: IMPOSSIBLE\. For each of its findings, say/);
+  assert.match(prompt, /The earlier check's findings:\n\n- Point 2 contradicts 3\./);
+});
+
+test("a goal edited since the earlier verdict leaves its findings out, but its judge is still asked first", async () => {
+  const { judge, prompt } = await carriedOn({
+    lastVerdict: leftVerdict({}, "A dark theme.\n\nDone when:\n- The toggle is saved."),
+  });
+  assert.equal(judge, "second-judge");
+  assert.doesNotMatch(prompt, /earlier check|isn't saved/);
+});
+
+test("GitHub giving the same goal other line endings isn't an edit", async () => {
+  const body = `Add a dark theme.\n\n## Goal\n\n${GOAL}\n`.replaceAll("\n", "\r\n");
+  const { prompt } = await carriedOn(
+    { lastVerdict: leftVerdict() },
+    { github: { issues: [{ number: 12, title: "Add dark mode", body, url: "https://x/12" }] } },
+  );
+  assert.match(prompt, /The earlier check's findings:\n\n- The toggle isn't saved\./);
+});
+
+test("an earlier judge that has since worked on the branch isn't asked, though its findings are passed on", async () => {
+  const { judge, prompt } = await carriedOn({
+    models: ["second-judge"],
+    builders: ["second-judge"],
+    lastVerdict: leftVerdict(),
+  });
+  assert.equal(judge, "other-model");
+  assert.match(prompt, /The earlier check's findings:\n\n- The toggle isn't saved\./);
+});
+
+test("a build saved with no verdict, or one that starts over, has its first goal check start cold", async () => {
+  const unsaved = await carriedOn({});
+  // Its branch is gone, so there's no earlier work to carry on from.
+  const startsOver = await carriedOn(
+    { lastVerdict: leftVerdict() },
+    { exec: (github) => github.exec },
+  );
+  for (const { judge, prompt } of [unsaved, startsOver]) {
+    assert.equal(judge, "other-model");
+    assert.doesNotMatch(prompt, /earlier check/);
+  }
+});
+
+test("a saved verdict keeps only the start of long findings", async () => {
+  const file = path.join(tempDir("autopilot-state-"), "autopilot.json");
+  const { run } = setup({
+    file,
+    config: { fixRounds: 0 },
+    reviews: [`VERDICT: NOT MET\n- The toggle isn't saved.\n${"- A minor point.\n".repeat(2_000)}`],
+  });
+  await run();
+  const saved = JSON.parse(readFileSync(file, "utf8")) as { builds: Build[] };
+  const findings = saved.builds[0]?.lastVerdict?.findings ?? "";
+  assert.match(findings, /^- The toggle isn't saved\./);
+  assert.equal(findings.length, 10_001, "10,000 characters and the mark that it was cut");
 });
 
 test("a build saved before builders were recorded has them worked out from its models, or isn't judged", async () => {

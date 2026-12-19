@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import {
   existsSync,
   mkdirSync,
@@ -15,6 +16,7 @@ import type { QuestionAdvice } from "./advice.ts";
 import { askable, askModels, backendModels, message, modelMaker, runAgentTurn } from "./agents.ts";
 import type { AgentRun } from "./agents.ts";
 import type { Alert, Alerts } from "./alerts.ts";
+import { EXEC_TIMEOUT_MS } from "./commands.ts";
 import type { Exec, RunCheck } from "./commands.ts";
 import { raiseEffort, sizeEffort } from "./effort.ts";
 import type { Engine } from "./engine.ts";
@@ -135,6 +137,12 @@ export interface Build {
    * issue waits to start until one can, rather than judging again only to stop the same way.
    */
   noJudge?: string | null;
+  /**
+   * The last verdict a model gave on its branch's work, earlier builds included, with the start of
+   * its findings: the next goal check is told it. Kept only while a build may still carry on from
+   * it, and never sent to the panel. `goalHash` says which goal it judged without keeping its text.
+   */
+  lastVerdict?: (Review & { goalHash: string }) | null;
   /**
    * An issue update still to make, kept until GitHub takes it: the label to set ("" clears every
    * autopilot label), then the comment. Each is null once done.
@@ -271,7 +279,7 @@ export interface AutopilotView {
 }
 
 /** A build as the panel shows it, with the tokens the ledger has for it. */
-export interface BuildEntry extends Build {
+export interface BuildEntry extends Omit<Build, "lastVerdict"> {
   /** Reported numbers only; null until a call of the build has been recorded. */
   tokens: TokenSummary | null;
 }
@@ -321,8 +329,6 @@ interface Run {
    * judged twice and a later check is told what changed since.
    */
   met: { diff: string; review: Review; sha: string } | null;
-  /** The last verdict a model gave, so the next check of the build is told what it found. */
-  last: Review | null;
   /**
    * What came of asking Copilot to review the pull request before it merges, for the build's
    * note; null until it has been asked, or found not to be worth asking. It's asked once a build.
@@ -384,6 +390,8 @@ const MAX_EARLIER_FINDINGS = 10_000;
 const COPILOT_WAIT_MS = 15 * 60_000;
 /** How often GitHub is asked whether Copilot's review is in. */
 const COPILOT_POLL_MS = 30_000;
+/** How far past that wait its last look may run, so that a look made as it ends can finish. */
+const COPILOT_OVERRUN_MS = 5_000;
 /** How long a repo whose last pull request got no Copilot review in time isn't asked again. */
 const COPILOT_QUIET_MS = 6 * 60 * 60_000;
 /** The GitHub App account Copilot's pull request reviews come from, as the REST API names it. */
@@ -549,6 +557,11 @@ export function nestHeadings(text: string, level: number): string {
 /** The issue's goal: what its first Goal section with anything in it says, or null. */
 export function goalOf(body: string): string | null {
   return goalSections(body.split(/\r?\n/)).find((section) => section.text)?.text ?? null;
+}
+
+/** Stands for a goal's text, so a saved verdict can tell whether the goal was edited since. */
+export function goalHash(goal: string): string {
+  return createHash("sha256").update(goal).digest("hex");
 }
 
 /** The issue's text without its Goal sections, which prompts give on their own. */
@@ -1078,7 +1091,7 @@ export function goalCheckPrompt(input: {
   diff: string;
   /** Changed files left out of the diff, which the judge is told about. */
   leftOut?: LeftOutFile[];
-  /** The last verdict on this build, met or not, whose findings the judge goes through again. */
+  /** The last verdict on this work, whose findings the judge goes through again. */
   previous?: Review | null;
   /**
    * The commit last judged to meet the goal, when the diff changed since, such as for Copilot's
@@ -1088,8 +1101,7 @@ export function goalCheckPrompt(input: {
 }): string {
   const { repo, issue, goal, checks, diff, leftOut = [], previous, metAt } = input;
   const background = withoutGoal(issue.body);
-  const earlier =
-    previous && (previous.verdict === "met" || previous.verdict === "unmet") ? previous : null;
+  const earlier = previous && previous.verdict !== "none" ? previous : null;
   return [
     `Check whether a pull request that an AI agent made meets its goal. The goal was agreed for GitHub issue #${issue.number} in ${repo}, and the issue is background.${checks.length ? ` The repo's checks (${quoted(checks)}) pass.` : ""}`,
     "",
@@ -1099,8 +1111,8 @@ export function goalCheckPrompt(input: {
     ...(earlier
       ? [
           "",
-          earlier.verdict === "met"
-            ? `An earlier check of this pull request, by ${earlier.reviewer ?? "another model"}, gave VERDICT: MET. For each of its findings, say whether it still holds.`
+          earlier.verdict !== "unmet"
+            ? `An earlier check of this pull request, by ${earlier.reviewer ?? "another model"}, gave VERDICT: ${earlier.verdict.toUpperCase()}. For each of its findings, say whether it still holds.`
             : `An earlier check of this pull request, by ${earlier.reviewer ?? "another model"}, gave VERDICT: NOT MET, and the agent was asked to fix what it found. For each of its findings, say whether it's met now.`,
           "Still judge every point of the goal against the whole diff, not only those findings. You may raise a finding the earlier check didn't, but only for a real bug or a point of the goal that isn't met.",
         ]
@@ -1466,6 +1478,10 @@ export class Autopilot {
         build.cleanup ||
         resumable(build),
     );
+    // Nothing is judged again after a verdict no build carries on from.
+    for (const build of this.saved.builds) {
+      if (!ACTIVE.includes(build.state) && !resumable(build)) delete build.lastVerdict;
+    }
     if (!this.deps.file) return;
     try {
       mkdirSync(path.dirname(this.deps.file), { recursive: true });
@@ -1561,7 +1577,9 @@ export class Autopilot {
     const rows = this.deps.ledger?.jobUsage(builds.map(buildJob)) ?? [];
     return builds.map((build) => {
       const job = buildJob(build);
-      return { ...build, tokens: summarize(rows.filter((row) => row.job === job)) };
+      const entry = { ...build, tokens: summarize(rows.filter((row) => row.job === job)) };
+      delete entry.lastVerdict;
+      return entry;
     });
   }
 
@@ -1868,7 +1886,8 @@ export class Autopilot {
   /** Turns down an issue whose ready label came from someone not allowed to start builds. */
   /**
    * A new record for the issue that keeps what the next build carries on from: the branch of
-   * the last build that left one to carry on from, why that build stopped, and who worked on it.
+   * the last build that left one to carry on from, why that build stopped, who worked on it, and
+   * the last verdict on it.
    */
   private fresh(info: RepoInfo, repo: AutopilotRepo, issue: Issue, now: number): Build {
     const build = this.blank(info, repo, issue, now);
@@ -1883,6 +1902,7 @@ export class Autopilot {
         handback: earlier.handback,
         models: [...earlier.models],
         builders: earlier.builders && [...earlier.builders],
+        lastVerdict: earlier.lastVerdict,
       });
     }
     return build;
@@ -2096,6 +2116,7 @@ export class Autopilot {
         Object.assign(build, {
           models: [],
           builders: [],
+          lastVerdict: null,
           prUrl: null,
           reuse: null,
           sessionId: null,
@@ -2137,7 +2158,6 @@ export class Autopilot {
         effort: null,
         round: 0,
         met: null,
-        last: null,
         copilot: null,
         ask: null,
         published: null,
@@ -2879,17 +2899,23 @@ export class Autopilot {
     }
   }
 
-  /** The id of Copilot's latest review of commit `sha` of the pull request, or null. */
+  /**
+   * The id of Copilot's latest review of commit `sha` of the pull request, or null. The look is
+   * cut off at `until`, when given.
+   */
   private async copilotReview(
     info: RepoInfo,
     number: string,
     sha: string,
     cwd: string,
+    until?: number,
   ): Promise<number | null> {
     const pages = JSON.parse(
       await this.gh(
         ["api", "--paginate", "--slurp", `repos/${info.name}/pulls/${number}/reviews?per_page=100`],
         cwd,
+        undefined,
+        this.timeLeft(until),
       ),
     ) as { id?: number; user?: { login?: string; type?: string }; commit_id?: string }[][];
     const reviews = pages
@@ -2906,7 +2932,8 @@ export class Autopilot {
   /**
    * Waits up to 15 minutes for the review Copilot was asked for, then returns its comments on
    * the code, minus any replies. No review in time leaves the repo unasked for a while, since
-   * Copilot may not review there at all. A failed look is tried again until the time is up.
+   * Copilot may not review there at all. A failed look is tried again until the time is up, and
+   * one still going then is cut off: that ends the wait, not the build.
    */
   private async copilotComments(
     info: RepoInfo,
@@ -2916,10 +2943,16 @@ export class Autopilot {
   ): Promise<{ comments: CopilotComment[]; note: string }> {
     const number = prNumber(prUrl);
     const deadline = this.now() + COPILOT_WAIT_MS;
+    const until = deadline + COPILOT_OVERRUN_MS;
+    let reviewed = false;
+    const look = async () => {
+      const review = await this.copilotReview(info, number, sha, cwd, until);
+      if (review === null) return null;
+      reviewed = true;
+      return this.copilotReviewComments(info, number, review, cwd, until);
+    };
     for (;;) {
-      const comments = await this.copilotReviewComments(info, number, sha, cwd).catch(
-        (error: unknown) => this.unlessStopping(error, null),
-      );
+      const comments = await look().catch((error: unknown) => this.unlessStopping(error, null));
       if (comments !== null) {
         const count = comments.length === 1 ? "a comment" : `${comments.length} comments`;
         const note = comments.length
@@ -2928,6 +2961,10 @@ export class Autopilot {
         return { comments, note };
       }
       if (this.now() >= deadline) {
+        if (reviewed) {
+          const note = "Copilot reviewed it, but its comments couldn't be read within 15 minutes.";
+          return { comments: [], note };
+        }
         this.copilotQuiet.set(info.name.toLowerCase(), this.now() + COPILOT_QUIET_MS);
         return { comments: [], note: "Copilot didn't review it within 15 minutes." };
       }
@@ -2962,18 +2999,14 @@ export class Autopilot {
     return true;
   }
 
-  /**
-   * The comments on the code in Copilot's review of commit `sha`, minus any replies, or null
-   * while there is no such review.
-   */
+  /** The comments on the code in Copilot's review, minus any replies, read before `until`. */
   private async copilotReviewComments(
     info: RepoInfo,
     number: string,
-    sha: string,
+    review: number,
     cwd: string,
-  ): Promise<CopilotComment[] | null> {
-    const review = await this.copilotReview(info, number, sha, cwd);
-    if (review === null) return null;
+    until: number,
+  ): Promise<CopilotComment[]> {
     const pages = JSON.parse(
       await this.gh(
         [
@@ -2983,6 +3016,8 @@ export class Autopilot {
           `repos/${info.name}/pulls/${number}/reviews/${review}/comments?per_page=100`,
         ],
         cwd,
+        undefined,
+        this.timeLeft(until),
       ),
     ) as { path?: string; line?: number | null; body?: string; in_reply_to_id?: unknown }[][];
     return pages
@@ -3313,7 +3348,6 @@ export class Autopilot {
       const fits = diff.length + since.diff.length <= MAX_REVIEW_DIFF;
       metAt = { sha: run.met.sha, changes: fits ? since.diff : null };
     }
-    const previous = run.last;
     const prompt = goalCheckPrompt({
       repo: info.name,
       issue,
@@ -3321,7 +3355,7 @@ export class Autopilot {
       checks,
       diff,
       leftOut,
-      previous,
+      previous: this.previousVerdict(build, goal),
       metAt,
     });
     const answer = await this.ask(prompt, {
@@ -3330,15 +3364,26 @@ export class Autopilot {
       avoid: new Set(build.builders),
       tag: buildTag(build, "goal check"),
       // Asked first, so a fix is judged by the model that asked for it when it's free.
-      ...(previous?.backend && { prefer: previous.backend }),
+      ...(build.lastVerdict?.backend && { prefer: build.lastVerdict.backend }),
     });
     if ("why" in answer) {
       return { ...none(answer.why), askAgain: true, ...(answer.blocked && { blocked: true }) };
     }
     const review: Review = { ...answer.result, reviewer: answer.label, backend: answer.backend };
-    run.last = review;
+    const findings = head(review.findings, MAX_EARLIER_FINDINGS);
+    this.update(build, { lastVerdict: { ...review, findings, goalHash: goalHash(goal) } });
     if (review.verdict === "met") run.met = { diff, review, sha };
     return review;
+  }
+
+  /**
+   * The last verdict on the branch's work, for its next goal check, or null when the goal was
+   * edited since: its findings may be on points that are gone, which a judge shown only the new
+   * goal can't tell from ones that still count.
+   */
+  private previousVerdict(build: Build, goal: string): Review | null {
+    const { lastVerdict } = build;
+    return lastVerdict?.goalHash === goalHash(goal) ? lastVerdict : null;
   }
 
   /**
@@ -3360,7 +3405,16 @@ export class Autopilot {
         `origin/${info.base}...refs/heads/${build.branch}`,
       );
       const checks = repo.checks;
-      const prompt = goalCheckPrompt({ repo: info.name, issue, goal, checks, diff, leftOut });
+      const previous = this.previousVerdict(build, goal);
+      const prompt = goalCheckPrompt({
+        repo: info.name,
+        issue,
+        goal,
+        checks,
+        diff,
+        leftOut,
+        previous,
+      });
       const picked = await askable(
         this.deps.engine,
         prompt,
@@ -3517,13 +3571,25 @@ export class Autopilot {
     return this.deps.exec("git", args, { cwd, env, ...(input !== undefined && { input }) });
   }
 
-  private gh(args: string[], cwd: string, input?: string): Promise<string> {
+  /**
+   * How long a command that has to end by `until` may run, never longer than any other may, so
+   * one that hangs early on leaves time to try again. Throws when no time is left.
+   */
+  private timeLeft(until?: number): number | undefined {
+    if (until === undefined) return undefined;
+    const left = until - this.now();
+    if (left <= 0) throw new Error("There was no time left to ask GitHub");
+    return Math.min(left, EXEC_TIMEOUT_MS);
+  }
+
+  /** Runs gh, for up to `timeoutMs` when given, or else as long as any command may run. */
+  private gh(args: string[], cwd: string, input?: string, timeoutMs?: number): Promise<string> {
     this.live();
     const env = {
       ...withoutSecrets(this.deps.env ?? process.env, { keepGithubTokens: true }),
       GH_PROMPT_DISABLED: "1",
       GH_NO_UPDATE_NOTIFIER: "1",
     };
-    return this.deps.exec("gh", args, { cwd, env, input });
+    return this.deps.exec("gh", args, { cwd, env, input, timeoutMs });
   }
 }

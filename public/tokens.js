@@ -68,20 +68,24 @@ export function stageLines(summary) {
 
 /**
  * The tokens as elements, made with `el(tag, className, text)`: the total, opening to a line per
- * stage when `withStages`, and how many calls reported nothing. Null when there is nothing to say.
+ * stage when it has a `fold`, and how many calls reported nothing. Null when there is nothing to
+ * say. `fold` is the breakdown's key in its panel, so a redraw can keep it open and focused.
  * @param {(tag: string, className?: string, text?: string) => HTMLElement} el
  * @param {TokenSummary | null} summary
- * @param {boolean} withStages
+ * @param {string | null} fold
  * @returns {HTMLElement | null}
  */
-export function tokensBlock(el, summary, withStages) {
+export function tokensBlock(el, summary, fold) {
   const text = tokensText(summary);
   const note = tokensNote(summary);
   if (!summary || (!text && !note)) return null;
   const block = el("div", "footnote build-tokens");
-  if (text && withStages && summary.stages.length) {
+  if (text && fold && summary.stages.length) {
     const details = el("details", "token-details");
-    details.append(el("summary", "", `Tokens: ${text}`));
+    details.dataset.fold = fold;
+    const total = el("summary", "", `Tokens: ${text}`);
+    total.dataset.focus = fold;
+    details.append(total);
     const list = el("ul", "token-stages");
     for (const { stage, text: counts } of stageLines(summary)) {
       const item = el("li");
