@@ -41,6 +41,7 @@ export function makeConfig(
   return {
     router: { decisionBackends, decisionTimeoutMs: 1000, reserve: 0.05, maxFallbacks: 3 },
     accounts: new Map(accounts.map((account) => [account.id, account])),
+    creditAccounts: new Set(),
     backends,
     mcpServers: [],
     workspaces: { roots: [] },

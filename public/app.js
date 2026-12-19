@@ -18,6 +18,8 @@ import {
   accountName,
   accountStatus,
   costGapNote,
+  creditBalanceLabel,
+  creditNote,
   credentialNote,
   hasPausedModel,
   isModelPaused,
@@ -116,14 +118,17 @@ function el(tag, className, text) {
   return node;
 }
 
+/** Tells the server a dashboard page is asking, so npm start can reuse it: see src/reuse-tab.ts. */
+const PAGE = { "x-switchboard-page": "1" };
+
 async function api(url, body, method, signal) {
   const options = body
     ? {
         method: method ?? "POST",
-        headers: { "content-type": "application/json" },
+        headers: { ...PAGE, "content-type": "application/json" },
         body: JSON.stringify(body),
       }
-    : { method: method ?? "GET" };
+    : { method: method ?? "GET", headers: PAGE };
   const response = await fetch(url, { ...options, signal });
   const data = await response.json().catch(() => ({}));
   if (!response.ok) throw new Error(data.error || `Request failed (${response.status})`);
@@ -273,7 +278,6 @@ const PROVIDER_WINDOWS = {
   "5h": "5-hour limit",
   week: "Weekly limit",
   month: "This month",
-  balance: "Credit balance, not used for routing",
 };
 
 function formatAmount(value, metric) {
@@ -303,8 +307,9 @@ function limitAmount(limit) {
 }
 
 /** A limit on one model says which, such as "GPT-5.3-Codex-Spark · 5-hour limit". */
-function limitWindow(limit, source, model) {
-  if (source !== "provider") {
+function limitWindow(limit, account, model) {
+  if (limit.window === "balance") return creditBalanceLabel(account);
+  if (account.source !== "provider") {
     return `${formatWindow(limit.window)}, your ${limit.metric === "usd" ? "budget" : "limit"}`;
   }
   const length = PROVIDER_WINDOWS[limit.window] ?? formatWindow(limit.window);
@@ -436,7 +441,7 @@ function accountRow(account, status) {
       el(
         "span",
         "",
-        limitWindow(limit, account.source, limitModelName(limit, status.backends, account.id)),
+        limitWindow(limit, account, limitModelName(limit, status.backends, account.id)),
       ),
     );
     // A balance has no total to measure against, so it gets no bar.
@@ -455,6 +460,8 @@ function accountRow(account, status) {
     if (note) line.append(el("div", "limit-note", note));
     row.append(line);
   }
+  const spending = creditNote(account);
+  if (spending) row.append(el("div", "cooldown", spending));
   if (account.cooldownUntil) {
     row.append(
       el(
@@ -763,6 +770,8 @@ function renderDecision(decision) {
     tags.append(el("span", "tag", text));
   }
   if (decision.private) tags.append(el("span", "tag", "private"));
+  const routed = decision.candidates.find((candidate) => candidate.id === decision.backend);
+  if (routed?.costClass === "credits") tags.append(el("span", "tag", "spending credits"));
   container.append(tags);
   if (decision.privateReasons.length) {
     container.append(
@@ -783,9 +792,12 @@ function renderDecision(decision) {
       el("span", "value", candidate.score.toFixed(2)),
       bar,
     );
-    const quota = candidate.quotaKnown
-      ? `${Math.round(candidate.headroom * 100)}% quota left`
-      : "usage not reported";
+    const quota =
+      candidate.costClass === "credits"
+        ? "plan used up, spending credits"
+        : candidate.quotaKnown
+          ? `${Math.round(candidate.headroom * 100)}% quota left`
+          : "usage not reported";
     const measured = benchmarkSummary(candidate.benchmark);
     row.title =
       `Estimated skill ${candidate.skill}/10, ${quota}, ${candidate.costClass}` +
@@ -869,7 +881,9 @@ function renderOverride() {
 }
 
 function showStatusError(error) {
-  $("composer-status").textContent = error.message;
+  const status = $("composer-status");
+  // A poll that keeps failing the same way isn't read out again each time.
+  if (status.textContent !== error.message) status.textContent = error.message;
 }
 
 function autopilotButton(text, label, focus, onClick) {
@@ -1940,7 +1954,7 @@ let reloading = null;
 /**
  * Fetches the session list and redraws the sidebar. With `onlyIfChanged`, as on the timed poll, an
  * unchanged list isn't redrawn, so a click or hover in progress on a row isn't interrupted. When
- * the open session moved on without this page, it is loaded again.
+ * the open session moved on without this page, it is loaded again. False when the request failed.
  */
 async function refreshSessions({ onlyIfChanged = false } = {}) {
   try {
@@ -1960,8 +1974,10 @@ async function refreshSessions({ onlyIfChanged = false } = {}) {
         reloading = null;
       });
     }
+    return true;
   } catch (error) {
     showStatusError(error);
+    return false;
   }
 }
 
@@ -2311,5 +2327,14 @@ refreshSessions().then(async () => {
   await epics.refresh();
   epics.open(id.slice("epic/".length));
 });
-// Keeps every session's status dot current, including runs started in another tab.
-setInterval(() => refreshSessions({ onlyIfChanged: true }), 3_000);
+/**
+ * Keeps every session's status dot current, including runs started in another tab. Without an
+ * answer it asks again sooner, so a server that starts again hears from this page within the 2
+ * seconds it waits before it opens a new tab (src/reuse-tab.ts). Each wait starts after an answer,
+ * not on an interval, which Chrome holds to once a minute in a tab hidden for 5 minutes.
+ */
+async function pollSessions() {
+  const answered = await refreshSessions({ onlyIfChanged: true });
+  setTimeout(pollSessions, answered ? 3_000 : 1_000);
+}
+setTimeout(pollSessions, 3_000);

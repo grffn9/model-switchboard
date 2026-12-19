@@ -23,6 +23,7 @@ interface SentRequest {
   /** Method and path, without the query, such as "POST /api/sessions". */
   key: string;
   body: unknown;
+  headers: Headers;
 }
 
 const IDLE_AUTOPILOT: AutopilotView = {
@@ -85,7 +86,8 @@ export interface DashboardOptions {
 export class Dashboard {
   readonly document: Document;
   readonly window: Window;
-  private readonly requests: SentRequest[] = [];
+  /** Every request the page made, oldest first. */
+  readonly requests: SentRequest[] = [];
   private readonly unstubbed: string[] = [];
   private readonly options: DashboardOptions;
   /** What the page asked with confirm(), oldest first. */
@@ -105,7 +107,7 @@ export class Dashboard {
     const { pathname } = new URL(url, this.window.location.href);
     const key = `${init.method ?? "GET"} ${pathname}`;
     const body: unknown = typeof init.body === "string" ? JSON.parse(init.body) : undefined;
-    this.requests.push({ key, body });
+    this.requests.push({ key, body, headers: new Headers(init.headers) });
     const route = this.options.routes?.[key] ?? this.pageRoute(key);
     if (!route) {
       this.unstubbed.push(key);
@@ -295,7 +297,7 @@ export async function openDashboard(t: TestContext, options: DashboardOptions): 
     (name) => [name, Object.getOwnPropertyDescriptor(globalThis, name)] as const,
   );
   // app.js polls from the moment it loads. Mocked, the polls never fire or keep the test alive.
-  mock.timers.enable({ apis: ["setInterval"] });
+  mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
   t.after(async () => {
     // Whatever the page is still doing needs the globals, so it finishes before they go.
     await page.settled().finally(async () => {
