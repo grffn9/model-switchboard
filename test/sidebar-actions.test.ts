@@ -4,7 +4,14 @@
 import assert from "node:assert/strict";
 import { mock, test } from "node:test";
 import type { Session } from "../src/sessions.ts";
-import { type Dashboard, openDashboard, type Status } from "./dashboard.ts";
+import {
+  assertDifferentElement,
+  assertFocused,
+  assertSameElement,
+  type Dashboard,
+  openDashboard,
+  type Status,
+} from "./dashboard.ts";
 
 const status: Status = {
   now: 0,
@@ -38,14 +45,6 @@ function threeSessions(): Session[] {
     makeSession("s2", "Plan a trip"),
     makeSession("s3", "Fix the build"),
   ];
-}
-
-/**
- * Whether two values are the same element. Compared as a boolean, since a failed assert.equal on
- * two elements has the test reporter walk the whole page.
- */
-function same(actual: unknown, expected: unknown, message: string) {
-  assert.ok(actual === expected, message);
 }
 
 const item = (page: Dashboard, id: string) =>
@@ -161,7 +160,7 @@ test("Select deletes the ticked sessions together once you confirm, and nothing 
   assert.deepEqual(page.posted("/api/sessions/delete"), [{ ids: ["s1", "s3"] }]);
   assert.deepEqual(titles(page), ["Plan a trip"]);
   assert.equal(page.get("#select-bar").hidden, true);
-  same(page.document.activeElement, page.get("#select-sessions"), "focus is on Select");
+  assertFocused(page, page.get("#select-sessions"), "focus is on Select");
 });
 
 test("a running session can't be ticked or deleted", async (t) => {
@@ -230,9 +229,9 @@ async function renameSecond(t: Parameters<typeof openDashboard>[0]) {
   row(page, "s2").focus();
   page.press(row(page, "s2"), "F2");
   const input = page.get<HTMLInputElement>("#session-list input.session-rename");
-  same(input.parentElement, item(page, "s2"), "the field is in the session's item");
+  assertSameElement(input.parentElement, item(page, "s2"), "the field is in the session's item");
   assert.equal(input.value, "Plan a trip");
-  same(page.document.activeElement, input, "focus is in the field");
+  assertFocused(page, input, "focus is in the field");
   input.value = "  Plan   a  holiday ";
   return { page, input };
 }
@@ -244,7 +243,7 @@ test("renaming saves the new title on Enter", async (t) => {
   assert.deepEqual(page.posted("/api/sessions/s2/rename"), [{ title: "Plan a holiday" }]);
   assert.deepEqual(titles(page), ["Sort a list", "Plan a holiday", "Fix the build"]);
   assert.equal(page.all("#session-list input.session-rename").length, 0);
-  same(page.document.activeElement, row(page, "s2"), "focus is back on the row");
+  assertFocused(page, row(page, "s2"), "focus is back on the row");
 });
 
 test("renaming saves the new title on leaving the field", async (t) => {
@@ -254,7 +253,7 @@ test("renaming saves the new title on leaving the field", async (t) => {
   assert.deepEqual(page.posted("/api/sessions/s2/rename"), [{ title: "Plan a holiday" }]);
   assert.deepEqual(titles(page), ["Sort a list", "Plan a holiday", "Fix the build"]);
   assert.equal(page.all("#session-list input.session-rename").length, 0);
-  same(page.document.activeElement, page.get("#prompt"), "focus stays where it went");
+  assertFocused(page, page.get("#prompt"), "focus stays where it went");
 });
 
 test("Escape cancels a rename, and leaves the title as it was", async (t) => {
@@ -264,7 +263,7 @@ test("Escape cancels a rename, and leaves the title as it was", async (t) => {
   assert.deepEqual(page.posted("/api/sessions/s2/rename"), []);
   assert.deepEqual(titles(page), ["Sort a list", "Plan a trip", "Fix the build"]);
   assert.equal(page.all("#session-list input.session-rename").length, 0);
-  same(page.document.activeElement, row(page, "s2"), "focus is back on the row");
+  assertFocused(page, row(page, "s2"), "focus is back on the row");
 });
 
 test("Archive and Restore in the right-click menu post to the session it was opened on", async (t) => {
@@ -328,7 +327,7 @@ test("the timed poll redraws the list when a session changes, and leaves it alon
   mock.timers.tick(3_000);
   await page.settled();
   assert.equal(polls, loaded + 1, "the poll asked for the list");
-  same(row(page, "s2"), drawn, "the row wasn't redrawn");
+  assertSameElement(row(page, "s2"), drawn, "the row wasn't redrawn");
 
   const [, second] = sessions;
   assert.ok(second);
@@ -336,7 +335,7 @@ test("the timed poll redraws the list when a session changes, and leaves it alon
   mock.timers.tick(3_000);
   await page.settled();
   assert.equal(polls, loaded + 2);
-  assert.ok(row(page, "s2") !== drawn, "the row was redrawn");
+  assertDifferentElement(row(page, "s2"), drawn, "the row was redrawn");
   assert.deepEqual(titles(page), ["Sort a list", "Plan a holiday", "Fix the build"]);
   assert.equal(page.get(".dot", row(page, "s2")).getAttribute("aria-label"), "Running");
 });
