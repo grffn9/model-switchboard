@@ -82,7 +82,7 @@ The Codex card shows percent used of each plan window and your credit balance. R
 
 Some Codex models also have a limit of their own, which the card lists under the model's name. When one is used up, only that model is skipped and Codex's other models stay routable; a "usage limit for {model}" error from the CLI likewise pauses only that model, not the whole account.
 
-Every model Codex lists for a ChatGPT Pro sign-in and runs is configured, from low to max effort. Codex also lists GPT-5.5 but rejects it for a ChatGPT sign-in, so it is left out. On a plan without some of these models, one the plan lacks is skipped for 6 hours the first time it fails, and the prompt moves on to the next best. Codex's `ultra` effort, which hands work to subagents, is left out, and runs use the standard speed tier, since Fast spends credits twice as fast.
+Every model Codex lists for a ChatGPT Pro sign-in and runs is configured, from low to max effort. GPT-5.6 Sol and GPT-5.6 Terra are left out: Codex no longer lists them and retires them on December 23, 2026. On a plan without some of these models, one the plan lacks is skipped for 6 hours the first time it fails, and the prompt moves on to the next best. Codex's `ultra` effort, which hands work to subagents, is left out, and runs use the standard speed tier, since Fast spends credits twice as fast.
 
 ### Claude API: key or `ant` sign-in
 
