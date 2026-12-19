@@ -186,7 +186,8 @@ export function visibleSessions(sessions, query, archived, collapsed) {
 }
 
 /**
- * The ids Select all picks: every session given except running ones, which can't be deleted.
+ * The ids Select all picks: every session given except running ones, which can't be archived or
+ * deleted.
  * @param {{ id: string, status: string }[]} sessions
  * @returns {string[]}
  */
@@ -196,7 +197,7 @@ export function selectableIds(sessions) {
 
 /**
  * What is left of a selection once the list changes: only ids still among `shown` and not
- * running, so a delete never reaches a session you can't see or one that started a run.
+ * running, so an action never reaches a session you can't see or one that started a run.
  * @param {string[]} selected
  * @param {{ id: string, status: string }[]} shown
  * @returns {string[]}
@@ -204,6 +205,28 @@ export function selectableIds(sessions) {
 export function keepSelected(selected, shown) {
   const allowed = new Set(selectableIds(shown));
   return selected.filter((id) => allowed.has(id));
+}
+
+/**
+ * The selection after Shift-clicking a row: what was ticked, plus every selectable row from the
+ * last one ticked that is still shown to this one, in either direction. It only ever ticks. With
+ * nothing ticked it is just this row, and a running row changes nothing. The row picked goes last,
+ * so the next range starts from it.
+ * @template {{ id: string, status: string, folder: string | null, group?: string }} T
+ * @param {T[]} shown The sessions on screen, as visibleSessions lists them.
+ * @param {string[]} selected Ticked ids, the latest last.
+ * @param {string} id The row picked.
+ * @returns {string[]}
+ */
+export function selectRange(shown, selected, id) {
+  // The list groups sessions by folder, so its rows aren't in the order the server sends them.
+  const rows = selectableIds(groupSessions(shown).flatMap((group) => group.list));
+  const to = rows.indexOf(id);
+  if (to === -1) return selected;
+  const kept = selected.filter((ticked) => rows.includes(ticked));
+  const from = rows.indexOf(kept.at(-1) ?? id);
+  const range = from <= to ? rows.slice(from, to + 1) : rows.slice(to, from + 1).reverse();
+  return [...kept.filter((ticked) => !range.includes(ticked)), ...range];
 }
 
 /**
