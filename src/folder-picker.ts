@@ -5,6 +5,7 @@ import { hasScreen, launcherEnv } from "./open-browser.ts";
 type Env = Record<string, string | undefined>;
 
 const TITLE = "Choose a folder to work in";
+const NO_SCREEN = "There is no screen here to show a folder picker on. Enter the path instead.";
 
 /** Why no folder came back. `unavailable` means this machine has no picker to show. */
 export class FolderPickerError extends Error {
@@ -30,6 +31,8 @@ interface Picker {
   command: string;
   args: string[];
   env?: Record<string, string>;
+  /** True when the system doesn't come with it, so it may not be installed. */
+  optional?: boolean;
   /** True when the exit means the user closed the picker without choosing. */
   cancelled(code: number | null, stderr: string): boolean;
   /** The folder from what the picker printed. */
@@ -49,10 +52,7 @@ export async function pickFolder(options: PickFolderOptions = {}): Promise<strin
     spawn = nodeSpawn,
   } = options;
   if (!canPickFolder(platform, env)) {
-    throw new FolderPickerError(
-      "There is no screen here to show a folder picker on. Enter the path instead.",
-      true,
-    );
+    throw new FolderPickerError(NO_SCREEN, true);
   }
   const { pickers, missing } = pickersFor(platform, env, start);
   for (const picker of pickers) {
@@ -102,7 +102,7 @@ function pickersFor(
           command: "osascript",
           // Arguments after the script reach its run handler as data.
           args: [...MAC_SCRIPT.flatMap((line) => ["-e", line]), ...(start ? [start] : [])],
-          cancelled: (code, stderr) => code === 1 && stderr.includes("-128"),
+          cancelled: (code, stderr) => code === 1 && stderr.includes("(-128)"),
           // POSIX paths of folders end in a slash.
           clean: (stdout) => stdout.replace(/\/+$/, "") || "/",
         },
@@ -118,12 +118,14 @@ function pickersFor(
       `--title=${TITLE}`,
       ...(start ? [`--filename=${start.endsWith("/") ? start : `${start}/`}`] : []),
     ],
+    optional: true,
     cancelled: (code) => code === 1,
     clean: plain,
   };
   const kdialog: Picker = {
     command: "kdialog",
     args: ["--title", TITLE, "--getexistingdirectory", ...(start ? [start] : [])],
+    optional: true,
     cancelled: (code) => code === 1,
     clean: plain,
   };
@@ -171,7 +173,8 @@ function run(
     };
     child.on("error", (error: NodeJS.ErrnoException) =>
       settle(() =>
-        error.code === "ENOENT"
+        // Linux answers EACCES for a missing program when a folder on PATH can't be searched.
+        error.code === "ENOENT" || (picker.optional && error.code === "EACCES")
           ? resolve(MISSING)
           : reject(new FolderPickerError(`The folder picker could not start: ${error.message}`)),
       ),
@@ -186,6 +189,10 @@ function run(
         if (out.charCodeAt(0) === 0xfeff) out = out.slice(1);
         const err = Buffer.concat(stderr).toString("utf8");
         if (code === 0) return resolve(out ? picker.clean(out) : null);
+        // GTK exits with 1 here, the same as for Cancel, and Qt is stopped by a signal.
+        if (/(open|connect to) display/i.test(err)) {
+          return reject(new FolderPickerError(NO_SCREEN, true));
+        }
         if (picker.cancelled(code, err)) return resolve(null);
         const reason =
           err
@@ -198,10 +205,27 @@ function run(
   });
 }
 
+/**
+ * The server runs in the background, so osascript brings itself forward through AppKit first.
+ * Without that, or with `tell me to activate`, the browser keeps the keyboard and Escape never
+ * reaches the dialog. AppKit needs no Automation permission, as activating another app would, and
+ * if it fails the dialog still opens.
+ */
 const MAC_SCRIPT = [
+  'use framework "AppKit"',
+  "use scripting additions",
   "on run argv",
-  `if (count of argv) is 0 then return POSIX path of (choose folder with prompt "${TITLE}")`,
-  `return POSIX path of (choose folder with prompt "${TITLE}" default location (POSIX file (item 1 of argv)))`,
+  "try",
+  "current application's NSApplication's sharedApplication()'s activateIgnoringOtherApps:true",
+  "end try",
+  // With AppKit loaded, a start folder that isn't an alias is ignored. With none, or one that is
+  // gone, the picker opens in its usual place.
+  "try",
+  "set start to (POSIX file (item 1 of argv)) as alias",
+  "on error",
+  `return POSIX path of (choose folder with prompt "${TITLE}")`,
+  "end try",
+  `return POSIX path of (choose folder with prompt "${TITLE}" default location start)`,
   "end run",
 ];
 
