@@ -11,10 +11,18 @@ import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { withoutSecrets } from "model-backends";
 import type { UsageLedger } from "model-backends";
-import { advicePrompt, parseAdvice } from "./advice.ts";
+import { ADVICE_SCHEMA, advicePrompt, parseAdvice } from "./advice.ts";
 import type { QuestionAdvice } from "./advice.ts";
-import { askable, askModels, backendModels, message, modelMaker, runAgentTurn } from "./agents.ts";
-import type { AgentRun } from "./agents.ts";
+import {
+  ASK_EFFORT,
+  askable,
+  askModels,
+  backendModels,
+  message,
+  modelMaker,
+  runAgentTurn,
+} from "./agents.ts";
+import type { AgentRun, Schema } from "./agents.ts";
 import type { Alert, Alerts } from "./alerts.ts";
 import { EXEC_TIMEOUT_MS } from "./commands.ts";
 import type { Exec, RunCheck } from "./commands.ts";
@@ -2017,6 +2025,7 @@ export class Autopilot {
         {
           accept: (text) => cleanDraft(text) || null,
           noAnswer: "no model gave a draft",
+          effort: ASK_EFFORT.youReview,
           tag: buildTag(build, "goal draft"),
         },
       );
@@ -3151,6 +3160,8 @@ export class Autopilot {
         {
           accept: parseAdvice,
           noAnswer: "no model laid out options",
+          effort: ASK_EFFORT.youReview,
+          replySchema: ADVICE_SCHEMA,
           tag: buildTag(build, "advice"),
         },
       );
@@ -3344,6 +3355,7 @@ export class Autopilot {
     const answer = await this.ask(prompt, {
       accept: parseVerdict,
       noAnswer: "no model that didn't build it gave a verdict",
+      effort: ASK_EFFORT.decides,
       avoid: new Set(build.builders),
       tag: buildTag(build, "goal check"),
       // Asked first, so a fix is judged by the model that asked for it when it's free.
@@ -3428,6 +3440,8 @@ export class Autopilot {
     options: {
       accept: (text: string) => T | null;
       noAnswer: string;
+      effort: Effort;
+      replySchema?: Schema;
       avoid?: Set<string>;
       tag: CallTag;
       prefer?: string;

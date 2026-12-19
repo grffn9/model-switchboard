@@ -3,7 +3,7 @@
  * model recommends, with why. Used for an app's charter questions and for the goals autopilot
  * hands back to you, so both read the same way.
  */
-import { jsonIn } from "./agents.ts";
+import { jsonIn, objectSchema } from "./agents.ts";
 
 export const NO_HARM =
   "Never plan anything that needs money spent, an account or API key created, anything deployed or published, or a legal decision: ask the author instead.";
@@ -149,6 +149,17 @@ function handbackPrompt(input: Handback): string {
 export function advicePrompt(input: CharterQuestion | { handback: Handback }): string {
   return "handback" in input ? handbackPrompt(input.handback) : charterPrompt(input);
 }
+
+/** The reply `advicePrompt` asks for, as `parseAdvice` reads it. */
+export const ADVICE_SCHEMA = objectSchema({
+  decision: { type: "string" },
+  options: {
+    type: "array",
+    items: objectSchema({ label: { type: "string" }, detail: { type: "string" } }),
+  },
+  recommended: { type: "integer" },
+  why: { type: "string" },
+});
 
 /** The choice a model laid out, or null when the reply isn't one: fewer than two options, say. */
 export function parseAdvice(text: string): Omit<QuestionAdvice, "by"> | null {
