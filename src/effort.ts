@@ -11,9 +11,10 @@ const FIX_CEILING = EFFORTS.indexOf("xhigh");
 
 /**
  * Roughly how many tokens a reply takes at each level, next to medium. These are fixed weights
- * for scoring, not measurements, so they are never shown as usage.
+ * for scoring, not measurements, so they are never shown as usage. `npm run efforts` sets them
+ * beside what real calls wrote.
  */
-const TOKENS: Record<Effort, number> = {
+export const TOKENS: Record<Effort, number> = {
   none: 0.4,
   minimal: 0.45,
   low: 0.5,
