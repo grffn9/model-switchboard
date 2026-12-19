@@ -78,7 +78,7 @@ export interface AppGoal {
   issue: number;
   title: string;
   url: string;
-  /** How big the planner said it is, which sets the effort its build starts at. */
+  /** How big its plan or last rewrite said it is, which sets the effort its build starts at. */
   size?: GoalSize;
   /** Builds and rewrites so far, toward the goal tries the config allows. */
   tries: number;
@@ -609,6 +609,20 @@ export function readAppFile(folder: string): { checks: string[]; acceptance: str
   return { checks: checks as string[], acceptance };
 }
 
+/** A goal's size in a reply, as plans and rewrites are asked for it. `goalSize` reads it. */
+const SIZE_FIELD = '"size": "small" | "medium" | "large"';
+/** The same field in their schemas. */
+const SIZE_SCHEMA: Schema = { type: "string", enum: [...GOAL_SIZES] };
+/** How a model is told to size a goal, when planning or rewriting one. */
+const SIZE_GUIDE =
+  '- "size": how much work the goal is for the agent that builds it, which sets how hard it thinks: "small" for a change to one or two files with an obvious approach, such as a fix or a small addition; "medium" for a feature across a few files; "large" for work that needs design, such as a new subsystem or a change across many files. Size it by the work, not by how much it matters. A goal sized too small costs a fix round, so size up when unsure.';
+
+/** The size a reply gives a goal, or undefined when it gives none or one that isn't known. */
+function goalSize(value: unknown): GoalSize | undefined {
+  const text = typeof value === "string" ? value.trim().toLowerCase() : "";
+  return GOAL_SIZES.find((size) => size === text);
+}
+
 /** What the planner is asked: the next goals toward the charter, and any questions for you. */
 export function planPrompt(input: {
   name: string;
@@ -677,10 +691,10 @@ export function planPrompt(input: {
         ]
       : []),
     ...(ahead > 0 ? queueLines(room, ahead, queued, input.why) : []),
-    `Reply with only a JSON object: {"goals": [{"title": "...", "goal": "...", "size": "small" | "medium" | "large", "files": [{"path": "..."}, {"path": "...", "new": true}]}],${ahead > 0 ? ' "queue": [{"title": "...", "goal": "...", "size": "...", "files": [{"path": "..."}], "needs": ["#12", 1]}],' : ""} "questions": ["..."]}, with ${room > 1 ? "the most useful goal first" : "one goal in the list"}.`,
+    `Reply with only a JSON object: {"goals": [{"title": "...", "goal": "...", ${SIZE_FIELD}, "files": [{"path": "..."}, {"path": "...", "new": true}]}],${ahead > 0 ? ' "queue": [{"title": "...", "goal": "...", "size": "...", "files": [{"path": "..."}], "needs": ["#12", 1]}],' : ""} "questions": ["..."]}, with ${room > 1 ? "the most useful goal first" : "one goal in the list"}.`,
     '- "title": the issue title, in the imperative, under 80 characters.',
     '- "goal": Markdown with one sentence on the end state, then "Done when:" and 2 to 7 points a reviewer can confirm from the diff and the check results, then "Out of scope:".',
-    '- "size": how much work the goal is for the agent that builds it, which sets how hard it thinks: "small" for a change to one or two files with an obvious approach, such as a fix or a small addition; "medium" for a feature across a few files; "large" for work that needs design, such as a new subsystem or a change across many files. Size it by the work, not by how much it matters. A goal sized too small costs a fix round, so size up when unsure.',
+    SIZE_GUIDE,
     `- "files": up to ${MAX_START_FILES} paths from the list above that a build of the goal should read or change first, most important first, so it needn't search the repo for them. Name a file the goal should add by the path it should have, with "new": true. It's a starting point for the build, not part of the goal.`,
     ...(ahead > 0
       ? [
@@ -710,7 +724,7 @@ export function planSchema(input: { ahead: number; queued: number }): Schema {
   const goal = {
     title: text,
     goal: text,
-    size: { type: "string", enum: [...GOAL_SIZES] },
+    size: SIZE_SCHEMA,
     files: {
       type: "array",
       items: objectSchema({ path: text, new: { type: "boolean" } }),
@@ -817,8 +831,8 @@ function planGoals(listed: unknown[]): PlanGoal[] {
     };
     if (!picked.title || !picked.text) return [];
     // A size it doesn't know is left out, and the build sizes the goal itself.
-    const sized = typeof size === "string" ? size.trim().toLowerCase() : "";
-    if (GOAL_SIZES.includes(sized as GoalSize)) picked.size = sized as GoalSize;
+    const sized = goalSize(size);
+    if (sized) picked.size = sized;
     const start = plannedFiles(files);
     return [{ ...picked, ...(start.length && { files: start }), ...withNeeds }];
   });
@@ -913,18 +927,29 @@ export function rewritePrompt(input: {
     "",
     `If the charter settles what's needed, rewrite the goal so a build can meet it: settle what was unclear, narrow it, or drop the points that can't be met in one pull request, which a later goal can take. Keep one sentence on the end state, "Done when:" with 2 to 7 points a reviewer can confirm from the diff and the check results, and "Out of scope:". ${NO_HARM} If only the charter's author can decide, ask them instead.`,
     "",
-    'Reply with only a JSON object: {"goal": "..."} or {"question": "..."}.',
+    `Reply with only a JSON object: {"goal": "...", ${SIZE_FIELD}} or {"question": "..."}. Size the goal as you rewrote it.`,
+    SIZE_GUIDE,
   ].join("\n");
 }
 
 /**
+ * The reply to a rewrite: the new goal, with its size when the model gave one that is known, or a
+ * question for you.
+ */
+export type Rewrite = { goal: string; size?: GoalSize } | { question: string };
+
+/**
  * The reply `rewritePrompt` asks for, as `parseRewrite` reads it. Providers take no union at the
- * top, so the one of the two that isn't given is null.
+ * top, so what isn't given is null: the question, or the goal and its size.
  */
 export const REWRITE_SCHEMA = objectSchema({
   goal: {
     ...nullable({ type: "string" }),
     description: "The rewritten goal, or null to ask the author",
+  },
+  size: {
+    ...nullable(SIZE_SCHEMA),
+    description: "How big the rewritten goal is, or null to ask the author",
   },
   question: {
     ...nullable({ type: "string" }),
@@ -933,9 +958,12 @@ export const REWRITE_SCHEMA = objectSchema({
 });
 
 /** The rewritten goal, or the question for you, or null when the reply has neither. */
-export function parseRewrite(text: string): { goal: string } | { question: string } | null {
+export function parseRewrite(text: string): Rewrite | null {
   const data = jsonIn(text);
-  if (typeof data?.goal === "string" && data.goal.trim()) return { goal: data.goal.trim() };
+  if (typeof data?.goal === "string" && data.goal.trim()) {
+    const size = goalSize(data.size);
+    return { goal: data.goal.trim(), ...(size && { size }) };
+  }
   if (typeof data?.question === "string" && data.question.trim()) {
     return { question: data.question.trim() };
   }
@@ -3330,6 +3358,8 @@ export class Orchestrator {
       app.folder,
       replaceGoal(body, cleanDraft(answer.result.goal)),
     );
+    // Without a new size, it keeps the one it had.
+    if (answer.result.size) goal.size = answer.result.size;
     goal.tries += 1;
     goal.handback = null;
     goal.answered = false;
