@@ -364,10 +364,16 @@ test("Rerun posts the model and effort picked, and hides the form while it runs"
   assert.equal(page.get("#override").hidden, true);
 });
 
-test("a prompt that had attachments shows the rerun form disabled, and says why", async (t) => {
+test("a prompt with attachments can be rerun until the server drops them, then says why not", async (t) => {
   const asked = { ...question, attachments: ["list.png"] };
-  const session = makeSession({ messages: [asked, answer], decision });
+  const session = makeSession({ messages: [asked, answer], decision, attachmentsKept: true });
   const page = await openDashboard(t, { status, sessions: [session], hash: "s1" });
+  assert.equal(overrideForm(page).submit.disabled, false);
+
+  // As after a restart: nothing else about the session changes, and the next poll shows it.
+  delete session.attachmentsKept;
+  mock.timers.tick(3_000);
+  await page.settled();
   assert.equal(page.get("#override").hidden, false);
   const { form, model, effort, submit } = overrideForm(page);
   assert.deepEqual([model.disabled, effort.disabled, submit.disabled], [true, true, true]);
