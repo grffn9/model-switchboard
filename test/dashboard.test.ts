@@ -480,6 +480,38 @@ test("the Codex card names the plan OpenAI reports, and no plan before it's read
   );
 });
 
+test("Copilot and Claude cards name the plan their provider reports, and none before it's read", async (t) => {
+  const copilot = { ...account("ghcp", "GitHub Copilot"), liveSource: "copilot" as const };
+  const claude = { ...account("claude", "Claude"), liveSource: "claude" as const };
+  const read = { source: "provider" as const, checkedAt: Date.now() };
+  const page = await openDashboard(t, {
+    status: {
+      ...status,
+      accounts: [
+        { ...copilot, ...read, plan: "individual_pro" },
+        { ...claude, ...read, plan: "max" },
+        { ...claude, ...read, id: "claude-new", plan: "max_ultra" },
+        { ...copilot, id: "ghcp-unread" },
+      ],
+      backends: [
+        backend("gpt", "Copilot · GPT-6.2 Sol", "ghcp", []),
+        backend("opus", "Claude · Opus 5.5", "claude", []),
+        backend("fable", "Claude · Fable 5.2", "claude-new", []),
+        backend("luna", "Copilot · GPT-6 Luna", "ghcp-unread", []),
+      ],
+    },
+  });
+  assert.deepEqual(
+    page.all("#usage .account .label").map((label) => label.textContent),
+    [
+      "GitHub Copilot · Pro+ plan",
+      "Claude · Max plan",
+      "Claude · max_ultra plan",
+      "GitHub Copilot",
+    ],
+  );
+});
+
 test("Resume clears one model's pause, or all of an account's, and keeps keyboard focus", async (t) => {
   const paused = {
     ready: false,
@@ -528,6 +560,32 @@ test("Resume clears one model's pause, or all of an account's, and keeps keyboar
   assert.deepEqual(page.posted("/api/accounts/claude/cooldown"), [{ minutes: null }]);
   assert.equal(page.all('[aria-label^="Resume"]', page.get("#backends")).length, 0);
   assert.equal(page.all(resumeAll).length, 0);
+});
+
+test("an account says when the first of its models' pauses ends, until a model is ready", async (t) => {
+  const pausedFor = (minutes: number) => ({
+    ready: false,
+    reason: "Provider limit reached",
+    pausedUntil: Date.now() + minutes * 60_000,
+  });
+  const [opus, haiku, gpt] = status.backends as [StatusBackend, StatusBackend, StatusBackend];
+  const live = {
+    ...status,
+    backends: [{ ...opus, ...pausedFor(180) }, { ...haiku, ...pausedFor(30) }, gpt],
+  };
+  const page = await openDashboard(t, { status: live });
+  const row = () => page.get('#usage .account[data-account="claude"]');
+  const note = "No model is ready. The first pause ends in 30 min.";
+  assert.equal(page.get(".status", row()).textContent, "Models paused");
+  assert.ok(row().textContent?.includes(note), "the row says when the first pause ends");
+  const other = page.get('#usage .account[data-account="openai"]');
+  assert.equal(page.get(".status", other).textContent, "Available");
+
+  live.backends = [{ ...opus, ...pausedFor(180) }, haiku, gpt];
+  mock.timers.tick(10_000);
+  await page.settled();
+  assert.equal(page.get(".status", row()).textContent, "Available");
+  assert.ok(!row().textContent?.includes("No model is ready"));
 });
 
 /** Two Copilot accounts read from GitHub: one with usage left, and one used up. */
