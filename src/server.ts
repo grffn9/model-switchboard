@@ -306,8 +306,12 @@ export function createServer(
           name: String(body.name ?? ""),
           location: String(body.location ?? ""),
           args: typeof body.args === "string" ? body.args : "",
+          env: body.env,
         }),
       );
+    }
+    if (key === "POST /api/setup/mcp/found") {
+      return sendJson(res, 200, await setup.addFoundServer((await readJson(req)).id));
     }
     const server = url.match(/^\/api\/setup\/mcp\/([\w-]+)$/);
     if (server && req.method === "DELETE") {

@@ -7,6 +7,9 @@ import type { AppEntry } from "../src/orchestrator.ts";
 import type { Session, StoredMessage } from "../src/sessions.ts";
 import type { Candidate, Decision } from "../src/types.ts";
 import {
+  assertDifferentElement,
+  assertFocused,
+  assertSameElement,
   type Dashboard,
   openDashboard,
   RunStream,
@@ -364,10 +367,16 @@ test("Rerun posts the model and effort picked, and hides the form while it runs"
   assert.equal(page.get("#override").hidden, true);
 });
 
-test("a prompt that had attachments shows the rerun form disabled, and says why", async (t) => {
+test("a prompt with attachments can be rerun until the server drops them, then says why not", async (t) => {
   const asked = { ...question, attachments: ["list.png"] };
-  const session = makeSession({ messages: [asked, answer], decision });
+  const session = makeSession({ messages: [asked, answer], decision, attachmentsKept: true });
   const page = await openDashboard(t, { status, sessions: [session], hash: "s1" });
+  assert.equal(overrideForm(page).submit.disabled, false);
+
+  // As after a restart: nothing else about the session changes, and the next poll shows it.
+  delete session.attachmentsKept;
+  mock.timers.tick(3_000);
+  await page.settled();
   assert.equal(page.get("#override").hidden, false);
   const { form, model, effort, submit } = overrideForm(page);
   assert.deepEqual([model.disabled, effort.disabled, submit.disabled], [true, true, true]);
@@ -395,7 +404,7 @@ test("an answer a rerun replaced is folded away above the one that replaced it",
   assert.equal(more.length, 0);
 
   const fold = page.get<HTMLDetailsElement>("details.replaced");
-  assert.equal(fold.parentElement, old);
+  assertSameElement(fold.parentElement, old, "the fold is in the old answer");
   assert.equal(old.childElementCount, 1, "nothing of the old answer is outside the fold");
   assert.equal(fold.open, false);
   assert.equal(page.get("summary", fold).textContent, "Replaced: Opus · High effort");
@@ -471,6 +480,38 @@ test("the Codex card names the plan OpenAI reports, and no plan before it's read
   );
 });
 
+test("Copilot and Claude cards name the plan their provider reports, and none before it's read", async (t) => {
+  const copilot = { ...account("ghcp", "GitHub Copilot"), liveSource: "copilot" as const };
+  const claude = { ...account("claude", "Claude"), liveSource: "claude" as const };
+  const read = { source: "provider" as const, checkedAt: Date.now() };
+  const page = await openDashboard(t, {
+    status: {
+      ...status,
+      accounts: [
+        { ...copilot, ...read, plan: "individual_pro" },
+        { ...claude, ...read, plan: "max" },
+        { ...claude, ...read, id: "claude-new", plan: "max_ultra" },
+        { ...copilot, id: "ghcp-unread" },
+      ],
+      backends: [
+        backend("gpt", "Copilot · GPT-6.2 Sol", "ghcp", []),
+        backend("opus", "Claude · Opus 5.5", "claude", []),
+        backend("fable", "Claude · Fable 5.2", "claude-new", []),
+        backend("luna", "Copilot · GPT-6 Luna", "ghcp-unread", []),
+      ],
+    },
+  });
+  assert.deepEqual(
+    page.all("#usage .account .label").map((label) => label.textContent),
+    [
+      "GitHub Copilot · Pro+ plan",
+      "Claude · Max plan",
+      "Claude · max_ultra plan",
+      "GitHub Copilot",
+    ],
+  );
+});
+
 test("Resume clears one model's pause, or all of an account's, and keeps keyboard focus", async (t) => {
   const paused = {
     ready: false,
@@ -504,15 +545,15 @@ test("Resume clears one model's pause, or all of an account's, and keeps keyboar
   mock.timers.tick(10_000);
   await page.settled();
   const redrawn = page.get('#backends [aria-label="Resume Opus"]');
-  assert.notEqual(redrawn, drawn);
-  assert.equal(page.document.activeElement, redrawn);
+  assertDifferentElement(redrawn, drawn, "Resume is drawn again");
+  assertFocused(page, redrawn, "Resume keeps focus");
 
   redrawn.click();
   await page.settled();
   assert.deepEqual(page.posted("/api/backends/resume"), [{ backend: "opus" }]);
   assert.equal(page.all('#backends [aria-label="Resume Opus"]').length, 0);
   page.get('#backends [aria-label="Resume Haiku"]');
-  assert.equal(page.document.activeElement, page.get(`${group} > summary`));
+  assertFocused(page, page.get(`${group} > summary`), "the group takes focus from Resume");
 
   page.get(resumeAll).click();
   await page.settled();
@@ -521,10 +562,31 @@ test("Resume clears one model's pause, or all of an account's, and keeps keyboar
   assert.equal(page.all(resumeAll).length, 0);
 });
 
-/** Checks which element has focus. On a mismatch, assert.equal would print the whole page. */
-function assertFocused(page: Dashboard, element: Element | null, message: string) {
-  assert.ok(page.document.activeElement === element, message);
-}
+test("an account says when the first of its models' pauses ends, until a model is ready", async (t) => {
+  const pausedFor = (minutes: number) => ({
+    ready: false,
+    reason: "Provider limit reached",
+    pausedUntil: Date.now() + minutes * 60_000,
+  });
+  const [opus, haiku, gpt] = status.backends as [StatusBackend, StatusBackend, StatusBackend];
+  const live = {
+    ...status,
+    backends: [{ ...opus, ...pausedFor(180) }, { ...haiku, ...pausedFor(30) }, gpt],
+  };
+  const page = await openDashboard(t, { status: live });
+  const row = () => page.get('#usage .account[data-account="claude"]');
+  const note = "No model is ready. The first pause ends in 30 min.";
+  assert.equal(page.get(".status", row()).textContent, "Models paused");
+  assert.ok(row().textContent?.includes(note), "the row says when the first pause ends");
+  const other = page.get('#usage .account[data-account="openai"]');
+  assert.equal(page.get(".status", other).textContent, "Available");
+
+  live.backends = [{ ...opus, ...pausedFor(180) }, haiku, gpt];
+  mock.timers.tick(10_000);
+  await page.settled();
+  assert.equal(page.get(".status", row()).textContent, "Available");
+  assert.ok(!row().textContent?.includes("No model is ready"));
+});
 
 /** Two Copilot accounts read from GitHub: one with usage left, and one used up. */
 function copilotUsage(): Status {
@@ -565,7 +627,7 @@ test("focus on a usage panel control stays on it across a refresh, without scrol
     mock.timers.tick(10_000);
     await page.settled();
     const redrawn = find();
-    assert.ok(redrawn !== drawn, `${name} is drawn again`);
+    assertDifferentElement(redrawn, drawn, `${name} is drawn again`);
     assertFocused(page, redrawn, `${name} keeps focus`);
     assert.ok(focus.mock.calls.length > 0, `${name} is focused again`);
     for (const call of focus.mock.calls) {

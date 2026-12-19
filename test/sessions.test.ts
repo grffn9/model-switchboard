@@ -1,9 +1,18 @@
 import assert from "node:assert/strict";
 import { spawn as nodeSpawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { after, test } from "node:test";
+import { rerunState } from "../public/override.js";
 import { Engine, RequestError } from "../src/engine.ts";
 import { SessionError, SessionStore } from "../src/sessions.ts";
 import { BackendError } from "../src/types.ts";
@@ -632,7 +641,7 @@ test("a private prompt stays private when it is rerun", async () => {
   assert.ok(calls.every((call) => call.backend !== "open"));
 });
 
-test("rerun is refused with nothing to rerun, while running, without a model or with attachments", async () => {
+test("rerun is refused with nothing to rerun, while running or without a model", async () => {
   const { script, release } = gated();
   const { store } = overrideSetup(script);
   const session = store.create(null);
@@ -651,21 +660,173 @@ test("rerun is refused with nothing to rerun, while running, without a model or 
 
   assert.throws(() => store.rerun(session.id, {}), RequestError);
   assert.throws(() => store.rerun(session.id, { backend: "auto" }), RequestError);
-
-  const withFile = store.create(null);
-  store.send(withFile.id, {
-    text: "what is this?",
-    attachments: [{ name: "shot.png", mime: "image/png", data: "AAAA" }],
-  });
-  await store.idle();
-  assert.throws(
-    () => store.rerun(withFile.id, { backend: "other" }),
-    (error: SessionError) => error.status === 409 && /attachments/.test(error.message),
-  );
   assert.throws(
     () => store.rerun("nope", { backend: "other" }),
     (error: SessionError) => error.status === 404,
   );
+});
+
+const shot = { name: "shot.png", mime: "image/png", data: "AAAABBBB" };
+
+/** Two models that read images and one that doesn't, with room to keep `limit` of files. */
+function visionSetup(options: { dir?: string; limit?: number; api?: Script; other?: Script } = {}) {
+  const backends = [
+    makeBackend({ id: "api", skills: { chat: 10, vision: 10 } }),
+    makeBackend({ id: "other", skills: { chat: 6, vision: 6 } }),
+    makeBackend({ id: "text", skills: { chat: 9 } }),
+  ];
+  const { adapters, calls } = scriptedAdapters({
+    api: options.api ?? replies("from api"),
+    other: options.other ?? replies("from other"),
+    text: replies("from text"),
+  });
+  const engine = new Engine({
+    config: makeConfig(backends),
+    ledger: new UsageLedger(":memory:"),
+    adapters,
+    env: {},
+  });
+  const store = new SessionStore(engine, options.dir ?? null, Date.now, options.limit);
+  return { calls, engine, store };
+}
+
+/** Whether a rerun is refused over its attachments, checking the page is told the same. */
+function filesGone(store: SessionStore, id: string): boolean {
+  const { show, reason } = rerunState(store.get(id));
+  assert.equal(show, true);
+  if (reason === null) return false;
+  assert.throws(
+    () => store.rerun(id, { backend: "other" }),
+    (error: SessionError) => error.status === 409 && error.message === reason,
+  );
+  assert.match(reason, /had attachments/);
+  return true;
+}
+
+test("a prompt with attachments reruns with the same files, as often as you like", async () => {
+  const { store, calls } = visionSetup();
+  const session = store.create(null);
+  store.send(session.id, { text: "what is this?", attachments: [shot] });
+  await store.idle();
+  for (const backend of ["other", "api"]) {
+    assert.equal(filesGone(store, session.id), false);
+    store.rerun(session.id, { backend });
+    await store.idle();
+    assert.equal(calls.at(-1)?.backend, backend);
+    assert.deepEqual(calls.at(-1)?.input.attachments, [shot]);
+  }
+  assert.deepEqual(
+    store.get(session.id).messages.map((message) => message.superseded ?? false),
+    [false, true, true, false],
+  );
+});
+
+test("a failed or stopped run keeps the prompt's attachments for a rerun", async () => {
+  const { script } = gated();
+  const { store, calls } = visionSetup({
+    api: script,
+    other: fails(new BackendError("refused", "No.")),
+  });
+  const session = store.create(null);
+  store.send(session.id, { text: "what is this?", attachments: [shot] });
+  store.stop(session.id);
+  await store.idle();
+  assert.equal(store.get(session.id).status, "failed");
+  // A run stopped before it was routed has no decision, so the page has no models to offer yet.
+  store.rerun(session.id, { backend: "other" });
+  await store.idle();
+  assert.equal(store.get(session.id).status, "failed");
+  assert.equal(filesGone(store, session.id), false);
+  assert.deepEqual(calls.at(-1)?.input.attachments, [shot]);
+});
+
+test("a rerun on a model that can't read the attachments says so, and never runs it", async () => {
+  const { store, calls } = visionSetup();
+  const session = store.create(null);
+  store.send(session.id, { text: "what is this?", attachments: [shot] });
+  await store.idle();
+  store.rerun(session.id, { backend: "text" });
+  await store.idle();
+  const after = store.get(session.id);
+  assert.match(after.messages.at(-1)?.error ?? "", /text cannot take this prompt: .*vision/);
+  assert.equal(after.messages[1]?.superseded, undefined);
+  assert.ok(calls.every((call) => call.backend !== "text"));
+});
+
+test("attachments stay out of the session file, so after a restart a rerun is refused", async () => {
+  const dir = tempDir("switchboard-sessions-");
+  const { store, engine, calls } = visionSetup({ dir });
+  const session = store.create(null);
+  store.send(session.id, { text: "what is this?", attachments: [shot] });
+  await store.idle();
+  assert.equal(store.list()[0]?.attachmentsKept, true);
+  const saved = readFileSync(path.join(dir, `${session.id}.json`), "utf8");
+  assert.ok(!saved.includes(shot.data));
+  assert.ok(!saved.includes("attachmentsKept"));
+
+  const restarted = new SessionStore(engine, dir);
+  assert.equal(restarted.list()[0]?.attachmentsKept, undefined);
+  assert.equal(filesGone(restarted, session.id), true);
+  assert.equal(calls.length, 1);
+});
+
+test("the next prompt drops the last one's attachments", async () => {
+  const { store, calls } = visionSetup();
+  const session = store.create(null);
+  store.send(session.id, { text: "what is this?", attachments: [shot] });
+  await store.idle();
+  store.send(session.id, { text: "thanks" });
+  await store.idle();
+  assert.equal(store.get(session.id).attachmentsKept, undefined);
+  assert.equal(filesGone(store, session.id), false);
+  store.rerun(session.id, { backend: "other" });
+  await store.idle();
+  assert.deepEqual(calls.at(-1)?.input.attachments ?? [], []);
+});
+
+test("past the limit, the attachments used longest ago are dropped, across sessions", async () => {
+  const size = shot.data.length;
+  const { store } = visionSetup({ limit: size * 2 });
+  const ask = async (attachments = [shot]) => {
+    const { id } = store.create(null);
+    store.send(id, { text: "what is this?", attachments });
+    await store.idle();
+    return id;
+  };
+  const first = await ask();
+  const second = await ask();
+  assert.deepEqual([filesGone(store, first), filesGone(store, second)], [false, false]);
+
+  // Rerunning the first makes the second the one used longest ago.
+  store.rerun(first, { backend: "other" });
+  await store.idle();
+  const third = await ask();
+  assert.deepEqual(
+    [first, second, third].map((id) => filesGone(store, id)),
+    [false, true, false],
+  );
+
+  // A deleted session's files make room, so nothing else has to go.
+  store.remove(first);
+  const fourth = await ask();
+  assert.deepEqual([filesGone(store, third), filesGone(store, fourth)], [false, false]);
+
+  // Files too big to keep at all still go to the model, and push no one else's out.
+  const huge = await ask([shot, shot, shot]);
+  assert.deepEqual(
+    [third, fourth, huge].map((id) => filesGone(store, id)),
+    [false, false, true],
+  );
+});
+
+test("the page and the server both refuse a rerun in a held session, for the same reason", async () => {
+  const { store } = visionSetup();
+  const session = store.create(null);
+  store.send(session.id, { text: "what is this?", attachments: [shot] });
+  await store.idle();
+  store.hold(session.id, "Autopilot is building here.");
+  assert.equal(rerunState(store.get(session.id)).reason, "Autopilot is building here.");
+  assert.throws(() => store.rerun(session.id, { backend: "other" }), /^SessionError: Autopilot is/);
 });
 
 test("a held session takes prompts only with its key, can't be deleted, and stays shut once sealed", async () => {
