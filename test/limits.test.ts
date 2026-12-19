@@ -239,11 +239,47 @@ test("a backend with no credential to name gets no note", () => {
 });
 
 test("an account is named with the plan its provider reports, as written when it's new", () => {
-  const codex = { label: "ChatGPT (Codex)" };
+  const codex = { label: "ChatGPT (Codex)", liveSource: "codex" };
   assert.equal(accountName({ ...codex, plan: "plus" }), "ChatGPT (Codex) · Plus plan");
   assert.equal(
     accountName({ ...codex, plan: "constructor" }),
     "ChatGPT (Codex) · constructor plan",
   );
   assert.equal(accountName({ ...codex, plan: null }), "ChatGPT (Codex)");
+});
+
+test("Copilot and Claude accounts are named with the plan each provider reports", () => {
+  const copilot = { label: "GitHub Copilot", liveSource: "copilot" };
+  // GitHub sends "individual" for Pro, for students and for an account with no plan alike.
+  assert.equal(accountName({ ...copilot, plan: "individual" }), "GitHub Copilot · Individual plan");
+  assert.equal(
+    accountName({ ...copilot, plan: "individual_edu" }),
+    "GitHub Copilot · Student plan",
+  );
+  assert.equal(accountName({ ...copilot, plan: "individual_max" }), "GitHub Copilot · Max plan");
+  assert.equal(accountName({ ...copilot, plan: "individual_pro" }), "GitHub Copilot · Pro+ plan");
+  assert.equal(accountName({ ...copilot, plan: "enterprise" }), "GitHub Copilot · Enterprise plan");
+  assert.equal(
+    accountName({ ...copilot, plan: "student_2027" }),
+    "GitHub Copilot · student_2027 plan",
+  );
+  assert.equal(accountName({ ...copilot, plan: null }), "GitHub Copilot");
+
+  const claude = { label: "Claude", liveSource: "claude" };
+  assert.equal(accountName({ ...claude, plan: "max" }), "Claude · Max plan");
+  assert.equal(accountName({ ...claude, plan: "pro" }), "Claude · Pro plan");
+  assert.equal(accountName({ ...claude, plan: "max_ultra" }), "Claude · max_ultra plan");
+  assert.equal(accountName({ ...claude, plan: null }), "Claude");
+});
+
+test("one provider's plan names never rename another provider's plan", () => {
+  // "individual" is GitHub's name; from any other source it stays as written.
+  assert.equal(
+    accountName({ label: "Claude", liveSource: "claude", plan: "individual" }),
+    "Claude · individual plan",
+  );
+  assert.equal(
+    accountName({ label: "Mystery", liveSource: null, plan: "plus" }),
+    "Mystery · plus plan",
+  );
 });
