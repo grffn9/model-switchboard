@@ -15,7 +15,7 @@ import {
   RateLimitError,
 } from "model-backends";
 import type { ListedModel, SpawnFn } from "model-backends";
-import type { McpHub } from "../src/mcp.ts";
+import { McpHub } from "../src/mcp.ts";
 import { PriceList } from "../src/pricing.ts";
 import { BackendError } from "../src/types.ts";
 import type {
@@ -1959,14 +1959,14 @@ test("live usage is only read for accounts with a backend that is set up", async
   assert.equal(engine.status().accounts[0]?.liveError, null);
 });
 
-function agentSetup(scripts: Record<string, Script>) {
+function agentSetup(scripts: Record<string, Script>, mcp?: McpHub) {
   const backends = [
     makeBackend({ id: "api", adapter: "openai", skills: { code: 10, chat: 10 } }),
     makeBackend({ id: "claude", adapter: "claude-cli", skills: { code: 8, chat: 8 } }),
     makeBackend({ id: "copilot", adapter: "copilot", skills: { code: 6, chat: 6 } }),
   ];
   const folder = mkdtempSync(path.join(os.tmpdir(), "switchboard-work-"));
-  return { ...setup(makeConfig(backends), scripts), folder };
+  return { ...setup(makeConfig(backends), scripts, mcp), folder };
 }
 
 test("a folder run goes only to CLI backends, which work in that folder", async () => {
@@ -1989,6 +1989,32 @@ test("a chat with no folder runs tool-free on any backend", async () => {
   const events = await collect(engine, ask("Add a login form"));
   assert.equal(eventOf(events, "decision")?.decision.backend, "api");
   assert.equal(calls[0]?.input.folder, undefined);
+});
+
+test("an agent gets the MCP servers set up here, attended or not, and a chat gets none", async () => {
+  const script = path.join(os.tmpdir(), "notes-server.js");
+  const notes = { name: "notes", command: "npx", args: [script], env: { NOTES_TOKEN: "secret" } };
+  const hub = new McpHub([notes], os.tmpdir());
+  const { engine, calls, folder } = agentSetup(
+    { claude: replies("edited"), api: replies("chat") },
+    hub,
+  );
+  try {
+    await collect(engine, { ...ask("Add a login form"), folder });
+    await collect(engine, { ...ask("Add a login form"), folder, unattended: true });
+    await collect(engine, ask("Add a login form"));
+    assert.deepEqual(
+      calls.map(({ input }) => [input.unattended ?? false, input.mcpServers]),
+      [
+        [false, [notes]],
+        [true, [notes]],
+        [false, undefined],
+      ],
+    );
+  } finally {
+    rmSync(folder, { recursive: true, force: true });
+    await hub.close();
+  }
 });
 
 test("a folder must be an absolute path to an existing folder", async () => {

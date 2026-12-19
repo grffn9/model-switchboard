@@ -94,6 +94,25 @@ export class McpHub {
     await Promise.all(added.map((connection) => this.connect(connection)));
   }
 
+  /**
+   * The servers as an agent's CLI starts them (see GenerateInput's `mcpServers`). It runs them
+   * from the folder the agent works in, so relative paths become full ones. A server that isn't
+   * connected here is included, since a CLI starts its own copy.
+   */
+  agentServers(): McpServerConfig[] {
+    return this.connections.map(({ config }) => ({ ...config, ...this.launch(config) }));
+  }
+
+  /** How to start a server, with the paths it names, relative to the hub's folder, in full. */
+  private launch({ command, args }: McpServerConfig): { command: string; args: string[] } {
+    const full = (text: string, isPath: RegExp) =>
+      isPath.test(text) && !path.isAbsolute(text) ? path.resolve(this.cwd, text) : text;
+    return {
+      command: command === "node" ? process.execPath : full(command, /^\.{1,2}[\\/]/),
+      args: args.map((arg) => full(arg, /^\.{1,2}[\\/]|\.(?:[cm]?[jt]s|py)$/)),
+    };
+  }
+
   private async disconnect(connection: Connection): Promise<void> {
     connection.removed = true;
     if (connection.timer) clearTimeout(connection.timer);
@@ -108,10 +127,7 @@ export class McpHub {
     const { config } = connection;
     const client = new Client({ name: "model-switchboard", version: "0.1.0" });
     const transport = new StdioClientTransport({
-      command: config.command === "node" ? process.execPath : config.command,
-      args: config.args.map((arg) =>
-        /\.[cm]?[jt]s$/.test(arg) && !path.isAbsolute(arg) ? path.resolve(this.cwd, arg) : arg,
-      ),
+      ...this.launch(config),
       cwd: this.cwd,
       // Only the safe default variables, so API keys never reach MCP servers.
       env: { ...getDefaultEnvironment(), ...config.env },
