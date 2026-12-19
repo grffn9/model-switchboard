@@ -12,7 +12,7 @@ import {
 import path from "node:path";
 import { withoutSecrets } from "model-backends";
 import type { UsageLedger } from "model-backends";
-import { ADVICE_SCHEMA, advicePrompt, NO_HARM, parseAdvice } from "./advice.ts";
+import { advicePrompt, CHARTER_ADVICE_SCHEMA, NO_HARM, parseAdvice } from "./advice.ts";
 import type { QuestionAdvice } from "./advice.ts";
 import {
   ASK_EFFORT,
@@ -1750,7 +1750,7 @@ export class Orchestrator {
         {
           accept: parseAdvice,
           effort: ASK_EFFORT.youReview,
-          replySchema: ADVICE_SCHEMA,
+          replySchema: CHARTER_ADVICE_SCHEMA,
           noAnswer: "no model laid out options",
           signal: this.controller.signal,
           live: () => this.live(),

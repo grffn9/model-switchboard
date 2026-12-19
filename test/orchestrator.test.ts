@@ -12,7 +12,12 @@ import os from "node:os";
 import path from "node:path";
 import { after, test } from "node:test";
 import { UsageLedger } from "model-backends";
-import { ADVICE_SCHEMA, advicePrompt, parseAdvice } from "../src/advice.ts";
+import {
+  advicePrompt,
+  CHARTER_ADVICE_SCHEMA,
+  HANDBACK_ADVICE_SCHEMA,
+  parseAdvice,
+} from "../src/advice.ts";
 import { jsonIn } from "../src/agents.ts";
 import type { Schema } from "../src/agents.ts";
 import type { Alert } from "../src/alerts.ts";
@@ -1375,7 +1380,10 @@ test("a question for you is laid out as options with a recommendation", async ()
   assert.match(advised[0] ?? "", /The question: Which currency\?/);
   assert.match(advised[0] ?? "", /A trip planner for two\./, "it reads the charter");
   assert.deepEqual(stages("Help the author"), ["advice"]);
-  assert.deepEqual(askedWith.get("advice"), { effort: "medium", replySchema: ADVICE_SCHEMA });
+  assert.deepEqual(askedWith.get("advice"), {
+    effort: "medium",
+    replySchema: CHARTER_ADVICE_SCHEMA,
+  });
 });
 
 test("an app waiting on you says what you're deciding once the options are in", async () => {
@@ -1629,7 +1637,8 @@ test("the plan's, rewrite's and advice's schemas keep to what every provider tak
     planSchema({ ahead: 3, queued: 0 }),
     planSchema({ ahead: 3, queued: 2 }),
     REWRITE_SCHEMA,
-    ADVICE_SCHEMA,
+    CHARTER_ADVICE_SCHEMA,
+    HANDBACK_ADVICE_SCHEMA,
   ]) {
     assert.equal(schema.type, "object", "none has a union at the top");
     assert.deepEqual(notStrict(schema), []);
@@ -2776,7 +2785,7 @@ test("a model writes a draft's charter, then changes it as asked", async () => {
 });
 
 test("a charter for a repo you have is written from what the repo says about itself", async () => {
-  const { orchestrator, git, asked, yours, settle } = setup({
+  const { orchestrator, git, asked, askedWith, yours, settle } = setup({
     models: { charters: [WRITTEN] },
     git: { files: "README.md\nsrc/app.ts\n" },
   });
@@ -2786,6 +2795,8 @@ test("a charter for a repo you have is written from what the repo says about its
   await settle();
   const text = asked[0]?.text ?? "";
   assert.match(text, /a repo that already holds a working app/);
+  // You read and revise it before anything starts, and it's Markdown rather than JSON.
+  assert.deepEqual(askedWith.get("charter"), { effort: "medium", replySchema: undefined });
   assert.match(text, /README\.md:\n\nThis is origin\/main:README\.md/);
   assert.match(text, /Its files:\n\nREADME\.md\nsrc\/app\.ts/);
   assert.doesNotMatch(text, /AGENTS\.md:/, "only files that are there are read");

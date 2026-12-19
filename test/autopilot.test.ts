@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { after, test } from "node:test";
 import { UsageLedger } from "model-backends";
-import { ADVICE_SCHEMA } from "../src/advice.ts";
+import { HANDBACK_ADVICE_SCHEMA } from "../src/advice.ts";
 import {
   Autopilot,
   buildJob,
@@ -3709,7 +3709,7 @@ test("a goal handed back to refine is laid out as options, from its goal and why
   assert.equal(adviceCalls().length, 1);
   assert.deepEqual(stagesOf(adviceCalls()), ["advice"]);
   assert.equal(adviceCalls()[0]?.input.effort, "medium", "you choose from it");
-  assert.deepEqual(adviceCalls()[0]?.input.replySchema, ADVICE_SCHEMA);
+  assert.deepEqual(adviceCalls()[0]?.input.replySchema, HANDBACK_ADVICE_SCHEMA);
   const { by, ...laidOut } = build.advice ?? { by: "" };
   assert.deepEqual(laidOut, ADVICE);
   assert.ok(by, "it says which model laid them out");

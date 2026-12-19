@@ -204,12 +204,12 @@ export async function askable(
  * `askable` rules out for `avoid`, until one finishes a reply that `accept` takes. Returns what it
  * took and who gave it, or why none did. It runs at `effort`, and `replySchema` holds the reply to
  * a JSON Schema on backends that can; the others go by the prompt, which must ask for the same
- * format. `live` runs before each model is asked and may throw to
- * stop. A model gets `timeoutMs` to answer; one that takes longer is stopped, and counts as a try.
- * The models after it think a level less, and its maker's other models go to the back of the line, since
- * they tend to be as slow. `prefer` names a backend to ask before the rest, such as the one that
- * answered last time, when it's one that may take the question; otherwise it's left out. Every
- * model asked is tagged with `tag`, for the ledger.
+ * format. `live` runs before each model is asked and may throw to stop. A model gets `timeoutMs`
+ * to answer; one that takes longer is stopped, and counts as a try. The models after it think a
+ * level less, and its maker's other models go to the back of the line, since they tend to be as
+ * slow. `prefer` names a backend to ask before the rest, such as the one that answered last time,
+ * when it's one that may take the question; otherwise it's left out. Every model asked is tagged
+ * with `tag`, for the ledger.
  */
 export async function askModels<T>(
   engine: Pick<Engine, "route" | "run" | "status">,

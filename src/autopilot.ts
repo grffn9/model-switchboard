@@ -11,7 +11,7 @@ import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { withoutSecrets } from "model-backends";
 import type { UsageLedger } from "model-backends";
-import { ADVICE_SCHEMA, advicePrompt, parseAdvice } from "./advice.ts";
+import { advicePrompt, HANDBACK_ADVICE_SCHEMA, parseAdvice } from "./advice.ts";
 import type { QuestionAdvice } from "./advice.ts";
 import {
   ASK_EFFORT,
@@ -3196,7 +3196,7 @@ export class Autopilot {
           accept: parseAdvice,
           noAnswer: "no model laid out options",
           effort: ASK_EFFORT.youReview,
-          replySchema: ADVICE_SCHEMA,
+          replySchema: HANDBACK_ADVICE_SCHEMA,
           tag: buildTag(build, "advice"),
         },
       );

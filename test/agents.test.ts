@@ -231,6 +231,8 @@ test("a model that turns the schema down is asked again by the prompt alone", as
     ["bad_request", "HTTP 400: This response_format type is unavailable now"],
     ["bad_request", "HTTP 400: Invalid schema for response_format 'reply'"],
     ["bad_request", "400 output_config.format.schema: Schema is too complex for compilation."],
+    ["bad_request", "HTTP 422: Unsupported parameter"],
+    ["unavailable", "Failed to validate JSON. Please adjust your prompt."],
     ["unavailable", "claude exited with 1: error: unknown option '--json-schema'"],
     ["unavailable", "codex exited with 2: error: unexpected argument '--output-schema' found"],
     ["unavailable", "claude exited with 1: error_max_structured_output_retries"],

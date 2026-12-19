@@ -4,6 +4,7 @@
  * hands back to you, so both read the same way.
  */
 import { jsonIn, objectSchema } from "./agents.ts";
+import type { Schema } from "./agents.ts";
 
 export const NO_HARM =
   "Never plan anything that needs money spent, an account or API key created, anything deployed or published, or a legal decision: ask the author instead.";
@@ -158,15 +159,25 @@ export function advicePrompt(input: CharterQuestion | { handback: Handback }): s
   return "handback" in input ? handbackPrompt(input.handback) : charterPrompt(input);
 }
 
-/** The reply `advicePrompt` asks for, as `parseAdvice` reads it. */
-export const ADVICE_SCHEMA = objectSchema({
-  decision: { type: "string" },
-  options: {
-    type: "array",
-    items: objectSchema({ label: { type: "string" }, detail: { type: "string" } }),
-  },
-  recommended: { type: "integer" },
-  why: { type: "string" },
+/** The reply `advicePrompt` asks for, as `parseAdvice` reads it, with options of one shape. */
+function adviceSchema(option: Record<string, Schema>): Schema {
+  return objectSchema({
+    decision: { type: "string" },
+    options: { type: "array", items: objectSchema(option) },
+    recommended: { type: "integer" },
+    why: { type: "string" },
+  });
+}
+
+const OPTION = { label: { type: "string" }, detail: { type: "string" } };
+
+/** The reply to a charter question. */
+export const CHARTER_ADVICE_SCHEMA = adviceSchema(OPTION);
+
+/** The reply to a hand-back, whose options also say whether they only need the ready label. */
+export const HANDBACK_ADVICE_SCHEMA = adviceSchema({
+  ...OPTION,
+  action: { type: "string", enum: ["ready", "none"] },
 });
 
 /** The choice a model laid out, or null when the reply isn't one: fewer than two options, say. */

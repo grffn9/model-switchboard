@@ -95,8 +95,11 @@ const FAMILY_LIMIT =
   /\b(?:hit|reached) your ([a-z][\w.]*) limit\b|\b([a-z][\w.]*) limit reached\b/gi;
 /** A provider turning down the effort level rather than the prompt. */
 const EFFORT_REJECTED = /\beffort\b|thinking.?level/i;
-/** A provider, or a CLI too old for the flag, turning down the reply's schema. */
-const SCHEMA_REJECTED = /schema|(?:response|output).?format|config\.format|structured.?output/i;
+/**
+ * A CLI too old for the flag turning down the reply's schema, or a host that couldn't keep to it.
+ * Any bad request counts too: hosts word theirs in too many ways, and asking again costs little.
+ */
+const SCHEMA_REJECTED = /schema|response.?format|structured.?output|\bJSON\b/i;
 
 /**
  * The effort a call ran at: the level sent, "default" when a model with levels was sent none
@@ -1137,9 +1140,9 @@ export class Engine {
       result = await this.callOnce(backend, request, emit);
     }
     // The prompt asks for the same format, so it can do without the schema.
-    if (input.replySchema && turnedDown(SCHEMA_REJECTED)) {
-      request = { ...request, replySchema: undefined };
-      result = await this.callOnce(backend, request, emit);
+    const badRequest = result.failure?.kind === "bad_request" && !result.hasOutput;
+    if (input.replySchema && (badRequest || turnedDown(SCHEMA_REJECTED))) {
+      result = await this.callOnce(backend, { ...request, replySchema: undefined }, emit);
     }
     if (result.failure) this.applyCooldown(backend, result.failure);
     if (result.failure?.kind === "rate_limit") await this.confirmLimit(backend, result.failure);
