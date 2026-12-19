@@ -19,6 +19,7 @@ export default tseslint.config(
         console: "readonly",
         setInterval: "readonly",
         clearInterval: "readonly",
+        setTimeout: "readonly",
         localStorage: "readonly",
         history: "readonly",
         location: "readonly",

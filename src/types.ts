@@ -169,6 +169,8 @@ export interface AppsConfig {
 export interface Config {
   router: RouterConfig;
   accounts: Map<string, Account>;
+  /** Accounts whose liveUsage.spendCredits is true: they may spend credits once the plan is out. */
+  creditAccounts: Set<string>;
   backends: RoutedBackend[];
   mcpServers: McpServerConfig[];
   workspaces: WorkspacesConfig;
@@ -278,6 +280,12 @@ export interface DecisionRequest {
 }
 
 /**
+ * What routing does with an account's prepaid credit balance: "off" never spends it, "standby"
+ * may once the plan is used up, and "spending" means the plan is used up, so any call spends it.
+ */
+export type CreditUse = "off" | "standby" | "spending";
+
+/**
  * Headroom with where its limits came from: the provider, or caps the user set in the config.
  * With neither, limits is empty and the account counts as unlimited until the provider says so.
  */
@@ -294,6 +302,7 @@ export interface AccountUsage extends AccountHeadroom {
    * when it hasn't said, or there is no recent reading.
    */
   plan: string | null;
+  credits: CreditUse;
 }
 
 export interface Candidate {
@@ -306,7 +315,8 @@ export interface Candidate {
   headroom: number;
   /** False when neither the provider nor a cap of yours gives usage numbers for the account. */
   quotaKnown: boolean;
-  costClass: "free" | "subscription" | "metered";
+  /** "credits" when the plan is used up and the account opted in to spending its balance. */
+  costClass: "free" | "subscription" | "metered" | "credits";
   /**
    * The model's list price in USD per million tokens, from OpenRouter's model list or the
    * config. It measures how heavy the model is, also for subscriptions. Null when unknown.

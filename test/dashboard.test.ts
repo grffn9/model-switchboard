@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 import { mock, test, type TestContext } from "node:test";
 import type { AutopilotView, BuildEntry } from "../src/autopilot.ts";
 import type { AppEntry } from "../src/orchestrator.ts";
+import { PAGE_HEADER } from "../src/reuse-tab.ts";
 import type { Session, StoredMessage } from "../src/sessions.ts";
 import type { TokenSummary } from "../src/token-usage.ts";
 import type { Candidate, Decision } from "../src/types.ts";
@@ -56,6 +57,7 @@ function account(id: string, label: string): Status["accounts"][number] {
     liveError: null,
     liveRetryAt: null,
     plan: null,
+    credits: "off",
     costGaps: {},
   };
 }
@@ -514,6 +516,64 @@ test("Copilot and Claude cards name the plan their provider reports, and none be
   );
 });
 
+test("the Codex card says when routing spends credits, showing only the balance OpenAI reports", async (t) => {
+  const codex = {
+    ...account("codex", "ChatGPT (Codex)"),
+    liveSource: "codex" as const,
+    source: "provider" as const,
+    checkedAt: Date.now(),
+    headroom: 0,
+    limits: [
+      { window: "5h", metric: "percent", used: 100, limit: 100, remaining: 0, resetsAt: null },
+      { window: "balance", metric: "credits", used: 0, limit: 12.5, remaining: 1, resetsAt: null },
+    ] satisfies Status["accounts"][number]["limits"],
+  };
+  const page = await openDashboard(t, {
+    status: {
+      ...status,
+      accounts: [
+        { ...codex, credits: "spending" },
+        { ...codex, id: "off", credits: "off" },
+      ],
+      backends: [
+        backend("sol", "Codex · GPT-6.2 Sol", "codex", []),
+        backend("luna", "Codex · GPT-6 Luna", "off", []),
+      ],
+    },
+  });
+  const [spending, off] = page.all("#usage .account").map((card) => ({
+    text: card.textContent ?? "",
+    label: card.querySelector(".status")?.textContent,
+    inUsedUp: card.closest("details") !== null,
+  }));
+  assert.equal(spending?.inUsedUp, false);
+  assert.equal(spending?.label, "Spending credits");
+  assert.match(spending?.text ?? "", /12\.5 credits left/);
+  assert.match(spending?.text ?? "", /prompts sent here spend credits/);
+  assert.doesNotMatch(spending?.text ?? "", /\$|per call/);
+
+  assert.equal(off?.inUsedUp, true);
+  assert.equal(off?.label, "Limit reached");
+  assert.match(off?.text ?? "", /Credit balance, not used for routing/);
+  assert.doesNotMatch(off?.text ?? "", /spend credits/);
+});
+
+test("a prompt routed to credits says so in its routing decision", async (t) => {
+  const { page, run } = await openToSend(t);
+  promptBox(page).value = "Sort a list";
+  page.get("#send").click();
+  await page.settled();
+  const opus = { ...candidate("opus", "Opus", "claude", 0.4), headroom: 0, quotaKnown: true };
+  run.send({
+    type: "decision",
+    decision: { ...decision, candidates: [{ ...opus, costClass: "credits" }] },
+  });
+  await page.settled();
+  assert.ok(page.all("#route .tag").some((tag) => tag.textContent === "spending credits"));
+  assert.match(page.get("#route .rank").title, /plan used up, spending credits/);
+  assert.doesNotMatch(page.get("#route .rank").title, /quota left/);
+});
+
 test("Resume clears one model's pause, or all of an account's, and keeps keyboard focus", async (t) => {
   const paused = {
     ready: false,
@@ -820,6 +880,86 @@ test("an app's note that only repeats the decision below it is left out, in the 
   page.get('#apps [aria-label="Open Costs"]').click();
   await page.settled();
   assert.equal(page.get("#epic .epic-note").textContent, other.note);
+});
+
+test("the page marks its requests, and asks again a second after the server stops answering", async (t) => {
+  let up = true;
+  const page = await openDashboard(t, {
+    status,
+    routes: {
+      "GET /api/sessions": () => {
+        if (!up) throw new TypeError("Failed to fetch");
+        return { sessions: [] };
+      },
+    },
+  });
+  const polls = () => page.requests.filter(({ key }) => key === "GET /api/sessions").length;
+  const after = async (ms: number) => {
+    const before = polls();
+    mock.timers.tick(ms);
+    await page.settled();
+    return polls() - before;
+  };
+  assert.ok(
+    page.requests.every(({ headers }) => headers.has(PAGE_HEADER)),
+    "npm start can tell the page's requests from another program's",
+  );
+
+  assert.equal(await after(2_999), 0);
+  assert.equal(await after(1), 1, "asks every 3 seconds while the server answers");
+  up = false;
+  assert.equal(await after(3_000), 1);
+  assert.equal(await after(1_000), 1, "asks again after 1 second");
+  assert.equal(await after(1_000), 1, "and again, for as long as it takes");
+  up = true;
+  assert.equal(await after(1_000), 1);
+  assert.equal(await after(2_999), 0, "back to every 3 seconds");
+});
+
+test("an app's note that only repeats a question shown without options is left out, in the rail and on its page", async (t) => {
+  const asking = (id: string, asked: Partial<AppEntry["questions"][number]>, more = "") => {
+    const app = makeApp(id, id, "");
+    const [question] = app.questions;
+    assert.ok(question);
+    delete question.advice;
+    const questions = [{ ...question, ...asked }];
+    return { ...app, questions, note: `Waiting for you: ${questions[0]?.text}${more}` };
+  };
+  const retry = "The plan step failed: `gh` timed out, 3 times in a row. Answer to try again.";
+  const repeats = [
+    asking("waiting", {}),
+    asking("none", { advice: null }),
+    asking("retry", { kind: "retry", text: retry }),
+    asking("goals", { kind: "goals", text: "It has filed 5 goals. Answer to allow 5 more." }),
+  ];
+  const adds = asking("adds", {}, " #4 failed too.");
+  const apps = [...repeats, adds];
+  const page = await openDashboard(t, {
+    status,
+    routes: {
+      "GET /api/apps": () => ({ folder: "/apps", apps }),
+      ...Object.fromEntries(
+        apps.map(({ id }) => [`GET /api/apps/${id}/charter`, () => ({ charter: "# App" })]),
+      ),
+    },
+  });
+  const rail = page.all("#apps .autopilot-build");
+  assert.equal(rail.length, apps.length);
+  for (const [index, app] of apps.entries()) {
+    const item = rail[index];
+    assert.ok(item);
+    const notes = app === adds ? [adds.note] : [];
+    const text = app.questions[0]?.text;
+    const texts = (selector: string, within?: Element) =>
+      page.all(selector, within).map((node) => node.textContent);
+    assert.deepEqual(texts(".build-note", item), notes, `${app.id} in the rail`);
+    assert.equal(texts(".app-question p", item)[0], text, "the question stays");
+
+    page.get(`#apps [aria-label="Open ${app.name}"]`).click();
+    await page.settled();
+    assert.deepEqual(texts("#epic .epic-note"), notes, `${app.id} on its page`);
+    assert.equal(texts("#epic .app-question p")[0], text, "the question stays");
+  }
 });
 
 /** Tokens as reported by one stage, so the total and its breakdown have the same number in. */
