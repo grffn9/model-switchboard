@@ -206,10 +206,10 @@ function run(
 }
 
 /**
- * The server runs in the background, so macOS would open the dialog behind the browser. osascript
- * brings itself forward through AppKit first, which needs no Automation permission as activating
- * another app would. `tell me to activate` is reported to be slow and to leave the dialog behind
- * or without the keyboard. If it can't come forward, the dialog still opens.
+ * The server runs in the background, so osascript brings itself forward through AppKit first.
+ * Without that, or with `tell me to activate`, the browser keeps the keyboard and Escape never
+ * reaches the dialog. AppKit needs no Automation permission, as activating another app would, and
+ * if it fails the dialog still opens.
  */
 const MAC_SCRIPT = [
   'use framework "AppKit"',
@@ -219,7 +219,9 @@ const MAC_SCRIPT = [
   "current application's NSApplication's sharedApplication()'s activateIgnoringOtherApps:true",
   "end try",
   `if (count of argv) is 0 then return POSIX path of (choose folder with prompt "${TITLE}")`,
-  `return POSIX path of (choose folder with prompt "${TITLE}" default location (POSIX file (item 1 of argv)))`,
+  // Without the alias the picker ignores the folder and opens wherever it likes.
+  "set start to (POSIX file (item 1 of argv)) as alias",
+  `return POSIX path of (choose folder with prompt "${TITLE}" default location start)`,
   "end run",
 ];
 

@@ -1,9 +1,10 @@
 /* Throwaway: watches the real macOS folder picker on a CI Mac. Never merged. */
 import { spawn, spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, realpathSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, symlinkSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
+import { pickFolder } from "../src/folder-picker.ts";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const sh = (cmd: string, args: string[], env = process.env) => {
@@ -29,33 +30,53 @@ test("probe", { skip: process.platform !== "darwin", timeout: 240000 }, async ()
   const accent = path.join(root, "José 日本");
   const slash = path.join(root, "a\\b");
   for (const d of [ascii, space, accent, slash]) mkdirSync(d);
-  const echo = ["-e", "on run argv", "-e", "return POSIX path of (POSIX file (item 1 of argv))", "-e", "end run"];
-  for (const d of [ascii, space, accent, slash, odd]) {
-    log("echo no LANG", d, "=>", sh("osascript", [...echo, d], { PATH: process.env.PATH }));
-    log("echo LANG", d, "=>", sh("osascript", [...echo, d], { PATH: process.env.PATH, LANG: "en_US.UTF-8" }));
-  }
-  const head = ['use framework "AppKit"', "use scripting additions", "on run argv", "current application's NSApplication's sharedApplication()'s activateIgnoringOtherApps:true"];
-  const variants: Record<string, string> = {
-    furl: "POSIX file (item 1 of argv)",
-    alias: "(POSIX file (item 1 of argv)) as alias",
-    nsurl: "(current application's NSURL's fileURLWithPath:(item 1 of argv)) as alias",
-  };
-  const attempt = async (name: string, lines: string[], d: string) => {
+  const link = path.join(root, "link");
+  symlinkSync(ascii, link);
+  const original = [
+    "on run argv",
+    `if (count of argv) is 0 then return POSIX path of (choose folder with prompt "x")`,
+    `return POSIX path of (choose folder with prompt "x" default location (POSIX file (item 1 of argv)))`,
+    "end run",
+  ];
+  // The original never gets the keyboard, so it is brought forward from outside to press Return.
+  const tryOriginal = async (d: string) => {
     sh("open", ["-a", "Safari"]);
     await sleep(1500);
-    const child = spawn("osascript", [...lines.flatMap((l) => ["-e", l]), d], { stdio: "pipe" });
+    const child = spawn("osascript", [...original.flatMap((l) => ["-e", l]), d], { stdio: "pipe" });
     let out = "";
     child.stdout.on("data", (x) => (out += x));
     child.stderr.on("data", (x) => (out += x));
-    await sleep(3500);
+    await sleep(5000);
+    sh("osascript", ["-e", `tell application "System Events" to set frontmost of (first process whose unix id is ${child.pid}) to true`]);
+    await sleep(1000);
+    log("orig front", front());
     key(36);
-    await sleep(1200);
-    log(name, d.slice(root.length), "=>", out.trim().replace(root, "ROOT"), child.exitCode);
+    await sleep(2500);
+    log("original", d.slice(root.length), "=>", out.trim().replace(root, "ROOT"), child.exitCode);
     child.kill();
   };
-  for (const [name, loc] of Object.entries(variants)) {
-    for (const d of [ascii, space, accent, slash]) {
-      await attempt(name, [...head, `return POSIX path of (choose folder with prompt "x" default location (${loc}))`, "end run"], d);
-    }
-  }
+  const ours = async (d: string | undefined, act: string) => {
+    sh("open", ["-a", "Safari"]);
+    await sleep(1500);
+    const c = new AbortController();
+    let done: unknown = "still open";
+    void pickFolder({ start: d, signal: c.signal }).then(
+      (v) => (done = JSON.stringify({ v: v?.replace(root, "ROOT"), same: v === d, nfc: v?.normalize("NFC") === d, real: v ? existsSync(v) : null })),
+      (e) => (done = `failed ${e}`),
+    );
+    await sleep(4000);
+    const during = `${front()} :: ${windows()}`;
+    if (act === "escape") key(53);
+    if (act === "return") key(36);
+    if (act === "abort") c.abort();
+    await sleep(2500);
+    log("ours", act, d?.slice(root.length), "during", during, "=>", done, "left:", sh("pgrep", ["-f", "choose folder"]), windows());
+    c.abort();
+  };
+  await ours(ascii, "return");
+  for (const d of [ascii, space, accent]) await tryOriginal(d);
+  for (const d of [ascii, space, accent, slash, odd, link, "/", undefined]) await ours(d, "return");
+  await ours(ascii, "escape");
+  await ours(ascii, "abort");
+  await ours(path.join(root, "missing"), "escape");
 });
