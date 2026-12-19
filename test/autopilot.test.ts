@@ -13,6 +13,7 @@ import {
   copilotCredits,
   fixChangedFilesPrompt,
   goalCheckPrompt,
+  goalHash,
   goalOf,
   goalQuestion,
   lockedTestReport,
@@ -30,7 +31,7 @@ import {
   withoutGoal,
 } from "../src/autopilot.ts";
 import type { Alert } from "../src/alerts.ts";
-import type { AutopilotDeps, Build, Issue } from "../src/autopilot.ts";
+import type { AutopilotDeps, Build, Issue, Review } from "../src/autopilot.ts";
 import { EXEC_TIMEOUT_MS, ExecError } from "../src/commands.ts";
 import type { CheckOutcome, Exec } from "../src/commands.ts";
 import { Engine } from "../src/engine.ts";
@@ -2942,6 +2943,135 @@ test("a carried-on build is never judged by a model that worked on the branch be
     github.prs[0]?.body ?? "",
     /Built by Model Switchboard autopilot with other-model, builder/,
   );
+});
+
+/** The verdict a saved build's judge left, as it was given, on `goal`. */
+const leftVerdict = (fields: Partial<Review> = {}, goal = GOAL): Build["lastVerdict"] => ({
+  verdict: "unmet",
+  reviewer: "second-judge",
+  backend: "second-judge",
+  findings: "- The toggle isn't saved.",
+  goalHash: goalHash(goal),
+  ...fields,
+});
+
+/** A build that starts from one saved build of the issue, with two models that may judge it. */
+async function carriedOn(
+  fields: Partial<Build>,
+  { github: options, exec = withBranch }: { github?: GitHubOptions; exec?: typeof withBranch } = {},
+) {
+  const file = path.join(tempDir("autopilot-state-"), "autopilot.json");
+  const all = setup({ file, github: options, secondJudge: ["VERDICT: MET\n- Saved now."] });
+  const earlier = savedBuild(all.repo, { models: ["builder"], builders: ["builder"], ...fields });
+  writeFileSync(
+    file,
+    JSON.stringify({ paused: false, started: [], builds: [earlier], tracksBuilders: true }),
+  );
+  const autopilot = new Autopilot({ ...all.deps, file, exec: exec(all.github) });
+  await autopilot.poll();
+  await autopilot.idle();
+  const [check] = all.reviewCalls();
+  return { judge: check?.backend, prompt: check ? lastPrompt(check.input) : "" };
+}
+
+test("a carried-on build's first goal check is told the earlier build's verdict, and its judge is asked first", async () => {
+  const file = path.join(tempDir("autopilot-state-"), "autopilot.json");
+  const { deps, github, reviewCalls } = setup({
+    file,
+    config: { fixRounds: 0 },
+    // The first-ranked judge gives no verdict, so the second gives it.
+    reviews: ["Hmm.", "VERDICT: MET"],
+    secondJudge: ["VERDICT: NOT MET\n- The toggle isn't saved.", "VERDICT: MET\n- Saved now."],
+  });
+  const before = new Autopilot(deps);
+  await before.poll();
+  await before.idle();
+  assert.equal(before.view().builds[0]?.state, "refine-goal");
+  assert.equal("lastVerdict" in before.view().builds[0]!, false, "the panel has no use for it");
+
+  // The dashboard restarts, and you label the issue ready again with its goal as it was.
+  github.labels.get(12)?.add(READY);
+  clock.now += 60_000;
+  const restarted = new Autopilot({ ...deps, exec: withBranch(github) });
+  await restarted.poll();
+  await restarted.idle();
+  assert.equal(restarted.view().builds[0]?.state, "pr-open");
+  assert.deepEqual(
+    reviewCalls().map((call) => call.backend),
+    ["other-model", "second-judge", "second-judge"],
+  );
+  const prompt = lastPrompt(reviewCalls()[2]!.input);
+  assert.match(
+    prompt,
+    /An earlier check of this pull request, by second-judge, gave VERDICT: NOT MET, and the agent was asked to fix what it found\./,
+  );
+  assert.match(prompt, /The earlier check's findings:\n\n- The toggle isn't saved\./);
+  // With its pull request open, no build carries on from it, so its findings aren't kept.
+  const saved = JSON.parse(readFileSync(file, "utf8")) as { builds: Build[] };
+  assert.equal("lastVerdict" in saved.builds[0]!, false);
+});
+
+test("a verdict of impossible is carried on too, when you leave the goal as it was", async () => {
+  const { judge, prompt } = await carriedOn({
+    lastVerdict: leftVerdict({ verdict: "impossible", findings: "- Point 2 contradicts 3." }),
+  });
+  assert.equal(judge, "second-judge");
+  assert.match(prompt, /by second-judge, gave VERDICT: IMPOSSIBLE\. For each of its findings, say/);
+  assert.match(prompt, /The earlier check's findings:\n\n- Point 2 contradicts 3\./);
+});
+
+test("a goal edited since the earlier verdict leaves its findings out, but its judge is still asked first", async () => {
+  const { judge, prompt } = await carriedOn({
+    lastVerdict: leftVerdict({}, "A dark theme.\n\nDone when:\n- The toggle is saved."),
+  });
+  assert.equal(judge, "second-judge");
+  assert.doesNotMatch(prompt, /earlier check|isn't saved/);
+});
+
+test("GitHub giving the same goal other line endings isn't an edit", async () => {
+  const body = `Add a dark theme.\n\n## Goal\n\n${GOAL}\n`.replaceAll("\n", "\r\n");
+  const { prompt } = await carriedOn(
+    { lastVerdict: leftVerdict() },
+    { github: { issues: [{ number: 12, title: "Add dark mode", body, url: "https://x/12" }] } },
+  );
+  assert.match(prompt, /The earlier check's findings:\n\n- The toggle isn't saved\./);
+});
+
+test("an earlier judge that has since worked on the branch isn't asked, though its findings are passed on", async () => {
+  const { judge, prompt } = await carriedOn({
+    models: ["second-judge"],
+    builders: ["second-judge"],
+    lastVerdict: leftVerdict(),
+  });
+  assert.equal(judge, "other-model");
+  assert.match(prompt, /The earlier check's findings:\n\n- The toggle isn't saved\./);
+});
+
+test("a build saved with no verdict, or one that starts over, has its first goal check start cold", async () => {
+  const unsaved = await carriedOn({});
+  // Its branch is gone, so there's no earlier work to carry on from.
+  const startsOver = await carriedOn(
+    { lastVerdict: leftVerdict() },
+    { exec: (github) => github.exec },
+  );
+  for (const { judge, prompt } of [unsaved, startsOver]) {
+    assert.equal(judge, "other-model");
+    assert.doesNotMatch(prompt, /earlier check/);
+  }
+});
+
+test("a saved verdict keeps only the start of long findings", async () => {
+  const file = path.join(tempDir("autopilot-state-"), "autopilot.json");
+  const { run } = setup({
+    file,
+    config: { fixRounds: 0 },
+    reviews: [`VERDICT: NOT MET\n- The toggle isn't saved.\n${"- A minor point.\n".repeat(2_000)}`],
+  });
+  await run();
+  const saved = JSON.parse(readFileSync(file, "utf8")) as { builds: Build[] };
+  const findings = saved.builds[0]?.lastVerdict?.findings ?? "";
+  assert.match(findings, /^- The toggle isn't saved\./);
+  assert.equal(findings.length, 10_001, "10,000 characters and the mark that it was cut");
 });
 
 test("a build saved before builders were recorded has them worked out from its models, or isn't judged", async () => {
