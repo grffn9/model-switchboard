@@ -15,6 +15,7 @@ import type { QuestionAdvice } from "./advice.ts";
 import { askable, askModels, backendModels, message, modelMaker, runAgentTurn } from "./agents.ts";
 import type { AgentRun } from "./agents.ts";
 import type { Alert, Alerts } from "./alerts.ts";
+import { EXEC_TIMEOUT_MS } from "./commands.ts";
 import type { Exec, RunCheck } from "./commands.ts";
 import { raiseEffort, sizeEffort } from "./effort.ts";
 import type { Engine } from "./engine.ts";
@@ -369,6 +370,8 @@ const MAX_EARLIER_FINDINGS = 10_000;
 const COPILOT_WAIT_MS = 15 * 60_000;
 /** How often GitHub is asked whether Copilot's review is in. */
 const COPILOT_POLL_MS = 30_000;
+/** How far past that wait its last look may run, so that a look made as it ends can finish. */
+const COPILOT_OVERRUN_MS = 5_000;
 /** How long a repo whose last pull request got no Copilot review in time isn't asked again. */
 const COPILOT_QUIET_MS = 6 * 60 * 60_000;
 /** The GitHub App account Copilot's pull request reviews come from, as the REST API names it. */
@@ -2862,17 +2865,23 @@ export class Autopilot {
     }
   }
 
-  /** The id of Copilot's latest review of commit `sha` of the pull request, or null. */
+  /**
+   * The id of Copilot's latest review of commit `sha` of the pull request, or null. The look is
+   * cut off at `until`, when given.
+   */
   private async copilotReview(
     info: RepoInfo,
     number: string,
     sha: string,
     cwd: string,
+    until?: number,
   ): Promise<number | null> {
     const pages = JSON.parse(
       await this.gh(
         ["api", "--paginate", "--slurp", `repos/${info.name}/pulls/${number}/reviews?per_page=100`],
         cwd,
+        undefined,
+        this.timeLeft(until),
       ),
     ) as { id?: number; user?: { login?: string; type?: string }; commit_id?: string }[][];
     const reviews = pages
@@ -2889,7 +2898,8 @@ export class Autopilot {
   /**
    * Waits up to 15 minutes for the review Copilot was asked for, then returns its comments on
    * the code, minus any replies. No review in time leaves the repo unasked for a while, since
-   * Copilot may not review there at all. A failed look is tried again until the time is up.
+   * Copilot may not review there at all. A failed look is tried again until the time is up, and
+   * one still going then is cut off: that ends the wait, not the build.
    */
   private async copilotComments(
     info: RepoInfo,
@@ -2899,10 +2909,16 @@ export class Autopilot {
   ): Promise<{ comments: CopilotComment[]; note: string }> {
     const number = prNumber(prUrl);
     const deadline = this.now() + COPILOT_WAIT_MS;
+    const until = deadline + COPILOT_OVERRUN_MS;
+    let reviewed = false;
+    const look = async () => {
+      const review = await this.copilotReview(info, number, sha, cwd, until);
+      if (review === null) return null;
+      reviewed = true;
+      return this.copilotReviewComments(info, number, review, cwd, until);
+    };
     for (;;) {
-      const comments = await this.copilotReviewComments(info, number, sha, cwd).catch(
-        (error: unknown) => this.unlessStopping(error, null),
-      );
+      const comments = await look().catch((error: unknown) => this.unlessStopping(error, null));
       if (comments !== null) {
         const count = comments.length === 1 ? "a comment" : `${comments.length} comments`;
         const note = comments.length
@@ -2911,6 +2927,10 @@ export class Autopilot {
         return { comments, note };
       }
       if (this.now() >= deadline) {
+        if (reviewed) {
+          const note = "Copilot reviewed it, but its comments couldn't be read within 15 minutes.";
+          return { comments: [], note };
+        }
         this.copilotQuiet.set(info.name.toLowerCase(), this.now() + COPILOT_QUIET_MS);
         return { comments: [], note: "Copilot didn't review it within 15 minutes." };
       }
@@ -2945,18 +2965,14 @@ export class Autopilot {
     return true;
   }
 
-  /**
-   * The comments on the code in Copilot's review of commit `sha`, minus any replies, or null
-   * while there is no such review.
-   */
+  /** The comments on the code in Copilot's review, minus any replies, read before `until`. */
   private async copilotReviewComments(
     info: RepoInfo,
     number: string,
-    sha: string,
+    review: number,
     cwd: string,
-  ): Promise<CopilotComment[] | null> {
-    const review = await this.copilotReview(info, number, sha, cwd);
-    if (review === null) return null;
+    until: number,
+  ): Promise<CopilotComment[]> {
     const pages = JSON.parse(
       await this.gh(
         [
@@ -2966,6 +2982,8 @@ export class Autopilot {
           `repos/${info.name}/pulls/${number}/reviews/${review}/comments?per_page=100`,
         ],
         cwd,
+        undefined,
+        this.timeLeft(until),
       ),
     ) as { path?: string; line?: number | null; body?: string; in_reply_to_id?: unknown }[][];
     return pages
@@ -3500,13 +3518,25 @@ export class Autopilot {
     return this.deps.exec("git", args, { cwd, env, ...(input !== undefined && { input }) });
   }
 
-  private gh(args: string[], cwd: string, input?: string): Promise<string> {
+  /**
+   * How long a command that has to end by `until` may run, never longer than any other may, so
+   * one that hangs early on leaves time to try again. Throws when no time is left.
+   */
+  private timeLeft(until?: number): number | undefined {
+    if (until === undefined) return undefined;
+    const left = until - this.now();
+    if (left <= 0) throw new Error("There was no time left to ask GitHub");
+    return Math.min(left, EXEC_TIMEOUT_MS);
+  }
+
+  /** Runs gh, for up to `timeoutMs` when given, or else as long as any command may run. */
+  private gh(args: string[], cwd: string, input?: string, timeoutMs?: number): Promise<string> {
     this.live();
     const env = {
       ...withoutSecrets(this.deps.env ?? process.env, { keepGithubTokens: true }),
       GH_PROMPT_DISABLED: "1",
       GH_NO_UPDATE_NOTIFIER: "1",
     };
-    return this.deps.exec("gh", args, { cwd, env, input });
+    return this.deps.exec("gh", args, { cwd, env, input, timeoutMs });
   }
 }
