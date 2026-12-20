@@ -66,6 +66,11 @@ const CLAIM_MS = 2 * 60_000;
  */
 const LOCK_STALE_MS = 10_000;
 const LOCK_RETRY_MS = 20;
+/**
+ * How long to wait for the state file while another program has it open. A change waits at most
+ * three times, to read, write and replace it, which stays under LOCK_STALE_MS.
+ */
+const IN_USE_MS = 2_000;
 /** How often the dashboard reads sign-ins and retries alerts it couldn't send. */
 const WATCH_MS = 5 * 60_000;
 /** How long the dashboard stays up before a crash alerts again. */
@@ -394,6 +399,29 @@ function removeFile(file: string): boolean {
   }
 }
 
+/**
+ * Whether Windows refused to read, write or replace a file because another program has it open, as
+ * a virus scanner or a backup does for a moment. Other systems allow it.
+ */
+function inUse(error: unknown): boolean {
+  return (
+    process.platform === "win32" && ["EPERM", "EACCES", "EBUSY"].includes(errorCode(error) ?? "")
+  );
+}
+
+/** Runs `step`, again while another program has its file open. Throws what still fails after that. */
+async function onceFree<T>(step: () => T): Promise<T> {
+  const since = Date.now();
+  for (;;) {
+    try {
+      return step();
+    } catch (error) {
+      if (!inUse(error) || Date.now() - since > IN_USE_MS) throw error;
+    }
+    await pause(LOCK_RETRY_MS);
+  }
+}
+
 function isAlert(value: unknown): value is Alert {
   const alert = value as Alert | null;
   return typeof alert?.title === "string" && typeof alert.message === "string";
@@ -526,21 +554,23 @@ export class Alerts {
 
   /**
    * Reads the state, lets `apply` change it and saves it, as one step no other process can come
-   * between, so none overwrites what another just queued or claimed.
+   * between, so none overwrites what another just queued or claimed. Throws when the change can't
+   * be saved: nothing may go on as if an alert was queued, claimed or removed when it wasn't.
    */
   private async change<T>(apply: (state: AlertState) => T): Promise<T> {
-    if (!this.file) {
-      const state = this.read();
+    const { file } = this;
+    if (!file) {
+      const state = this.recall();
       const result = apply(state);
-      this.write(state);
+      this.memory = structuredClone(state);
       return result;
     }
-    const release = await lockFile(this.file);
+    // Held by this change alone, so no other change in this process comes between either.
+    const release = await lockFile(file);
     try {
-      // Nothing between here and the release waits, so this process can't interleave either.
-      const state = this.read();
+      const state = await this.read(file);
       const result = apply(state);
-      this.write(state);
+      await this.save(file, state);
       return result;
     } finally {
       release();
@@ -557,22 +587,28 @@ export class Alerts {
     };
   }
 
-  /** The saved state, without keys raised so long ago that they count as new again. */
-  private read(): AlertState {
-    const now = this.now();
-    const fresh = (at: number) => Number.isFinite(at) && now - at <= RAISED_MS;
-    if (!this.file) {
-      const state = structuredClone(this.memory);
-      for (const [key, at] of Object.entries(state.raised)) {
-        if (!fresh(at)) delete state.raised[key];
-      }
-      return state;
+  /** Whether a key was raised recently enough to still count. */
+  private fresh(at: number): boolean {
+    return Number.isFinite(at) && this.now() - at <= RAISED_MS;
+  }
+
+  /** The state in memory, without keys raised so long ago that they count as new again. */
+  private recall(): AlertState {
+    const state = structuredClone(this.memory);
+    for (const [key, at] of Object.entries(state.raised)) {
+      if (!this.fresh(at)) delete state.raised[key];
     }
+    return state;
+  }
+
+  /** The state in the file, without keys raised so long ago that they count as new again. */
+  private async read(file: string): Promise<AlertState> {
     try {
-      const data = JSON.parse(readFileSync(this.file, "utf8")) as Partial<AlertState>;
+      const text = await onceFree(() => readFileSync(file, "utf8"));
+      const data = JSON.parse(text) as Partial<AlertState>;
       const raised: Record<string, number> = {};
       for (const [key, at] of Object.entries(data.raised ?? {})) {
-        if (fresh(at)) raised[key] = at;
+        if (this.fresh(at)) raised[key] = at;
       }
       const outbox = Array.isArray(data.outbox)
         ? data.outbox
@@ -592,25 +628,29 @@ export class Alerts {
             }))
         : [];
       return { raised, outbox };
-    } catch {
+    } catch (error) {
+      // There, but not readable now: saving an empty state over it would lose every alert in it.
+      if (inUse(error)) throw stateError("read", error);
       return { raised: {}, outbox: [] };
     }
   }
 
-  private write(state: AlertState): void {
-    if (!this.file) {
-      this.memory = structuredClone(state);
-      return;
-    }
+  private async save(file: string, state: AlertState): Promise<void> {
+    const temporary = `${file}.${process.pid}.tmp`;
     try {
-      mkdirSync(path.dirname(this.file), { recursive: true });
-      const temporary = `${this.file}.${process.pid}.tmp`;
-      writeFileSync(temporary, JSON.stringify(state));
-      renameSync(temporary, this.file);
+      mkdirSync(path.dirname(file), { recursive: true });
+      await onceFree(() => writeFileSync(temporary, JSON.stringify(state)));
+      await onceFree(() => renameSync(temporary, file));
     } catch (error) {
-      console.error("Could not save the alert state:", error);
+      removeFile(temporary);
+      throw stateError("save", error);
     }
   }
+}
+
+function stateError(doing: "read" | "save", cause: unknown): Error {
+  const reason = cause instanceof Error ? cause.message : String(cause);
+  return new Error(`Could not ${doing} the alert state: ${reason}`, { cause });
 }
 
 /**

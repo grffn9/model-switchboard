@@ -748,6 +748,67 @@ test("a crashed process's lock is removed by one process at a time", async () =>
   assert.equal(existsSync(breaking), false);
 });
 
+for (const { how, flags } of [
+  // Enough for Windows to refuse to replace the file.
+  { how: "open", flags: constants.O_RDONLY },
+  // libuv's UV_FS_O_EXLOCK, which Node doesn't name: no one else may even read the file.
+  { how: "open for itself alone", flags: constants.O_RDONLY | 0x10000000 },
+]) {
+  test(
+    `an alert raised while another program has the state file ${how} is kept, with those before it`,
+    { skip: process.platform !== "win32" && "only Windows refuses to replace an open file" },
+    async () => {
+      const file = stateFile();
+      const { alerts, state } = makeAlerts({ file });
+      state.down = true;
+      await alerts.raise("first", ALERT);
+      const scanner = openSync(file, flags);
+      let raising: Promise<boolean>;
+      try {
+        raising = alerts.raise("second", ALERT);
+        await pause(100);
+      } finally {
+        closeSync(scanner);
+      }
+      assert.equal(await raising, true);
+      assert.deepEqual(Object.keys(saved(file).raised), ["first", "second"]);
+      assert.deepEqual(
+        saved(file).outbox.map((pending) => pending.key),
+        ["first", "second"],
+      );
+    },
+  );
+}
+
+test("when the alert state can't be saved, raising says so and a queued alert isn't sent over and over", async () => {
+  const file = stateFile();
+  const sent: string[] = [];
+  let down = true;
+  const { alerts } = makeAlerts({
+    file,
+    send: async (alert) => {
+      if (down || sent.length > 2) throw new Error("ntfy.sh answered HTTP 503");
+      sent.push(alert.title);
+    },
+  });
+  await alerts.raise("first", ALERT);
+  down = false;
+
+  // A folder where the new state is written before it replaces the old one.
+  const temporary = `${file}.${process.pid}.tmp`;
+  mkdirSync(temporary);
+  await assert.rejects(alerts.flush(), /Could not save the alert state/);
+  await assert.rejects(alerts.raise("second", ALERT), /Could not save the alert state/);
+  assert.deepEqual(sent, []);
+  assert.equal(existsSync(`${file}.lock`), false);
+
+  rmSync(temporary, { recursive: true });
+  await alerts.flush();
+  assert.deepEqual(sent, [ALERT.title]);
+  assert.equal(await alerts.raise("second", ALERT), true);
+  assert.deepEqual(saved(file).outbox, []);
+});
+
 test("a pending alert stays on disk until it is delivered, and a crashed sender's claim runs out", async () => {
   const file = stateFile();
   const clock = { now: 1_000_000 };
