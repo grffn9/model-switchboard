@@ -852,6 +852,48 @@ test(
   },
 );
 
+test(
+  "a lock refused again right after a crashed one was broken is still waited for",
+  { skip: process.platform !== "win32" && "only Windows refuses to create a file being deleted" },
+  async (t) => {
+    const file = stateFile();
+    const lock = `${file}.lock`;
+    const { pid: exited } = spawnSync(process.execPath, ["-e", ""]);
+    const now = Date.now.bind(Date);
+    let later = 0;
+    t.mock.method(Date, "now", () => now() + later);
+    const open = fs.openSync as (...args: unknown[]) => number;
+    let tries = 0;
+    t.mock.method(fs, "openSync", (...args: unknown[]) => {
+      if (args[0] !== lock || args[1] !== "wx") return open(...args);
+      tries += 1;
+      if (tries === 1) {
+        // The PC sleeps before the next try, which finds a lock whose holder crashed meanwhile.
+        setImmediate(() => {
+          later = 11_000;
+          writeFileSync(lock, JSON.stringify({ pid: exited, token: "crashed" }));
+        });
+      }
+      if (tries === 1 || tries === 3) {
+        throw Object.assign(new Error("EPERM: operation not permitted"), { code: "EPERM" });
+      }
+      return open(...args);
+    });
+    syncBuiltinESMExports();
+    const outcome = await lockFile(file).then(
+      (release) => {
+        release();
+        return "taken";
+      },
+      (error: Error) => error.message,
+    );
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+    assert.equal(outcome, "taken");
+    assert.equal(tries, 4);
+  },
+);
+
 test("a crashed process's lock is removed by one process at a time", async () => {
   const file = stateFile();
   const lock = `${file}.lock`;
@@ -943,7 +985,9 @@ test("when the alert state can't be saved, raising says so and a queued alert is
 
 test("an alert raised while the state can't be saved goes with the next change that is, once", async () => {
   const file = stateFile();
-  const { alerts, sent } = makeAlerts({ file });
+  const clock = { now: Date.now() };
+  const now = () => clock.now;
+  const { alerts, sent } = makeAlerts({ file, now });
   const raise = (key: string) => alerts.raise(key, { title: key, message: "m" });
   await raise("first");
 
@@ -953,9 +997,11 @@ test("an alert raised while the state can't be saved goes with the next change t
     await assert.rejects(raise(key), /Could not save the alert state/);
   }
   rmSync(temporary, { recursive: true });
+  // Longer than an alert that can't be sent is kept for, but these were never tried.
+  clock.now += 30 * 60 * 60_000;
 
   // Another process hears of the third problem meanwhile, so that one isn't sent twice.
-  const other = makeAlerts({ file });
+  const other = makeAlerts({ file, now });
   await other.alerts.raise("third", { title: "third", message: "m" });
 
   assert.equal(await raise("fourth"), true);
@@ -967,6 +1013,44 @@ test("an alert raised while the state can't be saved goes with the next change t
   assert.deepEqual(Object.keys(saved(file).raised).sort(), ["first", "fourth", "second", "third"]);
   assert.deepEqual(saved(file).outbox, []);
 });
+
+test(
+  "an alert kept while another change is saved isn't forgotten with the ones that change queued",
+  { skip: process.platform !== "win32" && "only Windows makes a change wait for a file in use" },
+  async (t) => {
+    const file = stateFile();
+    const { alerts, sent } = makeAlerts({ file });
+    const raise = (title: string) => alerts.raise("key", { title, message: "m" });
+    await raise("first");
+    const temporary = `${file}.${process.pid}.tmp`;
+    mkdirSync(temporary);
+    await assert.rejects(raise("repeat"));
+    rmSync(temporary, { recursive: true });
+
+    const fail = (code: string) => () => {
+      throw Object.assign(new Error(code), { code });
+    };
+    // The change waits to replace the state, and meanwhile the lock can't even be looked at.
+    const renaming = t.mock.method(fs, "renameSync", fail("EBUSY"));
+    syncBuiltinESMExports();
+    const resolving = alerts.resolve("key");
+    await pause(50);
+    const opening = t.mock.method(fs, "openSync", fail("EMFILE"));
+    syncBuiltinESMExports();
+    const raised = await raise("second").catch((error: NodeJS.ErrnoException) => error.code);
+    opening.mock.restore();
+    renaming.mock.restore();
+    syncBuiltinESMExports();
+    await resolving;
+    assert.equal(raised, "EMFILE");
+
+    await alerts.flush();
+    assert.deepEqual(
+      sent.map((alert) => alert.title),
+      ["first", "second"],
+    );
+  },
+);
 
 test("a state that can't be read is left as it is, and only a missing or damaged one counts as empty", async (t) => {
   const file = stateFile();

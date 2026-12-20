@@ -360,8 +360,9 @@ export async function lockFile(file: string): Promise<() => void> {
         };
       }
       const seen = lockOwner(lock)?.token;
-      if (staleLock(lock, seen) && breakLock(lock, seen)) continue;
+      const broken = staleLock(lock, seen) && breakLock(lock, seen);
       refusedSince = null;
+      if (broken) continue;
     } catch (error) {
       if (!changingHands(error)) throw error;
       refusedSince ??= Date.now();
@@ -600,10 +601,14 @@ export class Alerts {
     try {
       const state = await this.read(file);
       const kept = [...this.unsaved.values()];
-      for (const pending of kept) queue(state, pending);
+      // Its day to be sent starts now: it couldn't be tried before.
+      for (const pending of kept) queue(state, { ...pending, at: this.now() });
       const result = apply(state);
       await this.save(file, state);
-      for (const { key } of kept) this.unsaved.delete(key);
+      for (const pending of kept) {
+        // Unless another alert with its key was kept during the save.
+        if (this.unsaved.get(pending.key) === pending) this.unsaved.delete(pending.key);
+      }
       return result;
     } finally {
       release();
