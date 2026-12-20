@@ -1,7 +1,9 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "description": "main has no required checks, so GitHub's auto-merge wouldn't wait for CI. Keep platformAutomerge off: Renovate then merges by itself, only when every check is green.",
   "extends": ["config:recommended"],
   "dependencyDashboard": { "enabled": false },
+  "platformAutomerge": false,
   "packageRules": [
     {
       "description": "Leave every other dependency alone: only model-backends is tracked for now.",
@@ -12,6 +14,12 @@
       "description": "package.json pins model-backends to a release tag, so Renovate opens a PR for each new release. Pin a commit instead and it follows the main branch. The repo's .npmrc (allow-git=root) lets Renovate update the lockfile.",
       "matchDepNames": ["model-backends"],
       "enabled": true
+    },
+    {
+      "description": "Merge each new model-backends release once every check passes. A major version waits for a person.",
+      "matchDepNames": ["model-backends"],
+      "matchUpdateTypes": ["minor", "patch"],
+      "automerge": true
     }
   ]
 }
