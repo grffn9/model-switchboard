@@ -272,6 +272,14 @@ interface AlertState {
   outbox: Pending[];
 }
 
+/** Adds an alert to `state` unless its key was raised already, and returns whether it did. */
+function queue(state: AlertState, pending: Pending): boolean {
+  if (pending.key in state.raised) return false;
+  state.raised[pending.key] = pending.at;
+  state.outbox.push(structuredClone(pending));
+  return true;
+}
+
 function errorCode(error: unknown): string | undefined {
   return (error as NodeJS.ErrnoException | null)?.code;
 }
@@ -325,8 +333,9 @@ function staleLock(lock: string, token: string | undefined): boolean {
 }
 
 /**
- * Whether creating the lock failed because its holder is deleting it right then. Windows refuses
- * to create a file that is still being deleted with EPERM, where other systems let it be created.
+ * Whether creating the lock, or the file that guards its removal, failed because another process is
+ * deleting it right then. Windows refuses to create a file that is still being deleted with EPERM,
+ * where other systems let it be created.
  */
 function changingHands(error: unknown): boolean {
   return process.platform === "win32" && errorCode(error) === "EPERM";
@@ -340,31 +349,45 @@ export async function lockFile(file: string): Promise<() => void> {
   const lock = `${file}.lock`;
   const token = randomUUID();
   mkdirSync(path.dirname(lock), { recursive: true });
-  /** Since when every try to create the lock has been refused as it changes hands. */
+  /** Since when Windows has refused every try to create the lock, or the file needed to break it. */
   let refusedSince: number | null = null;
   for (;;) {
     try {
-      const fd = openSync(lock, "wx");
-      try {
-        writeSync(fd, JSON.stringify({ pid: process.pid, token }));
-      } finally {
-        closeSync(fd);
+      if (createNew(lock, JSON.stringify({ pid: process.pid, token }))) {
+        return () => {
+          // Only our own lock: one broken as stale belongs to someone else now.
+          if (lockOwner(lock)?.token === token) removeFile(lock);
+        };
       }
-      return () => {
-        // Only our own lock: one broken as stale belongs to someone else now.
-        if (lockOwner(lock)?.token === token) removeFile(lock);
-      };
+      const seen = lockOwner(lock)?.token;
+      const broken = staleLock(lock, seen) && breakLock(lock, seen);
+      refusedSince = null;
+      if (broken) continue;
     } catch (error) {
-      if (changingHands(error)) refusedSince ??= Date.now();
-      else if (errorCode(error) === "EEXIST") refusedSince = null;
-      else throw error;
+      if (!changingHands(error)) throw error;
+      refusedSince ??= Date.now();
       // Refused for longer than any release takes: the folder can't be written.
-      if (refusedSince !== null && Date.now() - refusedSince > LOCK_STALE_MS) throw error;
+      if (Date.now() - refusedSince > LOCK_STALE_MS) throw error;
     }
-    const seen = lockOwner(lock)?.token;
-    if (staleLock(lock, seen) && breakLock(lock, seen)) continue;
     await pause(LOCK_RETRY_MS);
   }
+}
+
+/** Creates a file with `text` in it, and returns whether it did: not when it is there already. */
+function createNew(file: string, text: string): boolean {
+  let fd: number;
+  try {
+    fd = openSync(file, "wx");
+  } catch (error) {
+    if (errorCode(error) === "EEXIST") return false;
+    throw error;
+  }
+  try {
+    writeSync(fd, text);
+  } finally {
+    closeSync(fd);
+  }
+  return true;
 }
 
 /**
@@ -374,10 +397,7 @@ export async function lockFile(file: string): Promise<() => void> {
  */
 function breakLock(lock: string, token: string | undefined): boolean {
   const breaking = `${lock}.breaking`;
-  try {
-    closeSync(openSync(breaking, "wx"));
-  } catch (error) {
-    if (errorCode(error) !== "EEXIST" && !changingHands(error)) throw error;
+  if (!createNew(breaking, "")) {
     // Another process is removing it. If that one crashed too, the next try gets its turn.
     if (tooOld(breaking)) removeFile(breaking);
     return false;
@@ -453,6 +473,8 @@ export class Alerts {
   private readonly now: () => number;
   private readonly log: (line: string) => void;
   private memory: AlertState = { raised: {}, outbox: [] };
+  /** Alerts raised while the state couldn't be read or saved, by key. The next change queues them. */
+  private readonly unsaved = new Map<string, Pending>();
   private flushing: Promise<void> | null = null;
   /** Names this instance's claims on pending alerts. */
   private readonly sender = `${process.pid}-${randomUUID()}`;
@@ -477,17 +499,26 @@ export class Alerts {
 
   /**
    * Sends `alert` unless `key` was raised and hasn't been resolved since, and returns whether it
-   * was new. Either way, alerts that couldn't be sent earlier are tried again.
+   * was new. Either way, alerts that couldn't be sent earlier are tried again. Throws when the
+   * alert can't be saved, but keeps it for this process's next change: whoever raised it may not
+   * raise it again.
    */
   async raise(key: string, alert: Alert): Promise<boolean> {
     if (!this.enabled) return false;
-    const added = await this.change((state) => {
-      if (key in state.raised) return false;
-      const now = this.now();
-      state.raised[key] = now;
-      state.outbox.push({ id: randomUUID(), key, alert: this.clean(alert), at: now, claim: null });
-      return true;
-    });
+    const pending: Pending = {
+      id: randomUUID(),
+      key,
+      alert: this.clean(alert),
+      at: this.now(),
+      claim: null,
+    };
+    let added: boolean;
+    try {
+      added = await this.change((state) => queue(state, pending));
+    } catch (error) {
+      this.unsaved.set(key, pending);
+      throw error;
+    }
     // A repeat is the one chance to retry when nothing else runs, as when the dashboard is down.
     await this.flush();
     return added;
@@ -569,8 +600,15 @@ export class Alerts {
     const release = await lockFile(file);
     try {
       const state = await this.read(file);
+      const kept = [...this.unsaved.values()];
+      // Its day to be sent starts now: it couldn't be tried before.
+      for (const pending of kept) queue(state, { ...pending, at: this.now() });
       const result = apply(state);
       await this.save(file, state);
+      for (const pending of kept) {
+        // Unless another alert with its key was kept during the save.
+        if (this.unsaved.get(pending.key) === pending) this.unsaved.delete(pending.key);
+      }
       return result;
     } finally {
       release();
@@ -603,8 +641,15 @@ export class Alerts {
 
   /** The state in the file, without keys raised so long ago that they count as new again. */
   private async read(file: string): Promise<AlertState> {
+    let text: string;
     try {
-      const text = await onceFree(() => readFileSync(file, "utf8"));
+      text = await onceFree(() => readFileSync(file, "utf8"));
+    } catch (error) {
+      if (errorCode(error) === "ENOENT") return { raised: {}, outbox: [] };
+      // There, but not readable now: saving an empty state over it would lose every alert in it.
+      throw stateError("read", error);
+    }
+    try {
       const data = JSON.parse(text) as Partial<AlertState>;
       const raised: Record<string, number> = {};
       for (const [key, at] of Object.entries(data.raised ?? {})) {
@@ -628,10 +673,8 @@ export class Alerts {
             }))
         : [];
       return { raised, outbox };
-    } catch (error) {
-      // There, but not readable now: saving an empty state over it would lose every alert in it.
-      if (inUse(error)) throw stateError("read", error);
-      return { raised: {}, outbox: [] };
+    } catch {
+      return { raised: {}, outbox: [] }; // Damaged.
     }
   }
 

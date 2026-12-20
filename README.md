@@ -345,7 +345,7 @@ Each event alerts once:
 - **The dashboard crashed:** `model-switchboard.service` runs `model-switchboard-alert@.service` through `OnFailure=` each time it fails. A crash loop sends one alert, then none until the dashboard has stayed up for 10 minutes.
 - **A deploy failed or was rolled back:** once per distinct failure, so an update refused every 15 minutes for the same reason alerts once. A deploy that works, or finds nothing to do, clears them.
 
-An alert never carries prompt or issue text; one from autopilot or an app names the repo and issue numbers instead. Values of environment variables that look secret, and the alert URL, are taken out of every alert, and the URL is removed from the environment the dashboard's CLIs, MCP servers and checks inherit. An alert that can't be sent is tried again for a day, and what was sent is kept in `data/alerts.json`, so a restart doesn't send it twice.
+An alert never carries prompt or issue text; one from autopilot or an app names the repo and issue numbers instead. Values of environment variables that look secret, and the alert URL, are taken out of every alert, and the URL is removed from the environment the dashboard's CLIs, MCP servers and checks inherit. An alert that can't be sent is tried again for a day, and what was sent is kept in `data/alerts.json`, so a restart doesn't send it twice. While that file can't be read or saved, the dashboard says so in its log and holds on to new alerts until it can.
 
 ### What still needs you
 

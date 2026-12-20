@@ -720,6 +720,180 @@ test("a lock that changes hands as its holder exits is never taken from the next
   assert.equal(existsSync(lock), false);
 });
 
+for (const { when, holder } of [
+  { when: "just before this process may remove it", holder: "crashed" },
+  { when: "as its slow holder lets go and exits", holder: "slow" },
+]) {
+  test(`a stale lock that changes hands ${when} is left to the next holder`, async (t) => {
+    const file = stateFile();
+    const lock = `${file}.lock`;
+    const next = JSON.stringify({ pid: process.pid, token: "next" });
+    const { pid: exited } = spawnSync(process.execPath, ["-e", ""]);
+    mkdirSync(path.dirname(lock), { recursive: true });
+    writeFileSync(lock, JSON.stringify({ pid: exited, token: holder }));
+    if (holder === "crashed") {
+      const open = fs.openSync as (...args: unknown[]) => number;
+      t.mock.method(fs, "openSync", (...args: unknown[]) => {
+        if (args[0] === `${lock}.breaking`) writeFileSync(lock, next);
+        return open(...args);
+      });
+    } else {
+      // Too old to wait for at the first look, and gone at the second.
+      const old = new Date(Date.now() - 60_000);
+      utimesSync(lock, old, old);
+      const kill = process.kill.bind(process);
+      let looks = 0;
+      t.mock.method(process, "kill", (pid: number, signal?: string | number) => {
+        if (pid !== exited) return kill(pid, signal);
+        looks += 1;
+        if (looks === 1) return true;
+        writeFileSync(lock, next);
+        throw Object.assign(new Error("kill ESRCH"), { code: "ESRCH" });
+      });
+    }
+    syncBuiltinESMExports();
+    const taking = lockFile(file);
+    await pause(100);
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+    const meanwhile = readFileSync(lock, "utf8");
+    rmSync(lock);
+    (await taking)();
+    assert.equal(meanwhile, next);
+  });
+}
+
+test("a crashed process's lock in a folder that can't be written is given up on, not waited for", async (t) => {
+  const file = stateFile();
+  const lock = `${file}.lock`;
+  const { pid: exited } = spawnSync(process.execPath, ["-e", ""]);
+  mkdirSync(path.dirname(lock), { recursive: true });
+  writeFileSync(lock, JSON.stringify({ pid: exited, token: "crashed" }));
+
+  const open = fs.openSync as (...args: unknown[]) => number;
+  let refusals = 0;
+  t.mock.method(fs, "openSync", (...args: unknown[]) => {
+    if (args[0] !== `${lock}.breaking`) return open(...args);
+    refusals += 1;
+    throw Object.assign(new Error("EPERM: operation not permitted"), { code: "EPERM" });
+  });
+  const now = Date.now.bind(Date);
+  let later = 0;
+  t.mock.method(Date, "now", () => now() + later);
+  syncBuiltinESMExports();
+  let outcome = "waiting";
+  const taking = lockFile(file).then(
+    (release) => {
+      outcome = "taken";
+      release();
+    },
+    (error: NodeJS.ErrnoException) => {
+      outcome = error.code ?? error.message;
+    },
+  );
+  await pause(100);
+  const early = outcome;
+  later = 11_000;
+  await pause(200);
+  const late = outcome;
+  t.mock.restoreAll();
+  syncBuiltinESMExports();
+  await taking; // With the file allowed again, a wait that went on ends here.
+
+  // Windows also refuses for an instant while another process deletes that file, so it waits first.
+  assert.equal(early, process.platform === "win32" ? "waiting" : "EPERM");
+  assert.equal(late, "EPERM");
+  assert.ok(refusals > 0);
+});
+
+test(
+  "a lock refused now and then for longer than a change takes is still waited for",
+  { skip: process.platform !== "win32" && "only Windows refuses to create a file being deleted" },
+  async (t) => {
+    const file = stateFile();
+    const lock = `${file}.lock`;
+    const held = await lockFile(file);
+    const open = fs.openSync as (...args: unknown[]) => number;
+    let refuse = true;
+    t.mock.method(fs, "openSync", (...args: unknown[]) => {
+      if (args[0] !== lock || args[1] !== "wx" || !refuse) return open(...args);
+      refuse = false;
+      throw Object.assign(new Error("EPERM: operation not permitted"), { code: "EPERM" });
+    });
+    const now = Date.now.bind(Date);
+    let later = 0;
+    t.mock.method(Date, "now", () => now() + later);
+    syncBuiltinESMExports();
+    let outcome = "waiting";
+    const taking = lockFile(file).then(
+      (release) => {
+        outcome = "taken";
+        release();
+      },
+      (error: Error) => {
+        outcome = error.message;
+      },
+    );
+    await pause(100);
+    const first = { refuse, outcome };
+    // Kept fresh, so it doesn't count as left behind either.
+    later = 11_000;
+    utimesSync(lock, new Date(Date.now()), new Date(Date.now()));
+    refuse = true;
+    await pause(100);
+    const second = { refuse, outcome };
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+    held();
+    await taking;
+    assert.deepEqual(first, { refuse: false, outcome: "waiting" });
+    assert.deepEqual(second, { refuse: false, outcome: "waiting" });
+    assert.equal(outcome, "taken");
+  },
+);
+
+test(
+  "a lock refused again right after a crashed one was broken is still waited for",
+  { skip: process.platform !== "win32" && "only Windows refuses to create a file being deleted" },
+  async (t) => {
+    const file = stateFile();
+    const lock = `${file}.lock`;
+    const { pid: exited } = spawnSync(process.execPath, ["-e", ""]);
+    const now = Date.now.bind(Date);
+    let later = 0;
+    t.mock.method(Date, "now", () => now() + later);
+    const open = fs.openSync as (...args: unknown[]) => number;
+    let tries = 0;
+    t.mock.method(fs, "openSync", (...args: unknown[]) => {
+      if (args[0] !== lock || args[1] !== "wx") return open(...args);
+      tries += 1;
+      if (tries === 1) {
+        // The PC sleeps before the next try, which finds a lock whose holder crashed meanwhile.
+        setImmediate(() => {
+          later = 11_000;
+          writeFileSync(lock, JSON.stringify({ pid: exited, token: "crashed" }));
+        });
+      }
+      if (tries === 1 || tries === 3) {
+        throw Object.assign(new Error("EPERM: operation not permitted"), { code: "EPERM" });
+      }
+      return open(...args);
+    });
+    syncBuiltinESMExports();
+    const outcome = await lockFile(file).then(
+      (release) => {
+        release();
+        return "taken";
+      },
+      (error: Error) => error.message,
+    );
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+    assert.equal(outcome, "taken");
+    assert.equal(tries, 4);
+  },
+);
+
 test("a crashed process's lock is removed by one process at a time", async () => {
   const file = stateFile();
   const lock = `${file}.lock`;
@@ -804,10 +978,136 @@ test("when the alert state can't be saved, raising says so and a queued alert is
 
   rmSync(temporary, { recursive: true });
   await alerts.flush();
-  assert.deepEqual(sent, [ALERT.title]);
-  assert.equal(await alerts.raise("second", ALERT), true);
+  assert.deepEqual(sent, [ALERT.title, ALERT.title]);
+  assert.equal(await alerts.raise("third", ALERT), true);
   assert.deepEqual(saved(file).outbox, []);
 });
+
+test("an alert raised while the state can't be saved goes with the next change that is, once", async () => {
+  const file = stateFile();
+  const clock = { now: Date.now() };
+  const now = () => clock.now;
+  const { alerts, sent } = makeAlerts({ file, now });
+  const raise = (key: string) => alerts.raise(key, { title: key, message: "m" });
+  await raise("first");
+
+  const temporary = `${file}.${process.pid}.tmp`;
+  mkdirSync(temporary);
+  for (const key of ["second", "second", "third", "first"]) {
+    await assert.rejects(raise(key), /Could not save the alert state/);
+  }
+  rmSync(temporary, { recursive: true });
+  // Longer than an alert that can't be sent is kept for, but these were never tried.
+  clock.now += 30 * 60 * 60_000;
+
+  // Another process hears of the third problem meanwhile, so that one isn't sent twice.
+  const other = makeAlerts({ file, now });
+  await other.alerts.raise("third", { title: "third", message: "m" });
+
+  assert.equal(await raise("fourth"), true);
+  await alerts.flush();
+  assert.deepEqual(
+    sent.map((alert) => alert.title),
+    ["first", "second", "fourth"],
+  );
+  assert.deepEqual(Object.keys(saved(file).raised).sort(), ["first", "fourth", "second", "third"]);
+  assert.deepEqual(saved(file).outbox, []);
+});
+
+test(
+  "an alert kept while another change is saved isn't forgotten with the ones that change queued",
+  { skip: process.platform !== "win32" && "only Windows makes a change wait for a file in use" },
+  async (t) => {
+    const file = stateFile();
+    const { alerts, sent } = makeAlerts({ file });
+    const raise = (title: string) => alerts.raise("key", { title, message: "m" });
+    await raise("first");
+    const temporary = `${file}.${process.pid}.tmp`;
+    mkdirSync(temporary);
+    await assert.rejects(raise("repeat"));
+    rmSync(temporary, { recursive: true });
+
+    const fail = (code: string) => () => {
+      throw Object.assign(new Error(code), { code });
+    };
+    // The change waits to replace the state, and meanwhile the lock can't even be looked at.
+    const renaming = t.mock.method(fs, "renameSync", fail("EBUSY"));
+    syncBuiltinESMExports();
+    const resolving = alerts.resolve("key");
+    await pause(50);
+    const opening = t.mock.method(fs, "openSync", fail("EMFILE"));
+    syncBuiltinESMExports();
+    const raised = await raise("second").catch((error: NodeJS.ErrnoException) => error.code);
+    opening.mock.restore();
+    renaming.mock.restore();
+    syncBuiltinESMExports();
+    await resolving;
+    assert.equal(raised, "EMFILE");
+
+    await alerts.flush();
+    assert.deepEqual(
+      sent.map((alert) => alert.title),
+      ["first", "second"],
+    );
+  },
+);
+
+test("a state that can't be read is left as it is, and only a missing or damaged one counts as empty", async (t) => {
+  const file = stateFile();
+  const { alerts, sent, state } = makeAlerts({ file });
+  state.down = true;
+  await alerts.raise("first", { title: "first", message: "m" });
+  const before = readFileSync(file, "utf8");
+
+  const read = fs.readFileSync as (...args: unknown[]) => unknown;
+  t.mock.method(fs, "readFileSync", (...args: unknown[]) => {
+    if (args[0] === file) throw Object.assign(new Error("EIO: i/o error"), { code: "EIO" });
+    return read(...args);
+  });
+  syncBuiltinESMExports();
+  const second = { title: "second", message: "m" };
+  const raised = await alerts.raise("second", second).catch((error: Error) => error.message);
+  t.mock.restoreAll();
+  syncBuiltinESMExports();
+  assert.equal(raised, "Could not read the alert state: EIO: i/o error");
+  assert.equal(readFileSync(file, "utf8"), before);
+  assert.equal(existsSync(`${file}.lock`), false);
+
+  state.down = false;
+  await alerts.flush();
+  assert.deepEqual(
+    sent.map((alert) => alert.title),
+    ["first", "second"],
+  );
+
+  writeFileSync(file, '{"raised": {');
+  assert.equal(await alerts.raise("third", ALERT), true);
+  assert.deepEqual(Object.keys(saved(file).raised), ["third"]);
+});
+
+test(
+  "a state another program keeps to itself for too long is left as it is",
+  { skip: process.platform !== "win32" && "only Windows lets a program keep a file to itself" },
+  async () => {
+    const file = stateFile();
+    const { alerts, state } = makeAlerts({ file });
+    state.down = true;
+    await alerts.raise("first", ALERT);
+    // libuv's UV_FS_O_EXLOCK, as above. Held until the change gives up, which takes it 2 seconds.
+    const scanner = openSync(file, constants.O_RDONLY | 0x10000000);
+    let held = true;
+    const letGo = () => {
+      if (held) closeSync(scanner);
+      held = false;
+    };
+    const limit = setTimeout(letGo, 8_000);
+    const raised = await alerts.raise("second", ALERT).catch((error: Error) => error.message);
+    clearTimeout(limit);
+    letGo();
+    assert.match(String(raised), /Could not read the alert state: EBUSY/);
+    assert.deepEqual(Object.keys(saved(file).raised), ["first"]);
+  },
+);
 
 test("a pending alert stays on disk until it is delivered, and a crashed sender's claim runs out", async () => {
   const file = stateFile();
