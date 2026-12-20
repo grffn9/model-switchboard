@@ -325,8 +325,9 @@ function staleLock(lock: string, token: string | undefined): boolean {
 }
 
 /**
- * Whether creating the lock failed because its holder is deleting it right then. Windows refuses
- * to create a file that is still being deleted with EPERM, where other systems let it be created.
+ * Whether creating the lock, or the file that guards its removal, failed because another process is
+ * deleting it right then. Windows refuses to create a file that is still being deleted with EPERM,
+ * where other systems let it be created.
  */
 function changingHands(error: unknown): boolean {
   return process.platform === "win32" && errorCode(error) === "EPERM";
@@ -340,31 +341,44 @@ export async function lockFile(file: string): Promise<() => void> {
   const lock = `${file}.lock`;
   const token = randomUUID();
   mkdirSync(path.dirname(lock), { recursive: true });
-  /** Since when every try to create the lock has been refused as it changes hands. */
+  /** Since when Windows has refused every try to create the lock, or the file needed to break it. */
   let refusedSince: number | null = null;
   for (;;) {
     try {
-      const fd = openSync(lock, "wx");
-      try {
-        writeSync(fd, JSON.stringify({ pid: process.pid, token }));
-      } finally {
-        closeSync(fd);
+      if (createNew(lock, JSON.stringify({ pid: process.pid, token }))) {
+        return () => {
+          // Only our own lock: one broken as stale belongs to someone else now.
+          if (lockOwner(lock)?.token === token) removeFile(lock);
+        };
       }
-      return () => {
-        // Only our own lock: one broken as stale belongs to someone else now.
-        if (lockOwner(lock)?.token === token) removeFile(lock);
-      };
+      const seen = lockOwner(lock)?.token;
+      if (staleLock(lock, seen) && breakLock(lock, seen)) continue;
+      refusedSince = null;
     } catch (error) {
-      if (changingHands(error)) refusedSince ??= Date.now();
-      else if (errorCode(error) === "EEXIST") refusedSince = null;
-      else throw error;
+      if (!changingHands(error)) throw error;
+      refusedSince ??= Date.now();
       // Refused for longer than any release takes: the folder can't be written.
-      if (refusedSince !== null && Date.now() - refusedSince > LOCK_STALE_MS) throw error;
+      if (Date.now() - refusedSince > LOCK_STALE_MS) throw error;
     }
-    const seen = lockOwner(lock)?.token;
-    if (staleLock(lock, seen) && breakLock(lock, seen)) continue;
     await pause(LOCK_RETRY_MS);
   }
+}
+
+/** Creates a file with `text` in it, and returns whether it did: not when it is there already. */
+function createNew(file: string, text: string): boolean {
+  let fd: number;
+  try {
+    fd = openSync(file, "wx");
+  } catch (error) {
+    if (errorCode(error) === "EEXIST") return false;
+    throw error;
+  }
+  try {
+    writeSync(fd, text);
+  } finally {
+    closeSync(fd);
+  }
+  return true;
 }
 
 /**
@@ -374,10 +388,7 @@ export async function lockFile(file: string): Promise<() => void> {
  */
 function breakLock(lock: string, token: string | undefined): boolean {
   const breaking = `${lock}.breaking`;
-  try {
-    closeSync(openSync(breaking, "wx"));
-  } catch (error) {
-    if (errorCode(error) !== "EEXIST" && !changingHands(error)) throw error;
+  if (!createNew(breaking, "")) {
     // Another process is removing it. If that one crashed too, the next try gets its turn.
     if (tooOld(breaking)) removeFile(breaking);
     return false;

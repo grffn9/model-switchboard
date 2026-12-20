@@ -720,6 +720,138 @@ test("a lock that changes hands as its holder exits is never taken from the next
   assert.equal(existsSync(lock), false);
 });
 
+for (const { when, holder } of [
+  { when: "just before this process may remove it", holder: "crashed" },
+  { when: "as its slow holder lets go and exits", holder: "slow" },
+]) {
+  test(`a stale lock that changes hands ${when} is left to the next holder`, async (t) => {
+    const file = stateFile();
+    const lock = `${file}.lock`;
+    const next = JSON.stringify({ pid: process.pid, token: "next" });
+    const { pid: exited } = spawnSync(process.execPath, ["-e", ""]);
+    mkdirSync(path.dirname(lock), { recursive: true });
+    writeFileSync(lock, JSON.stringify({ pid: exited, token: holder }));
+    if (holder === "crashed") {
+      const open = fs.openSync as (...args: unknown[]) => number;
+      t.mock.method(fs, "openSync", (...args: unknown[]) => {
+        if (args[0] === `${lock}.breaking`) writeFileSync(lock, next);
+        return open(...args);
+      });
+    } else {
+      // Too old to wait for at the first look, and gone at the second.
+      const old = new Date(Date.now() - 60_000);
+      utimesSync(lock, old, old);
+      const kill = process.kill.bind(process);
+      let looks = 0;
+      t.mock.method(process, "kill", (pid: number, signal?: string | number) => {
+        if (pid !== exited) return kill(pid, signal);
+        looks += 1;
+        if (looks === 1) return true;
+        writeFileSync(lock, next);
+        throw Object.assign(new Error("kill ESRCH"), { code: "ESRCH" });
+      });
+    }
+    syncBuiltinESMExports();
+    const taking = lockFile(file);
+    await pause(100);
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+    const meanwhile = readFileSync(lock, "utf8");
+    rmSync(lock);
+    (await taking)();
+    assert.equal(meanwhile, next);
+  });
+}
+
+test("a crashed process's lock in a folder that can't be written is given up on, not waited for", async (t) => {
+  const file = stateFile();
+  const lock = `${file}.lock`;
+  const { pid: exited } = spawnSync(process.execPath, ["-e", ""]);
+  mkdirSync(path.dirname(lock), { recursive: true });
+  writeFileSync(lock, JSON.stringify({ pid: exited, token: "crashed" }));
+
+  const open = fs.openSync as (...args: unknown[]) => number;
+  let refusals = 0;
+  t.mock.method(fs, "openSync", (...args: unknown[]) => {
+    if (args[0] !== `${lock}.breaking`) return open(...args);
+    refusals += 1;
+    throw Object.assign(new Error("EPERM: operation not permitted"), { code: "EPERM" });
+  });
+  const now = Date.now.bind(Date);
+  let later = 0;
+  t.mock.method(Date, "now", () => now() + later);
+  syncBuiltinESMExports();
+  let outcome = "waiting";
+  const taking = lockFile(file).then(
+    (release) => {
+      outcome = "taken";
+      release();
+    },
+    (error: NodeJS.ErrnoException) => {
+      outcome = error.code ?? error.message;
+    },
+  );
+  await pause(100);
+  const early = outcome;
+  later = 11_000;
+  await pause(200);
+  const late = outcome;
+  t.mock.restoreAll();
+  syncBuiltinESMExports();
+  await taking; // With the file allowed again, a wait that went on ends here.
+
+  // Windows also refuses for an instant while another process deletes that file, so it waits first.
+  assert.equal(early, process.platform === "win32" ? "waiting" : "EPERM");
+  assert.equal(late, "EPERM");
+  assert.ok(refusals > 0);
+});
+
+test(
+  "a lock refused now and then for longer than a change takes is still waited for",
+  { skip: process.platform !== "win32" && "only Windows refuses to create a file being deleted" },
+  async (t) => {
+    const file = stateFile();
+    const lock = `${file}.lock`;
+    const held = await lockFile(file);
+    const open = fs.openSync as (...args: unknown[]) => number;
+    let refuse = true;
+    t.mock.method(fs, "openSync", (...args: unknown[]) => {
+      if (args[0] !== lock || args[1] !== "wx" || !refuse) return open(...args);
+      refuse = false;
+      throw Object.assign(new Error("EPERM: operation not permitted"), { code: "EPERM" });
+    });
+    const now = Date.now.bind(Date);
+    let later = 0;
+    t.mock.method(Date, "now", () => now() + later);
+    syncBuiltinESMExports();
+    let outcome = "waiting";
+    const taking = lockFile(file).then(
+      (release) => {
+        outcome = "taken";
+        release();
+      },
+      (error: Error) => {
+        outcome = error.message;
+      },
+    );
+    await pause(100);
+    const first = { refuse, outcome };
+    // Kept fresh, so it doesn't count as left behind either.
+    later = 11_000;
+    utimesSync(lock, new Date(Date.now()), new Date(Date.now()));
+    refuse = true;
+    await pause(100);
+    const second = { refuse, outcome };
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+    held();
+    await taking;
+    assert.deepEqual(first, { refuse: false, outcome: "waiting" });
+    assert.deepEqual(second, { refuse: false, outcome: "waiting" });
+    assert.equal(outcome, "taken");
+  },
+);
+
 test("a crashed process's lock is removed by one process at a time", async () => {
   const file = stateFile();
   const lock = `${file}.lock`;
