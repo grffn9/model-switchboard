@@ -93,8 +93,11 @@ const MODEL_LIMIT = /usage limit for (?!codex\b)(\S+?)[.,]?\s+switch to another 
  */
 const FAMILY_LIMIT =
   /\b(?:hit|reached) your ([a-z][\w.]*) limit\b|\b([a-z][\w.]*) limit reached\b/gi;
-/** A provider turning down the effort level rather than the prompt. */
-const EFFORT_REJECTED = /\beffort\b|thinking.?level/i;
+/**
+ * A provider turning down the effort level rather than the prompt. Field names such as
+ * reasoning_effort count too: `_` is a word character, so `\b` alone wouldn't find them.
+ */
+const EFFORT_REJECTED = /(?<![a-z\d])effort(?![a-z\d])|reasoning.?effort|thinking.?level/i;
 /**
  * A CLI too old for the flag turning down the reply's schema, or a host that couldn't keep to it.
  * Any bad request counts too: hosts word theirs in too many ways, and asking again costs little.

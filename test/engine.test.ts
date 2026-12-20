@@ -1246,6 +1246,34 @@ test("an effort the provider rejects is retried once at its default, without a p
   assert.deepEqual(engine.status().backends[0]?.efforts, ALL_EFFORTS);
 });
 
+test("an error that names the reasoning_effort field is retried once at the default", async () => {
+  const backends = [makeBackend({ id: "best", skills: { chat: 9 }, efforts: ALL_EFFORTS })];
+  const picky: Script = async function* (input) {
+    if (input.effort === "high") {
+      throw new BackendError("bad_request", "reasoning_effort high is not supported");
+    }
+    yield { type: "text", text: "at default" };
+  };
+  const { engine, calls } = setup(makeConfig(backends), { best: picky });
+  const events = await collect(engine, ask("hello", { effort: "high" }));
+  assert.equal(outputOf(events), "at default");
+  assert.deepEqual(
+    calls.map((call) => call.input.effort),
+    ["high", undefined],
+  );
+});
+
+test("a bad request that doesn't name the effort isn't retried at the default", async () => {
+  const backends = [makeBackend({ id: "best", skills: { chat: 9 }, efforts: ALL_EFFORTS })];
+  const failing = fails(new BackendError("bad_request", "max_tokens is too large for this model"));
+  const { engine, calls } = setup(makeConfig(backends), { best: failing });
+  await collect(engine, ask("hello", { effort: "high" }));
+  assert.deepEqual(
+    calls.map((call) => call.input.effort),
+    ["high"],
+  );
+});
+
 test("recent calls show the effort each ran at, the model's default after a rejected level", async () => {
   const backends = [
     makeBackend({ id: "best", skills: { chat: 9 }, efforts: ALL_EFFORTS }),
