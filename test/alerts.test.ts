@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile, spawnSync } from "node:child_process";
-import {
+import fs, {
   closeSync,
   constants,
   existsSync,
@@ -12,6 +12,7 @@ import {
   utimesSync,
   writeFileSync,
 } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { after, test } from "node:test";
@@ -676,6 +677,137 @@ test(
     assert.equal(existsSync(lock), false);
   },
 );
+
+test("a lock that changes hands as its holder exits is never taken from the next holder", async (t) => {
+  const file = stateFile();
+  const lock = `${file}.lock`;
+  const { pid: exited } = spawnSync(process.execPath, ["-e", ""]);
+  mkdirSync(path.dirname(lock), { recursive: true });
+  writeFileSync(lock, JSON.stringify({ pid: exited, token: "first" }));
+
+  // After the first holder's lock was read, but before that process is looked up, it lets go and
+  // exits, and another process takes the lock.
+  const kill = process.kill.bind(process);
+  t.mock.method(process, "kill", (pid: number, signal?: string | number) => {
+    if (pid === exited) {
+      writeFileSync(lock, JSON.stringify({ pid: process.pid, token: "next" }));
+    }
+    return kill(pid, signal);
+  });
+  // Moving the next holder's lock aside, even to put it back, lets a third process in.
+  const touched: string[] = [];
+  for (const name of ["renameSync", "unlinkSync"] as const) {
+    const real = fs[name] as (...args: unknown[]) => void;
+    t.mock.method(fs, name, (...args: unknown[]) => {
+      if (args[0] === lock) touched.push(name);
+      real(...args);
+    });
+  }
+  syncBuiltinESMExports();
+  let taken = false;
+  const taking = lockFile(file).then((release) => {
+    taken = true;
+    return release;
+  });
+  await pause(100);
+  t.mock.restoreAll();
+  syncBuiltinESMExports();
+  assert.deepEqual(touched, []);
+  assert.equal(taken, false);
+
+  rmSync(lock);
+  (await taking)();
+  assert.equal(existsSync(lock), false);
+});
+
+test("a crashed process's lock is removed by one process at a time", async () => {
+  const file = stateFile();
+  const lock = `${file}.lock`;
+  const breaking = `${lock}.breaking`;
+  const { pid: exited } = spawnSync(process.execPath, ["-e", ""]);
+  const crashed = JSON.stringify({ pid: exited, token: "crashed" });
+  mkdirSync(path.dirname(lock), { recursive: true });
+  writeFileSync(lock, crashed);
+
+  // Another process is removing it, so this one leaves it alone.
+  writeFileSync(breaking, "");
+  let taken = false;
+  const taking = lockFile(file).then((release) => {
+    taken = true;
+    return release;
+  });
+  await pause(100);
+  assert.equal(taken, false);
+  assert.equal(readFileSync(lock, "utf8"), crashed);
+
+  // That process crashed as well, so this one gets its turn.
+  const old = new Date(Date.now() - 60_000);
+  utimesSync(breaking, old, old);
+  (await taking)();
+  assert.equal(existsSync(lock), false);
+  assert.equal(existsSync(breaking), false);
+});
+
+for (const { how, flags } of [
+  // Enough for Windows to refuse to replace the file.
+  { how: "open", flags: constants.O_RDONLY },
+  // libuv's UV_FS_O_EXLOCK, which Node doesn't name: no one else may even read the file.
+  { how: "open for itself alone", flags: constants.O_RDONLY | 0x10000000 },
+]) {
+  test(
+    `an alert raised while another program has the state file ${how} is kept, with those before it`,
+    { skip: process.platform !== "win32" && "only Windows refuses to replace an open file" },
+    async () => {
+      const file = stateFile();
+      const { alerts, state } = makeAlerts({ file });
+      state.down = true;
+      await alerts.raise("first", ALERT);
+      const scanner = openSync(file, flags);
+      let raising: Promise<boolean>;
+      try {
+        raising = alerts.raise("second", ALERT);
+        await pause(100);
+      } finally {
+        closeSync(scanner);
+      }
+      assert.equal(await raising, true);
+      assert.deepEqual(Object.keys(saved(file).raised), ["first", "second"]);
+      assert.deepEqual(
+        saved(file).outbox.map((pending) => pending.key),
+        ["first", "second"],
+      );
+    },
+  );
+}
+
+test("when the alert state can't be saved, raising says so and a queued alert isn't sent over and over", async () => {
+  const file = stateFile();
+  const sent: string[] = [];
+  let down = true;
+  const { alerts } = makeAlerts({
+    file,
+    send: async (alert) => {
+      if (down || sent.length > 2) throw new Error("ntfy.sh answered HTTP 503");
+      sent.push(alert.title);
+    },
+  });
+  await alerts.raise("first", ALERT);
+  down = false;
+
+  // A folder where the new state is written before it replaces the old one.
+  const temporary = `${file}.${process.pid}.tmp`;
+  mkdirSync(temporary);
+  await assert.rejects(alerts.flush(), /Could not save the alert state/);
+  await assert.rejects(alerts.raise("second", ALERT), /Could not save the alert state/);
+  assert.deepEqual(sent, []);
+  assert.equal(existsSync(`${file}.lock`), false);
+
+  rmSync(temporary, { recursive: true });
+  await alerts.flush();
+  assert.deepEqual(sent, [ALERT.title]);
+  assert.equal(await alerts.raise("second", ALERT), true);
+  assert.deepEqual(saved(file).outbox, []);
+});
 
 test("a pending alert stays on disk until it is delivered, and a crashed sender's claim runs out", async () => {
   const file = stateFile();

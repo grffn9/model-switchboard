@@ -1,7 +1,6 @@
 import { randomUUID } from "node:crypto";
 import {
   closeSync,
-  linkSync,
   mkdirSync,
   openSync,
   readFileSync,
@@ -67,6 +66,11 @@ const CLAIM_MS = 2 * 60_000;
  */
 const LOCK_STALE_MS = 10_000;
 const LOCK_RETRY_MS = 20;
+/**
+ * How long to wait for the state file while another program has it open. A change waits at most
+ * three times, to read, write and replace it, which stays under LOCK_STALE_MS.
+ */
+const IN_USE_MS = 2_000;
 /** How often the dashboard reads sign-ins and retries alerts it couldn't send. */
 const WATCH_MS = 5 * 60_000;
 /** How long the dashboard stays up before a crash alerts again. */
@@ -272,6 +276,10 @@ function errorCode(error: unknown): string | undefined {
   return (error as NodeJS.ErrnoException | null)?.code;
 }
 
+function pause(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 /** Whether a process with this id is running on this machine. */
 function running(pid: number): boolean {
   try {
@@ -294,16 +302,26 @@ function lockOwner(file: string): { pid: number; token: string } | null {
   }
 }
 
-/** Whether the lock was left by a process that crashed, or one that has held it far too long. */
-function staleLock(file: string, token: string | undefined): boolean {
+/** Whether a file is older than any change takes. */
+function tooOld(file: string): boolean {
   try {
-    if (Date.now() - statSync(file).mtimeMs > LOCK_STALE_MS) return true;
+    return Date.now() - statSync(file).mtimeMs > LOCK_STALE_MS;
   } catch {
     return false; // Gone already.
   }
-  const owner = lockOwner(file);
+}
+
+/** Whether `token`'s lock was left by a process that crashed, or has been held far too long. */
+function staleLock(lock: string, token: string | undefined): boolean {
+  const owner = lockOwner(lock);
+  if (owner?.token !== token) return false;
+  if (owner && owner.pid > 0 && !running(owner.pid)) {
+    // It may have let go just before it exited, and the lock be someone else's by now. A process
+    // that is gone can't let go any more, so this second look can be trusted.
+    return lockOwner(lock)?.token === token;
+  }
   // A lock with no owner yet is still being written, unless it is old.
-  return owner !== null && owner.token === token && owner.pid > 0 && !running(owner.pid);
+  return tooOld(lock);
 }
 
 /**
@@ -334,12 +352,7 @@ export async function lockFile(file: string): Promise<() => void> {
       }
       return () => {
         // Only our own lock: one broken as stale belongs to someone else now.
-        if (lockOwner(lock)?.token !== token) return;
-        try {
-          unlinkSync(lock);
-        } catch {
-          // Already gone.
-        }
+        if (lockOwner(lock)?.token === token) removeFile(lock);
       };
     } catch (error) {
       if (changingHands(error)) refusedSince ??= Date.now();
@@ -349,34 +362,63 @@ export async function lockFile(file: string): Promise<() => void> {
       if (refusedSince !== null && Date.now() - refusedSince > LOCK_STALE_MS) throw error;
     }
     const seen = lockOwner(lock)?.token;
-    if (staleLock(lock, seen)) breakLock(lock, seen);
-    else await new Promise((resolve) => setTimeout(resolve, LOCK_RETRY_MS));
+    if (staleLock(lock, seen) && breakLock(lock, seen)) continue;
+    await pause(LOCK_RETRY_MS);
   }
 }
 
 /**
- * Moves a stale lock aside. Two processes may both find it stale; if the one that loses moved
- * the winner's new lock instead, it puts that lock back.
+ * Removes a stale lock, and returns whether it did. Several processes may find the same lock stale,
+ * and once one of them has removed it, the lock that is there belongs to a new holder. So only the
+ * process that creates `<lock>.breaking` may remove a lock, once it has seen that it is still stale.
  */
-function breakLock(lock: string, stale: string | undefined): void {
-  const aside = `${lock}.${randomUUID()}.stale`;
+function breakLock(lock: string, token: string | undefined): boolean {
+  const breaking = `${lock}.breaking`;
   try {
-    renameSync(lock, aside);
-  } catch {
-    return; // Someone else moved it first.
+    closeSync(openSync(breaking, "wx"));
+  } catch (error) {
+    if (errorCode(error) !== "EEXIST" && !changingHands(error)) throw error;
+    // Another process is removing it. If that one crashed too, the next try gets its turn.
+    if (tooOld(breaking)) removeFile(breaking);
+    return false;
   }
-  const moved = lockOwner(aside)?.token;
-  if (moved !== stale) {
+  try {
+    return staleLock(lock, token) && removeFile(lock);
+  } finally {
+    removeFile(breaking);
+  }
+}
+
+/** Deletes a file, and returns whether it did: it may be gone already, or open in another program. */
+function removeFile(file: string): boolean {
+  try {
+    unlinkSync(file);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Whether Windows refused to read, write or replace a file because another program has it open, as
+ * a virus scanner or a backup does for a moment. Other systems allow it.
+ */
+function inUse(error: unknown): boolean {
+  return (
+    process.platform === "win32" && ["EPERM", "EACCES", "EBUSY"].includes(errorCode(error) ?? "")
+  );
+}
+
+/** Runs `step`, again while another program has its file open. Throws what still fails after that. */
+async function onceFree<T>(step: () => T): Promise<T> {
+  const since = Date.now();
+  for (;;) {
     try {
-      linkSync(aside, lock);
-    } catch {
-      // A newer lock is already there.
+      return step();
+    } catch (error) {
+      if (!inUse(error) || Date.now() - since > IN_USE_MS) throw error;
     }
-  }
-  try {
-    unlinkSync(aside);
-  } catch {
-    // Nothing to tidy.
+    await pause(LOCK_RETRY_MS);
   }
 }
 
@@ -512,21 +554,23 @@ export class Alerts {
 
   /**
    * Reads the state, lets `apply` change it and saves it, as one step no other process can come
-   * between, so none overwrites what another just queued or claimed.
+   * between, so none overwrites what another just queued or claimed. Throws when the change can't
+   * be saved: nothing may go on as if an alert was queued, claimed or removed when it wasn't.
    */
   private async change<T>(apply: (state: AlertState) => T): Promise<T> {
-    if (!this.file) {
-      const state = this.read();
+    const { file } = this;
+    if (!file) {
+      const state = this.recall();
       const result = apply(state);
-      this.write(state);
+      this.memory = structuredClone(state);
       return result;
     }
-    const release = await lockFile(this.file);
+    // Held by this change alone, so no other change in this process comes between either.
+    const release = await lockFile(file);
     try {
-      // Nothing between here and the release waits, so this process can't interleave either.
-      const state = this.read();
+      const state = await this.read(file);
       const result = apply(state);
-      this.write(state);
+      await this.save(file, state);
       return result;
     } finally {
       release();
@@ -543,22 +587,28 @@ export class Alerts {
     };
   }
 
-  /** The saved state, without keys raised so long ago that they count as new again. */
-  private read(): AlertState {
-    const now = this.now();
-    const fresh = (at: number) => Number.isFinite(at) && now - at <= RAISED_MS;
-    if (!this.file) {
-      const state = structuredClone(this.memory);
-      for (const [key, at] of Object.entries(state.raised)) {
-        if (!fresh(at)) delete state.raised[key];
-      }
-      return state;
+  /** Whether a key was raised recently enough to still count. */
+  private fresh(at: number): boolean {
+    return Number.isFinite(at) && this.now() - at <= RAISED_MS;
+  }
+
+  /** The state in memory, without keys raised so long ago that they count as new again. */
+  private recall(): AlertState {
+    const state = structuredClone(this.memory);
+    for (const [key, at] of Object.entries(state.raised)) {
+      if (!this.fresh(at)) delete state.raised[key];
     }
+    return state;
+  }
+
+  /** The state in the file, without keys raised so long ago that they count as new again. */
+  private async read(file: string): Promise<AlertState> {
     try {
-      const data = JSON.parse(readFileSync(this.file, "utf8")) as Partial<AlertState>;
+      const text = await onceFree(() => readFileSync(file, "utf8"));
+      const data = JSON.parse(text) as Partial<AlertState>;
       const raised: Record<string, number> = {};
       for (const [key, at] of Object.entries(data.raised ?? {})) {
-        if (fresh(at)) raised[key] = at;
+        if (this.fresh(at)) raised[key] = at;
       }
       const outbox = Array.isArray(data.outbox)
         ? data.outbox
@@ -578,25 +628,29 @@ export class Alerts {
             }))
         : [];
       return { raised, outbox };
-    } catch {
+    } catch (error) {
+      // There, but not readable now: saving an empty state over it would lose every alert in it.
+      if (inUse(error)) throw stateError("read", error);
       return { raised: {}, outbox: [] };
     }
   }
 
-  private write(state: AlertState): void {
-    if (!this.file) {
-      this.memory = structuredClone(state);
-      return;
-    }
+  private async save(file: string, state: AlertState): Promise<void> {
+    const temporary = `${file}.${process.pid}.tmp`;
     try {
-      mkdirSync(path.dirname(this.file), { recursive: true });
-      const temporary = `${this.file}.${process.pid}.tmp`;
-      writeFileSync(temporary, JSON.stringify(state));
-      renameSync(temporary, this.file);
+      mkdirSync(path.dirname(file), { recursive: true });
+      await onceFree(() => writeFileSync(temporary, JSON.stringify(state)));
+      await onceFree(() => renameSync(temporary, file));
     } catch (error) {
-      console.error("Could not save the alert state:", error);
+      removeFile(temporary);
+      throw stateError("save", error);
     }
   }
+}
+
+function stateError(doing: "read" | "save", cause: unknown): Error {
+  const reason = cause instanceof Error ? cause.message : String(cause);
+  return new Error(`Could not ${doing} the alert state: ${reason}`, { cause });
 }
 
 /**
