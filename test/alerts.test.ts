@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile, spawnSync } from "node:child_process";
-import {
+import fs, {
   closeSync,
   constants,
   existsSync,
@@ -12,6 +12,7 @@ import {
   utimesSync,
   writeFileSync,
 } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { after, test } from "node:test";
@@ -676,6 +677,76 @@ test(
     assert.equal(existsSync(lock), false);
   },
 );
+
+test("a lock that changes hands as its holder exits is never taken from the next holder", async (t) => {
+  const file = stateFile();
+  const lock = `${file}.lock`;
+  const { pid: exited } = spawnSync(process.execPath, ["-e", ""]);
+  mkdirSync(path.dirname(lock), { recursive: true });
+  writeFileSync(lock, JSON.stringify({ pid: exited, token: "first" }));
+
+  // After the first holder's lock was read, but before that process is looked up, it lets go and
+  // exits, and another process takes the lock.
+  const kill = process.kill.bind(process);
+  t.mock.method(process, "kill", (pid: number, signal?: string | number) => {
+    if (pid === exited) {
+      writeFileSync(lock, JSON.stringify({ pid: process.pid, token: "next" }));
+    }
+    return kill(pid, signal);
+  });
+  // Moving the next holder's lock aside, even to put it back, lets a third process in.
+  const touched: string[] = [];
+  for (const name of ["renameSync", "unlinkSync"] as const) {
+    const real = fs[name] as (...args: unknown[]) => void;
+    t.mock.method(fs, name, (...args: unknown[]) => {
+      if (args[0] === lock) touched.push(name);
+      real(...args);
+    });
+  }
+  syncBuiltinESMExports();
+  let taken = false;
+  const taking = lockFile(file).then((release) => {
+    taken = true;
+    return release;
+  });
+  await pause(100);
+  t.mock.restoreAll();
+  syncBuiltinESMExports();
+  assert.deepEqual(touched, []);
+  assert.equal(taken, false);
+
+  rmSync(lock);
+  (await taking)();
+  assert.equal(existsSync(lock), false);
+});
+
+test("a crashed process's lock is removed by one process at a time", async () => {
+  const file = stateFile();
+  const lock = `${file}.lock`;
+  const breaking = `${lock}.breaking`;
+  const { pid: exited } = spawnSync(process.execPath, ["-e", ""]);
+  const crashed = JSON.stringify({ pid: exited, token: "crashed" });
+  mkdirSync(path.dirname(lock), { recursive: true });
+  writeFileSync(lock, crashed);
+
+  // Another process is removing it, so this one leaves it alone.
+  writeFileSync(breaking, "");
+  let taken = false;
+  const taking = lockFile(file).then((release) => {
+    taken = true;
+    return release;
+  });
+  await pause(100);
+  assert.equal(taken, false);
+  assert.equal(readFileSync(lock, "utf8"), crashed);
+
+  // That process crashed as well, so this one gets its turn.
+  const old = new Date(Date.now() - 60_000);
+  utimesSync(breaking, old, old);
+  (await taking)();
+  assert.equal(existsSync(lock), false);
+  assert.equal(existsSync(breaking), false);
+});
 
 test("a pending alert stays on disk until it is delivered, and a crashed sender's claim runs out", async () => {
   const file = stateFile();

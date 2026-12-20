@@ -1,7 +1,6 @@
 import { randomUUID } from "node:crypto";
 import {
   closeSync,
-  linkSync,
   mkdirSync,
   openSync,
   readFileSync,
@@ -272,6 +271,10 @@ function errorCode(error: unknown): string | undefined {
   return (error as NodeJS.ErrnoException | null)?.code;
 }
 
+function pause(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 /** Whether a process with this id is running on this machine. */
 function running(pid: number): boolean {
   try {
@@ -294,16 +297,26 @@ function lockOwner(file: string): { pid: number; token: string } | null {
   }
 }
 
-/** Whether the lock was left by a process that crashed, or one that has held it far too long. */
-function staleLock(file: string, token: string | undefined): boolean {
+/** Whether a file is older than any change takes. */
+function tooOld(file: string): boolean {
   try {
-    if (Date.now() - statSync(file).mtimeMs > LOCK_STALE_MS) return true;
+    return Date.now() - statSync(file).mtimeMs > LOCK_STALE_MS;
   } catch {
     return false; // Gone already.
   }
-  const owner = lockOwner(file);
+}
+
+/** Whether `token`'s lock was left by a process that crashed, or has been held far too long. */
+function staleLock(lock: string, token: string | undefined): boolean {
+  const owner = lockOwner(lock);
+  if (owner?.token !== token) return false;
+  if (owner && owner.pid > 0 && !running(owner.pid)) {
+    // It may have let go just before it exited, and the lock be someone else's by now. A process
+    // that is gone can't let go any more, so this second look can be trusted.
+    return lockOwner(lock)?.token === token;
+  }
   // A lock with no owner yet is still being written, unless it is old.
-  return owner !== null && owner.token === token && owner.pid > 0 && !running(owner.pid);
+  return tooOld(lock);
 }
 
 /**
@@ -334,12 +347,7 @@ export async function lockFile(file: string): Promise<() => void> {
       }
       return () => {
         // Only our own lock: one broken as stale belongs to someone else now.
-        if (lockOwner(lock)?.token !== token) return;
-        try {
-          unlinkSync(lock);
-        } catch {
-          // Already gone.
-        }
+        if (lockOwner(lock)?.token === token) removeFile(lock);
       };
     } catch (error) {
       if (changingHands(error)) refusedSince ??= Date.now();
@@ -349,34 +357,40 @@ export async function lockFile(file: string): Promise<() => void> {
       if (refusedSince !== null && Date.now() - refusedSince > LOCK_STALE_MS) throw error;
     }
     const seen = lockOwner(lock)?.token;
-    if (staleLock(lock, seen)) breakLock(lock, seen);
-    else await new Promise((resolve) => setTimeout(resolve, LOCK_RETRY_MS));
+    if (staleLock(lock, seen) && breakLock(lock, seen)) continue;
+    await pause(LOCK_RETRY_MS);
   }
 }
 
 /**
- * Moves a stale lock aside. Two processes may both find it stale; if the one that loses moved
- * the winner's new lock instead, it puts that lock back.
+ * Removes a stale lock, and returns whether it did. Several processes may find the same lock stale,
+ * and once one of them has removed it, the lock that is there belongs to a new holder. So only the
+ * process that creates `<lock>.breaking` may remove a lock, once it has seen that it is still stale.
  */
-function breakLock(lock: string, stale: string | undefined): void {
-  const aside = `${lock}.${randomUUID()}.stale`;
+function breakLock(lock: string, token: string | undefined): boolean {
+  const breaking = `${lock}.breaking`;
   try {
-    renameSync(lock, aside);
-  } catch {
-    return; // Someone else moved it first.
-  }
-  const moved = lockOwner(aside)?.token;
-  if (moved !== stale) {
-    try {
-      linkSync(aside, lock);
-    } catch {
-      // A newer lock is already there.
-    }
+    closeSync(openSync(breaking, "wx"));
+  } catch (error) {
+    if (errorCode(error) !== "EEXIST" && !changingHands(error)) throw error;
+    // Another process is removing it. If that one crashed too, the next try gets its turn.
+    if (tooOld(breaking)) removeFile(breaking);
+    return false;
   }
   try {
-    unlinkSync(aside);
+    return staleLock(lock, token) && removeFile(lock);
+  } finally {
+    removeFile(breaking);
+  }
+}
+
+/** Deletes a file, and returns whether it did: it may be gone already, or open in another program. */
+function removeFile(file: string): boolean {
+  try {
+    unlinkSync(file);
+    return true;
   } catch {
-    // Nothing to tidy.
+    return false;
   }
 }
 
