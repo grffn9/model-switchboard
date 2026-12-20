@@ -272,6 +272,14 @@ interface AlertState {
   outbox: Pending[];
 }
 
+/** Adds an alert to `state` unless its key was raised already, and returns whether it did. */
+function queue(state: AlertState, pending: Pending): boolean {
+  if (pending.key in state.raised) return false;
+  state.raised[pending.key] = pending.at;
+  state.outbox.push(structuredClone(pending));
+  return true;
+}
+
 function errorCode(error: unknown): string | undefined {
   return (error as NodeJS.ErrnoException | null)?.code;
 }
@@ -464,6 +472,8 @@ export class Alerts {
   private readonly now: () => number;
   private readonly log: (line: string) => void;
   private memory: AlertState = { raised: {}, outbox: [] };
+  /** Alerts raised while the state couldn't be read or saved, by key. The next change queues them. */
+  private readonly unsaved = new Map<string, Pending>();
   private flushing: Promise<void> | null = null;
   /** Names this instance's claims on pending alerts. */
   private readonly sender = `${process.pid}-${randomUUID()}`;
@@ -488,17 +498,26 @@ export class Alerts {
 
   /**
    * Sends `alert` unless `key` was raised and hasn't been resolved since, and returns whether it
-   * was new. Either way, alerts that couldn't be sent earlier are tried again.
+   * was new. Either way, alerts that couldn't be sent earlier are tried again. Throws when the
+   * alert can't be saved, but keeps it for this process's next change: whoever raised it may not
+   * raise it again.
    */
   async raise(key: string, alert: Alert): Promise<boolean> {
     if (!this.enabled) return false;
-    const added = await this.change((state) => {
-      if (key in state.raised) return false;
-      const now = this.now();
-      state.raised[key] = now;
-      state.outbox.push({ id: randomUUID(), key, alert: this.clean(alert), at: now, claim: null });
-      return true;
-    });
+    const pending: Pending = {
+      id: randomUUID(),
+      key,
+      alert: this.clean(alert),
+      at: this.now(),
+      claim: null,
+    };
+    let added: boolean;
+    try {
+      added = await this.change((state) => queue(state, pending));
+    } catch (error) {
+      this.unsaved.set(key, pending);
+      throw error;
+    }
     // A repeat is the one chance to retry when nothing else runs, as when the dashboard is down.
     await this.flush();
     return added;
@@ -580,8 +599,11 @@ export class Alerts {
     const release = await lockFile(file);
     try {
       const state = await this.read(file);
+      const kept = [...this.unsaved.values()];
+      for (const pending of kept) queue(state, pending);
       const result = apply(state);
       await this.save(file, state);
+      for (const { key } of kept) this.unsaved.delete(key);
       return result;
     } finally {
       release();
@@ -614,8 +636,15 @@ export class Alerts {
 
   /** The state in the file, without keys raised so long ago that they count as new again. */
   private async read(file: string): Promise<AlertState> {
+    let text: string;
     try {
-      const text = await onceFree(() => readFileSync(file, "utf8"));
+      text = await onceFree(() => readFileSync(file, "utf8"));
+    } catch (error) {
+      if (errorCode(error) === "ENOENT") return { raised: {}, outbox: [] };
+      // There, but not readable now: saving an empty state over it would lose every alert in it.
+      throw stateError("read", error);
+    }
+    try {
       const data = JSON.parse(text) as Partial<AlertState>;
       const raised: Record<string, number> = {};
       for (const [key, at] of Object.entries(data.raised ?? {})) {
@@ -639,10 +668,8 @@ export class Alerts {
             }))
         : [];
       return { raised, outbox };
-    } catch (error) {
-      // There, but not readable now: saving an empty state over it would lose every alert in it.
-      if (inUse(error)) throw stateError("read", error);
-      return { raised: {}, outbox: [] };
+    } catch {
+      return { raised: {}, outbox: [] }; // Damaged.
     }
   }
 

@@ -936,10 +936,94 @@ test("when the alert state can't be saved, raising says so and a queued alert is
 
   rmSync(temporary, { recursive: true });
   await alerts.flush();
-  assert.deepEqual(sent, [ALERT.title]);
-  assert.equal(await alerts.raise("second", ALERT), true);
+  assert.deepEqual(sent, [ALERT.title, ALERT.title]);
+  assert.equal(await alerts.raise("third", ALERT), true);
   assert.deepEqual(saved(file).outbox, []);
 });
+
+test("an alert raised while the state can't be saved goes with the next change that is, once", async () => {
+  const file = stateFile();
+  const { alerts, sent } = makeAlerts({ file });
+  const raise = (key: string) => alerts.raise(key, { title: key, message: "m" });
+  await raise("first");
+
+  const temporary = `${file}.${process.pid}.tmp`;
+  mkdirSync(temporary);
+  for (const key of ["second", "second", "third", "first"]) {
+    await assert.rejects(raise(key), /Could not save the alert state/);
+  }
+  rmSync(temporary, { recursive: true });
+
+  // Another process hears of the third problem meanwhile, so that one isn't sent twice.
+  const other = makeAlerts({ file });
+  await other.alerts.raise("third", { title: "third", message: "m" });
+
+  assert.equal(await raise("fourth"), true);
+  await alerts.flush();
+  assert.deepEqual(
+    sent.map((alert) => alert.title),
+    ["first", "second", "fourth"],
+  );
+  assert.deepEqual(Object.keys(saved(file).raised).sort(), ["first", "fourth", "second", "third"]);
+  assert.deepEqual(saved(file).outbox, []);
+});
+
+test("a state that can't be read is left as it is, and only a missing or damaged one counts as empty", async (t) => {
+  const file = stateFile();
+  const { alerts, sent, state } = makeAlerts({ file });
+  state.down = true;
+  await alerts.raise("first", { title: "first", message: "m" });
+  const before = readFileSync(file, "utf8");
+
+  const read = fs.readFileSync as (...args: unknown[]) => unknown;
+  t.mock.method(fs, "readFileSync", (...args: unknown[]) => {
+    if (args[0] === file) throw Object.assign(new Error("EIO: i/o error"), { code: "EIO" });
+    return read(...args);
+  });
+  syncBuiltinESMExports();
+  const second = { title: "second", message: "m" };
+  const raised = await alerts.raise("second", second).catch((error: Error) => error.message);
+  t.mock.restoreAll();
+  syncBuiltinESMExports();
+  assert.equal(raised, "Could not read the alert state: EIO: i/o error");
+  assert.equal(readFileSync(file, "utf8"), before);
+  assert.equal(existsSync(`${file}.lock`), false);
+
+  state.down = false;
+  await alerts.flush();
+  assert.deepEqual(
+    sent.map((alert) => alert.title),
+    ["first", "second"],
+  );
+
+  writeFileSync(file, '{"raised": {');
+  assert.equal(await alerts.raise("third", ALERT), true);
+  assert.deepEqual(Object.keys(saved(file).raised), ["third"]);
+});
+
+test(
+  "a state another program keeps to itself for too long is left as it is",
+  { skip: process.platform !== "win32" && "only Windows lets a program keep a file to itself" },
+  async () => {
+    const file = stateFile();
+    const { alerts, state } = makeAlerts({ file });
+    state.down = true;
+    await alerts.raise("first", ALERT);
+    // libuv's UV_FS_O_EXLOCK, as above. Held until the change gives up, which takes it 2 seconds.
+    const scanner = openSync(file, constants.O_RDONLY | 0x10000000);
+    let held = true;
+    const letGo = () => {
+      if (held) closeSync(scanner);
+      held = false;
+    };
+    const limit = setTimeout(letGo, 8_000);
+    const raised = await alerts.raise("second", ALERT).catch((error: Error) => error.message);
+    clearTimeout(limit);
+    letGo();
+    assert.match(String(raised), /Could not read the alert state: EBUSY/);
+    assert.deepEqual(Object.keys(saved(file).raised), ["first"]);
+  },
+);
 
 test("a pending alert stays on disk until it is delivered, and a crashed sender's claim runs out", async () => {
   const file = stateFile();
