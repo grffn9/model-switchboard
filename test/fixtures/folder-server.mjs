@@ -1,4 +1,5 @@
 // An MCP server whose one prompt says which folder it was started in.
+import process from "node:process";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import {
