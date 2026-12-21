@@ -149,6 +149,20 @@ export function createSetup({ api, el, onChange }) {
   let view = null;
   let busy = false;
 
+  /** Puts what the server has saved in a field. Its default keeps that, to tell an edit by. */
+  function fill(field, text) {
+    field.value = text;
+    // Read back, since the browser changes line breaks to its own.
+    field.defaultValue = field.value;
+  }
+
+  /** Whether a field holds something you typed and haven't saved. */
+  function dirty() {
+    return [...$("setup").querySelectorAll("input, textarea")].some(
+      (field) => field.value.trim() !== field.defaultValue.trim(),
+    );
+  }
+
   function setStep(step) {
     $("setup-accounts-step").hidden = step !== 1;
     $("setup-extras-step").hidden = step !== 2;
@@ -269,7 +283,7 @@ export function createSetup({ api, el, onChange }) {
     const input = el("input");
     input.type = "text";
     input.id = id;
-    input.value = folder.value;
+    fill(input, folder.value);
     input.spellcheck = false;
     input.autocomplete = "off";
     const save = el("button", "quiet", "Save");
@@ -458,7 +472,7 @@ export function createSetup({ api, el, onChange }) {
     $("setup-providers").replaceChildren(el("p", "muted", "Loading your accounts…"));
     try {
       await load();
-      $("setup-instructions").value = view.instructions;
+      fill($("setup-instructions"), view.instructions);
     } catch (error) {
       $("setup-providers").replaceChildren(
         el("p", "muted", `Could not load setup: ${error.message}`),
@@ -517,7 +531,10 @@ export function createSetup({ api, el, onChange }) {
     const status = $("setup-finish-status");
     status.textContent = "Saving…";
     try {
-      render(await api("/api/setup/complete", { instructions: $("setup-instructions").value }));
+      const box = $("setup-instructions");
+      const instructions = box.value;
+      render(await api("/api/setup/complete", { instructions }));
+      box.defaultValue = instructions;
       status.textContent = "";
       close();
     } catch (error) {
@@ -525,5 +542,5 @@ export function createSetup({ api, el, onChange }) {
     }
   });
 
-  return { open, load };
+  return { open, load, dirty };
 }
