@@ -13,46 +13,29 @@
       type="font/woff2"
       crossorigin
     />
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
     <link rel="stylesheet" href="/styles.css" />
   </head>
   <body>
     <header class="topbar">
-      <h1>Model Switchboard</h1>
-      <div id="controls" class="controls">
-        <label>
-          Priority
-          <select id="priority">
-            <option value="balanced">Balanced</option>
-            <option value="quality">Best quality</option>
-            <option value="cheap">Save quota</option>
-            <option value="fast">Fastest</option>
-          </select>
-        </label>
-        <label>
-          Model
-          <select id="backend">
-            <option value="auto">Auto route</option>
-          </select>
-        </label>
-        <label title="How hard the model thinks. Auto matches it to the prompt.">
-          Effort
-          <select id="effort">
-            <option value="auto">Auto</option>
-          </select>
-        </label>
-        <label class="check" title="Only send this prompt to trusted backends">
-          <input id="private" type="checkbox" />
-          Private
-        </label>
-        <button
-          id="open-setup"
-          type="button"
-          class="quiet"
-          title="Link more accounts, add API keys, and set instructions and MCP servers"
-        >
-          Setup
-        </button>
-      </div>
+      <h1>
+        <svg class="mark" viewBox="0 0 24 24" aria-hidden="true">
+          <path d="M5 12h4c4 0 3-6 7-6h1M9 12c4 0 3 6 7 6h1" />
+          <circle cx="5" cy="12" r="2.5" />
+          <circle cx="19" cy="18" r="2.5" />
+          <circle class="mark-live" cx="19" cy="6" r="2.5" />
+        </svg>
+        Model Switchboard
+      </h1>
+      <p id="crumb" class="crumb" hidden></p>
+      <button
+        id="open-setup"
+        type="button"
+        class="quiet"
+        title="Link more accounts, add API keys, and set instructions and MCP servers"
+      >
+        Setup
+      </button>
     </header>
 
     <div id="update" class="update-bar" hidden>
@@ -166,12 +149,13 @@
 
     <main id="dashboard" class="layout">
       <nav class="sidebar" aria-labelledby="sessions-title">
+        <button id="new-session" type="button" class="quiet new-session">
+          <svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3v10M3 8h10" /></svg>
+          New session
+        </button>
         <div class="sidebar-head">
           <h2 id="sessions-title">Sessions</h2>
-          <div class="sidebar-actions">
-            <button id="select-sessions" type="button" class="quiet mini">Select</button>
-            <button id="new-session" type="button" class="quiet mini">New session</button>
-          </div>
+          <button id="select-sessions" type="button" class="quiet mini">Select</button>
         </div>
         <div
           id="select-bar"
@@ -208,12 +192,28 @@
       <section id="chat" class="chat" aria-label="Conversation">
         <div id="thread" class="thread" aria-live="polite">
           <div id="empty" class="empty">
-            <h2>Ask anything</h2>
-            <p>
-              Each prompt goes to the best model with quota left. Type
-              <code>/prompt-name</code> or open Prompts to inject one from your MCP library. Paste
-              or drop a screenshot to attach it. Pick a folder to have a model work in it.
-            </p>
+            <h2>What are you working on?</h2>
+            <p>Each prompt goes to the best model with quota left.</p>
+            <ul class="starts">
+              <li>
+                <button type="button" class="start" data-opens="folder">
+                  <strong>Work in a folder</strong>
+                  <span>A model reads, edits and runs code there</span>
+                </button>
+              </li>
+              <li>
+                <button type="button" class="start" data-opens="open-prompts">
+                  <strong>Use a saved prompt</strong>
+                  <span>Pick from your MCP library, or type <code>/prompt-name</code></span>
+                </button>
+              </li>
+              <li>
+                <button type="button" class="start" data-opens="attach">
+                  <strong>Attach a file</strong>
+                  <span>Or paste or drop a screenshot into the message</span>
+                </button>
+              </li>
+            </ul>
           </div>
         </div>
 
@@ -234,81 +234,171 @@
             </span>
           </div>
           <div id="files" class="files" hidden></div>
-          <textarea
-            id="prompt"
-            rows="3"
-            placeholder="Message, or /prompt-name key=value"
-            aria-label="Prompt"
-          ></textarea>
-          <div class="composer-actions">
-            <button id="open-prompts" type="button" class="quiet">Prompts</button>
-            <label id="attach-label" class="quiet button">
-              Attach
-              <input id="attach" type="file" multiple hidden />
+          <div class="message-box">
+            <textarea
+              id="prompt"
+              rows="3"
+              placeholder="Message, or /prompt-name key=value"
+              aria-label="Prompt"
+            ></textarea>
+            <div class="composer-actions">
+              <button id="open-prompts" type="button" class="quiet">Prompts</button>
+              <label id="attach-label" class="quiet button">
+                Attach
+                <input id="attach" type="file" multiple hidden />
+              </label>
+              <span id="composer-status" class="muted" role="status"></span>
+              <button id="send" type="submit">Send</button>
+            </div>
+          </div>
+          <div id="controls" class="controls" role="group" aria-label="Routing">
+            <label>
+              Model
+              <select id="backend">
+                <option value="auto">Auto route</option>
+              </select>
             </label>
-            <span id="composer-status" class="muted" role="status"></span>
-            <button id="send" type="submit">Send</button>
+            <label title="How hard the model thinks. Auto matches it to the prompt.">
+              Effort
+              <select id="effort">
+                <option value="auto">Auto</option>
+              </select>
+            </label>
+            <label>
+              Priority
+              <select id="priority">
+                <option value="balanced">Balanced</option>
+                <option value="quality">Best quality</option>
+                <option value="cheap">Save quota</option>
+                <option value="fast">Fastest</option>
+              </select>
+            </label>
+            <label class="check" title="Only send this prompt to trusted backends">
+              <input id="private" type="checkbox" />
+              Private
+            </label>
           </div>
         </form>
       </section>
 
       <section id="epic" class="epic" aria-label="Epic" hidden></section>
 
-      <aside class="rail">
-        <section class="panel" aria-labelledby="route-title">
-          <h2 id="route-title">Routing decision</h2>
-          <div id="route"><p class="muted">No prompt routed yet.</p></div>
-          <div id="override" hidden></div>
-        </section>
-        <section class="panel" aria-labelledby="autopilot-title">
-          <h2 id="autopilot-title">Autopilot</h2>
-          <div id="autopilot"><p class="muted">Loading…</p></div>
-          <form id="autopilot-cap" class="cap-form">
-            <label for="autopilot-cap-input">Your cap on builds a day</label>
-            <input id="autopilot-cap-input" type="number" min="1" max="100" required />
-            <button type="submit" class="quiet mini">Set</button>
-          </form>
-          <p id="autopilot-cap-status" class="footnote autopilot-error" role="status" hidden></p>
-        </section>
-        <section class="panel" aria-labelledby="apps-title">
-          <h2 id="apps-title">Apps</h2>
-          <button id="new-epic" type="button" class="quiet mini">New epic</button>
-          <div id="apps"><p class="muted">Loading…</p></div>
-          <p id="apps-status" class="footnote autopilot-error" role="status" hidden></p>
-        </section>
-        <section class="panel" aria-labelledby="usage-title">
-          <h2 id="usage-title">Usage limits</h2>
-          <div id="usage"></div>
-          <p class="footnote">
-            Numbers come from the provider, or are limits you set in your config, counted from calls
-            made here. Nothing is estimated: an account without real numbers says so.
-          </p>
-        </section>
-        <section class="panel" aria-labelledby="mcp-title">
-          <h2 id="mcp-title">MCP servers</h2>
-          <div id="mcp"></div>
-        </section>
-        <section class="panel" aria-labelledby="backends-title">
-          <h2 id="backends-title">Backends</h2>
-          <div id="backends"></div>
-        </section>
-        <section class="panel" aria-labelledby="recent-title">
-          <h2 id="recent-title">Recent calls</h2>
-          <div class="table-wrap">
-            <table class="recent-calls">
-              <thead>
-                <tr>
-                  <th scope="col">Backend</th>
-                  <th scope="col">Task</th>
-                  <th scope="col">Status</th>
-                  <th scope="col">Effort</th>
-                  <th scope="col" class="num">Tokens</th>
-                </tr>
-              </thead>
-              <tbody id="recent"></tbody>
-            </table>
-          </div>
-        </section>
+      <aside class="rail" aria-label="Details">
+        <div id="rail-tabs" class="rail-tabs" role="tablist" aria-label="Details">
+          <button
+            id="tab-routing"
+            type="button"
+            class="rail-tab"
+            role="tab"
+            aria-controls="view-routing"
+            aria-selected="true"
+          >
+            Routing
+          </button>
+          <button
+            id="tab-automation"
+            type="button"
+            class="rail-tab"
+            role="tab"
+            aria-controls="view-automation"
+            aria-selected="false"
+            tabindex="-1"
+          >
+            Automation
+          </button>
+          <button
+            id="tab-usage"
+            type="button"
+            class="rail-tab"
+            role="tab"
+            aria-controls="view-usage"
+            aria-selected="false"
+            tabindex="-1"
+          >
+            Usage
+          </button>
+          <button
+            id="tab-system"
+            type="button"
+            class="rail-tab"
+            role="tab"
+            aria-controls="view-system"
+            aria-selected="false"
+            tabindex="-1"
+          >
+            System
+          </button>
+        </div>
+        <div id="view-routing" class="rail-view" role="tabpanel" aria-labelledby="tab-routing">
+          <section class="panel" aria-labelledby="route-title">
+            <h2 id="route-title">Routing decision</h2>
+            <div id="route"><p class="muted">No prompt routed yet.</p></div>
+            <div id="override" hidden></div>
+          </section>
+        </div>
+        <div
+          id="view-automation"
+          class="rail-view"
+          role="tabpanel"
+          aria-labelledby="tab-automation"
+          hidden
+        >
+          <section class="panel" aria-labelledby="autopilot-title">
+            <h2 id="autopilot-title">Autopilot</h2>
+            <div id="autopilot"><p class="muted">Loading…</p></div>
+            <form id="autopilot-cap" class="cap-form">
+              <label for="autopilot-cap-input">Your cap on builds a day</label>
+              <input id="autopilot-cap-input" type="number" min="1" max="100" required />
+              <button type="submit" class="quiet mini">Set</button>
+            </form>
+            <p id="autopilot-cap-status" class="footnote autopilot-error" role="status" hidden></p>
+          </section>
+          <section class="panel" aria-labelledby="apps-title">
+            <div class="panel-head">
+              <h2 id="apps-title">Apps</h2>
+              <button id="new-epic" type="button" class="quiet mini">New epic</button>
+            </div>
+            <div id="apps"><p class="muted">Loading…</p></div>
+            <p id="apps-status" class="footnote autopilot-error" role="status" hidden></p>
+          </section>
+        </div>
+        <div id="view-usage" class="rail-view" role="tabpanel" aria-labelledby="tab-usage" hidden>
+          <section class="panel" aria-labelledby="usage-title">
+            <h2 id="usage-title">Usage limits</h2>
+            <div id="usage"></div>
+            <p class="footnote">
+              Numbers come from the provider, or are limits you set in your config, counted from
+              calls made here. Nothing is estimated: an account without real numbers says so.
+            </p>
+          </section>
+          <section class="panel" aria-labelledby="recent-title">
+            <h2 id="recent-title">Recent calls</h2>
+            <div class="table-wrap">
+              <table class="recent-calls">
+                <thead>
+                  <tr>
+                    <th scope="col">Backend</th>
+                    <th scope="col">Task</th>
+                    <th scope="col">Status</th>
+                    <th scope="col">Effort</th>
+                    <th scope="col" class="num">Tokens</th>
+                  </tr>
+                </thead>
+                <tbody id="recent"></tbody>
+              </table>
+            </div>
+          </section>
+        </div>
+        <div id="view-system" class="rail-view" role="tabpanel" aria-labelledby="tab-system" hidden>
+          <section class="panel" aria-labelledby="backends-title">
+            <h2 id="backends-title">Backends</h2>
+            <div id="backends"></div>
+          </section>
+          <section class="panel" aria-labelledby="mcp-title">
+            <h2 id="mcp-title">MCP servers</h2>
+            <div id="mcp"></div>
+          </section>
+        </div>
       </aside>
     </main>
 

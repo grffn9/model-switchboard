@@ -1,6 +1,6 @@
 /*
- * Patch bay: an instrument panel for routing prompts. Grey chassis, engraved mono labels, thin
- * rules instead of shadows, and one orange signal for what matters now. DESIGN.md has the rules.
+ * A neutral workspace for routing prompts: white and cool grey surfaces, near-black actions, and
+ * one orange signal for what is live. DESIGN.md has the rules.
  */
 
 /* Fonts: IBM Plex, served from /fonts (SIL Open Font License, see public/fonts). */
@@ -43,40 +43,45 @@
 :root {
   color-scheme: light dark;
 
-  /* Surfaces: the reading area, controls and dialogs, and the chassis around them. */
-  --surface: #fbfaf7;
+  /* Surfaces: the reading area, controls and dialogs, and the sidebar and wells. */
+  --surface: #ffffff;
   --surface-raised: #ffffff;
-  --surface-sunken: #efeee9;
+  --surface-sunken: #f6f7f8;
 
   /* Text */
-  --ink: #161615;
-  --ink-secondary: #4a4945;
-  --ink-muted: #686760;
+  --ink: #14161a;
+  --ink-secondary: #434852;
+  --ink-muted: #5f6570;
 
-  /* Rules: dividers and meter tracks, and the edges of controls. */
-  --line: #dcdad3;
-  --line-strong: #86837a;
+  /* Rules: dividers and meter tracks, the edges of buttons and cards, and of text fields. */
+  --line: #e6e8eb;
+  --line-control: #d2d6dc;
+  --line-strong: #858b96;
 
-  /* The one signal color. Fills carry dark text; links and focus use the text shade. */
-  --accent: #ff5b1f;
-  --accent-hover: #f24f14;
-  --accent-active: #e8490f;
-  --accent-ink: #161615;
-  --accent-text: #b8410f;
+  /* The main action. Neutral, so the signal color stays free for what is live. */
+  --primary: #14161a;
+  --primary-hover: #30343b;
+  --primary-active: #454a53;
+  --primary-ink: #ffffff;
+
+  /* The signal: the mark, the open tab and session, the chosen route, a running session. */
+  --accent: #ea4c10;
+  --accent-text: #b43f0d;
 
   /* Meters, and state. Never decoration. */
-  --meter: #4a4945;
-  --good: #1e7f3a;
-  --warning: #9a7400;
-  --critical: #c8302c;
+  --meter: #434852;
+  --good: #1a7f42;
+  --warning: #b07500;
+  --critical: #c42b2b;
   /* A finished run waiting to be read, kept apart from the running orange. */
   --done: #2563eb;
 
   /* Interaction washes that work on any surface. */
-  --hover: rgb(22 22 21 / 6%);
-  --press: rgb(22 22 21 / 11%);
-  --backdrop: rgb(22 22 21 / 45%);
-  --shadow-float: 0 12px 32px rgb(0 0 0 / 16%);
+  --hover: rgb(20 22 26 / 5%);
+  --press: rgb(20 22 26 / 9%);
+  --backdrop: rgb(20 22 26 / 40%);
+  --shadow-control: 0 1px 2px rgb(20 22 26 / 5%);
+  --shadow-float: 0 1px 2px rgb(20 22 26 / 8%), 0 16px 40px rgb(20 22 26 / 16%);
 
   /* Type */
   --font-sans: "IBM Plex Sans", "Segoe UI", system-ui, -apple-system, sans-serif;
@@ -86,8 +91,7 @@
   --text-small: 0.8125rem;
   --text-body: 0.875rem;
   --text-title: 1rem;
-  --text-display: 1.375rem;
-  --tracking-label: 0.08em;
+  --text-display: 1.5rem;
 
   /* Space, on a 4px grid */
   --space-1: 4px;
@@ -99,10 +103,11 @@
   --space-7: 48px;
 
   /* Shape */
-  --radius: 2px;
-  --radius-panel: 4px;
-  --control: 32px;
-  --control-mini: 24px;
+  --radius-small: 4px;
+  --radius: 6px;
+  --radius-panel: 10px;
+  --control: 34px;
+  --control-mini: 26px;
   --column: 760px;
 
   /* Motion */
@@ -112,28 +117,31 @@
 
 @media (prefers-color-scheme: dark) {
   :root {
-    --surface: #151514;
-    --surface-raised: #1e1e1c;
-    --surface-sunken: #0e0e0d;
-    --ink: #edece7;
-    --ink-secondary: #bdbbb3;
-    --ink-muted: #939189;
-    --line: #2d2d2a;
-    --line-strong: #77756d;
+    --surface: #111214;
+    --surface-raised: #1a1c1f;
+    --surface-sunken: #0b0c0d;
+    --ink: #eceef1;
+    --ink-secondary: #b8bcc4;
+    --ink-muted: #9095a0;
+    --line: #26292e;
+    --line-control: #373b42;
+    --line-strong: #717783;
+    --primary: #eceef1;
+    --primary-hover: #ffffff;
+    --primary-active: #cfd3d9;
+    --primary-ink: #111214;
     --accent: #ff6a2e;
-    --accent-hover: #ff7d45;
-    --accent-active: #ff8f5c;
-    --accent-ink: #151514;
     --accent-text: #ff8c5a;
-    --meter: #bdbbb3;
-    --good: #4cc06a;
-    --warning: #e6b422;
-    --critical: #f0605a;
+    --meter: #b8bcc4;
+    --good: #4cc07a;
+    --warning: #e0ae2a;
+    --critical: #f2645f;
     --done: #5b9cf5;
-    --hover: rgb(237 236 231 / 7%);
-    --press: rgb(237 236 231 / 12%);
+    --hover: rgb(236 238 241 / 7%);
+    --press: rgb(236 238 241 / 12%);
     --backdrop: rgb(0 0 0 / 60%);
-    --shadow-float: 0 12px 32px rgb(0 0 0 / 50%);
+    --shadow-control: 0 1px 2px rgb(0 0 0 / 30%);
+    --shadow-float: 0 16px 40px rgb(0 0 0 / 50%);
   }
 }
 
@@ -167,15 +175,13 @@ p {
   margin: 0;
 }
 
-/* Section labels are engraved: small mono capitals. */
+/* Section titles. */
 h2,
 h3 {
-  color: var(--ink-muted);
-  font-family: var(--font-mono);
-  font-size: var(--text-label);
-  font-weight: 500;
-  letter-spacing: var(--tracking-label);
-  text-transform: uppercase;
+  color: var(--ink);
+  font-size: var(--text-small);
+  font-weight: 600;
+  line-height: 1.4;
 }
 
 code,
@@ -186,19 +192,20 @@ pre {
 :not(pre) > code {
   padding: 0 4px;
   border: 1px solid var(--line);
-  border-radius: var(--radius);
+  border-radius: var(--radius-small);
   background: var(--surface-sunken);
   font-size: 0.9em;
 }
 
 a {
-  color: var(--accent-text);
+  color: var(--ink);
+  text-decoration-color: var(--line-strong);
   text-decoration-thickness: 1px;
   text-underline-offset: 2px;
 }
 
 a:hover {
-  text-decoration-thickness: 2px;
+  text-decoration-color: currentcolor;
 }
 
 :focus-visible {
@@ -225,6 +232,12 @@ select,
 input,
 textarea {
   font: inherit;
+}
+
+/* Not buttons: an element rule would outrank the :where() colors below. */
+select,
+input,
+textarea {
   color: inherit;
 }
 
@@ -236,10 +249,10 @@ textarea {
   gap: var(--space-2);
   min-height: var(--control);
   padding: 0 var(--space-3);
-  border: 1px solid var(--accent);
+  border: 1px solid var(--primary);
   border-radius: var(--radius);
-  background: var(--accent);
-  color: var(--accent-ink);
+  background: var(--primary);
+  color: var(--primary-ink);
   font-size: var(--text-small);
   font-weight: 600;
   cursor: pointer;
@@ -257,13 +270,13 @@ button[hidden],
 }
 
 :where(button:not(:disabled), .button:not(.disabled)):hover {
-  border-color: var(--accent-hover);
-  background: var(--accent-hover);
+  border-color: var(--primary-hover);
+  background: var(--primary-hover);
 }
 
 :where(button:not(:disabled), .button:not(.disabled)):active {
-  border-color: var(--accent-active);
-  background: var(--accent-active);
+  border-color: var(--primary-active);
+  background: var(--primary-active);
 }
 
 :where(button:disabled, .button.disabled) {
@@ -272,29 +285,27 @@ button[hidden],
 }
 
 .quiet {
-  border-color: var(--line-strong);
-  background: transparent;
+  border-color: var(--line-control);
+  background: var(--surface-raised);
+  box-shadow: var(--shadow-control);
   color: var(--ink);
   font-weight: 500;
 }
 
 .quiet:where(:not(:disabled, .disabled)):hover {
-  border-color: var(--ink-secondary);
-  background: var(--hover);
+  border-color: var(--line-strong);
+  background-image: linear-gradient(var(--hover), var(--hover));
 }
 
 .quiet:where(:not(:disabled, .disabled)):active {
-  background: var(--press);
+  background-image: linear-gradient(var(--press), var(--press));
 }
 
 .mini {
   min-height: var(--control-mini);
   padding: 0 var(--space-2);
   color: var(--ink-secondary);
-  font-family: var(--font-mono);
-  font-size: var(--text-label);
-  letter-spacing: var(--tracking-label);
-  text-transform: uppercase;
+  font-size: var(--text-meta);
 }
 
 select,
@@ -355,21 +366,19 @@ input[type="checkbox"] {
   width: 16px;
   height: 16px;
   margin: 0;
-  accent-color: var(--accent);
+  accent-color: var(--primary);
 }
 
-/* Top bar: the panel's control strip. */
+/* Top bar: whose app this is, the open session, and setup. */
 
 .topbar {
   display: flex;
-  flex-wrap: wrap;
   align-items: center;
-  justify-content: space-between;
-  gap: var(--space-2) var(--space-5);
+  gap: var(--space-3);
   min-height: 52px;
   padding: var(--space-2) var(--space-4);
   border-bottom: 1px solid var(--line);
-  background: var(--surface-sunken);
+  background: var(--surface);
 }
 
 /* Says the server has newer page files. It stays in view where the page itself scrolls. */
@@ -393,52 +402,63 @@ input[type="checkbox"] {
 
 h1 {
   display: inline-flex;
+  flex: none;
   align-items: center;
   gap: var(--space-2);
-  font-family: var(--font-mono);
+  font-size: var(--text-body);
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+
+.mark {
+  width: 24px;
+  height: 24px;
+  fill: var(--ink);
+}
+
+.mark path {
+  fill: none;
+  stroke: var(--ink);
+  stroke-width: 1.75;
+  stroke-linecap: round;
+}
+
+.mark .mark-live {
+  fill: var(--accent);
+}
+
+.icon {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  fill: none;
+  stroke: currentcolor;
+  stroke-width: 1.5;
+  stroke-linecap: round;
+}
+
+.crumb {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--ink-secondary);
   font-size: var(--text-small);
-  font-weight: 500;
-  letter-spacing: var(--tracking-label);
-  text-transform: uppercase;
+  white-space: nowrap;
+  text-overflow: ellipsis;
 }
 
-/* The power light. */
-h1::before {
-  content: "";
-  width: 8px;
-  height: 8px;
-  border-radius: 1px;
-  background: var(--accent);
+.crumb::before {
+  margin-right: var(--space-3);
+  color: var(--line-strong);
+  content: "/";
 }
 
-.controls {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: var(--space-2) var(--space-4);
+/* Setup covers the session, so its name goes too. */
+.topbar:has(+ .setup:not([hidden])) .crumb {
+  display: none;
 }
 
-.controls label {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--space-2);
-  color: var(--ink-muted);
-  font-family: var(--font-mono);
-  font-size: var(--text-label);
-  letter-spacing: var(--tracking-label);
-  text-transform: uppercase;
-}
-
-.controls select {
-  color: var(--ink);
-  font-family: var(--font-sans);
-  font-size: var(--text-small);
-  letter-spacing: normal;
-  text-transform: none;
-}
-
-.controls .check {
-  cursor: pointer;
+#open-setup {
+  margin-left: auto;
 }
 
 /* Layout */
@@ -447,7 +467,7 @@ h1::before {
   flex: 1;
   min-height: 0;
   display: grid;
-  grid-template-columns: 256px minmax(0, 1fr) 368px;
+  grid-template-columns: 264px minmax(0, 1fr) 376px;
 }
 
 .sidebar,
@@ -460,10 +480,15 @@ h1::before {
 
 /* Sidebar: sessions by folder. */
 
+.new-session {
+  width: 100%;
+  margin-bottom: var(--space-4);
+}
+
 .sidebar {
   min-height: 0;
   overflow-y: auto;
-  padding: var(--space-3) var(--space-2) var(--space-4);
+  padding: var(--space-3) var(--space-3) var(--space-4);
   border-right: 1px solid var(--line);
   background: var(--surface-sunken);
 }
@@ -473,7 +498,8 @@ h1::before {
   align-items: center;
   justify-content: space-between;
   gap: var(--space-2);
-  margin: 0 var(--space-1) var(--space-3) var(--space-2);
+  min-height: var(--control-mini);
+  margin: 0 0 var(--space-2) var(--space-2);
 }
 
 .sidebar-empty {
@@ -484,9 +510,9 @@ h1::before {
 
 .sidebar-filter {
   display: block;
-  width: calc(100% - var(--space-2));
+  width: 100%;
   min-height: var(--control);
-  margin: 0 0 var(--space-3) var(--space-1);
+  margin: 0 0 var(--space-3);
   padding: 0 var(--space-2);
   font-size: var(--text-small);
 }
@@ -495,19 +521,13 @@ h1::before {
   margin: var(--space-1) 0 0 var(--space-1);
 }
 
-.sidebar-actions {
-  display: flex;
-  gap: var(--space-1);
-  white-space: nowrap;
-}
-
 /* Shown while picking sessions to archive or delete together, in place of each row's ×. */
 .select-bar {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: var(--space-1);
-  margin: 0 var(--space-1) var(--space-3) var(--space-2);
+  margin: 0 0 var(--space-3) var(--space-2);
 }
 
 .select-bar[hidden] {
@@ -525,10 +545,7 @@ h1::before {
 .select-count {
   flex: 1;
   color: var(--ink-muted);
-  font-family: var(--font-mono);
-  font-size: var(--text-label);
-  letter-spacing: var(--tracking-label);
-  text-transform: uppercase;
+  font-size: var(--text-meta);
   white-space: nowrap;
 }
 
@@ -540,10 +557,10 @@ h1::before {
 .session-check {
   position: relative;
   flex: none;
-  width: 12px;
-  height: 12px;
+  width: 14px;
+  height: 14px;
   border: 1px solid var(--line-strong);
-  border-radius: var(--radius);
+  border-radius: var(--radius-small);
   background: var(--surface-raised);
 }
 
@@ -555,7 +572,7 @@ h1::before {
 .session-row[aria-checked="true"] .session-check::after {
   position: absolute;
   top: 1px;
-  left: 3px;
+  left: 4px;
   width: 3px;
   height: 6px;
   border-right: 1.5px solid var(--surface-raised);
@@ -609,11 +626,8 @@ h1::before {
   border: 0;
   background: transparent;
   color: var(--ink-muted);
-  font-family: var(--font-mono);
-  font-size: var(--text-label);
+  font-size: var(--text-meta);
   font-weight: 500;
-  letter-spacing: var(--tracking-label);
-  text-transform: uppercase;
 }
 
 .group-head:hover {
@@ -660,6 +674,7 @@ h1::before {
   padding: 0;
   border: 0;
   background: transparent;
+  box-shadow: none;
   color: var(--ink-muted);
   font-size: var(--text-title);
   font-weight: 500;
@@ -726,12 +741,12 @@ h1::before {
   background: transparent;
 }
 
-/* The open session: lifted onto the panel, with the signal on its edge. */
+/* The open session: lifted off the sidebar. */
 .session-row.active {
   background: var(--surface-raised);
   box-shadow:
-    inset 2px 0 0 var(--accent),
-    inset 0 0 0 1px var(--line);
+    inset 0 0 0 1px var(--line),
+    var(--shadow-control);
   color: var(--ink);
   font-weight: 500;
 }
@@ -789,6 +804,7 @@ h1::before {
   padding: 0;
   border: 0;
   background: transparent;
+  box-shadow: none;
   color: var(--ink-muted);
   font-size: var(--text-title);
   opacity: 0;
@@ -817,7 +833,7 @@ h1::before {
   min-width: 168px;
   margin: 0;
   padding: var(--space-1);
-  border: 1px solid var(--line-strong);
+  border: 1px solid var(--line-control);
   border-radius: var(--radius-panel);
   background: var(--surface-raised);
   box-shadow: var(--shadow-float);
@@ -871,19 +887,54 @@ h1::before {
 }
 
 .empty {
-  max-width: 520px;
-  margin-top: 14vh;
+  max-width: 560px;
+  margin: 12vh auto 0;
   color: var(--ink-secondary);
 }
 
 .empty h2 {
-  margin-bottom: var(--space-2);
-  color: var(--ink);
-  font-family: var(--font-sans);
+  margin-bottom: var(--space-1);
   font-size: var(--text-display);
+  letter-spacing: -0.02em;
+}
+
+/* Ways to start: each presses the composer control it names. */
+.starts {
+  margin: var(--space-5) 0 0;
+  padding: 0;
+  border-top: 1px solid var(--line);
+  list-style: none;
+}
+
+.starts li {
+  border-bottom: 1px solid var(--line);
+}
+
+.start {
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  width: 100%;
+  padding: var(--space-3) var(--space-2);
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--ink-secondary);
+  font-weight: 400;
+  text-align: left;
+}
+
+.start strong {
+  color: var(--ink);
   font-weight: 600;
-  letter-spacing: -0.01em;
-  text-transform: none;
+}
+
+.start:hover:not(:disabled) {
+  background: var(--hover);
+}
+
+.start:active:not(:disabled) {
+  background: var(--press);
 }
 
 .message {
@@ -893,15 +944,13 @@ h1::before {
 .message .meta {
   margin-bottom: var(--space-1);
   color: var(--ink-muted);
-  font-family: var(--font-mono);
   font-size: var(--text-meta);
 }
 
-/* An agent's steps: a log read off the instrument, in mono. */
+/* An agent's steps, folded under the reply's label. */
 .steps {
   margin-bottom: var(--space-2);
   color: var(--ink-secondary);
-  font-family: var(--font-mono);
   font-size: var(--text-meta);
 }
 
@@ -913,9 +962,7 @@ h1::before {
   width: fit-content;
   min-height: 24px;
   color: var(--ink-muted);
-  font-size: var(--text-label);
-  letter-spacing: var(--tracking-label);
-  text-transform: uppercase;
+  font-size: var(--text-meta);
   list-style: none;
   cursor: pointer;
 }
@@ -978,7 +1025,6 @@ h1::before {
 
 .steps li.said {
   color: var(--ink-muted);
-  font-family: var(--font-sans);
   font-style: italic;
 }
 
@@ -989,16 +1035,15 @@ h1::before {
 .message .foot {
   margin-top: var(--space-1);
   color: var(--ink-muted);
-  font-family: var(--font-mono);
-  font-size: var(--text-label);
+  font-size: var(--text-meta);
 }
 
 .message.user .body {
   width: fit-content;
   max-width: 85%;
   margin-left: auto;
-  padding: var(--space-2) var(--space-3);
-  border: 1px solid var(--line);
+  padding: var(--space-2) var(--space-4);
+  border: 1px solid transparent;
   border-radius: var(--radius-panel);
   background: var(--surface-sunken);
 }
@@ -1040,9 +1085,7 @@ h1::before {
   font-family: var(--font-sans);
   font-size: var(--text-body);
   font-weight: 600;
-  letter-spacing: normal;
   line-height: 1.35;
-  text-transform: none;
 }
 
 .body :is(h1, h2) {
@@ -1125,15 +1168,14 @@ h1::before {
 
 .message.error .meta {
   color: var(--critical);
-  font-size: var(--text-label);
+  font-size: var(--text-meta);
   font-weight: 500;
-  letter-spacing: var(--tracking-label);
-  text-transform: uppercase;
 }
 
 .message.error .body {
-  padding: var(--space-2) var(--space-3);
-  border-left: 2px solid var(--critical);
+  padding: var(--space-3) var(--space-4);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-panel);
   background: var(--surface-sunken);
 }
 
@@ -1142,7 +1184,6 @@ h1::before {
 .composer {
   position: relative;
   padding: var(--space-3) max(var(--space-5), calc((100% - var(--column)) / 2)) var(--space-4);
-  border-top: 1px solid var(--line);
 }
 
 /* A file dragged over the composer: a dashed rule and a label over it, faded in. */
@@ -1158,12 +1199,9 @@ h1::before {
   border-radius: var(--radius);
   background: color-mix(in srgb, var(--surface) 94%, transparent);
   color: var(--ink-secondary);
-  font-family: var(--font-mono);
-  font-size: var(--text-label);
+  font-size: var(--text-meta);
   font-weight: 500;
-  letter-spacing: var(--tracking-label);
   text-align: center;
-  text-transform: uppercase;
   opacity: 0;
   visibility: hidden;
   pointer-events: none;
@@ -1196,7 +1234,6 @@ h1::before {
   padding: 0 var(--space-3);
   overflow: hidden;
   white-space: nowrap;
-  font-family: var(--font-mono);
   font-size: var(--text-meta);
 }
 
@@ -1247,7 +1284,6 @@ h1::before {
   max-width: 100%;
   min-height: 28px;
   padding: 0 var(--space-2);
-  font-family: var(--font-mono);
   font-size: var(--text-meta);
 }
 
@@ -1258,7 +1294,7 @@ h1::before {
   height: 20px;
   margin-left: calc(var(--space-1) - var(--space-2));
   border: 1px solid var(--line);
-  border-radius: var(--radius);
+  border-radius: var(--radius-small);
   background: var(--surface-sunken);
   object-fit: cover;
 }
@@ -1271,37 +1307,63 @@ h1::before {
   text-overflow: ellipsis;
 }
 
+/* The message and what sends it are one field, so the box takes the focus ring. */
+.message-box {
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-panel);
+  background: var(--surface-raised);
+  box-shadow: var(--shadow-control);
+}
+
+.message-box:has(textarea:focus-visible) {
+  outline: 2px solid var(--accent-text);
+}
+
+.message-box:has(textarea:disabled) {
+  border-color: var(--line);
+  background: var(--surface-sunken);
+}
+
 .composer textarea {
   display: block;
   width: 100%;
-  min-height: 80px;
+  border: 0;
+  background: transparent;
+  outline: none;
+  min-height: 72px;
   max-height: 34vh;
-  padding: var(--space-3);
+  padding: var(--space-3) var(--space-4);
   line-height: 1.5;
   resize: vertical;
 }
 
 /* A read-only session's box looks shut, so it isn't mistaken for one that ignores your keys. */
 .composer textarea:disabled {
-  border-color: var(--line);
-  background-color: var(--surface-sunken);
   cursor: not-allowed;
 }
 
 .composer-actions {
   display: flex;
   align-items: center;
-  gap: var(--space-2);
-  margin-top: var(--space-2);
+  gap: var(--space-1);
+  padding: var(--space-2);
+}
+
+/* Inside the message box, only Send is drawn as a button until you reach for the others. */
+.composer-actions .quiet {
+  border-color: transparent;
+  background-color: transparent;
+  box-shadow: none;
+  color: var(--ink-secondary);
 }
 
 #composer-status {
+  padding: 0 var(--space-2);
   flex: 1;
   min-width: 0;
   overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;
-  font-family: var(--font-mono);
   font-size: var(--text-meta);
 }
 
@@ -1320,18 +1382,109 @@ h1::before {
   min-width: 76px;
 }
 
-/* Right rail: the instruments. */
+/* How the next prompt is routed, under the message it applies to. */
+.controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-1) var(--space-4);
+  margin-top: var(--space-2);
+  padding: 0 var(--space-2);
+}
+
+.controls label {
+  display: inline-flex;
+  align-items: center;
+  min-height: 28px;
+  color: var(--ink-muted);
+  font-size: var(--text-meta);
+}
+
+.controls select {
+  min-height: 28px;
+  border-color: transparent;
+  background-color: transparent;
+  color: var(--ink);
+  font-size: var(--text-meta);
+  font-weight: 500;
+}
+
+.controls select:hover:not(:disabled) {
+  border-color: transparent;
+  background-color: var(--hover);
+}
+
+.controls .check {
+  gap: var(--space-2);
+  margin-left: auto;
+  cursor: pointer;
+}
+
+/* Right rail: why a model was picked, work in progress, usage, and what is connected. */
 
 .rail {
   min-height: 0;
   overflow-y: auto;
   border-left: 1px solid var(--line);
-  background: var(--surface-sunken);
+  background: var(--surface);
+}
+
+.rail-tabs {
+  position: sticky;
+  z-index: 1;
+  top: 0;
+  display: flex;
+  gap: var(--space-4);
+  padding: 0 var(--space-4);
+  border-bottom: 1px solid var(--line);
+  background: var(--surface);
+}
+
+.rail-tab {
+  gap: 6px;
+  min-height: 44px;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--ink-muted);
+  font-weight: 500;
+}
+
+.rail-tab:hover,
+.rail-tab:active {
+  background: transparent;
+  color: var(--ink);
+}
+
+.rail-tab:focus-visible {
+  outline-offset: -4px;
+}
+
+.rail-tab[aria-selected="true"] {
+  background: linear-gradient(var(--accent), var(--accent)) bottom / 100% 2px no-repeat;
+  color: var(--ink);
+}
+
+/* Something on the tab needs you. Its words are read out, and shown on hover. */
+.tab-flag {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--warning);
 }
 
 .panel {
   padding: var(--space-4);
   border-bottom: 1px solid var(--line);
+}
+
+.panel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  margin-bottom: var(--space-2);
 }
 
 .panel > h2 {
@@ -1358,12 +1511,12 @@ h1::before {
 
 .tag {
   padding: 0 6px;
-  border: 1px solid var(--line-strong);
-  border-radius: var(--radius);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-small);
+  background: var(--surface-sunken);
   color: var(--ink-secondary);
-  font-family: var(--font-mono);
-  font-size: var(--text-label);
-  line-height: 18px;
+  font-size: var(--text-meta);
+  line-height: 20px;
 }
 
 .rank {
@@ -1387,16 +1540,16 @@ h1::before {
 }
 
 .rank .value {
-  font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
   text-align: right;
 }
 
-/* Meters. Usage meters are segmented like a level meter; the fill is still the exact value. */
+/* Meters. */
 .bar {
   grid-column: 1 / -1;
   height: 4px;
   overflow: hidden;
+  border-radius: 2px;
   background: var(--line);
 }
 
@@ -1436,29 +1589,19 @@ h1::before {
   display: grid;
   gap: var(--space-1);
   color: var(--ink-muted);
-  font-family: var(--font-mono);
-  font-size: var(--text-label);
-  letter-spacing: var(--tracking-label);
-  text-transform: uppercase;
+  font-size: var(--text-meta);
 }
 
 .override-field select {
   width: 100%;
   max-width: none;
   color: var(--ink);
-  font-family: var(--font-sans);
   font-size: var(--text-small);
-  letter-spacing: normal;
-  text-transform: none;
 }
 
 .limit .bar {
-  height: 8px;
-  mask-image: repeating-linear-gradient(
-    90deg,
-    #000 0 calc(10% - 2px),
-    transparent calc(10% - 2px) 10%
-  );
+  height: 6px;
+  border-radius: 3px;
 }
 
 .bar > span.warning {
@@ -1501,8 +1644,7 @@ h1::before {
   align-items: center;
   gap: 6px;
   color: var(--ink-secondary);
-  font-family: var(--font-mono);
-  font-size: var(--text-label);
+  font-size: var(--text-meta);
   font-weight: 400;
   white-space: nowrap;
 }
@@ -1600,7 +1742,6 @@ h1::before {
 /* The tokens a build or an app's calls reported, opening to a line per stage. */
 .build-tokens {
   margin-top: var(--space-1);
-  font-family: var(--font-mono);
   overflow-wrap: anywhere;
 }
 
@@ -1659,7 +1800,6 @@ h1::before {
   width: 64px;
   min-height: var(--control-mini);
   padding: 0 var(--space-2);
-  font-family: var(--font-mono);
 }
 
 /* Apps: one entry per app, with its open questions to answer. */
@@ -1674,7 +1814,6 @@ h1::before {
 }
 
 .app-name {
-  font-family: var(--font-mono);
 }
 
 .app-questions {
@@ -1712,11 +1851,8 @@ h1::before {
 
 .app-decision-label {
   color: var(--ink-muted);
-  font-family: var(--font-mono);
-  font-size: var(--text-label);
+  font-size: var(--text-meta);
   font-weight: 500;
-  letter-spacing: var(--tracking-label);
-  text-transform: uppercase;
 }
 
 .app-question .app-pick {
@@ -1761,7 +1897,7 @@ h1::before {
   width: 16px;
   height: 16px;
   margin: 2px 0 0;
-  accent-color: var(--accent);
+  accent-color: var(--primary);
 }
 
 .app-option-text {
@@ -1823,7 +1959,6 @@ h1::before {
 
 .limit .limit-text > :first-child {
   color: var(--ink-secondary);
-  font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
@@ -1838,7 +1973,7 @@ h1::before {
 }
 
 .cooldown {
-  margin-top: var(--space-1);
+  margin-top: var(--space-2);
   color: var(--ink-secondary);
   font-size: var(--text-meta);
 }
@@ -1964,11 +2099,8 @@ td {
 
 th {
   color: var(--ink-muted);
-  font-family: var(--font-mono);
-  font-size: var(--text-label);
+  font-size: var(--text-meta);
   font-weight: 500;
-  letter-spacing: var(--tracking-label);
-  text-transform: uppercase;
 }
 
 td {
@@ -1976,7 +2108,6 @@ td {
 }
 
 .num {
-  font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
   text-align: right;
 }
@@ -2152,7 +2283,7 @@ td {
 /* Setup: link accounts, then instructions and MCP servers. It replaces the dashboard while open. */
 
 .layout[hidden],
-.controls[hidden],
+.rail-view[hidden],
 .setup[hidden] {
   display: none;
 }
@@ -2177,10 +2308,7 @@ td {
   padding: 0;
   list-style: none;
   color: var(--ink-muted);
-  font-family: var(--font-mono);
-  font-size: var(--text-label);
-  letter-spacing: var(--tracking-label);
-  text-transform: uppercase;
+  font-size: var(--text-meta);
 }
 
 .setup-steps li {
@@ -2203,19 +2331,17 @@ td {
 }
 
 .setup-steps [aria-current="step"] .step-number {
-  border-color: var(--accent);
-  background: var(--accent);
-  color: var(--accent-ink);
+  border-color: var(--primary);
+  background: var(--primary);
+  color: var(--primary-ink);
 }
 
 .setup-title {
   margin-bottom: var(--space-2);
   color: var(--ink);
-  font-family: var(--font-sans);
   font-size: var(--text-display);
   font-weight: 600;
   letter-spacing: -0.01em;
-  text-transform: none;
 }
 
 .setup-lede {
@@ -2307,10 +2433,7 @@ td {
 .cli-steps dt {
   padding-top: 2px;
   color: var(--ink-muted);
-  font-family: var(--font-mono);
-  font-size: var(--text-label);
-  letter-spacing: var(--tracking-label);
-  text-transform: uppercase;
+  font-size: var(--text-meta);
 }
 
 .cli-steps dd {
@@ -2320,7 +2443,7 @@ td {
 
 a.field-note {
   display: inline-block;
-  color: var(--accent-text);
+  color: var(--ink-secondary);
 }
 
 .cli-help {
@@ -2414,7 +2537,6 @@ a.field-note {
 
 .mcp-field label {
   color: var(--ink-secondary);
-  font-family: var(--font-mono);
   font-size: var(--text-meta);
 }
 
@@ -2437,7 +2559,6 @@ a.field-note {
   margin-bottom: var(--space-1);
   padding: 0;
   color: var(--ink-secondary);
-  font-family: var(--font-mono);
   font-size: var(--text-meta);
 }
 
@@ -2460,7 +2581,7 @@ dialog {
   width: min(560px, calc(100vw - 24px));
   max-height: min(680px, calc(100dvh - 24px));
   padding: var(--space-4) var(--space-5) var(--space-5);
-  border: 1px solid var(--line-strong);
+  border: 1px solid var(--line-control);
   border-radius: var(--radius-panel);
   background: var(--surface-raised);
   box-shadow: var(--shadow-float);
@@ -2481,11 +2602,8 @@ dialog::backdrop {
 
 .dialog-head h2 {
   color: var(--ink);
-  font-family: var(--font-sans);
   font-size: var(--text-title);
   font-weight: 600;
-  letter-spacing: normal;
-  text-transform: none;
 }
 
 .dialog-note {
@@ -2512,7 +2630,6 @@ dialog input[type="text"] {
   border: 0;
   background: transparent;
   color: var(--ink);
-  font-family: var(--font-mono);
   font-weight: 500;
   text-align: left;
 }
@@ -2523,7 +2640,7 @@ dialog input[type="text"] {
 
 .prompt-item.selected {
   background: var(--surface-sunken);
-  box-shadow: inset 2px 0 0 var(--accent);
+  box-shadow: inset 0 0 0 1px var(--line-control);
 }
 
 .prompt-item small {
@@ -2570,8 +2687,6 @@ dialog input[type="text"] {
 #prompt-form h3 {
   color: var(--ink);
   font-size: var(--text-body);
-  letter-spacing: normal;
-  text-transform: none;
 }
 
 #prompt-description {
@@ -2600,29 +2715,8 @@ dialog input[type="text"] {
     min-height: 100dvh;
   }
 
-  .topbar {
-    padding: var(--space-3) var(--space-4);
-  }
-
-  .controls {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    width: 100%;
-    gap: var(--space-2) var(--space-3);
-  }
-
-  .controls label {
-    justify-content: space-between;
-  }
-
-  .controls select {
-    flex: 1;
-    min-width: 0;
-    max-width: none;
-  }
-
   .controls .check {
-    justify-content: flex-start;
+    margin-left: 0;
   }
 
   .layout {
@@ -2684,6 +2778,10 @@ dialog input[type="text"] {
   .file-chip,
   .group-head,
   .menu-item {
+    min-height: 36px;
+  }
+
+  .controls :is(label, select) {
     min-height: 36px;
   }
 
