@@ -960,5 +960,7 @@ export function createEpics({ api, el, renderMarkdown, sessions, builds, openSes
   }
 
   $("new-epic").addEventListener("click", () => open(null));
-  return { refresh, open, hide, shown };
+  /** Whether the page holds text you typed and haven't saved, also while it's hidden. */
+  const dirty = () => page?.dirty() ?? false;
+  return { refresh, open, hide, shown, dirty };
 }

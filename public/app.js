@@ -1999,6 +1999,21 @@ function drawSessionList(container, query, archivedView) {
   }
 }
 
+/** The version of the page files this page was loaded from. */
+const PAGE_VERSION = document.querySelector('meta[name="page-version"]').content;
+
+/** Offers a reload when the server has other page files than this page. Null: it can't tell. */
+function renderUpdate(served) {
+  $("update").hidden = !PAGE_VERSION || !served || served === PAGE_VERSION;
+}
+
+/** Only ever called by a click, and asks first when the reload would lose something. */
+function reloadPage() {
+  const unsent = $("prompt").value.trim() || state.files.length || epics.dirty();
+  if (unsent && !confirm("Reload and lose what you typed or attached here?")) return;
+  location.reload();
+}
+
 /** The open session being loaded again because the server moved it on, or null. */
 let reloading = null;
 
@@ -2009,7 +2024,8 @@ let reloading = null;
  */
 async function refreshSessions({ onlyIfChanged = false } = {}) {
   try {
-    const { sessions } = await api("/api/sessions");
+    const { sessions, pageVersion } = await api("/api/sessions");
+    renderUpdate(pageVersion);
     if (!onlyIfChanged || sessionsChanged(state.sessions, sessions)) {
       state.sessions = sessions;
       renderSessions();
@@ -2335,6 +2351,7 @@ $("prompt-form").addEventListener("submit", async (event) => {
 });
 
 const setup = createSetup({ api, el, onChange: refresh });
+$("update-reload").addEventListener("click", reloadPage);
 $("open-setup").addEventListener("click", () => setup.open(1));
 
 const epics = createEpics({
