@@ -16,7 +16,7 @@ import type { CallRecord, LiveUsage, LocalServers, TokenUsage, UsageLedger } fro
 import { credentialInUse } from "./claude-credentials.ts";
 import { callsSince, costGap, isBilled } from "./costs.ts";
 import type { CostGaps } from "./costs.ts";
-import { CREDIT_SOURCES, creditUse, planBackAt } from "./credits.ts";
+import { creditUse, hasCredits, planBackAt } from "./credits.ts";
 import { chooseEffort } from "./effort.ts";
 import { LOCAL_MODEL_RECHECK_MS, missingLocalModel } from "./local-models.ts";
 import type { McpHub } from "./mcp.ts";
@@ -46,6 +46,7 @@ import {
   wouldWasteCredits,
 } from "./router.ts";
 import type { DecisionInput, RankInput, Verdict } from "./router.ts";
+import type { UsedUpPlans } from "./used-up-plans.ts";
 import { unattendedSettings } from "./trim-checks.ts";
 import { BackendError, EFFORTS, PRIORITIES, TASKS } from "./types.ts";
 import type {
@@ -117,6 +118,8 @@ export interface EngineDeps {
   adapters: Record<string, RoutedAdapter>;
   mcp?: McpHub;
   liveUsage?: LiveUsage;
+  /** Keeps used-up plans across restarts. Without it, they are remembered only while this runs. */
+  usedUpPlans?: UsedUpPlans;
   /** Model list prices, read from OpenRouter; the config's prices fill in without it. */
   prices?: PriceList;
   /** Model benchmarks from Artificial Analysis; routing keeps to the config's without them. */
@@ -303,16 +306,18 @@ export class Engine {
   /** When each local server's model list was last read, so a pulled model shows up soon. */
   private readonly localListedAt = new Map<string, number>();
   /**
-   * Accounts with credits whose plan was used up when last read, with when it has quota again.
-   * It outlasts the reading, so an account doesn't look unused, and spend credits, because its
-   * provider can't be read.
+   * When the plan of each account with credits has quota again, as of its last reading: 0 when it
+   * had some left. It outlasts the reading, so an account doesn't look unused, and spend credits,
+   * because its provider can't be read. An account not in it hasn't been read since this started.
    */
-  private readonly planUsedUp = new Map<string, number>();
+  private readonly planBackAt: Map<string, number>;
   /** Your custom instructions from setup, sent with every prompt. */
   private instructions = "";
 
   constructor(deps: EngineDeps) {
     this.deps = deps;
+    // One that reset while this was off says nothing about what was used since, so it's dropped.
+    this.planBackAt = this.stillUsedUp(deps.usedUpPlans?.load() ?? new Map());
     this.mergeModelLists();
   }
 
@@ -385,6 +390,7 @@ export class Engine {
     if (usage.cooldownUntil !== null) return usage.cooldownReason ?? "Cooling down";
     const paused = this.deps.ledger.modelCooldown(backend.id, this.now());
     if (paused) return paused.reason;
+    if (usage.stop === "unread") return "Its usage hasn't been read, so it might spend credits";
     if (usage.headroom <= 0 && usage.credits !== "spending") return "Usage limit reached";
     const own = modelHeadroom(usage.limits, backend.model);
     if (own && own.remaining <= 0) return `Usage limit for ${own.model} reached`;
@@ -423,7 +429,8 @@ export class Engine {
   /**
    * An account's usage. The provider's own numbers win when they can be read; otherwise the
    * ledger checks calls made here against any caps set in the config. Cooldowns apply either way.
-   * Credits are spent only on the provider's own numbers, never without a reading.
+   * An account that may not spend credits is stopped until its first reading, since its plan may
+   * be used up and nothing here would show it.
    */
   private usage(account: Account, now: number): AccountUsage {
     const ledger = this.deps.ledger.headroom(account, now);
@@ -436,26 +443,47 @@ export class Engine {
       plan: live?.plan ?? null,
     };
     if (!live?.limits) {
-      const usedUp = (this.planUsedUp.get(account.id) ?? 0) > now;
+      const backAt = this.planBackAt.get(account.id);
+      const usedUp = backAt !== undefined && backAt > now;
+      const unread = backAt === undefined && !optedIn && hasCredits(account);
       return {
         ...ledger,
         ...base,
         source: "config",
         credits: optedIn ? "standby" : "off",
-        ...(usedUp && { headroom: 0 }),
+        stop: usedUp ? "used-up" : unread ? "unread" : null,
+        planBackAt: usedUp && Number.isFinite(backAt) ? backAt : null,
+        ...((usedUp || unread) && { headroom: 0 }),
       };
     }
-    const left = creditUse(live.limits, optedIn, live.error !== null);
-    const hasCredits = account.liveUsage && CREDIT_SOURCES.includes(account.liveUsage.source);
-    if (hasCredits && left.headroom <= 0) this.planUsedUp.set(account.id, planBackAt(live.limits));
-    else this.planUsedUp.delete(account.id);
     return {
       ...ledger,
       ...base,
       source: "provider",
       limits: this.usedLimits(account, live.limits),
-      ...left,
+      stop: null,
+      planBackAt: null,
+      ...creditUse(live.limits, optedIn, live.error !== null),
     };
+  }
+
+  /** The plans of these that have no quota yet. */
+  private stillUsedUp(plans: Map<string, number>): Map<string, number> {
+    const now = this.now();
+    return new Map([...plans].filter(([, backAt]) => backAt > now));
+  }
+
+  /** Remembers what the latest readings say about each plan that credits would pay for next. */
+  private notePlans(): void {
+    let read = false;
+    for (const account of this.deps.config.accounts.values()) {
+      const limits = hasCredits(account) && this.deps.liveUsage?.get(account.id).limits;
+      if (!limits) continue;
+      const { headroom } = creditUse(limits, false, false);
+      this.planBackAt.set(account.id, headroom <= 0 ? planBackAt(limits) : 0);
+      read = true;
+    }
+    if (read) this.deps.usedUpPlans?.save(this.stillUsedUp(this.planBackAt));
   }
 
   /** Drops a model's own limits when no backend on the account runs that model. */
@@ -549,6 +577,7 @@ export class Engine {
         ),
     );
     await this.deps.liveUsage.refresh(accounts);
+    this.notePlans();
   }
 
   /** Reads one account's provider usage now, skipping the refresh interval but not a rate limit. */
@@ -559,6 +588,7 @@ export class Engine {
       throw new RequestError(`${account.label} has no provider usage to read`);
     }
     await this.deps.liveUsage.refresh([account], true);
+    this.notePlans();
   }
 
   status() {
