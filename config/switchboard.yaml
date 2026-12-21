@@ -24,7 +24,7 @@ router:
   # Tried in order. These see an excerpt of every prompt and choose between the 15 top-scored
   # candidates; chat deciders run at their lowest effort level. A trust: low decider is skipped
   # for private prompts, so keep at least one trust: high decider in the list.
-  decisionBackends: [decide-jev, decide-microsoft, agy-gemini-3.8-flash, copilot-gpt-6-luna]
+  decisionBackends: [decide-jev, decide-microsoft, agy-gemini-helium, copilot-gpt-6-luna]
   decisionTimeoutMs: 30000
   # Accounts below this share of remaining quota are used only when nothing else is left.
   reserve: 0.05
@@ -449,6 +449,17 @@ templates:
     efforts: *gemini-xhigh-efforts
     speed: 6
     skills: &gemini-4-hydrogen-skills { chat: 8, code: 9, reasoning: 8, writing: 8, summarize: 8 }
+  # Hydrogen's successor, rated from Hydrogen's numbers. Reasoning is one step up: at xhigh,
+  # Artificial Analysis (2026-12-21) gives it an Intelligence Index of 55 to Hydrogen's 50 and
+  # Neon's 59, and 64.7% on HLE-Diamond to 58.8% and 71.3%. Code stays level with both: its gain on
+  # FrontierCode-AA is small (40.2% to 39.0%, Neon 44.4%). Nothing published compares chat, writing
+  # or summarizing. Speed is one step up: Google says it "improves speed and output efficiency over
+  # Gemini Hydrogen", and Artificial Analysis measures 241 tokens a second to Hydrogen's 212.
+  gemini-helium: &gemini-helium
+    model: gemini-helium
+    efforts: *gemini-xhigh-efforts
+    speed: 7
+    skills: { chat: 8, code: 9, reasoning: 9, writing: 8, summarize: 8 }
   gemini-3-8-flash: &gemini-3-8-flash
     model: gemini-3.8-flash
     efforts: *gemini-efforts
@@ -690,31 +701,16 @@ backends:
 
   # Antigravity: scored models. Its ids name the effort level. The app reads `agy models` hourly:
   # one listed here that agy stops offering shows as unavailable, and one agy offers that isn't
-  # here can be picked by hand until you add it with scores.
+  # here can be picked by hand until you add it with scores. These are what agy listed for
+  # this account on 2026-12-21; other plans can list more.
+  - <<: [*agy, *gemini-helium]
+    id: agy-gemini-helium
+    label: Antigravity · Gemini Helium
+    model: "gemini-helium-{effort}"
   - <<: [*agy, *gemini-4-hydrogen]
     id: agy-gemini-4-hydrogen
     label: Antigravity · Gemini 4 Hydrogen
     model: "gemini-4-hydrogen-{effort}"
-  - <<: [*agy, *gemini-3-8-flash]
-    id: agy-gemini-3.8-flash
-    label: Antigravity · Gemini 3.8 Flash
-    model: "gemini-3.8-flash-{effort}"
-  # These run with thinking on and take no effort setting.
-  - <<: [*agy, *sonnet-4-6]
-    id: agy-claude-sonnet-4-6
-    label: Antigravity · Claude Sonnet 4.6
-    efforts: []
-  - <<: [*agy, *opus-4-6]
-    id: agy-claude-opus-4-6
-    label: Antigravity · Claude Opus 4.6
-    model: claude-opus-4-6-thinking
-    efforts: []
-  - <<: *agy
-    id: agy-gpt-oss-120b
-    label: Antigravity · GPT-OSS 120B
-    model: gpt-oss-120b-medium
-    speed: 7
-    skills: *gpt-oss-120b-skills
 
   # Claude: every Claude model Claude Code accepts.
   - <<: [*claude-max, *fable-5-2]
