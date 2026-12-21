@@ -454,7 +454,6 @@ export function createSetup({ api, el, onChange }) {
   async function open(step = 1) {
     $("setup").hidden = false;
     $("dashboard").hidden = true;
-    $("controls").hidden = true;
     $("open-setup").hidden = true;
     $("setup-providers").replaceChildren(el("p", "muted", "Loading your accounts…"));
     try {
@@ -474,7 +473,6 @@ export function createSetup({ api, el, onChange }) {
   function close() {
     $("setup").hidden = true;
     $("dashboard").hidden = false;
-    $("controls").hidden = false;
     $("open-setup").hidden = false;
     onChange();
     $("prompt").focus();

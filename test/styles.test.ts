@@ -162,3 +162,39 @@ test("a question laid out as options uses only theme tokens, readable in both th
     }
   }
 });
+
+// An element rule that sets color outranks the button's own :where() colors, which once left the
+// main button's label the same shade as its fill.
+test("the main button's label is readable on its fill in both themes", async () => {
+  const all = await rules();
+  const overrides = all.filter(
+    (rule) => rule.selectors.includes("button") && /(^|[\s;])color:/.test(rule.body),
+  );
+  assert.deepEqual(overrides, [], "no element rule sets a button's color");
+  const themes = all.filter((rule) => rule.selectors.includes(":root"));
+  assert.equal(themes.length, 2);
+  for (const theme of themes) {
+    for (const fill of ["--primary", "--primary-hover", "--primary-active"]) {
+      const ratio = contrast(
+        token(theme.body, "--primary-ink") as string,
+        token(theme.body, fill) as string,
+      );
+      assert.ok(ratio >= 4.5, `--primary-ink on ${fill} is ${ratio.toFixed(2)}:1`);
+    }
+  }
+});
+
+test("text field borders and state colors stand out on every surface in both themes", async () => {
+  const themes = (await rules()).filter((rule) => rule.selectors.includes(":root"));
+  for (const [index, theme] of themes.entries()) {
+    for (const name of ["--line-strong", "--accent", "--good", "--warning", "--critical"]) {
+      for (const surface of ["--surface", "--surface-raised", "--surface-sunken"]) {
+        const ratio = contrast(
+          token(theme.body, name) as string,
+          token(theme.body, surface) as string,
+        );
+        assert.ok(ratio >= 3, `${name} on ${surface} in theme ${index} is ${ratio.toFixed(2)}:1`);
+      }
+    }
+  }
+});

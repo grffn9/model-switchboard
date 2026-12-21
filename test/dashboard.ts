@@ -79,6 +79,8 @@ export interface DashboardOptions {
   sessions?: Session[];
   /** The address's hash: the id of the session to open. */
   hash?: string;
+  /** The version of its files the server put in the page. None unless a test gives one. */
+  pageVersion?: string;
   /** Extra routes by "METHOD /path", over the ones that only load the page. */
   routes?: Record<string, Route>;
 }
@@ -313,6 +315,9 @@ export async function openDashboard(t: TestContext, options: DashboardOptions): 
     Object.defineProperty(globalThis, name, { value, configurable: true, writable: true });
   }
   window.document.write(readFileSync(PAGE, "utf8"));
+  if (options.pageVersion) {
+    page.get('meta[name="page-version"]').setAttribute("content", options.pageVersion);
+  }
   standInForPopovers(window);
   // app.js sets the page up as it is imported, so each page needs its own copy of the module.
   await import(`../public/app.js?page=${++opened}`);

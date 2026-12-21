@@ -42,6 +42,7 @@ import {
 } from "./paste.js";
 import { EFFORT_LABELS, addToReply, callEffortText, emptyReply, replyMeta } from "./reply.js";
 import { tokensBlock } from "./tokens.js";
+import { createTabs } from "./tabs.js";
 import { createSetup, isPickable, modelOptionsKey } from "./setup.js";
 import {
   deleteManyPrompt,
@@ -119,6 +120,8 @@ function el(tag, className, text) {
   if (text !== undefined) node.textContent = text;
   return node;
 }
+
+const tabs = createTabs($("rail-tabs"), el);
 
 /** Tells the server a dashboard page is asking, so npm start can reuse it: see src/reuse-tab.ts. */
 const PAGE = { "x-switchboard-page": "1" };
@@ -550,6 +553,8 @@ function usageActions(account) {
 function renderMcp(status) {
   const container = $("mcp");
   container.replaceChildren();
+  const offline = status.mcp.filter((server) => !server.connected).map(({ name }) => name);
+  tabs.flag("tab-system", "mcp", offline.length ? `MCP server offline: ${offline.join(", ")}` : "");
   if (!status.mcp.length) container.append(el("p", "muted", "None configured."));
   for (const server of status.mcp) {
     const row = el("div", "row");
@@ -1058,6 +1063,9 @@ function buildItem(build, view) {
   return item;
 }
 
+/** The states of a build that has stopped until you act. */
+const WAITS_FOR_YOU = new Set(["needs-you", "refine-goal"]);
+
 /** What the Autopilot panel last drew, so a refresh that changes nothing leaves it alone. */
 let autopilotDrawn = "";
 
@@ -1068,6 +1076,9 @@ let autopilotDrawn = "";
  */
 function renderAutopilot(view, focus = null) {
   state.builds = view.builds;
+  const waiting = view.builds.filter((build) => WAITS_FOR_YOU.has(build.state)).length;
+  tabs.flag("tab-automation", "builds", waiting ? `Builds that need you: ${waiting}` : "");
+  tabs.flag("tab-automation", "check", view.error ? "Autopilot's last check failed" : "");
   // Left alone while you're typing in it.
   const cap = $("autopilot-cap-input");
   if (document.activeElement !== cap) cap.value = view.maxPerDay;
@@ -1459,6 +1470,10 @@ function renderFolder() {
   // Only CLIs work in folders, and of those only Codex reads any attachment, so none are offered.
   $("attach").disabled = Boolean(folder);
   $("attach-label").classList.toggle("disabled", Boolean(folder));
+  // The empty conversation's shortcuts are off when the controls they press are.
+  for (const start of $("thread").querySelectorAll("[data-opens]")) {
+    start.disabled = $(start.dataset.opens).disabled;
+  }
   $("attach-label").title = folder
     ? "Agents in a folder cannot read attachments"
     : "Attach files, or paste or drop them into the message";
@@ -1944,6 +1959,7 @@ function renderSessions() {
   // A session deleted elsewhere, folded or filtered away, or started running drops out.
   state.selected = keepSelected(state.selected, shown);
   renderSelectBar(shown);
+  renderCrumb();
 
   const container = $("session-list");
   // Redrawing removes the focused control, so focus is put back on it, or near it if it is gone.
@@ -1953,6 +1969,15 @@ function renderSessions() {
   if (!focused) return;
   const target = focusAfterRedraw(before, focusStops(container), focused);
   (target?.node ?? $("new-session")).focus();
+}
+
+/** Names the open session in the top bar, where the sidebar cuts a long title short. */
+function renderCrumb() {
+  const session = state.sessions.find(({ id }) => id === state.activeId);
+  const crumb = $("crumb");
+  crumb.hidden = !session || epics.shown();
+  crumb.textContent = session?.title ?? "";
+  crumb.title = session?.title ?? "";
 }
 
 function drawSessionList(container, query, archivedView) {
@@ -2002,6 +2027,21 @@ function drawSessionList(container, query, archivedView) {
   }
 }
 
+/** The version of the page files this page was loaded from. */
+const PAGE_VERSION = document.querySelector('meta[name="page-version"]').content;
+
+/** Offers a reload when the server has other page files than this page. Null: it can't tell. */
+function renderUpdate(served) {
+  $("update").hidden = !PAGE_VERSION || !served || served === PAGE_VERSION;
+}
+
+/** Only ever called by a click, and asks first when the reload would lose something. */
+function reloadPage() {
+  const unsent = $("prompt").value.trim() || state.files.length || epics.dirty();
+  if (unsent && !confirm("Reload and lose what you typed or attached here?")) return;
+  location.reload();
+}
+
 /** The open session being loaded again because the server moved it on, or null. */
 let reloading = null;
 
@@ -2012,7 +2052,8 @@ let reloading = null;
  */
 async function refreshSessions({ onlyIfChanged = false } = {}) {
   try {
-    const { sessions } = await api("/api/sessions");
+    const { sessions, pageVersion } = await api("/api/sessions");
+    renderUpdate(pageVersion);
     if (!onlyIfChanged || sessionsChanged(state.sessions, sessions)) {
       state.sessions = sessions;
       renderSessions();
@@ -2285,6 +2326,12 @@ $("archive-toggle").addEventListener("click", () => {
   renderSessions();
 });
 $("folder").addEventListener("click", openFolders);
+// The empty conversation's shortcuts press the composer's own controls. It is redrawn, so the
+// thread listens for it.
+$("thread").addEventListener("click", (event) => {
+  const start = event.target.closest("[data-opens]");
+  if (start) $(start.dataset.opens).click();
+});
 // The menu closes itself on a click elsewhere. Escape and Tab are handled here to refocus the row.
 $("session-menu").addEventListener("keydown", (event) => {
   if (event.key !== "Escape" && event.key !== "Tab") return;
@@ -2338,6 +2385,7 @@ $("prompt-form").addEventListener("submit", async (event) => {
 });
 
 const setup = createSetup({ api, el, onChange: refresh });
+$("update-reload").addEventListener("click", reloadPage);
 $("open-setup").addEventListener("click", () => setup.open(1));
 
 const epics = createEpics({
@@ -2348,7 +2396,12 @@ const epics = createEpics({
   builds: () => state.builds,
   openSession: showSessionPage,
   // The session behind the page goes back in the address once the page closes.
-  onToggle: (id) => setAddress(id ? `epic/${id}` : epics.shown() ? null : state.activeId),
+  onToggle: (id) => {
+    setAddress(id ? `epic/${id}` : epics.shown() ? null : state.activeId);
+    renderCrumb();
+  },
+  onWaiting: (names) =>
+    tabs.flag("tab-automation", "apps", names.length ? `Needs you: ${names.join(", ")}` : ""),
 });
 
 $("autopilot-cap").addEventListener("submit", async (event) => {

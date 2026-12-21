@@ -355,7 +355,7 @@ templates:
   # GPT models that Copilot, Codex or the OpenAI API offer, at the levels used for the OpenAI API.
   # Codex backends take Codex's own levels from the codex template, and Copilot backends set theirs.
   # Ratings follow OpenAI's own words in Codex's model catalog (`codex debug models --bundled`,
-  # CLI 0.172.0, quoted above each model) and its API prices per million tokens (2026-11-25):
+  # CLI 0.172.0, quoted above each model) and its API prices per million tokens (2026-12-21):
   # Astra is the capable, slower model and Sol the fast everyday one, and a "previous
   # generation" or "legacy" model never rates above the one that replaced it.
   # "Our most capable and intuitive model." $8 / $40, the same as GPT-6.2 Astra. From the sign-in's
@@ -410,7 +410,7 @@ templates:
     efforts: *gpt-efforts
     speed: 8
     skills: &gpt-6-luna-skills { chat: 6, code: 6, reasoning: 5, writing: 6, summarize: 7 }
-  # "Legacy model for coding and everyday work." $4 / $20.
+  # "Legacy model for coding and everyday work." $5 / $30.
   gpt-5-6-sol: &gpt-5-6-sol
     model: gpt-5.6-sol
     efforts: *gpt-efforts
@@ -992,9 +992,17 @@ backends:
   #   skills: { chat: 5, code: 5, reasoning: 5, writing: 5, summarize: 5 }
 
   # OpenAI API: the current GPT-6 and GPT-5.6 models, at the prices on OpenAI's pricing page
-  # (2026-11, prompts under 272K tokens). Each takes image input (its model page on OpenAI's API
-  # docs, checked 2026-12-18), sent as an image_url part, and is scored for vision as on Codex
-  # where Codex has it.
+  # (https://developers.openai.com/api/docs/pricing, checked 2026-12-21: Standard rates, for
+  # prompts up to 272K tokens). Each takes image input (its model page on OpenAI's API docs,
+  # checked 2026-12-21), sent as an image_url part, and is scored for vision as on Codex where
+  # Codex has it.
+  # GPT-6.3 Astra's effort levels are the ones its model page lists (2026-12-21).
+  - <<: [*openai-api, *gpt-6-3-astra]
+    id: openai-gpt-6.3-astra
+    label: OpenAI API · GPT-6.3 Astra
+    efforts: [low, medium, high, xhigh, max]
+    price: { input: 8, output: 40 }
+    skills: { <<: *gpt-6-3-astra-skills, vision: 9 }
   - <<: [*openai-api, *gpt-6-2-sol]
     id: openai-gpt-6.2-sol
     label: OpenAI API · GPT-6.2 Sol
@@ -1033,7 +1041,7 @@ backends:
   - <<: [*openai-api, *gpt-5-6-sol]
     id: openai-gpt-5.6-sol
     label: OpenAI API · GPT-5.6 Sol
-    price: { input: 4, output: 20 }
+    price: { input: 5, output: 30 }
     skills: { <<: *gpt-5-6-sol-skills, vision: 7 }
   - <<: [*openai-api, *gpt-5-6-terra]
     id: openai-gpt-5.6-terra

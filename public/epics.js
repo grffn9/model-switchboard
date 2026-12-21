@@ -23,6 +23,7 @@ import {
   stages,
   startNote,
   waitingEdit,
+  waitsForYou,
 } from "./apps.js";
 import { tokensBlock } from "./tokens.js";
 
@@ -33,9 +34,18 @@ const LEDE =
  * Runs the Apps panel and the epic page. `api` calls the server, `el` makes elements,
  * `renderMarkdown` fills one, `sessions` and `builds` give what the sidebar and the Autopilot
  * panel last showed, `openSession` shows a session, and `onToggle` runs as the page comes and goes
- * with the app it shows.
+ * with the app it shows. `onWaiting` gets the names of the apps that can't go on without you.
  */
-export function createEpics({ api, el, renderMarkdown, sessions, builds, openSession, onToggle }) {
+export function createEpics({
+  api,
+  el,
+  renderMarkdown,
+  sessions,
+  builds,
+  openSession,
+  onToggle,
+  onWaiting,
+}) {
   const $ = (id) => document.getElementById(id);
   /** The apps as last loaded. */
   let view = { apps: [] };
@@ -418,6 +428,7 @@ export function createEpics({ api, el, renderMarkdown, sessions, builds, openSes
   /** Draws the panel, and the page if it's open, when what they show has changed. */
   function render(next, focus = null) {
     view = next;
+    onWaiting(view.apps.filter(waitsForYou).map((app) => app.name));
     renderPanel(focus);
     if (!page?.id) return;
     const app = find(page.id);
@@ -960,5 +971,7 @@ export function createEpics({ api, el, renderMarkdown, sessions, builds, openSes
   }
 
   $("new-epic").addEventListener("click", () => open(null));
-  return { refresh, open, hide, shown };
+  /** Whether the page holds text you typed and haven't saved, also while it's hidden. */
+  const dirty = () => page?.dirty() ?? false;
+  return { refresh, open, hide, shown, dirty };
 }
