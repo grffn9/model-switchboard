@@ -104,7 +104,9 @@ While OpenAI can't be read, the dashboard goes by what it last saw, and the card
 
 - **Used up when last read:** Codex stays stopped, with the setting on or off, until the window resets or a read shows usage left. This is kept in `data/used-up-plans.json`, so a restart doesn't lose it.
 - **Not read since the dashboard started:** with the setting off, Codex isn't used, and can't be picked, until one read succeeds, since its plan may be used up. The card reads **Usage not read**. With the setting on, Codex counts as available, like any account with no numbers, and may spend credits. A saved plan whose window reset while the dashboard was off counts as not read.
-- **Usage left when last read:** Codex stays available, so if its plan runs out before OpenAI can be read again, it may spend credits.
+- **Usage left when last read:** Codex stays available for an hour after that reading, so a short outage doesn't stop it. With the setting off, it then isn't used, and can't be picked, until a read succeeds, and the card reads **Usage too old**. A used-up plan whose window resets while the dashboard runs gets an hour from the reset in the same way. If the plan runs out within that hour, Codex may still spend credits. With the setting on, Codex stays available.
+
+The hour is counted from the reading, not from the first failed read. Usage is read about once a minute while the dashboard is open or routing prompts, so an outage normally gets nearly all of it; after a longer idle spell, one failed read is enough to stop Codex until the next one succeeds. An hour outlasts the 30 minutes the dashboard waits at most between reads when it's rate-limited, unless OpenAI asks for longer, and is well short of the 5-hour plan window.
 
 This needs the account's `liveUsage` in the config: without it, nothing is read and Codex always counts as available.
 
