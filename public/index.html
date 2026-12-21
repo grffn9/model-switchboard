@@ -3,6 +3,8 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <!-- Filled in by the server as it serves this page: see pageVersion in src/server.ts. -->
+    <meta name="page-version" content="" />
     <title>Model Switchboard</title>
     <link
       rel="preload"
@@ -52,6 +54,13 @@
         </button>
       </div>
     </header>
+
+    <div id="update" class="update-bar" hidden>
+      <p role="status">
+        Model Switchboard was updated. Reload to use the new version of this page.
+      </p>
+      <button id="update-reload" type="button" class="quiet">Reload</button>
+    </div>
 
     <main id="setup" class="setup" hidden>
       <div class="setup-column">
