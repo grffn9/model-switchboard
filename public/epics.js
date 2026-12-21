@@ -971,7 +971,14 @@ export function createEpics({
   }
 
   $("new-epic").addEventListener("click", () => open(null));
-  /** Whether the page holds text you typed and haven't saved, also while it's hidden. */
-  const dirty = () => page?.dirty() ?? false;
+  /**
+   * Whether the page or an answer box, there or in the panel, holds text you typed and haven't
+   * saved or sent, also while it's hidden.
+   */
+  const dirty = () =>
+    (page?.dirty() ?? false) ||
+    [$("apps"), $("epic")].some((place) =>
+      [...place.querySelectorAll(".app-answer")].some((box) => box.value.trim()),
+    );
   return { refresh, open, hide, shown, dirty };
 }

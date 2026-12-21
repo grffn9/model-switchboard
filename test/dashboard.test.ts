@@ -7,6 +7,7 @@ import type { AutopilotView, BuildEntry } from "../src/autopilot.ts";
 import type { AppEntry } from "../src/orchestrator.ts";
 import { PAGE_HEADER } from "../src/reuse-tab.ts";
 import type { Session, StoredMessage } from "../src/sessions.ts";
+import type { SetupView } from "../src/setup.ts";
 import type { TokenSummary } from "../src/token-usage.ts";
 import type { Candidate, Decision } from "../src/types.ts";
 import {
@@ -977,7 +978,7 @@ test("the page marks its requests, and asks again a second after the server stop
 });
 
 /** A page loaded from a server that then stops, and a way to start it with some page files. */
-async function openThenRestart(t: TestContext) {
+async function openThenRestart(t: TestContext, routes: Record<string, () => unknown> = {}) {
   let serves: string | null | undefined = "v1";
   const page = await openDashboard(t, {
     status,
@@ -988,6 +989,7 @@ async function openThenRestart(t: TestContext) {
         return { sessions: [], pageVersion: serves };
       },
       "GET /api/apps/repos": () => ({ repos: [] }),
+      ...routes,
     },
   });
   const poll = async () => {
@@ -1068,6 +1070,145 @@ test("a reload that would lose text typed on an epic's page asks first", async (
   page.get("#update-reload").click();
   assert.equal(page.asked.length, 1);
   assert.equal(reloads(), 0);
+});
+
+test("a reload that would lose an answer typed in the Apps panel or on an app's page asks first", async (t) => {
+  const laidOut = makeApp("trips", "Trips", "");
+  const plain = makeApp("costs", "Costs", "");
+  assert.ok(plain.questions[0]);
+  plain.questions[0].advice = null;
+  const { page, reloads, restart } = await openThenRestart(t, {
+    "GET /api/apps": () => ({ folder: "/apps", apps: [laidOut, plain] }),
+    "GET /api/apps/trips/charter": () => ({ charter: "# Trips" }),
+    "POST /api/apps/costs/answer": () => ({ folder: "/apps", apps: [laidOut] }),
+  });
+  page.get('#apps [aria-label="Open Trips"]').click();
+  await page.settled();
+  await restart("v2");
+  const reload = page.get("#update-reload");
+  reload.click();
+  assert.deepEqual(page.asked, [], "empty answer boxes hold nothing to lose");
+  assert.equal(reloads(), 1);
+
+  const onPage = page.get<HTMLTextAreaElement>("#epic textarea.app-answer");
+  onPage.value = "Euros, but show both";
+  reload.click();
+  assert.equal(page.asked.length, 1);
+  assert.equal(reloads(), 1, "Cancel keeps the page");
+  onPage.value = "";
+
+  const inPanel = page.get<HTMLTextAreaElement>("#apps textarea.app-answer");
+  inPanel.value = "One currency";
+  reload.click();
+  assert.equal(page.asked.length, 2);
+  assert.equal(reloads(), 1);
+
+  page.get("#apps .app-question button[type=submit]").click();
+  await page.settled();
+  assert.deepEqual(page.posted("/api/apps/costs/answer"), [
+    { question: "costs-q", answer: "One currency" },
+  ]);
+  reload.click();
+  assert.equal(page.asked.length, 2, "an answer that was sent isn't lost");
+  assert.equal(reloads(), 2);
+});
+
+/** Setup with a key and a sign-in folder to fill in, and instructions already saved. */
+const SETUP_FILLED: SetupView = {
+  complete: true,
+  instructions: "Be brief.\r\nUse metric units.",
+  envFile: ".env",
+  providers: [
+    {
+      account: "claude",
+      label: "Claude",
+      kind: "api",
+      linked: false,
+      reason: null,
+      models: 1,
+      ready: 0,
+      keys: [{ name: "ANTHROPIC_API_KEY", set: true, source: "file", url: null }],
+      folders: [{ name: "CLAUDE_CONFIG_DIR", value: "/home/me/.claude", signIn: "claude" }],
+      cli: null,
+      signIn: null,
+      catalog: null,
+      connect: [],
+    },
+  ],
+  mcpServers: [],
+  foundServers: [],
+};
+
+test("a reload doesn't ask about Setup fields that only hold what the server filled in", async (t) => {
+  const { page, reloads, restart } = await openThenRestart(t, {
+    "GET /api/setup": () => SETUP_FILLED,
+  });
+  page.get("#open-setup").click();
+  await page.settled();
+  page.get("#mcp-env-add").click();
+  assert.equal(
+    page.get<HTMLInputElement>("#setup-folder-CLAUDE_CONFIG_DIR").value,
+    "/home/me/.claude",
+  );
+  assert.match(page.get<HTMLTextAreaElement>("#setup-instructions").value, /Be brief/);
+  await restart("v2");
+  page.get("#update-reload").click();
+  assert.deepEqual(page.asked, []);
+  assert.equal(reloads(), 1);
+});
+
+test("a reload that would lose text typed in any Setup field asks first", async (t) => {
+  const { page, reloads, restart } = await openThenRestart(t, {
+    "GET /api/setup": () => SETUP_FILLED,
+  });
+  page.get("#open-setup").click();
+  await page.settled();
+  page.get("#mcp-env-add").click();
+  await restart("v2");
+  const fields = [
+    "#setup-instructions",
+    "#setup-key-ANTHROPIC_API_KEY",
+    "#setup-folder-CLAUDE_CONFIG_DIR",
+    "#mcp-name",
+    "#mcp-location",
+    "#mcp-args",
+    '[aria-label="Variable 1 name"]',
+    '[aria-label="Variable 1 value"]',
+  ];
+  for (const [index, selector] of fields.entries()) {
+    const field = page.get<HTMLInputElement | HTMLTextAreaElement>(selector);
+    const filled = field.value;
+    field.value = "typed";
+    page.get("#update-reload").click();
+    assert.equal(page.asked.length, index + 1, `${selector} is asked about`);
+    field.value = filled;
+  }
+  // Clearing what was saved is a change too.
+  page.get<HTMLTextAreaElement>("#setup-instructions").value = "";
+  page.get("#update-reload").click();
+  assert.equal(page.asked.length, fields.length + 1);
+  assert.equal(reloads(), 0);
+});
+
+test("a reload doesn't ask about Setup once it's saved", async (t) => {
+  let saved = SETUP_FILLED;
+  const { page, reloads, restart } = await openThenRestart(t, {
+    "GET /api/setup": () => saved,
+    "POST /api/setup/env": () => saved,
+    "POST /api/setup/complete": () => (saved = { ...SETUP_FILLED, instructions: "Use French." }),
+  });
+  page.get("#open-setup").click();
+  await page.settled();
+  page.get<HTMLInputElement>("#setup-key-ANTHROPIC_API_KEY").value = "typed";
+  page.get(".provider-field button[type=submit]", page.all(".provider-field")[0]).click();
+  await page.settled();
+  page.get<HTMLTextAreaElement>("#setup-instructions").value = "Use French.";
+  page.get("#setup-finish").click();
+  await page.settled();
+  await restart("v2");
+  page.get("#update-reload").click();
+  assert.deepEqual(page.asked, []);
+  assert.equal(reloads(), 1);
 });
 
 test("an app's note that only repeats a question shown without options is left out, in the rail and on its page", async (t) => {
