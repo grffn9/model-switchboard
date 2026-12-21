@@ -38,6 +38,9 @@ type Env = Record<string, string | undefined>;
 
 const SOURCE = path.resolve(import.meta.dirname, "..", "..");
 const NAME = "Model Switchboard";
+/** How long to wait for a program's file that something else has open. */
+const LOCKED_MS = 2_000;
+const LOCKED_RETRY_MS = 20;
 
 /** Where it goes when no folder is given: the place each system keeps one user's app data. */
 export function defaultRoot(
@@ -86,7 +89,11 @@ function replaceProgram(from: string, to: string): void {
   try {
     renameOver(temp, to);
   } catch (error) {
-    rmSync(temp, { force: true });
+    try {
+      rmSync(temp, { force: true });
+    } catch {
+      // Locked as well. The next install writes over it, and the first error says more.
+    }
     throw error;
   }
 }
@@ -95,18 +102,42 @@ function renameOver(from: string, to: string): void {
   try {
     renameSync(from, to);
   } catch (error) {
-    if (process.platform !== "win32" || !existsSync(to)) throw error;
+    if (!isLocked(error)) throw error;
+    if (!existsSync(to)) return renameOnceFree(from, to);
     // Windows doesn't replace a program that is running, such as one still waiting to open the
     // dashboard, but lets it be renamed. The updater removes it later.
     const old = `${to}.old`;
     rmSync(old, { force: true });
-    renameSync(to, old);
+    renameOnceFree(to, old);
     try {
-      renameSync(from, to);
+      renameOnceFree(from, to);
     } catch (again) {
-      renameSync(old, to);
+      renameOnceFree(old, to);
       throw again;
     }
+  }
+}
+
+/**
+ * Whether Windows refused to rename a file because it's running or another program has it open, as
+ * a virus scanner does for a moment with a new one.
+ */
+function isLocked(error: unknown): boolean {
+  const { code } = error as NodeJS.ErrnoException;
+  return process.platform === "win32" && ["EPERM", "EACCES", "EBUSY"].includes(code ?? "");
+}
+
+/** Renames a file, again while it's locked. Throws what still fails after LOCKED_MS. */
+function renameOnceFree(from: string, to: string): void {
+  const since = performance.now();
+  for (;;) {
+    try {
+      return renameSync(from, to);
+    } catch (error) {
+      if (!isLocked(error) || performance.now() - since > LOCKED_MS) throw error;
+    }
+    // Sleeps without giving way, since nothing else runs during an install.
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, LOCKED_RETRY_MS);
   }
 }
 
