@@ -27,6 +27,7 @@ import {
   limitModelName,
   modelsPausedUntil,
   readyGroups,
+  stopNote,
   usageGroups,
 } from "./limits.js";
 import { parseMarkdown } from "./markdown.js";
@@ -483,6 +484,8 @@ function accountRow(account, status) {
   }
   const source = usable ? usageSource(account) : null;
   if (source) row.append(el("div", "cooldown", source));
+  const stopped = usable ? stopNote(account, formatTime) : null;
+  if (stopped) row.append(el("div", "cooldown", stopped));
   if (usable && account.liveSource) row.append(...usageActions(account));
   return row;
 }

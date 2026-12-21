@@ -1,8 +1,13 @@
 import { providerHeadroom } from "model-backends";
-import type { CreditUse, LimitUsage, LiveUsageSource } from "./types.ts";
+import type { Account, CreditUse, LimitUsage, LiveUsageSource } from "./types.ts";
 
 /** The providers that report a prepaid credit balance, which pays once a plan window is used up. */
 export const CREDIT_SOURCES: readonly LiveUsageSource[] = ["codex"];
+
+/** Whether an account's provider would go on to a credit balance once its plan is used up. */
+export function hasCredits(account: Account): boolean {
+  return account.liveUsage !== undefined && CREDIT_SOURCES.includes(account.liveUsage.source);
+}
 
 /**
  * What an account's provider limits leave to route with. Headroom is plan quota only, so it is 0

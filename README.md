@@ -98,7 +98,15 @@ With it on, and only while a plan window is used up and OpenAI reports credits l
 - **Visibility:** the Codex card reads **Spending credits**, the routing decision is tagged the same, and the decision model is told. The card shows the balance OpenAI reports and no cost per call, since OpenAI doesn't give one.
 - **Stopping:** Codex is skipped again as soon as the balance is gone or missing, or the latest usage read failed. **Pause** always wins.
 
-The setting decides which prompts are sent to Codex, not what happens inside a run: if a window runs out partway through one, Codex itself may carry on with credits, with the setting on or off. A plan last seen used up stays stopped while OpenAI can't be read, until its window resets. But if no usage has been read since the dashboard started, Codex counts as available, like any account with no numbers, and may then spend credits. Only Codex reports a credit balance, so the config is rejected if another provider's account sets `spendCredits`.
+The setting decides which prompts are sent to Codex, not what happens inside a run: if a window runs out partway through one, Codex itself may carry on with credits, with the setting on or off. Only Codex reports a credit balance, so the config is rejected if another provider's account sets `spendCredits`.
+
+While OpenAI can't be read, the dashboard goes by what it last saw, and the card says why Codex is stopped:
+
+- **Used up when last read:** Codex stays stopped, with the setting on or off, until the window resets or a read shows usage left. This is kept in `data/used-up-plans.json`, so a restart doesn't lose it.
+- **Not read since the dashboard started:** with the setting off, Codex isn't used, and can't be picked, until one read succeeds, since its plan may be used up. The card reads **Usage not read**. With the setting on, Codex counts as available, like any account with no numbers, and may spend credits. A saved plan whose window reset while the dashboard was off counts as not read.
+- **Usage left when last read:** Codex stays available, so if its plan runs out before OpenAI can be read again, it may spend credits.
+
+This needs the account's `liveUsage` in the config: without it, nothing is read and Codex always counts as available.
 
 Some Codex models also have a limit of their own, which the card lists under the model's name. When one is used up, only that model is skipped and Codex's other models stay routable; a "usage limit for {model}" error from the CLI likewise pauses only that model, not the whole account.
 

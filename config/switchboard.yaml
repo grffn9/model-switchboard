@@ -11,7 +11,8 @@
 #            limit skips only that model. Credits are never spent unless you add
 #            spendCredits: true, beside source, on a Codex account. Once a window is used up, that
 #            account then stays routable on its credit balance, after every account with usage
-#            left. It stops when the balance is gone or can't be read. Off by default.
+#            left. It stops when the balance is gone or can't be read. Off by default, and then
+#            the account isn't used until its usage has been read once since the start.
 #   antigravity  percent of each model group's 5-hour and weekly limits, from `agy usage` (agy
 #            1.5.22 or later). Each group's limits steer only its own models.
 # limits are caps YOU choose, such as a monthly API budget. The ledger counts only calls made

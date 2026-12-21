@@ -116,6 +116,22 @@ export function creditNote(account) {
   return "No plan usage left: prompts sent here spend credits.";
 }
 
+/**
+ * Says why an account with no recent reading is stopped, or null when that isn't why.
+ * @param {{ stop?: string | null, planBackAt?: number | null }} account
+ * @param {(ms: number) => string} [formatTime] How long until a time, such as "3 h".
+ */
+export function stopNote(account, formatTime = String) {
+  if (account.stop === "unread") {
+    return "Not used until its usage is read: if the plan is used up, prompts would spend credits. To allow that, set spendCredits: true in the config.";
+  }
+  if (account.stop !== "used-up") return null;
+  const until = account.planBackAt
+    ? `that resets in ${formatTime(account.planBackAt)} or a read shows usage left`
+    : "its usage can be read again";
+  return `Its plan was used up when last read, so it's not used until ${until}.`;
+}
+
 /** True when the account has a backend set up here. */
 export function isSetUp(account, backends) {
   return backends.some((backend) => backend.account === account.id && backend.available);
@@ -123,8 +139,8 @@ export function isSetUp(account, backends) {
 
 /**
  * Splits accounts for the usage panel. Shown: set up with usage left, or paused by you, so its
- * Resume button stays in view. Used up: set up but out of usage or blocked by the provider.
- * Accounts with nothing set up are in neither.
+ * Resume button stays in view, or stopped only because its usage is unread. Used up: set up but
+ * out of usage or blocked by the provider. Accounts with nothing set up are in neither.
  */
 export function usageGroups(accounts, backends) {
   const shown = [];
@@ -132,7 +148,9 @@ export function usageGroups(accounts, backends) {
   for (const account of accounts) {
     if (!isSetUp(account, backends)) continue;
     const paused = account.cooldownReason === "Paused by you";
-    const gives = account.cooldownUntil ? paused : hasUsageLeft(account);
+    const gives = account.cooldownUntil
+      ? paused
+      : hasUsageLeft(account) || account.stop === "unread";
     (gives ? shown : usedUp).push(account);
   }
   return { shown, usedUp };
@@ -172,6 +190,7 @@ export function accountStatus(account, backends) {
     return ["critical", account.cooldownReason === "Paused by you" ? "Paused" : "Blocked"];
   }
   if (!isSetUp(account, backends)) return ["off", "Not set up"];
+  if (account.stop === "unread") return ["critical", "Usage not read"];
   if (!hasUsageLeft(account)) return ["critical", "Limit reached"];
   if (modelsPausedUntil(account, backends)) return ["critical", "Models paused"];
   if (account.credits === "spending") return ["warning", "Spending credits"];

@@ -2,16 +2,30 @@
 // off by default, and a hard stop whenever anything about it is in doubt.
 
 import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { test } from "node:test";
+import { afterEach, test } from "node:test";
 import { LiveUsage, LiveUsageError, UsageLedger } from "model-backends";
 import { parseConfig, readConfigSource } from "../src/config.ts";
 import { Engine } from "../src/engine.ts";
 import { buildDecisionQuestions, fallbackOrder, rankCandidates } from "../src/router.ts";
 import type { OptionGuide } from "../src/router.ts";
 import type { LimitUsage, RunRequest } from "../src/types.ts";
+import { UsedUpPlans } from "../src/used-up-plans.ts";
 import { makeAccount, makeBackend, makeConfig, replies, scriptedAdapters } from "./helpers.ts";
+
+const folders: string[] = [];
+afterEach(() => {
+  for (const folder of folders.splice(0)) rmSync(folder, { recursive: true, force: true });
+});
+
+/** Where a dashboard keeps its used-up plans, in a folder that doesn't exist yet. */
+function plansFile(): string {
+  const folder = mkdtempSync(path.join(os.tmpdir(), "switchboard-plans-"));
+  folders.push(folder);
+  return path.join(folder, "nested", "used-up-plans.json");
+}
 
 const NOW = Date.UTC(2026, 11, 18, 12);
 const ask = (content: string, extra: Partial<RunRequest> = {}): RunRequest => ({
@@ -50,6 +64,10 @@ interface SetupOptions {
   /** The account the decision model is on, its own unless given. */
   judgeAccount?: string;
   reserve?: number;
+  /** Where used-up plans are kept, to share between one dashboard and the next. */
+  plans?: string;
+  /** When the dashboard starts. */
+  start?: number;
 }
 
 /** A Codex account with the strongest model and these limits, beside a weaker model elsewhere. */
@@ -75,7 +93,7 @@ function creditSetup(limits: LimitUsage[], options: SetupOptions = {}) {
   const config = makeConfig(backends, accounts, verdict ? ["decide"] : []);
   if (spendCredits) config.creditAccounts.add("codex");
   if (options.reserve !== undefined) config.router.reserve = options.reserve;
-  const clock = { now: NOW };
+  const clock = { now: options.start ?? NOW };
   const codex = { read: async (): Promise<LimitUsage[]> => limits };
   const liveUsage = new LiveUsage(
     { codex: () => codex.read(), copilot: async () => [percent("month", otherUsed ?? 0)] },
@@ -87,7 +105,15 @@ function creditSetup(limits: LimitUsage[], options: SetupOptions = {}) {
       JSON.stringify({ task: "code", complexity: 1, backend: verdict, reason: "strongest" }),
     ),
   });
-  const engine = new Engine({ config, ledger, adapters, liveUsage, env: {}, now: () => clock.now });
+  const engine = new Engine({
+    config,
+    ledger,
+    adapters,
+    liveUsage,
+    usedUpPlans: options.plans === undefined ? undefined : new UsedUpPlans(options.plans),
+    env: {},
+    now: () => clock.now,
+  });
   const codexStatus = async () => {
     await engine.refreshUsage();
     const status = engine.status();
@@ -103,19 +129,20 @@ function creditSetup(limits: LimitUsage[], options: SetupOptions = {}) {
 async function assertHardStop(
   made: ReturnType<typeof creditSetup>,
   message = "Codex must be stopped",
+  reason = "Usage limit reached",
 ) {
   const { account, best } = await made.codexStatus();
   assert.equal(account.headroom, 0, message);
   assert.notEqual(account.credits, "spending", message);
   assert.equal(best.ready, false, message);
-  assert.equal(best.reason, "Usage limit reached", message);
+  assert.equal(best.reason, reason, message);
   const decision = await made.engine.route(ask("Fix this bug"));
   assert.equal(decision.backend, "next", message);
   assert.ok(!decision.fallbacks.includes("best"), message);
   assert.ok(!decision.candidates.some((candidate) => candidate.id === "best"), message);
   await assert.rejects(
     made.engine.route(ask("Fix this bug", { hints: { backend: "best" } })),
-    /cannot take this prompt: Usage limit reached/,
+    { message: `${best.label} cannot take this prompt: ${reason}` },
     message,
   );
 }
@@ -240,6 +267,119 @@ test("a used-up plan with no reset time stays stopped until a read says otherwis
   made.codex.read = async () => [percent("5h", 10), balance(12.5)];
   made.clock.now += 2 * 60_000;
   assert.equal((await made.codexStatus()).best.ready, true);
+});
+
+const UNREAD = "Its usage hasn't been read, so it might spend credits";
+const unreadable = async (): Promise<LimitUsage[]> => {
+  throw new LiveUsageError("OpenAI returned HTTP 500");
+};
+
+/** A dashboard started again on the same saved plans, at a time when OpenAI can't be read. */
+function restarted(plans: string, now: number, spendCredits: boolean) {
+  const made = creditSetup([], { plans, spendCredits, start: now });
+  made.codex.read = unreadable;
+  return made;
+}
+
+test("a used-up plan stays stopped across a restart until its window resets", async () => {
+  const reset = NOW + 60 * 60_000;
+  for (const spendCredits of [false, true]) {
+    const plans = plansFile();
+    const used = [{ ...percent("5h", 100), resetsAt: reset }, balance(12.5)];
+    // Only read, as at startup: nothing has asked for a status or a route yet.
+    await creditSetup(used, { plans, spendCredits }).engine.refreshUsage();
+
+    const made = restarted(plans, NOW + 30 * 60_000, spendCredits);
+    await assertHardStop(made, `spendCredits: ${spendCredits}`);
+    const { account } = await made.codexStatus();
+    assert.equal(account.stop, "used-up");
+    assert.equal(account.planBackAt, reset);
+
+    made.clock.now = reset + 1;
+    const back = await made.codexStatus();
+    assert.equal(back.best.ready, true, "its window has reset");
+    assert.equal(back.account.stop, null);
+  }
+});
+
+test("a used-up plan with no reset time stays stopped across restarts until a read succeeds", async () => {
+  const plans = plansFile();
+  await creditSetup([balance(12.5)], { plans, spendCredits: true }).engine.checkUsageNow("codex");
+  // Opted in, so only the saved plan can be what stops it.
+  const later = NOW + 24 * 60 * 60_000;
+  const made = restarted(plans, later, true);
+  await assertHardStop(made);
+  assert.equal((await made.codexStatus()).account.planBackAt, null);
+
+  made.codex.read = async () => [percent("5h", 10), balance(12.5)];
+  made.clock.now += 2 * 60_000;
+  assert.equal((await made.codexStatus()).best.ready, true);
+  const again = await restarted(plans, later + 5 * 60_000, true).codexStatus();
+  assert.equal(again.account.stop, null, "the read cleared what was saved");
+});
+
+test("Codex is not routed to before its usage is read, unless it may spend credits", async () => {
+  const off = creditSetup([percent("5h", 10), balance(12.5)], { spendCredits: false });
+  const read = off.codex.read;
+  off.codex.read = unreadable;
+  await assertHardStop(off, "never read", UNREAD);
+  assert.equal((await off.codexStatus()).account.stop, "unread");
+  off.codex.read = read;
+  off.clock.now += 2 * 60_000;
+  const { account, best } = await off.codexStatus();
+  assert.equal(best.ready, true, "one read is enough");
+  assert.equal(account.stop, null);
+
+  // That reading had quota left, so it getting too old to show doesn't stop the account.
+  off.codex.read = unreadable;
+  off.clock.now += 30 * 60_000;
+  assert.equal((await off.codexStatus()).best.ready, true);
+
+  const on = creditSetup([], { spendCredits: true });
+  on.codex.read = unreadable;
+  assert.equal((await on.codexStatus()).best.ready, true);
+});
+
+test("a saved plan that reset while the dashboard was off says nothing about usage since", async () => {
+  const plans = plansFile();
+  const used = { ...percent("5h", 100), resetsAt: NOW + 60_000 };
+  await creditSetup([used], { plans, spendCredits: false }).engine.refreshUsage();
+  const store = new UsedUpPlans(plans);
+  assert.deepEqual([...store.load()], [["codex", NOW + 60_000]]);
+  await assertHardStop(restarted(plans, NOW + 7 * 24 * 60 * 60_000, false), "unread", UNREAD);
+});
+
+test("an account whose provider has no credits stays available when it was never read", async () => {
+  const made = creditSetup([], { otherUsed: 0 });
+  await made.engine.refreshUsage();
+  made.clock.now += 60 * 60_000;
+  const other = made.engine.status().accounts.find((entry) => entry.id === "other");
+  assert.equal(other?.stop, null);
+  assert.equal(other?.headroom, 1);
+});
+
+test("a damaged file of used-up plans counts as none, and the next one saved replaces it", () => {
+  const file = plansFile();
+  mkdirSync(path.dirname(file), { recursive: true });
+  for (const text of ["{not json", "null", "[1]", '{"codex":"soon"}']) {
+    writeFileSync(file, text);
+    assert.deepEqual([...new UsedUpPlans(file).load()], [], text);
+  }
+  new UsedUpPlans(file).save(new Map([["codex", Infinity]]));
+  assert.deepEqual([...new UsedUpPlans(file).load()], [["codex", Infinity]]);
+});
+
+test("a used-up plan that couldn't be saved still stops the account, and is saved later", async (t) => {
+  const logged = t.mock.method(console, "error", () => {});
+  const plans = plansFile();
+  // A file where the folder should be makes the save fail.
+  writeFileSync(path.dirname(plans), "");
+  const made = creditSetup(USED_UP, { plans, spendCredits: true });
+  await assertHardStop(made);
+  assert.equal(logged.mock.callCount(), 1, "logged once, not on every read");
+  rmSync(path.dirname(plans));
+  await made.engine.refreshUsage();
+  assert.deepEqual([...new UsedUpPlans(plans).load()], [["codex", Infinity]]);
 });
 
 test("a pause of yours still stops an account that is spending credits", async () => {

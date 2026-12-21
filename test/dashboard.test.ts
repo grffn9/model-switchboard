@@ -58,6 +58,8 @@ function account(id: string, label: string): Status["accounts"][number] {
     liveRetryAt: null,
     plan: null,
     credits: "off",
+    stop: null,
+    planBackAt: null,
     costGaps: {},
   };
 }
@@ -586,6 +588,34 @@ test("the Codex card says when routing spends credits, showing only the balance 
   assert.equal(off?.label, "Limit reached");
   assert.match(off?.text ?? "", /Credit balance, not used for routing/);
   assert.doesNotMatch(off?.text ?? "", /spend credits/);
+});
+
+test("a Codex card says why the account is stopped while its usage can't be read", async (t) => {
+  const codex = {
+    ...account("unread", "ChatGPT (Codex)"),
+    liveSource: "codex" as const,
+    liveError: "OpenAI returned HTTP 500",
+    headroom: 0,
+  };
+  const page = await openDashboard(t, {
+    status: {
+      ...status,
+      accounts: [
+        { ...codex, stop: "unread" },
+        { ...codex, id: "spent", stop: "used-up", planBackAt: Date.now() + 3 * 60 * 60_000 },
+      ],
+      backends: [
+        backend("sol", "Codex · GPT-6.2 Sol", "unread", []),
+        backend("luna", "Codex · GPT-6 Luna", "spent", []),
+      ],
+    },
+  });
+  const [unread, spent] = page.all("#usage .account").map((card) => card.textContent ?? "");
+  assert.match(unread ?? "", /Usage not read/);
+  assert.match(unread ?? "", /No usage numbers from OpenAI: OpenAI returned HTTP 500\./);
+  assert.match(unread ?? "", /Not used until its usage is read: .* would spend credits/);
+  assert.match(spent ?? "", /Limit reached/);
+  assert.match(spent ?? "", /plan was used up when last read, so it's not used until .* 3 h/);
 });
 
 test("a prompt routed to credits says so in its routing decision", async (t) => {

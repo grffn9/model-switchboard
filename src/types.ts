@@ -309,6 +309,14 @@ export interface AccountUsage extends AccountHeadroom {
    */
   plan: string | null;
   credits: CreditUse;
+  /**
+   * Why an account with no recent reading is stopped, so routing it can't spend credits: its plan
+   * was used up when last read, or its usage hasn't been read since the dashboard started and it
+   * may not spend credits. Null when neither stops it.
+   */
+  stop: "used-up" | "unread" | null;
+  /** When a plan that was used up when last read resets, or null when that isn't known. */
+  planBackAt: number | null;
 }
 
 export interface Candidate {
