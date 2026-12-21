@@ -16,7 +16,7 @@ import type { CallRecord, LiveUsage, LocalServers, TokenUsage, UsageLedger } fro
 import { credentialInUse } from "./claude-credentials.ts";
 import { callsSince, costGap, isBilled } from "./costs.ts";
 import type { CostGaps } from "./costs.ts";
-import { creditUse, hasCredits, planBackAt } from "./credits.ts";
+import { creditUse, hasCredits, planBackAt, READING_TRUST_MS } from "./credits.ts";
 import { chooseEffort } from "./effort.ts";
 import { LOCAL_MODEL_RECHECK_MS, missingLocalModel } from "./local-models.ts";
 import type { McpHub } from "./mcp.ts";
@@ -391,6 +391,9 @@ export class Engine {
     const paused = this.deps.ledger.modelCooldown(backend.id, this.now());
     if (paused) return paused.reason;
     if (usage.stop === "unread") return "Its usage hasn't been read, so it might spend credits";
+    if (usage.stop === "stale") {
+      return "Its last usage reading is too old, so it might spend credits";
+    }
     if (usage.headroom <= 0 && usage.credits !== "spending") return "Usage limit reached";
     const own = modelHeadroom(usage.limits, backend.model);
     if (own && own.remaining <= 0) return `Usage limit for ${own.model} reached`;
@@ -429,8 +432,8 @@ export class Engine {
   /**
    * An account's usage. The provider's own numbers win when they can be read; otherwise the
    * ledger checks calls made here against any caps set in the config. Cooldowns apply either way.
-   * An account that may not spend credits is stopped until its first reading, since its plan may
-   * be used up and nothing here would show it.
+   * An account that may not spend credits is stopped until its first reading, and again once the
+   * last one is too old to trust, since its plan may be used up and nothing here would show it.
    */
   private usage(account: Account, now: number): AccountUsage {
     const ledger = this.deps.ledger.headroom(account, now);
@@ -445,15 +448,19 @@ export class Engine {
     if (!live?.limits) {
       const backAt = this.planBackAt.get(account.id);
       const usedUp = backAt !== undefined && backAt > now;
-      const unread = backAt === undefined && !optedIn && hasCredits(account);
+      const guarded = !usedUp && !optedIn && hasCredits(account);
+      // The plan last had quota for sure when it was read or, if it was used up then, at its reset.
+      const hadQuotaAt = Math.max(backAt ?? 0, live?.checkedAt ?? 0);
+      const unread = guarded && backAt === undefined;
+      const stale = guarded && !unread && now - hadQuotaAt >= READING_TRUST_MS;
       return {
         ...ledger,
         ...base,
         source: "config",
         credits: optedIn ? "standby" : "off",
-        stop: usedUp ? "used-up" : unread ? "unread" : null,
+        stop: usedUp ? "used-up" : unread ? "unread" : stale ? "stale" : null,
         planBackAt: usedUp && Number.isFinite(backAt) ? backAt : null,
-        ...((usedUp || unread) && { headroom: 0 }),
+        ...((usedUp || unread || stale) && { headroom: 0 }),
       };
     }
     return {
@@ -1380,7 +1387,7 @@ export class Engine {
       }
       const backend = byId.get(id) as RoutedBackend;
       // An earlier failure may have paused this account or model.
-      if (attempt > 0 && this.isPaused(backend)) continue;
+      if (attempt > 0 && (await this.isPaused(backend))) continue;
       attempt += 1;
       const effort = chooseEffort(
         backend,
@@ -1464,7 +1471,7 @@ export class Engine {
       }
       // A failure that paused its account or model, such as a limit, takes it out of routing, so
       // it costs nothing from the fallback budget. Other failures could repeat, so they count.
-      if (!this.isPaused(backend)) counted += 1;
+      if (!(await this.isPaused(backend))) counted += 1;
       if (counted > maxFallbacks) break;
       // The next agent may find this one's half-done changes in the folder.
       if (prepared.folder && steps > 0) messages = withHandoffNote(prepared.messages);
@@ -1535,9 +1542,19 @@ export class Engine {
     }
   }
 
-  /** Whether one backend can take no prompt right now, checked between attempts of a run. */
-  private isPaused(backend: RoutedBackend): boolean {
-    const usage = this.usage(this.account(backend), this.now());
+  /**
+   * Whether one backend can take no prompt right now, checked between attempts of a run. A long
+   * attempt can leave a reading too old only because nothing read usage meanwhile, so it's read
+   * again before that counts.
+   */
+  private async isPaused(backend: RoutedBackend): Promise<boolean> {
+    const account = this.account(backend);
+    let usage = this.usage(account, this.now());
+    if (usage.stop === "stale") {
+      await this.deps.liveUsage?.refresh([account]);
+      this.notePlans();
+      usage = this.usage(account, this.now());
+    }
     return this.blockedReason(backend, usage, this.lookup()) !== null;
   }
 

@@ -604,17 +604,23 @@ test("a Codex card says why the account is stopped while its usage can't be read
       accounts: [
         { ...codex, stop: "unread" },
         { ...codex, id: "spent", stop: "used-up", planBackAt: Date.now() + 3 * 60 * 60_000 },
+        { ...codex, id: "stale", stop: "stale" },
       ],
       backends: [
         backend("sol", "Codex · GPT-6.2 Sol", "unread", []),
         backend("luna", "Codex · GPT-6 Luna", "spent", []),
+        backend("terra", "Codex · GPT-6 Terra", "stale", []),
       ],
     },
   });
-  const [unread, spent] = page.all("#usage .account").map((card) => card.textContent ?? "");
+  const cards = page.all("#usage .account").map((card) => card.textContent ?? "");
+  // The used-up one is in the closed group, below the others.
+  const [unread, stale, spent] = cards;
   assert.match(unread ?? "", /Usage not read/);
   assert.match(unread ?? "", /No usage numbers from OpenAI: OpenAI returned HTTP 500\./);
   assert.match(unread ?? "", /Not used until its usage is read: .* would spend credits/);
+  assert.match(stale ?? "", /Usage too old/);
+  assert.match(stale ?? "", /the last reading is over an hour old/);
   assert.match(spent ?? "", /Limit reached/);
   assert.match(spent ?? "", /plan was used up when last read, so it's not used until .* 3 h/);
 });

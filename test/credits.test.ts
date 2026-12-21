@@ -6,7 +6,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, test } from "node:test";
-import { LiveUsage, LiveUsageError, UsageLedger } from "model-backends";
+import { BackendError, LiveUsage, LiveUsageError, UsageLedger } from "model-backends";
 import { parseConfig, readConfigSource } from "../src/config.ts";
 import { Engine } from "../src/engine.ts";
 import { buildDecisionQuestions, fallbackOrder, rankCandidates } from "../src/router.ts";
@@ -14,6 +14,7 @@ import type { OptionGuide } from "../src/router.ts";
 import type { LimitUsage, RunRequest } from "../src/types.ts";
 import { UsedUpPlans } from "../src/used-up-plans.ts";
 import { makeAccount, makeBackend, makeConfig, replies, scriptedAdapters } from "./helpers.ts";
+import type { Script } from "./helpers.ts";
 
 const folders: string[] = [];
 afterEach(() => {
@@ -68,6 +69,8 @@ interface SetupOptions {
   plans?: string;
   /** When the dashboard starts. */
   start?: number;
+  /** What each backend does when it's called, beside the decision model. */
+  scripts?: Record<string, Script>;
 }
 
 /** A Codex account with the strongest model and these limits, beside a weaker model elsewhere. */
@@ -95,8 +98,9 @@ function creditSetup(limits: LimitUsage[], options: SetupOptions = {}) {
   if (options.reserve !== undefined) config.router.reserve = options.reserve;
   const clock = { now: options.start ?? NOW };
   const codex = { read: async (): Promise<LimitUsage[]> => limits };
+  const copilot = { read: async (): Promise<LimitUsage[]> => [percent("month", otherUsed ?? 0)] };
   const liveUsage = new LiveUsage(
-    { codex: () => codex.read(), copilot: async () => [percent("month", otherUsed ?? 0)] },
+    { codex: () => codex.read(), copilot: () => copilot.read() },
     { now: () => clock.now },
   );
   const ledger = new UsageLedger(":memory:");
@@ -104,6 +108,7 @@ function creditSetup(limits: LimitUsage[], options: SetupOptions = {}) {
     decide: replies(
       JSON.stringify({ task: "code", complexity: 1, backend: verdict, reason: "strongest" }),
     ),
+    ...options.scripts,
   });
   const engine = new Engine({
     config,
@@ -122,7 +127,7 @@ function creditSetup(limits: LimitUsage[], options: SetupOptions = {}) {
     assert.ok(account && best);
     return { account, best };
   };
-  return { engine, ledger, calls, clock, codex, codexStatus };
+  return { engine, ledger, calls, clock, codex, copilot, codexStatus };
 }
 
 /** Checks that Codex can't be routed to or picked, and that nothing reads as spending credits. */
@@ -330,7 +335,7 @@ test("Codex is not routed to before its usage is read, unless it may spend credi
   assert.equal(best.ready, true, "one read is enough");
   assert.equal(account.stop, null);
 
-  // That reading had quota left, so it getting too old to show doesn't stop the account.
+  // That reading had quota left, so it getting too old to show doesn't stop the account yet.
   off.codex.read = unreadable;
   off.clock.now += 30 * 60_000;
   assert.equal((await off.codexStatus()).best.ready, true);
@@ -338,6 +343,90 @@ test("Codex is not routed to before its usage is read, unless it may spend credi
   const on = creditSetup([], { spendCredits: true });
   on.codex.read = unreadable;
   assert.equal((await on.codexStatus()).best.ready, true);
+});
+
+const STALE = "Its last usage reading is too old, so it might spend credits";
+const HOUR = 60 * 60_000;
+
+test("a reading with usage left keeps Codex available for an hour, then a read must succeed", async () => {
+  const made = creditSetup([percent("5h", 10), balance(12.5)], { spendCredits: false });
+  const read = made.codex.read;
+  await made.codexStatus();
+  made.codex.read = unreadable;
+  for (const minutes of [2, 30, 59]) {
+    made.clock.now = NOW + minutes * 60_000;
+    const { account, best } = await made.codexStatus();
+    assert.equal(best.ready, true, `${minutes} minutes`);
+    assert.equal(account.stop, null, `${minutes} minutes`);
+  }
+
+  made.clock.now = NOW + HOUR;
+  await assertHardStop(made, "an hour old", STALE);
+  assert.equal((await made.codexStatus()).account.stop, "stale");
+  made.clock.now = NOW + 24 * HOUR;
+  await assertHardStop(made, "a day old", STALE);
+
+  made.codex.read = read;
+  made.clock.now += 2 * 60_000;
+  const { account, best } = await made.codexStatus();
+  assert.equal(best.ready, true, "one read is enough");
+  assert.equal(account.stop, null);
+});
+
+test("an old reading doesn't stop an account that may spend credits, or one without any", async () => {
+  const made = creditSetup([percent("5h", 10), balance(12.5)], { otherUsed: 10 });
+  await made.codexStatus();
+  made.codex.read = unreadable;
+  made.copilot.read = unreadable;
+  made.clock.now = NOW + 24 * HOUR;
+  const { account, best } = await made.codexStatus();
+  assert.equal(best.ready, true);
+  assert.equal(account.stop, null);
+  const { accounts, backends } = made.engine.status();
+  assert.equal(accounts.find((entry) => entry.id === "other")?.stop, null);
+  assert.equal(backends.find((entry) => entry.id === "next")?.ready, true);
+});
+
+test("a plan that resets while Codex can't be read is trusted for an hour from then", async () => {
+  const reset = NOW + 3 * HOUR;
+  const used = [{ ...percent("5h", 100), resetsAt: reset }, balance(12.5)];
+  const plans = plansFile();
+  const running = creditSetup(used, { plans, spendCredits: false });
+  await running.codexStatus();
+  running.codex.read = unreadable;
+  // The same goes for a plan known only from what the dashboard before this one saved.
+  for (const made of [running, restarted(plans, NOW + HOUR, false)]) {
+    made.clock.now = reset - 1;
+    assert.equal((await made.codexStatus()).account.stop, "used-up");
+    made.clock.now = reset + HOUR - 1;
+    assert.equal((await made.codexStatus()).best.ready, true);
+    made.clock.now = reset + HOUR;
+    await assertHardStop(made, "an hour after the reset", STALE);
+  }
+});
+
+test("a fallback whose reading got old during a long run is read again before it's skipped", async () => {
+  for (const readable of [true, false]) {
+    const made = creditSetup([percent("5h", 10), balance(12.5)], {
+      spendCredits: false,
+      scripts: {
+        // Two hours pass in which nothing else reads usage.
+        // eslint-disable-next-line require-yield
+        next: async function* () {
+          made.clock.now += 2 * HOUR;
+          if (!readable) made.codex.read = unreadable;
+          throw new BackendError("rate_limit", "Limit reached");
+        },
+        best: replies("done"),
+      },
+    });
+    const request = ask("Fix this bug", { hints: { backend: "next" } });
+    for await (const event of made.engine.run(request, new AbortController().signal)) void event;
+    assert.deepEqual(
+      made.calls.map((call) => call.backend),
+      readable ? ["next", "best"] : ["next"],
+    );
+  }
 });
 
 test("a saved plan that reset while the dashboard was off says nothing about usage since", async () => {

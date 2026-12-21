@@ -125,12 +125,19 @@ export function stopNote(account, formatTime = String) {
   if (account.stop === "unread") {
     return "Not used until its usage is read: if the plan is used up, prompts would spend credits. To allow that, set spendCredits: true in the config.";
   }
+  if (account.stop === "stale") {
+    // An hour is READING_TRUST_MS in src/credits.ts.
+    return "Not used until its usage is read again: the last reading is over an hour old, so the plan may be used up by now and prompts would spend credits. To allow that, set spendCredits: true in the config.";
+  }
   if (account.stop !== "used-up") return null;
   const until = account.planBackAt
     ? `that resets in ${formatTime(account.planBackAt)} or a read shows usage left`
     : "its usage can be read again";
   return `Its plan was used up when last read, so it's not used until ${until}.`;
 }
+
+/** True when only a missing or too old reading stops the account, not usage known to be gone. */
+const needsReading = (account) => account.stop === "unread" || account.stop === "stale";
 
 /** True when the account has a backend set up here. */
 export function isSetUp(account, backends) {
@@ -139,7 +146,7 @@ export function isSetUp(account, backends) {
 
 /**
  * Splits accounts for the usage panel. Shown: set up with usage left, or paused by you, so its
- * Resume button stays in view, or stopped only because its usage is unread. Used up: set up but
+ * Resume button stays in view, or stopped only until its usage is read. Used up: set up but
  * out of usage or blocked by the provider. Accounts with nothing set up are in neither.
  */
 export function usageGroups(accounts, backends) {
@@ -148,9 +155,7 @@ export function usageGroups(accounts, backends) {
   for (const account of accounts) {
     if (!isSetUp(account, backends)) continue;
     const paused = account.cooldownReason === "Paused by you";
-    const gives = account.cooldownUntil
-      ? paused
-      : hasUsageLeft(account) || account.stop === "unread";
+    const gives = account.cooldownUntil ? paused : hasUsageLeft(account) || needsReading(account);
     (gives ? shown : usedUp).push(account);
   }
   return { shown, usedUp };
@@ -191,6 +196,7 @@ export function accountStatus(account, backends) {
   }
   if (!isSetUp(account, backends)) return ["off", "Not set up"];
   if (account.stop === "unread") return ["critical", "Usage not read"];
+  if (account.stop === "stale") return ["critical", "Usage too old"];
   if (!hasUsageLeft(account)) return ["critical", "Limit reached"];
   if (modelsPausedUntil(account, backends)) return ["critical", "Models paused"];
   if (account.credits === "spending") return ["warning", "Spending credits"];

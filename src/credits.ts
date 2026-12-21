@@ -4,6 +4,15 @@ import type { Account, CreditUse, LimitUsage, LiveUsageSource } from "./types.ts
 /** The providers that report a prepaid credit balance, which pays once a plan window is used up. */
 export const CREDIT_SOURCES: readonly LiveUsageSource[] = ["codex"];
 
+/**
+ * How long a plan last known to have quota left is trusted while its provider can't be read, on an
+ * account that may not spend credits. Usage is read about once a minute while the dashboard is in
+ * use, and a rate limit backs that off to 30 minutes at most unless the provider asks for longer,
+ * so an hour rides out a short outage. It is well under the shortest plan window, 5 hours, to
+ * limit how much of one can go unseen. `stopNote` in public/limits.js names it.
+ */
+export const READING_TRUST_MS = 60 * 60_000;
+
 /** Whether an account's provider would go on to a credit balance once its plan is used up. */
 export function hasCredits(account: Account): boolean {
   return account.liveUsage !== undefined && CREDIT_SOURCES.includes(account.liveUsage.source);

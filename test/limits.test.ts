@@ -187,6 +187,16 @@ test("an account stopped because its usage is unread says so, and stays in view"
   );
 });
 
+test("an account stopped because its last reading is too old says so, and stays in view", () => {
+  const stale = { ...roomy, headroom: 0, credits: "off", stop: "stale", planBackAt: null };
+  assert.deepEqual(accountStatus(stale, [ready]), ["critical", "Usage too old"]);
+  assert.deepEqual(usageGroups([stale], [ready]), { shown: [stale], usedUp: [] });
+  assert.equal(
+    stopNote(stale),
+    "Not used until its usage is read again: the last reading is over an hour old, so the plan may be used up by now and prompts would spend credits. To allow that, set spendCredits: true in the config.",
+  );
+});
+
 test("an account stopped on an older reading says when its plan was used up and is back", () => {
   const usedUp = { ...roomy, headroom: 0, credits: "off", stop: "used-up", planBackAt: null };
   assert.deepEqual(accountStatus(usedUp, [ready]), ["critical", "Limit reached"]);
