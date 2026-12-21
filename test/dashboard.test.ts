@@ -629,6 +629,12 @@ test("Resume clears one model's pause, or all of an account's, and keeps keyboar
   page.get(resumeAll);
   page.get('#usage [aria-label="Pause Claude"]');
   assert.equal(page.all('#usage [aria-label*="Resume"]').length, 1);
+  const head = page.get('#usage .account[data-account="claude"] .account-head');
+  assert.deepEqual(
+    [...head.children].map((part) => part.textContent),
+    ["Claude", "Models pausedResumePause"],
+    "the status and buttons are one group, so they move below a long name together",
+  );
 
   const group = '#backends details[data-account="claude"]';
   page.get<HTMLDetailsElement>(group).open = true;

@@ -81,6 +81,21 @@ test("a button with the hidden attribute is not displayed", async () => {
   assert.ok(hides, "no rule sets display: none on button[hidden] and .button[hidden]");
 });
 
+// With Resume and Pause both shown, the usage panel used to cut "Gemini Pro (Antigravity)" short.
+test("an account's name in the usage panel wraps instead of being cut off", async () => {
+  const all = await rules();
+  const body = (selector: string) =>
+    all
+      .filter((rule) => rule.selectors.includes(selector))
+      .map((rule) => rule.body)
+      .join("");
+  assert.doesNotMatch(body(".account-head .label"), /nowrap|ellipsis|overflow:\s*hidden/);
+  assert.match(body(".account-head .label"), /overflow-wrap:\s*anywhere/);
+  for (const row of [".account-head", ".account-controls"]) {
+    assert.match(body(row), /flex-wrap:\s*wrap/, row);
+  }
+});
+
 // The bar shown while selecting sessions is a flex row, which would override [hidden] too.
 test("the selection bar is not displayed while hidden", async () => {
   const all = await rules();
