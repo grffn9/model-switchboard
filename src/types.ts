@@ -89,6 +89,8 @@ export interface McpServerConfig {
   command: string;
   args: string[];
   env?: Record<string, string>;
+  /** The folder it starts in. Without one, it starts in the switchboard's own folder. */
+  cwd?: string;
 }
 
 export interface RouterConfig {

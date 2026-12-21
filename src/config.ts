@@ -139,7 +139,7 @@ function parseCreditAccounts(root: Raw, accounts: Map<string, Account>): Set<str
   return spenders;
 }
 
-function parseMcpServer(value: unknown, index: number): McpServerConfig {
+function parseMcpServer(value: unknown, index: number, base: string): McpServerConfig {
   const raw = asRecord(value, `mcpServers[${index}]`);
   return {
     name: text(raw.name, `mcpServers[${index}].name`),
@@ -154,6 +154,9 @@ function parseMcpServer(value: unknown, index: number): McpServerConfig {
               String(v),
             ]),
           ),
+    ...(raw.cwd !== undefined && {
+      cwd: resolveRoot(text(raw.cwd, `mcpServers[${index}].cwd`), base),
+    }),
   };
 }
 
@@ -221,13 +224,15 @@ function parseWithoutGit(source: string, env: Env, base: string): Config {
     accounts,
     creditAccounts: parseCreditAccounts(root, accounts),
     backends: backends.map((backend) => routed(backend, extras.get(backend.id) ?? {})),
-    mcpServers: asList(root.mcpServers, "mcpServers").map(parseMcpServer),
+    mcpServers: asList(root.mcpServers, "mcpServers").map((server, index) =>
+      parseMcpServer(server, index, base),
+    ),
     workspaces: parseWorkspaces(root.workspaces, base),
     autopilot: parseAutopilot(root.autopilot, base),
     apps: parseApps(root.apps, base),
   };
 }
-/** A root folder: ~ is your home folder, and a relative path resolves from `base`. */
+/** A folder: ~ is your home folder, and a relative path resolves from `base`. */
 function resolveRoot(root: string, base: string): string {
   if (root === "~" || /^~[\\/]/.test(root)) return path.join(os.homedir(), root.slice(1));
   return path.resolve(base, root);

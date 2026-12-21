@@ -529,6 +529,22 @@ test("backends list the effort levels their model accepts, in order", () => {
   assert.throws(() => parseConfig(source(", efforts: [turbo]"), {}), /efforts has unknown level/);
 });
 
+test("an MCP server's cwd is resolved as other folders are, and left out when not given", () => {
+  const base = path.resolve("/srv/switchboard");
+  const servers = (extra: string) =>
+    parseConfig(
+      `accounts: { a: { label: A } }
+backends: [{ id: x, account: a, adapter: copilot, model: m, skills: {} }]
+mcpServers: [{ name: notes, command: npm, args: [run, mcp]${extra} }]`,
+      {},
+      base,
+    ).mcpServers;
+  assert.equal(servers(", cwd: ../notes")[0]?.cwd, path.resolve(base, "..", "notes"));
+  assert.equal(servers(", cwd: ~/notes")[0]?.cwd, path.join(os.homedir(), "notes"));
+  assert.ok(!("cwd" in (servers("")[0] ?? {})));
+  assert.throws(() => servers(", cwd: 5"), /mcpServers\[0\]\.cwd must be a non-empty string/);
+});
+
 test("a model id with an {effort} slot needs effort levels", () => {
   const source = (extra: string) =>
     `accounts: { a: { label: A } }\nbackends:\n  - { id: x, account: a, adapter: agy, model: "flash-{effort}", skills: {}${extra} }`;

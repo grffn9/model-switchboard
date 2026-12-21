@@ -102,7 +102,8 @@ export class McpHub {
   /**
    * The servers as an agent's CLI starts them (see GenerateInput's `mcpServers`). It runs them
    * from the folder the agent works in, so relative paths become full ones. A server that isn't
-   * connected here is included, since a CLI starts its own copy.
+   * connected here is included, since a CLI starts its own copy. No CLI is passed a server's
+   * `cwd` yet, so there it starts in the folder the agent works in (see the README).
    */
   agentServers(): McpServerConfig[] {
     return this.connections.map(({ config }) => ({ ...config, ...this.launch(config) }));
@@ -117,10 +118,17 @@ export class McpHub {
     return redactKeys(text, [...this.secrets]);
   }
 
-  /** How to start a server, with the paths it names, relative to the hub's folder, in full. */
-  private launch({ command, args }: McpServerConfig): { command: string; args: string[] } {
+  /** The folder a server starts in: its own, or else the hub's. */
+  private folder({ cwd = "" }: McpServerConfig): string {
+    return path.resolve(this.cwd, cwd);
+  }
+
+  /** How to start a server, with the paths it names, relative to its folder, in full. */
+  private launch(config: McpServerConfig): { command: string; args: string[] } {
+    const { command, args } = config;
+    const folder = this.folder(config);
     const full = (text: string, isPath: RegExp) =>
-      isPath.test(text) && !path.isAbsolute(text) ? path.resolve(this.cwd, text) : text;
+      isPath.test(text) && !path.isAbsolute(text) ? path.resolve(folder, text) : text;
     return {
       command: command === "node" ? process.execPath : full(command, /^\.{1,2}[\\/]/),
       args: args.map((arg) => full(arg, /^\.{1,2}[\\/]|\.(?:[cm]?[jt]s|py)$/)),
@@ -142,7 +150,7 @@ export class McpHub {
     const client = new Client({ name: "model-switchboard", version: "0.1.0" });
     const transport = new StdioClientTransport({
       ...this.launch(config),
-      cwd: this.cwd,
+      cwd: this.folder(config),
       // Only the safe default variables, so API keys never reach MCP servers.
       env: { ...getDefaultEnvironment(), ...config.env },
       stderr: "ignore",

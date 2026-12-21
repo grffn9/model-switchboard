@@ -28,6 +28,7 @@ function isServer(value: unknown): value is McpServerConfig {
     typeof server.command === "string" &&
     Array.isArray(server.args) &&
     server.args.every((arg) => typeof arg === "string") &&
+    (server.cwd === undefined || typeof server.cwd === "string") &&
     (server.env === undefined ||
       (typeof server.env === "object" &&
         server.env !== null &&

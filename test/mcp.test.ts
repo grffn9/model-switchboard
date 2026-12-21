@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { realpathSync } from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
 import { McpHub, parseSlashArgs } from "../src/mcp.ts";
@@ -224,6 +225,30 @@ test("a relative script path, such as a sibling repo's server, resolves from the
   try {
     await hub.connectAll();
     assert.equal(hub.status()[0]?.connected, true);
+  } finally {
+    await hub.close();
+  }
+});
+
+test("a server starts in its cwd, or in the hub's folder without one", async () => {
+  const fixtures = path.join("test", "fixtures");
+  const script = path.join(root, fixtures, "folder-server.mjs");
+  const hub = new McpHub(
+    [
+      { name: "default", command: "node", args: [script] },
+      { name: "own", command: "node", args: [script], cwd: path.join(root, fixtures) },
+      // Relative paths in its arguments start from its folder too.
+      { name: "relative", command: "node", args: ["folder-server.mjs"], cwd: fixtures },
+    ],
+    root,
+  );
+  try {
+    await hub.connectAll();
+    const folders = await Promise.all(
+      hub.status().map(({ name }) => hub.renderPrompt(name, "folder")),
+    );
+    const own = realpathSync(path.join(root, fixtures));
+    assert.deepEqual(folders, [realpathSync(root), own, own]);
   } finally {
     await hub.close();
   }

@@ -37,6 +37,14 @@ test("settings persist across restarts, creating their folder", () => {
   assert.equal(JSON.parse(readFileSync(file, "utf8")).instructions, "Be brief.");
 });
 
+test("a server's working folder is kept, and one that isn't text drops the server", () => {
+  const file = settingsFile();
+  const server = { name: "notes", command: "npm", args: ["run", "mcp"], cwd: "/srv/notes" };
+  const broken = { ...server, name: "broken", cwd: 5 as unknown as string };
+  new SettingsStore(file).update({ mcpServers: [server, broken] });
+  assert.deepEqual(new SettingsStore(file).get().mcpServers, [server]);
+});
+
 test("an unreadable settings file counts as a first run instead of stopping the app", () => {
   const file = settingsFile();
   new SettingsStore(file).update({ setupComplete: true });
