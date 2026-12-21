@@ -14,7 +14,7 @@ import {
 } from "model-backends";
 import type { CallRecord, LiveUsage, LocalServers, TokenUsage, UsageLedger } from "model-backends";
 import { credentialInUse } from "./claude-credentials.ts";
-import { callsSince, costGap, isBilled } from "./costs.ts";
+import { callCost, callsSince, costGap, isBilled } from "./costs.ts";
 import type { CostGaps } from "./costs.ts";
 import { creditUse, hasCredits, planBackAt, READING_TRUST_MS } from "./credits.ts";
 import { chooseEffort } from "./effort.ts";
@@ -1273,9 +1273,7 @@ export class Engine {
       (noUsage
         ? { inputTokens: 0, outputTokens: 0 }
         : { inputTokens: Math.ceil(inputChars / 4), outputTokens: estimateTokens(outputText) });
-    const usd =
-      (usage.inputTokens * backend.price.input + usage.outputTokens * backend.price.output) /
-      1_000_000;
+    const usd = callCost(backend, usage);
     const latencyMs = this.now() - started;
     this.deps.ledger.record({
       ts: this.now(),
