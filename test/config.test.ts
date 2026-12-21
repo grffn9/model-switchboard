@@ -151,8 +151,9 @@ const PROVIDER_MODELS: Record<string, string[]> = {
     "gpt-6-luna",
     "gpt-5.6-luna",
   ],
-  // The current GPT-6 and GPT-5.6 models on OpenAI's API pricing page, 2026-11.
+  // The current GPT-6 and GPT-5.6 models on OpenAI's API pricing page, 2026-12-21.
   "openai-api": [
+    "gpt-6.3-astra",
     "gpt-6.2-sol",
     "gpt-6.2-astra",
     "gpt-6.1-sol",
@@ -170,8 +171,12 @@ const PROVIDER_MODELS: Record<string, string[]> = {
   groq: ["openai/gpt-oss-120b", "openai/gpt-oss-20b"],
 };
 
-/** USD per million tokens from each provider's own pricing pages, checked 2026-11-25. */
+/**
+ * USD per million tokens from each provider's own pricing pages, checked 2026-11-25, or 2026-12-21
+ * for OpenAI's own API (the gpt-6 and gpt-5.6 models).
+ */
 const OFFICIAL_PRICES: Record<string, { input: number; output: number }> = {
+  "gpt-6.3-astra": { input: 8, output: 40 },
   "gpt-6.2-sol": { input: 2, output: 10 },
   "gpt-6.2-astra": { input: 8, output: 40 },
   "gpt-6.1-sol": { input: 2, output: 10 },
@@ -179,7 +184,7 @@ const OFFICIAL_PRICES: Record<string, { input: number; output: number }> = {
   "gpt-6-sol": { input: 2, output: 10 },
   "gpt-6-astra": { input: 10, output: 50 },
   "gpt-6-luna": { input: 0.1, output: 0.5 },
-  "gpt-5.6-sol": { input: 4, output: 20 },
+  "gpt-5.6-sol": { input: 5, output: 30 },
   "gpt-5.6-terra": { input: 2, output: 12 },
   "gpt-5.6-luna": { input: 0.2, output: 1.2 },
   "grok-4.7": { input: 2, output: 6 },
@@ -352,6 +357,14 @@ test("Codex is the only CLI that takes images, and takes no other files", () => 
     assert.ok(vision(older) > 0, older);
     assert.ok(vision(older) <= vision(newer), `${older} vision > ${newer}`);
   }
+});
+
+test("GPT-6.3 Astra on the OpenAI API offers the effort levels its model page lists", () => {
+  // https://developers.openai.com/api/docs/models/gpt-6.3-astra, read 2026-12-21.
+  const astra = parseConfig(shipped, {}).backends.find(
+    (backend) => backend.id === "openai-gpt-6.3-astra",
+  );
+  assert.deepEqual(astra?.efforts, ["low", "medium", "high", "xhigh", "max"]);
 });
 
 test("OpenAI API models take images, scored for vision as on Codex if it has the model", () => {
