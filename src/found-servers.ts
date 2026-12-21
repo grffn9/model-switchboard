@@ -195,16 +195,16 @@ function toServer(
   }
   const values = pairs.map(([key, value]): [string, string] => [key, String(value)]);
   // Node refuses these when it starts the server, with an error that quotes the value.
-  if ([raw.command, ...args, ...values.flat()].some((text) => text.includes("\0"))) return null;
-  const cwd =
-    typeof raw.cwd === "string" && !raw.cwd.includes("${")
-      ? path.resolve(folder ?? "", raw.cwd)
-      : folder;
+  const own = typeof raw.cwd === "string" ? raw.cwd : "";
+  const texts = [raw.command, ...args, ...values.flat(), own];
+  if (texts.some((text) => text.includes("\0"))) return null;
+  const cwd = own && !own.includes("${") ? path.resolve(folder ?? "", own) : folder;
   const config: McpServerConfig = {
     name: serverName(name),
     command: fromFolder(raw.command, cwd, true),
     args: args.map((arg) => fromFolder(arg, cwd)),
     ...(values.length && { env: Object.fromEntries(values) }),
+    ...(cwd && { cwd }),
   };
   return { config, blocked: blockedReason(raw, config) };
 }
@@ -226,9 +226,10 @@ function serverGroups(place: ConfigPlace, raw: Raw): { servers: Raw; folder?: st
   );
 }
 
-/** What makes two servers the same one: how they start, whatever they are called. */
-export function launchKey({ command, args, env = {} }: McpServerConfig): string {
-  return JSON.stringify([command, args, Object.entries(env).sort(([a], [b]) => (a < b ? -1 : 1))]);
+/** What makes two servers the same one: how and where they start, whatever they are called. */
+export function launchKey({ command, args, env = {}, cwd = "" }: McpServerConfig): string {
+  const variables = Object.entries(env).sort(([a], [b]) => (a < b ? -1 : 1));
+  return JSON.stringify([command, args, variables, cwd]);
 }
 
 /**

@@ -86,12 +86,12 @@ test("servers from every app are found with their command, args and env", async 
         { name: "My-Files", command: "npx", args: ["-y", "files"], env: { TOKEN: "t" } },
       ],
       ["Claude Code", { name: "mine", command: "mine", args: [] }],
-      ["Claude Code in app", { name: "local", command: "local", args: [] }],
+      ["Claude Code in app", { name: "local", command: "local", args: [], cwd: project }],
       [
         "VS Code",
         { name: "code", command: "code", args: ["http://x.test/a,]"], env: { PORT: "80" } },
       ],
-      ["app/.mcp.json", { name: "shared", command: "shared", args: [] }],
+      ["app/.mcp.json", { name: "shared", command: "shared", args: [], cwd: project }],
     ],
   );
   assert.ok(found.every((server) => server.blocked === null));
@@ -187,6 +187,44 @@ test("relative paths in a project's config start from that project", async (t) =
     project,
   ]);
   assert.equal(b?.config.command, path.join(project, "sub", "bin", "server"));
+});
+
+test("a server starts in its project, or in its entry's own cwd, and elsewhere gets no folder", async (t) => {
+  const { home, options, write, place, project } = tempHome(t);
+  const elsewhere = path.join(home, "elsewhere");
+  const run = { command: "npm", args: ["run", "mcp"] };
+  write(path.join(project, ".mcp.json"), {
+    mcpServers: {
+      project: run,
+      inside: { ...run, cwd: "sub" },
+      outside: { ...run, cwd: elsewhere },
+      nul: { ...run, cwd: "a\0b" },
+    },
+  });
+  write(place("claude-desktop"), {
+    mcpServers: { plain: run, empty: { ...run, cwd: "" }, own: { ...run, cwd: elsewhere } },
+  });
+  const found = await findMcpServers(options);
+  assert.deepEqual(Object.fromEntries(found.map(({ config }) => [config.name, config.cwd])), {
+    plain: undefined,
+    empty: undefined,
+    own: elsewhere,
+    project,
+    inside: path.join(project, "sub"),
+    outside: elsewhere,
+  });
+});
+
+test("the same command in two projects is two servers, since each starts in its own", async (t) => {
+  const { home, options, write } = tempHome(t);
+  for (const name of ["one", "two"]) {
+    write(path.join(home, "dev", name, ".mcp.json"), {
+      mcpServers: { mcp: { command: "npm", args: ["run", "mcp"] } },
+    });
+  }
+  const found = await findMcpServers(options);
+  assert.equal(found.length, 2);
+  assert.notEqual(found[0]?.id, found[1]?.id);
 });
 
 test("JSON with comments, trailing commas and a byte order mark is read, strings untouched", () => {
