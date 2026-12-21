@@ -946,6 +946,100 @@ test("the page marks its requests, and asks again a second after the server stop
   assert.equal(await after(2_999), 0, "back to every 3 seconds");
 });
 
+/** A page loaded from a server that then stops, and a way to start it with some page files. */
+async function openThenRestart(t: TestContext) {
+  let serves: string | null | undefined = "v1";
+  const page = await openDashboard(t, {
+    status,
+    pageVersion: "v1",
+    routes: {
+      "GET /api/sessions": () => {
+        if (serves === undefined) throw new TypeError("Failed to fetch");
+        return { sessions: [], pageVersion: serves };
+      },
+      "GET /api/apps/repos": () => ({ repos: [] }),
+    },
+  });
+  const poll = async () => {
+    mock.timers.tick(3_000);
+    await page.settled();
+  };
+  const reload = mock.method(page.window.location, "reload", () => {});
+  t.after(() => reload.mock.restore());
+  return {
+    page,
+    notice: page.get("#update"),
+    reloads: () => reload.mock.callCount(),
+    restart: async (version: string | null) => {
+      serves = undefined;
+      await poll();
+      serves = version;
+      await poll();
+    },
+  };
+}
+
+test("a restarted server with other page files offers a reload, which waits for a click", async (t) => {
+  const { page, notice, reloads, restart } = await openThenRestart(t);
+  assert.equal(notice.hidden, true, "nothing shows on a page that is up to date");
+
+  await restart("v2");
+  assert.equal(notice.hidden, false);
+  assert.match(notice.textContent ?? "", /updated/i);
+  assert.equal(reloads(), 0, "the page never reloads by itself");
+
+  page.get("#update-reload").click();
+  assert.equal(reloads(), 1);
+  assert.deepEqual(page.asked, [], "nothing would be lost, so nothing is asked");
+
+  await restart("v1");
+  assert.equal(notice.hidden, true, "it goes once the server has this page's files again");
+});
+
+test("a restart with the same page files, or ones the server can't vouch for, shows nothing", async (t) => {
+  const { notice, restart } = await openThenRestart(t);
+  await restart("v1");
+  assert.equal(notice.hidden, true);
+  await restart(null);
+  assert.equal(notice.hidden, true);
+});
+
+test("a reload that would lose a typed prompt or an attachment asks first", async (t) => {
+  const { page, reloads, restart } = await openThenRestart(t);
+  const prompt = page.get<HTMLTextAreaElement>("#prompt");
+  prompt.value = "Half a thought";
+  await restart("v2");
+  assert.equal(reloads(), 0);
+  page.get("#update-reload").click();
+  assert.equal(page.asked.length, 1);
+  assert.equal(reloads(), 0, "Cancel keeps the page");
+  assert.equal(prompt.value, "Half a thought");
+
+  prompt.value = "";
+  const attach = page.get<HTMLInputElement>("#attach");
+  Object.assign(attach, { files: [new File(["notes"], "notes.txt", { type: "text/plain" })] });
+  attach.dispatchEvent(new page.window.Event("change", { bubbles: true }) as unknown as Event);
+  await page.settled();
+  assert.equal(page.all("#files .file-chip").length, 1);
+  page.get("#update-reload").click();
+  assert.equal(page.asked.length, 2);
+  assert.equal(reloads(), 0);
+
+  page.confirmAnswer = true;
+  page.get("#update-reload").click();
+  assert.equal(reloads(), 1, "OK reloads");
+});
+
+test("a reload that would lose text typed on an epic's page asks first", async (t) => {
+  const { page, reloads, restart } = await openThenRestart(t);
+  page.get("#new-epic").click();
+  page.get<HTMLTextAreaElement>("#epic textarea.epic-charter").value = "# Trips";
+  await restart("v2");
+  page.get("#update-reload").click();
+  assert.equal(page.asked.length, 1);
+  assert.equal(reloads(), 0);
+});
+
 test("an app's note that only repeats a question shown without options is left out, in the rail and on its page", async (t) => {
   const asking = (id: string, asked: Partial<AppEntry["questions"][number]>, more = "") => {
     const app = makeApp(id, id, "");

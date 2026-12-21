@@ -372,6 +372,25 @@ input[type="checkbox"] {
   background: var(--surface-sunken);
 }
 
+/* Says the server has newer page files. It stays in view where the page itself scrolls. */
+.update-bar {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2) var(--space-4);
+  padding: var(--space-2) var(--space-4);
+  border-bottom: 1px solid var(--line);
+  background: var(--surface-raised);
+  font-size: var(--text-small);
+}
+
+.update-bar[hidden] {
+  display: none;
+}
+
 h1 {
   display: inline-flex;
   align-items: center;
