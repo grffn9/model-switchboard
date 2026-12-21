@@ -102,17 +102,16 @@ const PROVIDER_MODELS: Record<string, string[]> = {
     "grok-4.6",
     "kimi-k3",
   ],
+  // `agy models` for the signed-in account, 2026-12-21.
   "gemini-pro": [
+    "gemini-helium-high",
+    "gemini-helium-xhigh",
+    "gemini-helium-medium",
+    "gemini-helium-low",
     "gemini-4-hydrogen-high",
     "gemini-4-hydrogen-xhigh",
     "gemini-4-hydrogen-medium",
     "gemini-4-hydrogen-low",
-    "gemini-3.8-flash-high",
-    "gemini-3.8-flash-medium",
-    "gemini-3.8-flash-low",
-    "claude-sonnet-4-6",
-    "claude-opus-4-6-thinking",
-    "gpt-oss-120b-medium",
   ],
   "claude-max": CLAUDE_MODELS,
   "claude-pro": CLAUDE_MODELS,
@@ -407,6 +406,33 @@ test("private prompts always have a trusted decision backend", () => {
   const config = parseConfig(shipped, {});
   const trust = (id: string) => config.backends.find((backend) => backend.id === id)?.trust;
   assert.ok(config.router.decisionBackends.some((id) => trust(id) === "high"));
+});
+
+test("an Antigravity model is among the fallback deciders", () => {
+  const { backends, router } = parseConfig(shipped, {});
+  const agy = backends.filter((backend) => backend.adapter === "agy").map(({ id }) => id);
+  assert.ok(router.decisionBackends.some((id) => agy.includes(id)));
+});
+
+test("Gemini Helium rates from Hydrogen, which it replaces, up to Neon, and runs faster", () => {
+  // Artificial Analysis Intelligence Index, 2026-12-21: Hydrogen 50, Helium 55, Neon 59.
+  const { backends } = parseConfig(shipped, {});
+  const find = (id: string) => {
+    const backend = backends.find((entry) => entry.id === id);
+    assert.ok(backend, id);
+    return backend;
+  };
+  const helium = find("agy-gemini-helium");
+  const hydrogen = find("agy-gemini-4-hydrogen");
+  const neon = find("gemini-paid-4-neon");
+  assert.deepEqual(Object.keys(helium.skills).sort(), Object.keys(hydrogen.skills).sort());
+  for (const [task, score] of Object.entries(helium.skills)) {
+    const skill = task as keyof typeof helium.skills;
+    assert.ok(score >= (hydrogen.skills[skill] ?? 0), `${task} below Hydrogen`);
+    assert.ok(score <= (neon.skills[skill] ?? 0), `${task} above Neon`);
+  }
+  assert.ok((helium.skills.reasoning ?? 0) > (hydrogen.skills.reasoning ?? 0));
+  assert.ok(helium.speed > hydrogen.speed);
 });
 
 test("Jev decides first, and decision models never take prompts or keep data", () => {
