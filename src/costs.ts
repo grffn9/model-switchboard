@@ -18,6 +18,16 @@ export function isBilled(backend: RoutedBackend, account: Account): boolean {
   return backend.fromProvider === true && account.kind === "api";
 }
 
+/** What a call costs in USD: at the long-context rates for all its tokens if its input is long. */
+export function callCost(
+  { price, longContextPrice }: RoutedBackend,
+  usage: { inputTokens: number; outputTokens: number },
+): number {
+  const rates =
+    longContextPrice && usage.inputTokens > longContextPrice.above ? longContextPrice : price;
+  return (usage.inputTokens * rates.input + usage.outputTokens * rates.output) / 1_000_000;
+}
+
 /** What is missing from a billed call's recorded cost, or null when all of it is known. */
 export function costGap(call: CallRecord): keyof CostGaps | null {
   if (CUT_OFF.some((kind) => kind === call.status)) return "unknown";

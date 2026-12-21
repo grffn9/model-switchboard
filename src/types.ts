@@ -57,6 +57,14 @@ export type Complexity = 1 | 2 | 3;
 export const GOAL_SIZES = ["small", "medium", "large"] as const;
 export type GoalSize = (typeof GOAL_SIZES)[number];
 
+/** What a request costs once its input is long, in USD per million tokens. */
+export interface LongContextPrice {
+  /** A request with more input tokens than this pays these rates for all its tokens. */
+  above: number;
+  input: number;
+  output: number;
+}
+
 /** A backend with the scores the router ranks it by, read from the config's backend extras. */
 export interface RoutedBackend extends Backend {
   trust: "high" | "low";
@@ -69,6 +77,8 @@ export interface RoutedBackend extends Backend {
    * scores, so you can pick it but routing never chooses it.
    */
   fromProvider?: boolean;
+  /** Left out when the provider charges `price` whatever the size of the input. */
+  longContextPrice?: LongContextPrice;
   /** The model id to look up in Artificial Analysis's list, when it differs from model. */
   benchmarkModel?: string;
 }

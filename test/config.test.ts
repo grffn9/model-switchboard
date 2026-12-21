@@ -213,6 +213,77 @@ test("the added API providers use their official prices, their own keys and no g
   }
 });
 
+/**
+ * USD per million tokens for OpenAI requests above 272,000 input tokens: the Standard long
+ * context rates on https://developers.openai.com/api/docs/pricing, read 2026-12-21.
+ */
+const OPENAI_LONG_CONTEXT_PRICES: Record<string, { input: number; output: number }> = {
+  "gpt-6.3-astra": { input: 16, output: 60 },
+  "gpt-6.2-sol": { input: 4, output: 15 },
+  "gpt-6.2-astra": { input: 16, output: 60 },
+  "gpt-6.1-sol": { input: 4, output: 15 },
+  "gpt-6.1-terra": { input: 2, output: 7.5 },
+  "gpt-6-sol": { input: 4, output: 15 },
+  "gpt-6-astra": { input: 20, output: 75 },
+  "gpt-6-luna": { input: 0.2, output: 0.75 },
+  "gpt-5.6-sol": { input: 10, output: 45 },
+  "gpt-5.6-terra": { input: 4, output: 18 },
+  "gpt-5.6-luna": { input: 0.4, output: 1.8 },
+};
+
+test("OpenAI API models state OpenAI's long-context rates, above 272,000 input tokens", () => {
+  const backends = parseConfig(shipped, {}).backends.filter(
+    (backend) => backend.account === "openai-api",
+  );
+  assert.ok(backends.length);
+  for (const { id, model, longContextPrice } of backends) {
+    assert.deepEqual(
+      longContextPrice,
+      { above: 272_000, ...OPENAI_LONG_CONTEXT_PRICES[model] },
+      id,
+    );
+  }
+});
+
+test("a backend can state a long-context price, complete or not at all", () => {
+  const read = (longContextPrice: string) =>
+    parseConfig(
+      `
+accounts: { a: { label: A, kind: api } }
+backends:
+  - id: b
+    account: a
+    adapter: openai
+    model: m
+    baseUrl: https://example.com/v1
+    apiKeyEnv: KEY
+    price: { input: 1, output: 2 }
+    skills: { chat: 5 }
+${longContextPrice}
+`,
+      {},
+    ).backends[0]?.longContextPrice;
+  assert.deepEqual(read("    longContextPrice: { above: 1000, input: 2, output: 3 }"), {
+    above: 1000,
+    input: 2,
+    output: 3,
+  });
+  assert.equal(read(""), undefined);
+  for (const [value, field] of [
+    ["{ input: 2, output: 3 }", "above"],
+    ["{ above: 0, input: 2, output: 3 }", "above"],
+    ["{ above: 1000, output: 3 }", "input"],
+    ["{ above: 1000, input: 2, output: -1 }", "output"],
+    ["{ above: 1000, input: 2, output: lots }", "output"],
+  ]) {
+    assert.throws(
+      () => read(`    longContextPrice: ${value}`),
+      new RegExp(`backend b\\.longContextPrice\\.${field} must be`),
+      value,
+    );
+  }
+});
+
 test("the shipped config has every model each provider offers, at every effort level", () => {
   const config = parseConfig(shipped, {});
   for (const [account, expected] of Object.entries(PROVIDER_MODELS)) {
