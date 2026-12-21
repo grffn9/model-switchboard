@@ -2,12 +2,15 @@ import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
-import {
+import fs, {
   chmodSync,
+  closeSync,
+  constants,
   copyFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
+  openSync,
   readdirSync,
   readFileSync,
   realpathSync,
@@ -16,6 +19,7 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import net from "node:net";
 import type { AddressInfo } from "node:net";
 import os from "node:os";
@@ -722,6 +726,87 @@ test(
     assert.deepEqual(readCurrent(paths.current), current("1.0.0"));
   },
 );
+
+const windowsLocks = {
+  skip: process.platform !== "win32" && "only Windows lets a program keep a file to itself",
+};
+
+/** Installs while renames fail as they do for a locked file, as often as `failures` says. */
+function placeLocked(t: TestContext, root: string, source: string, failures: Map<string, number>) {
+  const real = fs.renameSync;
+  t.mock.method(fs, "renameSync", (from: string, to: string) => {
+    const left = failures.get(path.basename(from)) ?? 0;
+    if (left > 0) {
+      failures.set(path.basename(from), left - 1);
+      throw Object.assign(new Error(`EBUSY: rename '${from}'`), { code: "EBUSY" });
+    }
+    real(from, to);
+  });
+  syncBuiltinESMExports();
+  try {
+    return placeFiles(root, source);
+  } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  }
+}
+
+test("installing waits out a short lock on the Node it puts in place", windowsLocks, (t) => {
+  const root = tempRoot(t);
+  const source = unpacked(tempRoot(t));
+  const { node } = installPaths(root);
+  const name = path.basename(node);
+  // The first install has no Node to move aside.
+  assert.equal(placeLocked(t, root, source, new Map([[`${name}.new`, 3]])), "1.2.3");
+  assert.equal(readFileSync(node, "utf8"), "node");
+
+  writeFileSync(node, "old node");
+  const locked = new Map([
+    [`${name}.new`, 3],
+    [name, 2],
+  ]);
+  assert.equal(placeLocked(t, root, source, locked), "1.2.3");
+  assert.equal(readFileSync(node, "utf8"), "node");
+  assert.deepEqual([...locked.values()], [0, 0]);
+});
+
+test("a lock on the Node that doesn't clear leaves the old one in place", windowsLocks, (t) => {
+  const root = tempRoot(t);
+  const source = unpacked(tempRoot(t));
+  const { node } = installPaths(root);
+  writeFileSync(node, "old node");
+  // libuv's UV_FS_O_EXLOCK: no other program can open, rename or delete the file.
+  for (const file of [node, `${node}.new`]) {
+    // The new Node is only there once it's copied, so its lock starts then.
+    let lock: number | undefined;
+    const chmod = fs.chmodSync;
+    const take = () => (lock ??= openSync(file, constants.O_RDONLY | 0x10000000));
+    if (file === node) take();
+    t.mock.method(fs, "chmodSync", (...args: Parameters<typeof chmod>) => {
+      chmod(...args);
+      take();
+    });
+    syncBuiltinESMExports();
+    try {
+      // The rename's own error, not one from cleaning up after it.
+      assert.throws(() => placeFiles(root, source), { code: "EBUSY", syscall: "rename" });
+    } finally {
+      t.mock.restoreAll();
+      syncBuiltinESMExports();
+      if (lock !== undefined) closeSync(lock);
+    }
+    assert.equal(readFileSync(node, "utf8"), "old node");
+  }
+
+  // Putting the old Node back can meet a short lock too.
+  const locked = new Map([
+    [`${path.basename(node)}.new`, Infinity],
+    [`${path.basename(node)}.old`, 2],
+  ]);
+  assert.throws(() => placeLocked(t, root, source, locked), /EBUSY: rename '.*\.new'/);
+  assert.equal(readFileSync(node, "utf8"), "old node");
+  assert.equal(existsSync(`${node}.new`), false);
+});
 
 test("what Setup unpacked in place stays there, also through a link to another drive", (t) => {
   const real = tempRoot(t);
