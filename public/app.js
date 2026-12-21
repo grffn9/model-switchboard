@@ -2037,7 +2037,7 @@ function renderUpdate(served) {
 
 /** Only ever called by a click, and asks first when the reload would lose something. */
 function reloadPage() {
-  const unsent = $("prompt").value.trim() || state.files.length || epics.dirty();
+  const unsent = $("prompt").value.trim() || state.files.length || epics.dirty() || setup.dirty();
   if (unsent && !confirm("Reload and lose what you typed or attached here?")) return;
   location.reload();
 }
