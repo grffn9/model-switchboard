@@ -188,8 +188,16 @@ templates:
   # Effort levels per model family, from each provider's docs as of 2026-11.
   claude-efforts: &claude-efforts [low, medium, high, xhigh, max]
   claude-4-6-efforts: &claude-4-6-efforts [low, medium, high, max]
-  # GPT models on the OpenAI API. Copilot and Codex backends set their own levels.
-  gpt-efforts: &gpt-efforts [low, medium, high, xhigh]
+  # GPT models on the OpenAI API. Copilot and Codex backends set their own levels. These are the
+  # levels each model's page in OpenAI's API docs lists, read 2026-12-21:
+  # https://developers.openai.com/api/docs/models (GPT-6.2 Sol's are on that page itself).
+  gpt-efforts: &gpt-efforts [low, medium, high, xhigh, max]
+  gpt-none-efforts: &gpt-none-efforts [none, low, medium, high, xhigh, max]
+  # Not confirmed there: OpenAI's docs say only that GPT-6.2 Astra turns down none.
+  gpt-6-2-astra-efforts: &gpt-6-2-astra-efforts [low, medium, high, xhigh]
+  # What OpenAI's reasoning guide gives for GPT-6.3 Astra on Chat Completions, which the openai
+  # adapter calls. Only Codex offers the model here, at Codex's own levels.
+  gpt-6-3-astra-efforts: &gpt-6-3-astra-efforts [low, medium, high, xhigh]
   # GPT models on Copilot: supportedReasoningEfforts in GitHub's model catalog for the signed-in
   # account, read 2026-12-18 (see the Copilot backends).
   copilot-efforts: &copilot-efforts [low, medium, high, xhigh, max]
@@ -364,7 +372,7 @@ templates:
   # 57 tokens a second at xhigh against GPT-6.2 Astra's 50 and GPT-6.2 Sol's 62 (2026-12-18).
   gpt-6-3-astra: &gpt-6-3-astra
     model: gpt-6.3-astra
-    efforts: *gpt-efforts
+    efforts: *gpt-6-3-astra-efforts
     speed: 6
     skills: &gpt-6-3-astra-skills { chat: 9, code: 10, reasoning: 10, writing: 9, summarize: 9 }
   # "Fast, go-to model for coding and everyday work." $2 / $10.
@@ -376,7 +384,7 @@ templates:
   # "Our most capable model for complex coding and professional work." $8 / $40, 4x Sol.
   gpt-6-2-astra: &gpt-6-2-astra
     model: gpt-6.2-astra
-    efforts: *gpt-efforts
+    efforts: *gpt-6-2-astra-efforts
     speed: 5
     skills: &gpt-6-2-astra-skills { chat: 9, code: 10, reasoning: 10, writing: 9, summarize: 9 }
   # "Previous generation model for coding and everyday work." $2 / $10.
@@ -388,13 +396,13 @@ templates:
   # "Efficient model that excels at visual understanding and computer use." $1 / $5.
   gpt-6-1-terra: &gpt-6-1-terra
     model: gpt-6.1-terra
-    efforts: *gpt-efforts
+    efforts: *gpt-none-efforts
     speed: 7
     skills: &gpt-6-1-terra-skills { chat: 7, code: 8, reasoning: 7, writing: 7, summarize: 8 }
   # "Legacy model for coding and everyday work." $2 / $10.
   gpt-6-sol: &gpt-6-sol
     model: gpt-6-sol
-    efforts: *gpt-efforts
+    efforts: *gpt-none-efforts
     speed: 7
     skills: &gpt-6-sol-skills { chat: 7, code: 8, reasoning: 8, writing: 7, summarize: 8 }
   # "Previous generation model for complex coding and professional work." $10 / $50.
@@ -406,25 +414,25 @@ templates:
   # "Fast and affordable model for easier tasks." $0.10 / $0.50.
   gpt-6-luna: &gpt-6-luna
     model: gpt-6-luna
-    efforts: *gpt-efforts
+    efforts: *gpt-none-efforts
     speed: 8
     skills: &gpt-6-luna-skills { chat: 6, code: 6, reasoning: 5, writing: 6, summarize: 7 }
   # "Legacy model for coding and everyday work." $4 / $20.
   gpt-5-6-sol: &gpt-5-6-sol
     model: gpt-5.6-sol
-    efforts: *gpt-efforts
+    efforts: *gpt-none-efforts
     speed: 6
     skills: &gpt-5-6-sol-skills { chat: 7, code: 8, reasoning: 8, writing: 7, summarize: 8 }
   # "Legacy balanced model for agentic coding." $2 / $12.
   gpt-5-6-terra: &gpt-5-6-terra
     model: gpt-5.6-terra
-    efforts: *gpt-efforts
+    efforts: *gpt-none-efforts
     speed: 7
     skills: &gpt-5-6-terra-skills { chat: 7, code: 7, reasoning: 7, writing: 7, summarize: 7 }
   # "Legacy fast model for simpler tasks." $0.20 / $1.20.
   gpt-5-6-luna: &gpt-5-6-luna
     model: gpt-5.6-luna
-    efforts: *gpt-efforts
+    efforts: *gpt-none-efforts
     speed: 8
     skills: &gpt-5-6-luna-skills { chat: 6, code: 6, reasoning: 5, writing: 6, summarize: 7 }
   gemini-4-carbon: &gemini-4-carbon

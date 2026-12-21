@@ -262,6 +262,34 @@ test("Copilot backends offer the effort levels GitHub's catalog lists, and none 
   }
 });
 
+/**
+ * The `reasoning.effort` levels on each model's page in OpenAI's API docs, read 2026-12-21 at
+ * https://developers.openai.com/api/docs/models.
+ */
+const OPENAI_API_EFFORTS: Record<string, string[]> = {
+  "gpt-6.2-sol": ["low", "medium", "high", "xhigh", "max"],
+  // Not confirmed: the docs say only that it turns down none, so this is what was here before.
+  "gpt-6.2-astra": ["low", "medium", "high", "xhigh"],
+  "gpt-6.1-sol": ["low", "medium", "high", "xhigh", "max"],
+  "gpt-6.1-terra": ["none", "low", "medium", "high", "xhigh", "max"],
+  "gpt-6-sol": ["none", "low", "medium", "high", "xhigh", "max"],
+  "gpt-6-astra": ["low", "medium", "high", "xhigh", "max"],
+  "gpt-6-luna": ["none", "low", "medium", "high", "xhigh", "max"],
+  "gpt-5.6-sol": ["none", "low", "medium", "high", "xhigh", "max"],
+  "gpt-5.6-terra": ["none", "low", "medium", "high", "xhigh", "max"],
+  "gpt-5.6-luna": ["none", "low", "medium", "high", "xhigh", "max"],
+};
+
+test("OpenAI API backends offer the effort levels OpenAI's API docs give each model", () => {
+  const backends = parseConfig(shipped, {}).backends.filter(
+    (backend) => backend.account === "openai-api",
+  );
+  assert.ok(backends.length > 0);
+  for (const backend of backends) {
+    assert.deepEqual(backend.efforts, OPENAI_API_EFFORTS[backend.model], backend.id);
+  }
+});
+
 /** A backend's scores apart from vision, which depends on whether its adapter can send images. */
 function textSkills(backend?: RoutedBackend) {
   const skills = { ...backend?.skills };
