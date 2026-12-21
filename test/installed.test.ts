@@ -103,8 +103,8 @@ function supervise(root: string, options: RunOptions = {}) {
   return done;
 }
 
-async function until(check: () => boolean, what: string): Promise<void> {
-  const limit = Date.now() + 20_000;
+async function until(check: () => boolean, what: string, timeoutMs = 20_000): Promise<void> {
+  const limit = Date.now() + timeoutMs;
   while (!check()) {
     if (Date.now() > limit) assert.fail(`timed out waiting until ${what}`);
     await new Promise((resolve) => setTimeout(resolve, 20));
@@ -946,6 +946,9 @@ function runs(pid: number): boolean {
   }
 }
 
+/** How long the real dashboard, or an agent it runs, may take to start on a busy machine. */
+const SLOW_START_MS = 2 * 60_000;
+
 for (const how of ["a session", "POST /api/run"]) {
   test(`stopping the dashboard ends an agent started by ${how} before it says it has stopped`, async (t) => {
     const root = tempRoot(t);
@@ -994,8 +997,9 @@ backends:
     addVersion(root, "1.0.0", `await import(${JSON.stringify(main.href)});`);
     writeCurrent(paths.current, current("1.0.0"));
     supervise(root);
-    const url = await whenReady(root, 20_000);
-    assert.equal(url, `http://localhost:${port}`, readFileSync(paths.log, "utf8"));
+    const url = await whenReady(root, SLOW_START_MS);
+    const log = readFileSync(paths.log, "utf8") || "(empty)";
+    assert.equal(url, `http://localhost:${port}`, `The dashboard didn't start. Its log:\n${log}`);
 
     const post = async (at: string, body: unknown) => {
       const response = await fetch(`${url}${at}`, {
@@ -1016,7 +1020,8 @@ backends:
         () => {},
       );
     }
-    await until(() => existsSync(pidFile) && readFileSync(pidFile, "utf8") !== "", "it works");
+    const works = () => existsSync(pidFile) && readFileSync(pidFile, "utf8") !== "";
+    await until(works, "it works", SLOW_START_MS);
     const pid = Number(readFileSync(pidFile, "utf8"));
     // If it's still there, it goes before its folder does.
     const others = stops.get(root);
