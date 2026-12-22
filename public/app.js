@@ -422,18 +422,21 @@ function accountRow(account, status) {
   const row = el("div", "account");
   row.dataset.account = account.id;
   const head = el("div", "account-head");
-  head.append(el("span", "label", accountName(account)), el("span", `status ${tone}`, label));
+  // Together, so with a long name they move below it as one.
+  const controls = el("div", "account-controls");
+  controls.append(el("span", `status ${tone}`, label));
+  head.append(el("span", "label", accountName(account)), controls);
 
   if (usable) {
     // With only some models paused, the account can still be paused as a whole.
     if (account.cooldownUntil) {
-      head.append(cooldownButton(account, "Resume", `Resume ${account.label}`, null));
+      controls.append(cooldownButton(account, "Resume", `Resume ${account.label}`, null));
     } else {
       if (hasPausedModel(account, status.backends)) {
         const label = `Resume all paused models on ${account.label}`;
-        head.append(cooldownButton(account, "Resume", label, null));
+        controls.append(cooldownButton(account, "Resume", label, null));
       }
-      head.append(cooldownButton(account, "Pause", `Pause ${account.label}`, 60));
+      controls.append(cooldownButton(account, "Pause", `Pause ${account.label}`, 60));
     }
   }
   row.append(head);
