@@ -14,6 +14,7 @@ import type {
   AppsConfig,
   AutopilotConfig,
   Config,
+  LongContextPrice,
   McpServerConfig,
   RoutedBackend,
   Task,
@@ -87,6 +88,21 @@ function parseSkills(value: unknown, where: string): Partial<Record<Task, number
   return skills;
 }
 
+/** Every field is required, since a missing rate would silently cost long requests at $0. */
+function parseLongContextPrice(value: unknown, where: string): LongContextPrice {
+  const { above, input, output } = asRecord(value, where);
+  if (typeof above !== "number" || !Number.isInteger(above) || above <= 0) {
+    throw new ConfigError(`${where}.above must be a whole number of tokens above 0`);
+  }
+  const rate = (price: unknown, field: string): number => {
+    if (typeof price !== "number" || !Number.isFinite(price) || price < 0) {
+      throw new ConfigError(`${where}.${field} must be a price of 0 or more`);
+    }
+    return price;
+  };
+  return { above, input: rate(input, "input"), output: rate(output, "output") };
+}
+
 /** Adds the router's scores, which model-backends leaves in each backend's extras. */
 function routed(backend: Backend, extras: Raw): RoutedBackend {
   const where = `backend ${backend.id}`;
@@ -107,6 +123,9 @@ function routed(backend: Backend, extras: Raw): RoutedBackend {
     speed: Number(extras.speed ?? 5),
     bias: Number(extras.bias ?? 0),
     requestWeight: Number(extras.requestWeight ?? 1),
+    ...(extras.longContextPrice !== undefined && {
+      longContextPrice: parseLongContextPrice(extras.longContextPrice, `${where}.longContextPrice`),
+    }),
     ...(extras.benchmarkModel !== undefined && {
       benchmarkModel: text(extras.benchmarkModel, `${where}.benchmarkModel`),
     }),

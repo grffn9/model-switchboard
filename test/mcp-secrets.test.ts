@@ -45,6 +45,19 @@ test("arguments that are or may be a password or token are hidden", () => {
   for (const [args, expected] of cases) assert.deepEqual(shownArgs(server(args)), expected);
 });
 
+test("a path is hidden when any part of it looks like a token, even a folder's ordinary name", () => {
+  for (const script of [
+    "/srv/T0123ABCD456789EFGH/server.mjs",
+    "C:\\hooks\\T0123ABCD456789EFGH\\server.mjs",
+    // Too close to a token to tell apart, so a worktree's scripts are hidden too.
+    "/dev/worktrees/208-keep-tokens-open/server.mjs",
+  ]) {
+    assert.deepEqual(shownArgs(server([script])), [HIDDEN]);
+  }
+  const short = "/dev/worktrees/208-tokens/server.mjs";
+  assert.deepEqual(shownArgs(server([short])), [short]);
+});
+
 test("an argument that repeats a variable's value is hidden, however plain it looks", () => {
   assert.deepEqual(shownArgs(server(["run", "swordfish"], { PW: "swordfish" })), ["run", HIDDEN]);
 });

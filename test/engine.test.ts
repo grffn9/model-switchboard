@@ -900,6 +900,33 @@ test("usage is recorded with token cost", async () => {
   assert.equal(ledger.recent(1)[0]?.estimated, false);
 });
 
+test("a call above the long-context size costs the long-context rates for all its tokens", async () => {
+  const costOf = async (inputTokens: number, overrides: Partial<RoutedBackend> = {}) => {
+    const backend = makeBackend({
+      id: "paid",
+      skills: { chat: 8 },
+      price: { input: 8, output: 40 },
+      longContextPrice: { above: 272_000, input: 16, output: 60 },
+      ...overrides,
+    });
+    const { engine, ledger } = setup(makeConfig([backend]), {
+      paid: async function* () {
+        yield { type: "text", text: "hi" };
+        yield { type: "usage", inputTokens, outputTokens: 100_000 };
+      },
+    });
+    const events = await collect(engine, ask("hello"));
+    assert.equal(ledger.recent(1)[0]?.usd, eventOf(events, "done")?.usd);
+    return eventOf(events, "done")?.usd;
+  };
+  // Up to and including the size: 0.272 × $8 + 0.1 × $40.
+  assert.equal(await costOf(272_000), 6.176);
+  // One token more, and every token costs more: 0.272001 × $16 + 0.1 × $60.
+  assert.equal(await costOf(272_001), 10.352016);
+  // With no long-context price, the one price holds at any size.
+  assert.equal(await costOf(1_000_000, { longContextPrice: undefined }), 12);
+});
+
 test("a run's job and stage and the usage details its CLI reported reach the ledger", async () => {
   const backends = [...twoBackends(), makeBackend({ id: "router", skills: { chat: 1 } })];
   const { engine, ledger } = setup(makeConfig(backends, undefined, ["router"]), {
