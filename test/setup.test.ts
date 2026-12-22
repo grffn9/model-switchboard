@@ -9,6 +9,7 @@ import { parseConfig } from "../src/config.ts";
 import { Engine } from "../src/engine.ts";
 import { EnvFile } from "../src/env-file.ts";
 import { findMcpServers } from "../src/found-servers.ts";
+import { shownArgs } from "../src/mcp-secrets.ts";
 import { McpHub } from "../src/mcp.ts";
 import { createServer } from "../src/server.ts";
 import { SettingsStore } from "../src/settings.ts";
@@ -22,6 +23,10 @@ const fixture = path.join(import.meta.dirname, "fixtures", "prompt-server.mjs");
 const envFixture = path.join(import.meta.dirname, "fixtures", "token-server.mjs");
 const root = path.resolve(import.meta.dirname, "..");
 const folders: string[] = [];
+
+/** A script's path as the page shows it: hidden if this checkout's folder looks like a token. */
+const shownPath = (script: string) =>
+  shownArgs({ name: "fixture", command: "node", args: [script] })[0];
 
 function tempFolder(): string {
   const folder = mkdtempSync(path.join(os.tmpdir(), "switchboard-setup-"));
@@ -193,7 +198,7 @@ test("a first run reports setup to do, the providers to link and the configured 
     {
       name: "library",
       command: "node",
-      args: [fixture.replaceAll("\\", "/")],
+      args: [shownPath(fixture.replaceAll("\\", "/"))],
       envNames: [],
       source: "config",
       connected: true,
@@ -281,7 +286,7 @@ test("a server added with environment variables starts with them, and the page g
   const entry = added.data.mcpServers.find(({ name }: { name: string }) => name === "with-env");
   assert.equal(entry.connected, true, "the server only starts with its token");
   assert.deepEqual(entry.envNames, ["FIXTURE_TOKEN"]);
-  assert.deepEqual(entry.args, [envFixture, "--api-key", "•••"]);
+  assert.deepEqual(entry.args, [shownPath(envFixture), "--api-key", "•••"]);
   const texts = [added.text];
   for (const url of ["/api/setup", "/api/status"]) texts.push((await call("GET", url)).text);
   assert.doesNotMatch(texts.join(), /tok-from-form|key-in-args/);
@@ -347,7 +352,7 @@ test("a server found in another app is added by id alone, and nothing starts bef
       id: "",
       name: "From-App",
       command: "node",
-      args: [envFixture],
+      args: [shownPath(envFixture)],
       envNames: ["FIXTURE_TOKEN"],
       from: [{ label: "app/.mcp.json", file }],
       blocked: null,

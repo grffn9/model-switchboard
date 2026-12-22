@@ -57,6 +57,8 @@ const status: Status = {
       liveRetryAt: null,
       plan: null,
       credits: "off",
+      stop: null,
+      planBackAt: null,
       costGaps: {},
     },
   ],

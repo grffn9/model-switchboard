@@ -129,6 +129,21 @@ test("a metered account's added model carries its list price; a subscription's c
   });
 });
 
+test("an added model doesn't take on another model's long-context price", () => {
+  const longContextPrice = { above: 1000, input: 16, output: 60 };
+  const api = makeBackend({ id: "o", account: "api", baseUrl: "https://x/v1", longContextPrice });
+  const { backends } = applyModelLists(
+    [api],
+    new Map([["api", makeAccount("api", { kind: "api" })]]),
+    () => [{ id: "new", label: "New", efforts: [], chat: true }],
+    canList,
+    () => ({ input: 3, output: 15 }),
+  );
+  const added = backends.find((backend) => backend.id === "api/new");
+  assert.ok(added);
+  assert.equal(added.longContextPrice, undefined);
+});
+
 async function engineWithList(models: ListedModel[]) {
   const config = makeConfig(agyBackends(), [makeAccount("agy")]);
   const { adapters, calls } = scriptedAdapters({

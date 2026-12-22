@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import http from "node:http";
 import type { IncomingMessage, ServerResponse } from "node:http";
@@ -31,8 +32,10 @@ const STATIC_FILES: Record<string, [string, string]> = {
   "/reply.js": ["reply.js", "text/javascript; charset=utf-8"],
   "/sidebar.js": ["sidebar.js", "text/javascript; charset=utf-8"],
   "/setup.js": ["setup.js", "text/javascript; charset=utf-8"],
+  "/tabs.js": ["tabs.js", "text/javascript; charset=utf-8"],
   "/tokens.js": ["tokens.js", "text/javascript; charset=utf-8"],
   "/styles.css": ["styles.css", "text/css; charset=utf-8"],
+  "/favicon.svg": ["favicon.svg", "image/svg+xml"],
   "/fonts/ibm-plex-sans-latin-wght.woff2": ["fonts/ibm-plex-sans-latin-wght.woff2", "font/woff2"],
   "/fonts/ibm-plex-mono-latin-400.woff2": ["fonts/ibm-plex-mono-latin-400.woff2", "font/woff2"],
   "/fonts/ibm-plex-mono-latin-500.woff2": ["fonts/ibm-plex-mono-latin-500.woff2", "font/woff2"],
@@ -93,10 +96,37 @@ function sendJson(res: ServerResponse, status: number, body: unknown): void {
   res.end(JSON.stringify(body));
 }
 
+/** Where index.html leaves room for the version of the files it is served with. */
+const VERSION_SLOT = '<meta name="page-version" content="';
+
+/**
+ * Names the page files by their contents, so it is the same after a restart that changed none of
+ * them. Null when one can't be read, such as partway through a `git pull`.
+ */
+async function pageVersion(publicDir: string): Promise<string | null> {
+  try {
+    const files = Object.entries(STATIC_FILES);
+    const contents = await Promise.all(
+      files.map(([, [file]]) => readFile(path.join(publicDir, file))),
+    );
+    const hash = createHash("sha256");
+    for (const [index, body] of contents.entries()) {
+      hash.update(`${files[index]?.[0]} ${body.length}\n`).update(body);
+    }
+    return hash.digest("hex").slice(0, 16);
+  } catch {
+    return null;
+  }
+}
+
 async function sendStatic(res: ServerResponse, publicDir: string, url: string): Promise<boolean> {
   const entry = STATIC_FILES[url];
   if (!entry) return false;
-  const body = await readFile(path.join(publicDir, entry[0]));
+  let body: string | Buffer = await readFile(path.join(publicDir, entry[0]));
+  if (url === "/") {
+    const version = (await pageVersion(publicDir)) ?? "";
+    body = body.toString("utf8").replace(VERSION_SLOT, VERSION_SLOT + version);
+  }
   res.writeHead(200, {
     "content-type": entry[1],
     "cache-control": "no-cache",
@@ -215,6 +245,16 @@ export function createServer(
     runs = new Set(),
     apps,
   } = extras;
+  const versionAtStart = pageVersion(publicDir);
+  /**
+   * The version of the page files, for an open page to compare with its own. Null once they have
+   * changed under this server: a page loaded now would be newer than the server, so an older one
+   * isn't told to reload until the server restarts.
+   */
+  const servedVersion = async () => {
+    const [started, now] = await Promise.all([versionAtStart, pageVersion(publicDir)]);
+    return started === now ? now : null;
+  };
   const appRoutes = async (req: IncomingMessage, res: ServerResponse, url: string) => {
     if (!apps) throw new HttpError(404, "Not found");
     const key = `${req.method} ${url}`;
@@ -369,7 +409,10 @@ export function createServer(
   const sessionRoutes = async (req: IncomingMessage, res: ServerResponse, url: URL) => {
     if (!sessions) throw new HttpError(404, "Not found");
     const key = `${req.method} ${url.pathname}`;
-    if (key === "GET /api/sessions") return sendJson(res, 200, { sessions: sessions.list() });
+    if (key === "GET /api/sessions") {
+      const version = await servedVersion();
+      return sendJson(res, 200, { sessions: sessions.list(), pageVersion: version });
+    }
     if (key === "POST /api/sessions") {
       const body = await readJson(req);
       const folder = body.folder === undefined || body.folder === null ? null : body.folder;

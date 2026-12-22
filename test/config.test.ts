@@ -102,17 +102,16 @@ const PROVIDER_MODELS: Record<string, string[]> = {
     "grok-4.6",
     "kimi-k3",
   ],
+  // `agy models` for the signed-in account, 2026-12-21.
   "gemini-pro": [
+    "gemini-helium-high",
+    "gemini-helium-xhigh",
+    "gemini-helium-medium",
+    "gemini-helium-low",
     "gemini-4-hydrogen-high",
     "gemini-4-hydrogen-xhigh",
     "gemini-4-hydrogen-medium",
     "gemini-4-hydrogen-low",
-    "gemini-3.8-flash-high",
-    "gemini-3.8-flash-medium",
-    "gemini-3.8-flash-low",
-    "claude-sonnet-4-6",
-    "claude-opus-4-6-thinking",
-    "gpt-oss-120b-medium",
   ],
   "claude-max": CLAUDE_MODELS,
   "claude-pro": CLAUDE_MODELS,
@@ -151,8 +150,9 @@ const PROVIDER_MODELS: Record<string, string[]> = {
     "gpt-6-luna",
     "gpt-5.6-luna",
   ],
-  // The current GPT-6 and GPT-5.6 models on OpenAI's API pricing page, 2026-11.
+  // The current GPT-6 and GPT-5.6 models on OpenAI's API pricing page, 2026-12-21.
   "openai-api": [
+    "gpt-6.3-astra",
     "gpt-6.2-sol",
     "gpt-6.2-astra",
     "gpt-6.1-sol",
@@ -170,8 +170,12 @@ const PROVIDER_MODELS: Record<string, string[]> = {
   groq: ["openai/gpt-oss-120b", "openai/gpt-oss-20b"],
 };
 
-/** USD per million tokens from each provider's own pricing pages, checked 2026-11-25. */
+/**
+ * USD per million tokens from each provider's own pricing pages, checked 2026-11-25, or 2026-12-21
+ * for OpenAI's own API (the gpt-6 and gpt-5.6 models).
+ */
 const OFFICIAL_PRICES: Record<string, { input: number; output: number }> = {
+  "gpt-6.3-astra": { input: 8, output: 40 },
   "gpt-6.2-sol": { input: 2, output: 10 },
   "gpt-6.2-astra": { input: 8, output: 40 },
   "gpt-6.1-sol": { input: 2, output: 10 },
@@ -179,7 +183,7 @@ const OFFICIAL_PRICES: Record<string, { input: number; output: number }> = {
   "gpt-6-sol": { input: 2, output: 10 },
   "gpt-6-astra": { input: 10, output: 50 },
   "gpt-6-luna": { input: 0.1, output: 0.5 },
-  "gpt-5.6-sol": { input: 4, output: 20 },
+  "gpt-5.6-sol": { input: 5, output: 30 },
   "gpt-5.6-terra": { input: 2, output: 12 },
   "gpt-5.6-luna": { input: 0.2, output: 1.2 },
   "grok-4.7": { input: 2, output: 6 },
@@ -205,6 +209,77 @@ test("the added API providers use their official prices, their own keys and no g
       assert.equal(backend.apiKeyEnv, key, backend.id);
       assert.equal(backend.adapter, "openai", backend.id);
     }
+  }
+});
+
+/**
+ * USD per million tokens for OpenAI requests above 272,000 input tokens: the Standard long
+ * context rates on https://developers.openai.com/api/docs/pricing, read 2026-12-21.
+ */
+const OPENAI_LONG_CONTEXT_PRICES: Record<string, { input: number; output: number }> = {
+  "gpt-6.3-astra": { input: 16, output: 60 },
+  "gpt-6.2-sol": { input: 4, output: 15 },
+  "gpt-6.2-astra": { input: 16, output: 60 },
+  "gpt-6.1-sol": { input: 4, output: 15 },
+  "gpt-6.1-terra": { input: 2, output: 7.5 },
+  "gpt-6-sol": { input: 4, output: 15 },
+  "gpt-6-astra": { input: 20, output: 75 },
+  "gpt-6-luna": { input: 0.2, output: 0.75 },
+  "gpt-5.6-sol": { input: 10, output: 45 },
+  "gpt-5.6-terra": { input: 4, output: 18 },
+  "gpt-5.6-luna": { input: 0.4, output: 1.8 },
+};
+
+test("OpenAI API models state OpenAI's long-context rates, above 272,000 input tokens", () => {
+  const backends = parseConfig(shipped, {}).backends.filter(
+    (backend) => backend.account === "openai-api",
+  );
+  assert.ok(backends.length);
+  for (const { id, model, longContextPrice } of backends) {
+    assert.deepEqual(
+      longContextPrice,
+      { above: 272_000, ...OPENAI_LONG_CONTEXT_PRICES[model] },
+      id,
+    );
+  }
+});
+
+test("a backend can state a long-context price, complete or not at all", () => {
+  const read = (longContextPrice: string) =>
+    parseConfig(
+      `
+accounts: { a: { label: A, kind: api } }
+backends:
+  - id: b
+    account: a
+    adapter: openai
+    model: m
+    baseUrl: https://example.com/v1
+    apiKeyEnv: KEY
+    price: { input: 1, output: 2 }
+    skills: { chat: 5 }
+${longContextPrice}
+`,
+      {},
+    ).backends[0]?.longContextPrice;
+  assert.deepEqual(read("    longContextPrice: { above: 1000, input: 2, output: 3 }"), {
+    above: 1000,
+    input: 2,
+    output: 3,
+  });
+  assert.equal(read(""), undefined);
+  for (const [value, field] of [
+    ["{ input: 2, output: 3 }", "above"],
+    ["{ above: 0, input: 2, output: 3 }", "above"],
+    ["{ above: 1000, output: 3 }", "input"],
+    ["{ above: 1000, input: 2, output: -1 }", "output"],
+    ["{ above: 1000, input: 2, output: lots }", "output"],
+  ]) {
+    assert.throws(
+      () => read(`    longContextPrice: ${value}`),
+      new RegExp(`backend b\\.longContextPrice\\.${field} must be`),
+      value,
+    );
   }
 });
 
@@ -354,6 +429,14 @@ test("Codex is the only CLI that takes images, and takes no other files", () => 
   }
 });
 
+test("GPT-6.3 Astra on the OpenAI API offers the effort levels its model page lists", () => {
+  // https://developers.openai.com/api/docs/models/gpt-6.3-astra, read 2026-12-21.
+  const astra = parseConfig(shipped, {}).backends.find(
+    (backend) => backend.id === "openai-gpt-6.3-astra",
+  );
+  assert.deepEqual(astra?.efforts, ["low", "medium", "high", "xhigh", "max"]);
+});
+
 test("OpenAI API models take images, scored for vision as on Codex if it has the model", () => {
   const { backends } = parseConfig(shipped, {});
   const api = backends.filter((backend) => backend.account === "openai-api");
@@ -394,6 +477,33 @@ test("private prompts always have a trusted decision backend", () => {
   const config = parseConfig(shipped, {});
   const trust = (id: string) => config.backends.find((backend) => backend.id === id)?.trust;
   assert.ok(config.router.decisionBackends.some((id) => trust(id) === "high"));
+});
+
+test("an Antigravity model is among the fallback deciders", () => {
+  const { backends, router } = parseConfig(shipped, {});
+  const agy = backends.filter((backend) => backend.adapter === "agy").map(({ id }) => id);
+  assert.ok(router.decisionBackends.some((id) => agy.includes(id)));
+});
+
+test("Gemini Helium rates from Hydrogen, which it replaces, up to Neon, and runs faster", () => {
+  // Artificial Analysis Intelligence Index, 2026-12-21: Hydrogen 50, Helium 55, Neon 59.
+  const { backends } = parseConfig(shipped, {});
+  const find = (id: string) => {
+    const backend = backends.find((entry) => entry.id === id);
+    assert.ok(backend, id);
+    return backend;
+  };
+  const helium = find("agy-gemini-helium");
+  const hydrogen = find("agy-gemini-4-hydrogen");
+  const neon = find("gemini-paid-4-neon");
+  assert.deepEqual(Object.keys(helium.skills).sort(), Object.keys(hydrogen.skills).sort());
+  for (const [task, score] of Object.entries(helium.skills)) {
+    const skill = task as keyof typeof helium.skills;
+    assert.ok(score >= (hydrogen.skills[skill] ?? 0), `${task} below Hydrogen`);
+    assert.ok(score <= (neon.skills[skill] ?? 0), `${task} above Neon`);
+  }
+  assert.ok((helium.skills.reasoning ?? 0) > (hydrogen.skills.reasoning ?? 0));
+  assert.ok(helium.speed > hydrogen.speed);
 });
 
 test("Jev decides first, and decision models never take prompts or keep data", () => {
