@@ -12,6 +12,7 @@ import {
   limitModelName,
   modelsPausedUntil,
   readyGroups,
+  stopNote,
   usageGroups,
 } from "../public/limits.js";
 
@@ -174,6 +175,40 @@ test("an account spending credits stays in view and says so, unless it's paused"
     assert.deepEqual(usageGroups([stopped], [ready]), { shown: [], usedUp: [stopped] });
     assert.equal(creditNote(stopped), null);
   }
+});
+
+test("an account stopped because its usage is unread says so, and stays in view", () => {
+  const unread = { ...roomy, headroom: 0, credits: "off", stop: "unread", planBackAt: null };
+  assert.deepEqual(accountStatus(unread, [ready]), ["critical", "Usage not read"]);
+  assert.deepEqual(usageGroups([unread], [ready]), { shown: [unread], usedUp: [] });
+  assert.equal(
+    stopNote(unread),
+    "Not used until its usage is read: if the plan is used up, prompts would spend credits. To allow that, set spendCredits: true in the config.",
+  );
+});
+
+test("an account stopped because its last reading is too old says so, and stays in view", () => {
+  const stale = { ...roomy, headroom: 0, credits: "off", stop: "stale", planBackAt: null };
+  assert.deepEqual(accountStatus(stale, [ready]), ["critical", "Usage too old"]);
+  assert.deepEqual(usageGroups([stale], [ready]), { shown: [stale], usedUp: [] });
+  assert.equal(
+    stopNote(stale),
+    "Not used until its usage is read again: the last reading is over an hour old, so the plan may be used up by now and prompts would spend credits. To allow that, set spendCredits: true in the config.",
+  );
+});
+
+test("an account stopped on an older reading says when its plan was used up and is back", () => {
+  const usedUp = { ...roomy, headroom: 0, credits: "off", stop: "used-up", planBackAt: null };
+  assert.deepEqual(accountStatus(usedUp, [ready]), ["critical", "Limit reached"]);
+  assert.equal(
+    stopNote(usedUp),
+    "Its plan was used up when last read, so it's not used until its usage can be read again.",
+  );
+  assert.equal(
+    stopNote({ ...usedUp, planBackAt: 5_000 }, () => "3 h"),
+    "Its plan was used up when last read, so it's not used until that resets in 3 h or a read shows usage left.",
+  );
+  assert.equal(stopNote({ ...usedUp, stop: null }), null);
 });
 
 test("a credit balance is labelled by what routing does with it", () => {

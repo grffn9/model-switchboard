@@ -28,6 +28,7 @@ import { Engine } from "./engine.ts";
 import { EnvFile } from "./env-file.ts";
 import { findMcpServers } from "./found-servers.ts";
 import { PriceList } from "./pricing.ts";
+import { UsedUpPlans } from "./used-up-plans.ts";
 import { Benchmarks } from "./benchmarks.ts";
 import { Orchestrator } from "./orchestrator.ts";
 import { INSTALL_ROOT } from "./installed/root.ts";
@@ -89,6 +90,7 @@ async function main(): Promise<void> {
     adapters: appAdapters(),
     mcp,
     liveUsage,
+    usedUpPlans: new UsedUpPlans(path.join(USER_ROOT, "data", "used-up-plans.json")),
     prices,
     benchmarks,
     modelLists,

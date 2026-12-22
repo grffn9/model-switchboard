@@ -1,11 +1,10 @@
-# Design: Patch bay
+# Design
 
-The dashboard looks like an instrument panel for routing prompts: a grey chassis, engraved mono labels, thin rules instead of shadows, and one orange signal for what matters right now. It is a dense tool for one developer, so it favours small, exact type and meters over cards and decoration.
+The dashboard is a calm, neutral workspace for routing prompts: white and cool grey surfaces, near-black actions, sentence-case labels, and one orange signal for what is live. It is a dense tool, so it favours small, exact type, hairline rules and meters over cards and decoration.
 
 ## References
 
-- [Teenage Engineering](https://teenage.engineering): the grey panels, square-cornered controls, and a single orange used only as a signal.
-- [Vercel's Geist](https://vercel.com/geist/introduction): hairline borders, no shadows, and tight, legible data rows.
+- [Vercel's Geist](https://vercel.com/geist/introduction): neutral surfaces, hairline borders, and tight, legible data rows.
 - [Linear](https://linear.app/method): restraint, and density without clutter.
 
 These are references for the design language only. Don't copy their logos, names, illustrations or copy.
@@ -17,15 +16,16 @@ These are references for the design language only. Don't copy their logos, names
 
 ## Rules for new UI
 
-- **Color.** Use the tokens, never a raw hex. Surfaces are neutral. `--accent` marks one thing per area: the primary button, the open session, the chosen route, a running session. `--good`, `--warning`, `--critical` and `--done` are for state only. Text on an `--accent` fill is `--accent-ink`; links and focus rings use `--accent-text`.
-- **Contrast.** Body text is at least 4.5:1 and control borders and meter fills at least 3:1 on every surface they sit on, in both themes. Check a new pairing before using it.
-- **Type.** Sans for reading and for controls. Mono for labels, identifiers (model, prompt and folder names), numbers and code. Section labels are `h2`/`h3`: mono, 11px, capitals, tracked, `--ink-muted`. Use the six sizes in the tokens and no others; build hierarchy from size, weight and color, not boxes.
+- **Color.** Use the tokens, never a raw hex. Surfaces and actions are neutral: `--primary` fills the one main button in an area, with `--primary-ink` text. `--accent` is a signal, never a button: the mark, the open tab, the chosen route, a running session. `--good`, `--warning`, `--critical` and `--done` are for state only. Links are `--ink` with an underline; focus rings use `--accent-text`.
+- **Contrast.** Body text is at least 4.5:1, and text field borders (`--line-strong`), state colors and meter fills at least 3:1, on every surface they sit on, in both themes. `--line-control` is lighter, for buttons and cards whose label already identifies them. Check a new pairing before using it.
+- **Type.** Sans for everything you read or press, in sentence case, with tabular figures for numbers. Mono only for code, commands, file paths and variable names. Section titles are `h2`/`h3`: 13px, semibold, `--ink`. Use the six sizes in the tokens and no others; build hierarchy from size, weight and color, not boxes or capitals.
 - **Space.** Use `--space-1` to `--space-7` (4px grid). Group with space and hairline rules (`--line`), not nested cards.
-- **Shape.** `--radius` (2px) for controls, `--radius-panel` (4px) for dialogs, code and message blocks. No pills, no large radii.
-- **Depth.** No shadows, except `--shadow-float` on things that float above the page: dialogs and menus.
-- **Buttons.** A plain `<button>` is primary (orange). Add `quiet` for secondary actions and `mini` for small inline actions in the rail. Every control needs hover, focus-visible, active and disabled states; the base rules give you these.
+- **Shape.** `--radius-small` (4px) for tags and inline code, `--radius` (6px) for controls, `--radius-panel` (10px) for the message box, dialogs, code and message blocks. No pills.
+- **Depth.** `--shadow-control`, barely visible, on buttons and the message box. `--shadow-float` only on things that float above the page: dialogs and menus.
+- **Buttons.** A plain `<button>` is primary, so use one per area. Add `quiet` for secondary actions and `mini` for small inline actions. Every control needs hover, focus-visible, active and disabled states; the base rules give you these.
 - **Status.** Lights are 8px: filled round for live or good, hollow ring for idle or off, square for failure, so shape carries the meaning as well as color. A running session pulses in `--accent`; a finished one you haven't opened is a steady `--done` blue, so the two never read as the same orange.
-- **Meters.** Show the real number beside every bar. Usage bars are segmented by a mask; the fill is still the exact value. Never show a guessed figure (see `AGENTS.md`).
+- **Meters.** Show the real number beside every bar, and make the fill the exact value. Never show a guessed figure (see `AGENTS.md`).
+- **Placement.** A setting sits with what it changes: routing controls are under the message they route. The rail has four tabs (Routing, Automation, Usage, System); put a new panel in one of those rather than adding a tab. Anything in a hidden tab that needs the user must mark its tab with `flag` from [`public/tabs.js`](public/tabs.js).
 - **States.** Lists and panels need an empty, loading and error state, written as a plain sentence in `--ink-muted`.
 - **Responsive.** Check every screen at phone width (the layout stacks below 900px) and keep touch targets at least 36px, 44px for primary controls, as the `pointer: coarse` rules do.
 - **Motion.** Only short fades (`--duration`) and the running-session pulse. Anything new must stop under `prefers-reduced-motion`.

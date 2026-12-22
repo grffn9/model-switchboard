@@ -7,6 +7,7 @@ import type { AutopilotView, BuildEntry } from "../src/autopilot.ts";
 import type { AppEntry } from "../src/orchestrator.ts";
 import { PAGE_HEADER } from "../src/reuse-tab.ts";
 import type { Session, StoredMessage } from "../src/sessions.ts";
+import type { SetupView } from "../src/setup.ts";
 import type { TokenSummary } from "../src/token-usage.ts";
 import type { Candidate, Decision } from "../src/types.ts";
 import {
@@ -58,6 +59,8 @@ function account(id: string, label: string): Status["accounts"][number] {
     liveRetryAt: null,
     plan: null,
     credits: "off",
+    stop: null,
+    planBackAt: null,
     costGaps: {},
   };
 }
@@ -588,6 +591,40 @@ test("the Codex card says when routing spends credits, showing only the balance 
   assert.doesNotMatch(off?.text ?? "", /spend credits/);
 });
 
+test("a Codex card says why the account is stopped while its usage can't be read", async (t) => {
+  const codex = {
+    ...account("unread", "ChatGPT (Codex)"),
+    liveSource: "codex" as const,
+    liveError: "OpenAI returned HTTP 500",
+    headroom: 0,
+  };
+  const page = await openDashboard(t, {
+    status: {
+      ...status,
+      accounts: [
+        { ...codex, stop: "unread" },
+        { ...codex, id: "spent", stop: "used-up", planBackAt: Date.now() + 3 * 60 * 60_000 },
+        { ...codex, id: "stale", stop: "stale" },
+      ],
+      backends: [
+        backend("sol", "Codex · GPT-6.2 Sol", "unread", []),
+        backend("luna", "Codex · GPT-6 Luna", "spent", []),
+        backend("terra", "Codex · GPT-6 Terra", "stale", []),
+      ],
+    },
+  });
+  const cards = page.all("#usage .account").map((card) => card.textContent ?? "");
+  // The used-up one is in the closed group, below the others.
+  const [unread, stale, spent] = cards;
+  assert.match(unread ?? "", /Usage not read/);
+  assert.match(unread ?? "", /No usage numbers from OpenAI: OpenAI returned HTTP 500\./);
+  assert.match(unread ?? "", /Not used until its usage is read: .* would spend credits/);
+  assert.match(stale ?? "", /Usage too old/);
+  assert.match(stale ?? "", /the last reading is over an hour old/);
+  assert.match(spent ?? "", /Limit reached/);
+  assert.match(spent ?? "", /plan was used up when last read, so it's not used until .* 3 h/);
+});
+
 test("a prompt routed to credits says so in its routing decision", async (t) => {
   const { page, run } = await openToSend(t);
   promptBox(page).value = "Sort a list";
@@ -944,6 +981,240 @@ test("the page marks its requests, and asks again a second after the server stop
   up = true;
   assert.equal(await after(1_000), 1);
   assert.equal(await after(2_999), 0, "back to every 3 seconds");
+});
+
+/** A page loaded from a server that then stops, and a way to start it with some page files. */
+async function openThenRestart(t: TestContext, routes: Record<string, () => unknown> = {}) {
+  let serves: string | null | undefined = "v1";
+  const page = await openDashboard(t, {
+    status,
+    pageVersion: "v1",
+    routes: {
+      "GET /api/sessions": () => {
+        if (serves === undefined) throw new TypeError("Failed to fetch");
+        return { sessions: [], pageVersion: serves };
+      },
+      "GET /api/apps/repos": () => ({ repos: [] }),
+      ...routes,
+    },
+  });
+  const poll = async () => {
+    mock.timers.tick(3_000);
+    await page.settled();
+  };
+  const reload = mock.method(page.window.location, "reload", () => {});
+  t.after(() => reload.mock.restore());
+  return {
+    page,
+    notice: page.get("#update"),
+    reloads: () => reload.mock.callCount(),
+    restart: async (version: string | null) => {
+      serves = undefined;
+      await poll();
+      serves = version;
+      await poll();
+    },
+  };
+}
+
+test("a restarted server with other page files offers a reload, which waits for a click", async (t) => {
+  const { page, notice, reloads, restart } = await openThenRestart(t);
+  assert.equal(notice.hidden, true, "nothing shows on a page that is up to date");
+
+  await restart("v2");
+  assert.equal(notice.hidden, false);
+  assert.match(notice.textContent ?? "", /updated/i);
+  assert.equal(reloads(), 0, "the page never reloads by itself");
+
+  page.get("#update-reload").click();
+  assert.equal(reloads(), 1);
+  assert.deepEqual(page.asked, [], "nothing would be lost, so nothing is asked");
+
+  await restart("v1");
+  assert.equal(notice.hidden, true, "it goes once the server has this page's files again");
+});
+
+test("a restart with the same page files, or ones the server can't vouch for, shows nothing", async (t) => {
+  const { notice, restart } = await openThenRestart(t);
+  await restart("v1");
+  assert.equal(notice.hidden, true);
+  await restart(null);
+  assert.equal(notice.hidden, true);
+});
+
+test("a reload that would lose a typed prompt or an attachment asks first", async (t) => {
+  const { page, reloads, restart } = await openThenRestart(t);
+  const prompt = page.get<HTMLTextAreaElement>("#prompt");
+  prompt.value = "Half a thought";
+  await restart("v2");
+  assert.equal(reloads(), 0);
+  page.get("#update-reload").click();
+  assert.equal(page.asked.length, 1);
+  assert.equal(reloads(), 0, "Cancel keeps the page");
+  assert.equal(prompt.value, "Half a thought");
+
+  prompt.value = "";
+  const attach = page.get<HTMLInputElement>("#attach");
+  Object.assign(attach, { files: [new File(["notes"], "notes.txt", { type: "text/plain" })] });
+  attach.dispatchEvent(new page.window.Event("change", { bubbles: true }) as unknown as Event);
+  await page.settled();
+  assert.equal(page.all("#files .file-chip").length, 1);
+  page.get("#update-reload").click();
+  assert.equal(page.asked.length, 2);
+  assert.equal(reloads(), 0);
+
+  page.confirmAnswer = true;
+  page.get("#update-reload").click();
+  assert.equal(reloads(), 1, "OK reloads");
+});
+
+test("a reload that would lose text typed on an epic's page asks first", async (t) => {
+  const { page, reloads, restart } = await openThenRestart(t);
+  page.get("#new-epic").click();
+  page.get<HTMLTextAreaElement>("#epic textarea.epic-charter").value = "# Trips";
+  await restart("v2");
+  page.get("#update-reload").click();
+  assert.equal(page.asked.length, 1);
+  assert.equal(reloads(), 0);
+});
+
+test("a reload that would lose an answer typed in the Apps panel or on an app's page asks first", async (t) => {
+  const laidOut = makeApp("trips", "Trips", "");
+  const plain = makeApp("costs", "Costs", "");
+  assert.ok(plain.questions[0]);
+  plain.questions[0].advice = null;
+  const { page, reloads, restart } = await openThenRestart(t, {
+    "GET /api/apps": () => ({ folder: "/apps", apps: [laidOut, plain] }),
+    "GET /api/apps/trips/charter": () => ({ charter: "# Trips" }),
+    "POST /api/apps/costs/answer": () => ({ folder: "/apps", apps: [laidOut] }),
+  });
+  page.get('#apps [aria-label="Open Trips"]').click();
+  await page.settled();
+  await restart("v2");
+  const reload = page.get("#update-reload");
+  reload.click();
+  assert.deepEqual(page.asked, [], "empty answer boxes hold nothing to lose");
+  assert.equal(reloads(), 1);
+
+  const onPage = page.get<HTMLTextAreaElement>("#epic textarea.app-answer");
+  onPage.value = "Euros, but show both";
+  reload.click();
+  assert.equal(page.asked.length, 1);
+  assert.equal(reloads(), 1, "Cancel keeps the page");
+  onPage.value = "";
+
+  const inPanel = page.get<HTMLTextAreaElement>("#apps textarea.app-answer");
+  inPanel.value = "One currency";
+  reload.click();
+  assert.equal(page.asked.length, 2);
+  assert.equal(reloads(), 1);
+
+  page.get("#apps .app-question button[type=submit]").click();
+  await page.settled();
+  assert.deepEqual(page.posted("/api/apps/costs/answer"), [
+    { question: "costs-q", answer: "One currency" },
+  ]);
+  reload.click();
+  assert.equal(page.asked.length, 2, "an answer that was sent isn't lost");
+  assert.equal(reloads(), 2);
+});
+
+/** Setup with a key and a sign-in folder to fill in, and instructions already saved. */
+const SETUP_FILLED: SetupView = {
+  complete: true,
+  instructions: "Be brief.\r\nUse metric units.",
+  envFile: ".env",
+  providers: [
+    {
+      account: "claude",
+      label: "Claude",
+      kind: "api",
+      linked: false,
+      reason: null,
+      models: 1,
+      ready: 0,
+      keys: [{ name: "ANTHROPIC_API_KEY", set: true, source: "file", url: null }],
+      folders: [{ name: "CLAUDE_CONFIG_DIR", value: "/home/me/.claude", signIn: "claude" }],
+      cli: null,
+      signIn: null,
+      catalog: null,
+      connect: [],
+    },
+  ],
+  mcpServers: [],
+  foundServers: [],
+};
+
+test("a reload doesn't ask about Setup fields that only hold what the server filled in", async (t) => {
+  const { page, reloads, restart } = await openThenRestart(t, {
+    "GET /api/setup": () => SETUP_FILLED,
+  });
+  page.get("#open-setup").click();
+  await page.settled();
+  page.get("#mcp-env-add").click();
+  assert.equal(
+    page.get<HTMLInputElement>("#setup-folder-CLAUDE_CONFIG_DIR").value,
+    "/home/me/.claude",
+  );
+  assert.match(page.get<HTMLTextAreaElement>("#setup-instructions").value, /Be brief/);
+  await restart("v2");
+  page.get("#update-reload").click();
+  assert.deepEqual(page.asked, []);
+  assert.equal(reloads(), 1);
+});
+
+test("a reload that would lose text typed in any Setup field asks first", async (t) => {
+  const { page, reloads, restart } = await openThenRestart(t, {
+    "GET /api/setup": () => SETUP_FILLED,
+  });
+  page.get("#open-setup").click();
+  await page.settled();
+  page.get("#mcp-env-add").click();
+  await restart("v2");
+  const fields = [
+    "#setup-instructions",
+    "#setup-key-ANTHROPIC_API_KEY",
+    "#setup-folder-CLAUDE_CONFIG_DIR",
+    "#mcp-name",
+    "#mcp-location",
+    "#mcp-args",
+    '[aria-label="Variable 1 name"]',
+    '[aria-label="Variable 1 value"]',
+  ];
+  for (const [index, selector] of fields.entries()) {
+    const field = page.get<HTMLInputElement | HTMLTextAreaElement>(selector);
+    const filled = field.value;
+    field.value = "typed";
+    page.get("#update-reload").click();
+    assert.equal(page.asked.length, index + 1, `${selector} is asked about`);
+    field.value = filled;
+  }
+  // Clearing what was saved is a change too.
+  page.get<HTMLTextAreaElement>("#setup-instructions").value = "";
+  page.get("#update-reload").click();
+  assert.equal(page.asked.length, fields.length + 1);
+  assert.equal(reloads(), 0);
+});
+
+test("a reload doesn't ask about Setup once it's saved", async (t) => {
+  let saved = SETUP_FILLED;
+  const { page, reloads, restart } = await openThenRestart(t, {
+    "GET /api/setup": () => saved,
+    "POST /api/setup/env": () => saved,
+    "POST /api/setup/complete": () => (saved = { ...SETUP_FILLED, instructions: "Use French." }),
+  });
+  page.get("#open-setup").click();
+  await page.settled();
+  page.get<HTMLInputElement>("#setup-key-ANTHROPIC_API_KEY").value = "typed";
+  page.get(".provider-field button[type=submit]", page.all(".provider-field")[0]).click();
+  await page.settled();
+  page.get<HTMLTextAreaElement>("#setup-instructions").value = "Use French.";
+  page.get("#setup-finish").click();
+  await page.settled();
+  await restart("v2");
+  page.get("#update-reload").click();
+  assert.deepEqual(page.asked, []);
+  assert.equal(reloads(), 1);
 });
 
 test("an app's note that only repeats a question shown without options is left out, in the rail and on its page", async (t) => {
