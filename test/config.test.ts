@@ -342,6 +342,7 @@ test("Copilot backends offer the effort levels GitHub's catalog lists, and none 
  * https://developers.openai.com/api/docs/models.
  */
 const OPENAI_API_EFFORTS: Record<string, string[]> = {
+  "gpt-6.3-astra": ["low", "medium", "high", "xhigh", "max"],
   "gpt-6.2-sol": ["low", "medium", "high", "xhigh", "max"],
   // Not confirmed: the docs say only that it turns down none, so this is what was here before.
   "gpt-6.2-astra": ["low", "medium", "high", "xhigh"],

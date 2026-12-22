@@ -199,9 +199,6 @@ templates:
   gpt-none-efforts: &gpt-none-efforts [none, low, medium, high, xhigh, max]
   # Not confirmed there: OpenAI's docs say only that GPT-6.2 Astra turns down none.
   gpt-6-2-astra-efforts: &gpt-6-2-astra-efforts [low, medium, high, xhigh]
-  # What OpenAI's reasoning guide gives for GPT-6.3 Astra on Chat Completions, which the openai
-  # adapter calls. Only Codex offers the model here, at Codex's own levels.
-  gpt-6-3-astra-efforts: &gpt-6-3-astra-efforts [low, medium, high, xhigh]
   # GPT models on Copilot: supportedReasoningEfforts in GitHub's model catalog for the signed-in
   # account, read 2026-12-18 (see the Copilot backends).
   copilot-efforts: &copilot-efforts [low, medium, high, xhigh, max]
@@ -376,7 +373,7 @@ templates:
   # 57 tokens a second at xhigh against GPT-6.2 Astra's 50 and GPT-6.2 Sol's 62 (2026-12-18).
   gpt-6-3-astra: &gpt-6-3-astra
     model: gpt-6.3-astra
-    efforts: *gpt-6-3-astra-efforts
+    efforts: *gpt-efforts
     speed: 6
     skills: &gpt-6-3-astra-skills { chat: 9, code: 10, reasoning: 10, writing: 9, summarize: 9 }
   # "Fast, go-to model for coding and everyday work." $2 / $10.
@@ -1004,11 +1001,11 @@ backends:
   # longContextPrice applies to all of the request's tokens. Each takes image input (its model
   # page on OpenAI's API docs, checked 2026-12-21), sent as an image_url part, and is scored for
   # vision as on Codex where Codex has it.
-  # GPT-6.3 Astra's effort levels are the ones its model page lists (2026-12-21).
+  # Effort levels are the ones each model's page lists. For GPT-6.3 Astra, OpenAI's reasoning guide
+  # says Chat Completions, which the openai adapter calls, may turn down max (2026-12-21).
   - <<: [*openai-api, *gpt-6-3-astra]
     id: openai-gpt-6.3-astra
     label: OpenAI API · GPT-6.3 Astra
-    efforts: [low, medium, high, xhigh, max]
     price: { input: 8, output: 40 }
     longContextPrice: { above: 272000, input: 16, output: 60 }
     skills: { <<: *gpt-6-3-astra-skills, vision: 9 }
