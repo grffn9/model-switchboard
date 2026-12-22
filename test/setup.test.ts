@@ -380,7 +380,7 @@ test("a server found in another app is added by id alone, and nothing starts bef
   assert.equal(now.source, "setup");
   assert.deepEqual(names(added.data), ["asks"]);
   assert.deepEqual(new SettingsStore(path.join(folder, "settings.json")).get().mcpServers, [
-    { name: "From-App", ...entry },
+    { name: "From-App", ...entry, cwd: path.dirname(file) },
   ]);
 
   const removed = await call("DELETE", "/api/setup/mcp/From-App");
