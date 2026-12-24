@@ -178,8 +178,11 @@ accounts:
 # price: USD per million tokens, used for budgets. Check these against your provider's pricing.
 #   Routing reads every model's list price from OpenRouter's model list; price fills in for
 #   models that list doesn't have.
+# cachedInputPrice: what input read from the provider's prompt cache costs, where it charges less
+#   and reports those tokens. Without it, cached input costs the same as the rest.
 # longContextPrice: what a request costs when its input is over `above` tokens, for all its input
 #   and output, where the provider charges more for long ones. Without it, price always applies.
+#   Its optional cachedInput is the cached-input price of those requests.
 # efforts: the reasoning effort levels the model accepts (none, minimal, low, medium, high, xhigh,
 #   max). Auto routing picks one from the prompt's complexity and your priority; the Effort menu
 #   picks one yourself. Leave it out for models with no effort setting. A model id with {effort}
@@ -1003,78 +1006,89 @@ backends:
   #   skills: { chat: 5, code: 5, reasoning: 5, writing: 5, summarize: 5 }
 
   # OpenAI API: the current GPT-6 and GPT-5.6 models, at the prices on OpenAI's pricing page
-  # (https://developers.openai.com/api/docs/pricing, checked 2026-12-21: Standard rates).
-  # price is for requests with up to 272,000 input tokens, cached ones included; above that,
-  # longContextPrice applies to all of the request's tokens. Each takes image input (its model
-  # page on OpenAI's API docs, checked 2026-12-21), sent as an image_url part, and is scored for
-  # vision as on Codex where Codex has it.
+  # (https://developers.openai.com/api/docs/pricing, checked 2026-12-24: Standard rates).
+  # price and cachedInputPrice are for requests with up to 272,000 input tokens, cached ones
+  # included; above that, longContextPrice applies to all of the request's tokens. Each takes image
+  # input (its model page on OpenAI's API docs, checked 2026-12-21), sent as an image_url part, and
+  # is scored for vision as on Codex where Codex has it.
   # Effort levels are the ones each model's page lists. For GPT-6.3 Astra, OpenAI's reasoning guide
   # says Chat Completions, which the openai adapter calls, may turn down max (2026-12-21).
   - <<: [*openai-api, *gpt-6-3-astra]
     id: openai-gpt-6.3-astra
     label: OpenAI API · GPT-6.3 Astra
     price: { input: 8, output: 40 }
-    longContextPrice: { above: 272000, input: 16, output: 60 }
+    cachedInputPrice: 0.4
+    longContextPrice: { above: 272000, input: 16, cachedInput: 0.8, output: 60 }
     skills: { <<: *gpt-6-3-astra-skills, vision: 9 }
   - <<: [*openai-api, *gpt-6-2-sol]
     id: openai-gpt-6.2-sol
     label: OpenAI API · GPT-6.2 Sol
     price: { input: 2, output: 10 }
-    longContextPrice: { above: 272000, input: 4, output: 15 }
+    cachedInputPrice: 0.1
+    longContextPrice: { above: 272000, input: 4, cachedInput: 0.2, output: 15 }
     skills: { <<: *gpt-6-2-sol-skills, vision: 8 }
   - <<: [*openai-api, *gpt-6-2-astra]
     id: openai-gpt-6.2-astra
     label: OpenAI API · GPT-6.2 Astra
     price: { input: 8, output: 40 }
-    longContextPrice: { above: 272000, input: 16, output: 60 }
+    cachedInputPrice: 0.4
+    longContextPrice: { above: 272000, input: 16, cachedInput: 0.8, output: 60 }
     skills: { <<: *gpt-6-2-astra-skills, vision: 9 }
   - <<: [*openai-api, *gpt-6-1-sol]
     id: openai-gpt-6.1-sol
     label: OpenAI API · GPT-6.1 Sol
     price: { input: 2, output: 10 }
-    longContextPrice: { above: 272000, input: 4, output: 15 }
+    cachedInputPrice: 0.1
+    longContextPrice: { above: 272000, input: 4, cachedInput: 0.2, output: 15 }
     skills: { <<: *gpt-6-1-sol-skills, vision: 8 }
   - <<: [*openai-api, *gpt-6-1-terra]
     id: openai-gpt-6.1-terra
     label: OpenAI API · GPT-6.1 Terra
     price: { input: 1, output: 5 }
-    longContextPrice: { above: 272000, input: 2, output: 7.5 }
+    cachedInputPrice: 0.05
+    longContextPrice: { above: 272000, input: 2, cachedInput: 0.1, output: 7.5 }
     skills: { <<: *gpt-6-1-terra-skills, vision: 9 }
   - <<: [*openai-api, *gpt-6-sol]
     id: openai-gpt-6-sol
     label: OpenAI API · GPT-6 Sol
     price: { input: 2, output: 10 }
-    longContextPrice: { above: 272000, input: 4, output: 15 }
+    cachedInputPrice: 0.2
+    longContextPrice: { above: 272000, input: 4, cachedInput: 0.4, output: 15 }
     skills: { <<: *gpt-6-sol-skills, vision: 7 }
   - <<: [*openai-api, *gpt-6-astra]
     id: openai-gpt-6-astra
     label: OpenAI API · GPT-6 Astra
     price: { input: 10, output: 50 }
-    longContextPrice: { above: 272000, input: 20, output: 75 }
+    cachedInputPrice: 1
+    longContextPrice: { above: 272000, input: 20, cachedInput: 2, output: 75 }
     skills: { <<: *gpt-6-astra-skills, vision: 8 }
   - <<: [*openai-api, *gpt-6-luna]
     id: openai-gpt-6-luna
     label: OpenAI API · GPT-6 Luna
     price: { input: 0.1, output: 0.5 }
-    longContextPrice: { above: 272000, input: 0.2, output: 0.75 }
+    cachedInputPrice: 0.01
+    longContextPrice: { above: 272000, input: 0.2, cachedInput: 0.02, output: 0.75 }
     skills: { <<: *gpt-6-luna-skills, vision: 6 }
   - <<: [*openai-api, *gpt-5-6-sol]
     id: openai-gpt-5.6-sol
     label: OpenAI API · GPT-5.6 Sol
     price: { input: 5, output: 30 }
-    longContextPrice: { above: 272000, input: 10, output: 45 }
+    cachedInputPrice: 0.5
+    longContextPrice: { above: 272000, input: 10, cachedInput: 1, output: 45 }
     skills: { <<: *gpt-5-6-sol-skills, vision: 7 }
   - <<: [*openai-api, *gpt-5-6-terra]
     id: openai-gpt-5.6-terra
     label: OpenAI API · GPT-5.6 Terra
     price: { input: 2, output: 12 }
-    longContextPrice: { above: 272000, input: 4, output: 18 }
+    cachedInputPrice: 0.2
+    longContextPrice: { above: 272000, input: 4, cachedInput: 0.4, output: 18 }
     skills: { <<: *gpt-5-6-terra-skills, vision: 7 }
   - <<: [*openai-api, *gpt-5-6-luna]
     id: openai-gpt-5.6-luna
     label: OpenAI API · GPT-5.6 Luna
     price: { input: 0.2, output: 1.2 }
-    longContextPrice: { above: 272000, input: 0.4, output: 1.8 }
+    cachedInputPrice: 0.02
+    longContextPrice: { above: 272000, input: 0.4, cachedInput: 0.04, output: 1.8 }
     skills: { <<: *gpt-5-6-luna-skills, vision: 6 }
 
   # xAI: Grok 4.7. price is for prompts under 200,000 tokens; one that reaches 200,000 costs

@@ -1,4 +1,4 @@
-import type { CallRecord, UsageLedger } from "model-backends";
+import type { CallRecord, TokenUsage, UsageLedger } from "model-backends";
 import type { Account, FailureKind, RoutedBackend } from "./types.ts";
 
 /** Failures that stop a call already running, which the provider may still bill. */
@@ -18,14 +18,26 @@ export function isBilled(backend: RoutedBackend, account: Account): boolean {
   return backend.fromProvider === true && account.kind === "api";
 }
 
-/** What a call costs in USD: at the long-context rates for all its tokens if its input is long. */
+/**
+ * What a call costs in USD: at the long-context rates for all its tokens if its input is long.
+ * Cached input, which is part of the input, costs its own rate where the backend states one for
+ * that size of request, and the full input rate where it doesn't.
+ */
 export function callCost(
-  { price, longContextPrice }: RoutedBackend,
-  usage: { inputTokens: number; outputTokens: number },
+  { price, cachedInputPrice, longContextPrice }: RoutedBackend,
+  usage: TokenUsage,
 ): number {
   const rates =
-    longContextPrice && usage.inputTokens > longContextPrice.above ? longContextPrice : price;
-  return (usage.inputTokens * rates.input + usage.outputTokens * rates.output) / 1_000_000;
+    longContextPrice && usage.inputTokens > longContextPrice.above
+      ? longContextPrice
+      : { ...price, cachedInput: cachedInputPrice };
+  const cached = Math.min(usage.cachedInputTokens ?? 0, usage.inputTokens);
+  // Without a rate of its own, cached input is left in the full-price input.
+  const [fullPrice, cachedCost] =
+    rates.cachedInput === undefined
+      ? [usage.inputTokens, 0]
+      : [usage.inputTokens - cached, cached * rates.cachedInput];
+  return (fullPrice * rates.input + cachedCost + usage.outputTokens * rates.output) / 1_000_000;
 }
 
 /** What is missing from a billed call's recorded cost, or null when all of it is known. */
