@@ -1528,7 +1528,17 @@ function showSessionPage(id) {
   return openSession(id);
 }
 
+/** How many session loads have started, so an answer to an earlier one can be told apart. */
+let loads = 0;
+
+/**
+ * Loads a session and shows it. When that fails, a session already open stays open, for a later
+ * refresh to pick up; one that never loaded gives way to a new chat.
+ */
 async function openSession(id) {
+  const load = ++loads;
+  // You may have opened something else, or this session again, by the time the answer comes.
+  const left = () => state.activeId !== id || load !== loads;
   stopFollowing();
   state.activeId = id;
   // A session reloading by itself stays behind an open epic.
@@ -1536,9 +1546,10 @@ async function openSession(id) {
   renderSessions();
   try {
     const session = await api(`/api/sessions/${id}`);
-    if (state.activeId === id) showSession(session);
+    if (!left()) showSession(session);
   } catch (error) {
-    newSession();
+    if (left()) return;
+    if (state.session?.id !== id) newSession();
     showStatusError(error);
   }
 }
@@ -1570,6 +1581,8 @@ async function send() {
     if (!state.activeId) {
       const session = await api("/api/sessions", { folder: state.activeFolder });
       state.activeId = session.id;
+      // Open from here on, so it stays open if loading it after the prompt is sent fails.
+      state.session = session;
       setAddress(session.id);
     }
     // Sent only while the library prompt is still in the composer unchanged.
