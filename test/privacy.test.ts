@@ -37,6 +37,7 @@ test("flags credentials pasted from .env files, JSON, YAML and code", () => {
     "DB_PASSWORD=string1!",
     "DB_PASSWORD=${UNSET:-fakevalue1}",
     "DB_PASSWORD==fakevalue1",
+    "DB_PASSWORD=fakevalue1:",
   ];
   for (const text of pasted) assert.deepEqual(detectSensitive(text), ["password"], text);
 });
@@ -55,6 +56,8 @@ test("leaves text and code that only mention a password alone", () => {
     "type Login = { password?: string; clientSecret: string | null }",
     "def login(password: str, secret: Optional[str] = None):",
     '{"password": null, "secret": "", "api_key": {"type": "string"}}',
+    '{"db":{"password":""}}',
+    '{"db":{"password":"ab"}}',
     "properties:\n  password:\n    type: string",
     "DB_PASSWORD=\nDB_HOST=localhost",
     "DB_PASSWORD=${DB_PASSWORD}",

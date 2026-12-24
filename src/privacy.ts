@@ -22,7 +22,7 @@ const ASSIGNMENT = new RegExp(
     /\\?["'`]?\]?/,
     /(?:\s*:\s*str(?:ing)?(?=\s*=))?/,
     /\s*(?::=?|=)(?!(?:==?|>)[\s"'`])(?:(?<=:)\s*|[^\S\r\n]*)/,
-    /(?=(?:\\?(["'`]))?([^\r\n]{4,200}))/,
+    /(?=(?:\\?(["'`]))?([^\r\n]{1,200}))/,
   ]
     .map((part) => part.source)
     .join(""),
@@ -50,8 +50,8 @@ function isCredential(quote: string | undefined, rest: string): boolean {
     return value.length >= 4 && !PLACEHOLDER.test(value);
   }
   const value = rest.split(/\s/, 1)[0]!;
-  // A word ending in a colon is the next key, as in YAML.
-  if (value.length < 4 || value.endsWith(":") || PLACEHOLDER.test(value)) return false;
+  // A plain word ending in a colon is the next key, as in YAML.
+  if (value.length < 4 || /^[a-z_]+:$/i.test(value) || PLACEHOLDER.test(value)) return false;
   const bare = value.replace(/[;,)\]}]{1,200}$/, "");
   if (PLACEHOLDER.test(bare)) return false;
   return !PLAIN_WORD.test(value) && !CODE.some((pattern) => pattern.test(bare));
