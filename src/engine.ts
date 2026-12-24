@@ -1202,15 +1202,27 @@ export class Engine {
     if (!spent.length) return;
     const fallback = this.now() + this.rateLimitWait(backend, failure);
     const until = Math.max(...spent.map((limit) => limit.resetsAt ?? fallback));
-    const current = this.deps.ledger.headroom(account, this.now()).cooldownUntil;
-    if (current !== null && current >= until) return;
     const reason =
       spent.length > 1
         ? "5-hour and weekly usage limits reached"
         : spent[0]?.window === "5h"
           ? "5-hour usage limit reached"
           : "Weekly usage limit reached";
+    this.extendCooldown(account, until, reason);
+  }
+
+  /** Pauses an account after a failure, unless it's already paused for at least as long. */
+  private extendCooldown(account: Account, until: number, reason: string): void {
+    const current = this.deps.ledger.headroom(account, this.now()).cooldownUntil;
+    if (current !== null && current >= until) return;
     this.deps.ledger.setCooldown(account.id, until, reason);
+  }
+
+  /** Pauses one model after a failure, unless it's already paused for at least as long. */
+  private extendModelCooldown(backendId: string, until: number, reason: string): void {
+    const current = this.deps.ledger.modelCooldown(backendId, this.now());
+    if (current && current.until >= until) return;
+    this.deps.ledger.setModelCooldown(backendId, until, reason);
   }
 
   /** How long a limit error pauses a backend when the provider doesn't say. */
@@ -1305,24 +1317,20 @@ export class Engine {
         // Claude keeps a weekly limit per model family, so the account's other models carry on.
         for (const other of this.byId.values()) {
           if (other.account === backend.account && familyCovers(family, other.model)) {
-            this.deps.ledger.setModelCooldown(other.id, until, `Usage limit for ${family} reached`);
+            this.extendModelCooldown(other.id, until, `Usage limit for ${family} reached`);
           }
         }
       } else if (limitedModel) {
-        this.deps.ledger.setModelCooldown(
-          backend.id,
-          until,
-          `Usage limit for ${limitedModel} reached`,
-        );
+        this.extendModelCooldown(backend.id, until, `Usage limit for ${limitedModel} reached`);
       } else if (this.account(backend).limitScope === "model") {
         // Some providers keep a quota per model, so their other models stay routable.
-        this.deps.ledger.setModelCooldown(backend.id, until, "Provider limit reached");
+        this.extendModelCooldown(backend.id, until, "Provider limit reached");
       } else {
-        this.deps.ledger.setCooldown(backend.account, until, "Provider limit reached");
+        this.extendCooldown(this.account(backend), until, "Provider limit reached");
       }
     } else if (failure.kind === "auth") {
-      this.deps.ledger.setCooldown(
-        backend.account,
+      this.extendCooldown(
+        this.account(backend),
         this.now() + AUTH_COOLDOWN_MS,
         "Sign-in or API key rejected",
       );
