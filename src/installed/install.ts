@@ -13,6 +13,7 @@ import {
 import { spawnSync } from "node:child_process";
 import os from "node:os";
 import path from "node:path";
+import { isLocked, renameOnceFree } from "./rename.ts";
 import {
   installPaths,
   LAUNCH_AGENT,
@@ -38,9 +39,6 @@ type Env = Record<string, string | undefined>;
 
 const SOURCE = path.resolve(import.meta.dirname, "..", "..");
 const NAME = "Model Switchboard";
-/** How long to wait for a program's file that something else has open. */
-const LOCKED_MS = 2_000;
-const LOCKED_RETRY_MS = 20;
 
 /** Where it goes when no folder is given: the place each system keeps one user's app data. */
 export function defaultRoot(
@@ -115,29 +113,6 @@ function renameOver(from: string, to: string): void {
       renameOnceFree(old, to);
       throw again;
     }
-  }
-}
-
-/**
- * Whether Windows refused to rename a file because it's running or another program has it open, as
- * a virus scanner does for a moment with a new one.
- */
-function isLocked(error: unknown): boolean {
-  const { code } = error as NodeJS.ErrnoException;
-  return process.platform === "win32" && ["EPERM", "EACCES", "EBUSY"].includes(code ?? "");
-}
-
-/** Renames a file, again while it's locked. Throws what still fails after LOCKED_MS. */
-function renameOnceFree(from: string, to: string): void {
-  const since = performance.now();
-  for (;;) {
-    try {
-      return renameSync(from, to);
-    } catch (error) {
-      if (!isLocked(error) || performance.now() - since > LOCKED_MS) throw error;
-    }
-    // Sleeps without giving way, since nothing else runs during an install.
-    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, LOCKED_RETRY_MS);
   }
 }
 
@@ -244,7 +219,7 @@ export function placeFiles(root: string, source: string = SOURCE): string {
     rmSync(partial, { recursive: true, force: true });
     cpSync(source, partial, { recursive: true });
     rmSync(folder, { recursive: true, force: true });
-    renameSync(partial, folder);
+    renameOnceFree(partial, folder);
   }
   replaceProgram(path.join(folder, nodeName()), paths.node);
   copyFileSync(path.join(folder, "src", "installed", "supervisor.ts"), paths.supervisor);
