@@ -214,7 +214,7 @@ test("the added API providers use their official prices, their own keys and no g
 
 /**
  * USD per million tokens for OpenAI requests above 272,000 input tokens: the Standard long
- * context rates on https://developers.openai.com/api/docs/pricing, read 2026-12-21.
+ * context rates on https://developers.openai.com/api/docs/pricing, read 2026-12-24.
  */
 const OPENAI_LONG_CONTEXT_PRICES: Record<string, { input: number; output: number }> = {
   "gpt-6.3-astra": { input: 16, output: 60 },
@@ -230,6 +230,31 @@ const OPENAI_LONG_CONTEXT_PRICES: Record<string, { input: number; output: number
   "gpt-5.6-luna": { input: 0.4, output: 1.8 },
 };
 
+/** The Standard cached-input rates on the same page, read 2026-12-24, for short and long requests. */
+const OPENAI_CACHED_INPUT_PRICES: Record<string, { short: number; long: number }> = {
+  "gpt-6.3-astra": { short: 0.4, long: 0.8 },
+  "gpt-6.2-sol": { short: 0.1, long: 0.2 },
+  "gpt-6.2-astra": { short: 0.4, long: 0.8 },
+  "gpt-6.1-sol": { short: 0.1, long: 0.2 },
+  "gpt-6.1-terra": { short: 0.05, long: 0.1 },
+  "gpt-6-sol": { short: 0.2, long: 0.4 },
+  "gpt-6-astra": { short: 1, long: 2 },
+  "gpt-6-luna": { short: 0.01, long: 0.02 },
+  "gpt-5.6-sol": { short: 0.5, long: 1 },
+  "gpt-5.6-terra": { short: 0.2, long: 0.4 },
+  "gpt-5.6-luna": { short: 0.02, long: 0.04 },
+};
+
+test("OpenAI API models state OpenAI's cached-input rates", () => {
+  const stated = parseConfig(shipped, {})
+    .backends.filter((backend) => backend.account === "openai-api")
+    .map(({ model, cachedInputPrice, longContextPrice }) => [
+      model,
+      { short: cachedInputPrice, long: longContextPrice?.cachedInput },
+    ]);
+  assert.deepEqual(Object.fromEntries(stated), OPENAI_CACHED_INPUT_PRICES);
+});
+
 test("OpenAI API models state OpenAI's long-context rates, above 272,000 input tokens", () => {
   const backends = parseConfig(shipped, {}).backends.filter(
     (backend) => backend.account === "openai-api",
@@ -238,7 +263,11 @@ test("OpenAI API models state OpenAI's long-context rates, above 272,000 input t
   for (const { id, model, longContextPrice } of backends) {
     assert.deepEqual(
       longContextPrice,
-      { above: 272_000, ...OPENAI_LONG_CONTEXT_PRICES[model] },
+      {
+        above: 272_000,
+        ...OPENAI_LONG_CONTEXT_PRICES[model],
+        cachedInput: OPENAI_CACHED_INPUT_PRICES[model]?.long,
+      },
       id,
     );
   }
@@ -265,6 +294,28 @@ test("outside OpenAI, only the models with a published long-context rate state o
   assert.deepEqual(Object.fromEntries(stated), OTHER_LONG_CONTEXT_PRICES);
 });
 
+test("a backend can state a cached-input price", () => {
+  const read = (line: string) =>
+    parseConfig(
+      `
+accounts: { a: { label: A } }
+backends:
+  - { id: b, account: a, adapter: agy, model: m, skills: { chat: 5 }${line} }
+`,
+      {},
+    ).backends[0];
+  assert.equal(read(", cachedInputPrice: 0.1")?.cachedInputPrice, 0.1);
+  assert.equal(read(", cachedInputPrice: 0")?.cachedInputPrice, 0);
+  assert.equal("cachedInputPrice" in (read("") ?? {}), false);
+  for (const value of ["-1", "lots", "null"]) {
+    assert.throws(
+      () => read(`, cachedInputPrice: ${value}`),
+      /backend b\.cachedInputPrice must be a price of 0 or more/,
+      value,
+    );
+  }
+});
+
 test("a backend can state a long-context price, complete or not at all", () => {
   const read = (longContextPrice: string) =>
     parseConfig(
@@ -288,6 +339,11 @@ ${longContextPrice}
     input: 2,
     output: 3,
   });
+  assert.equal(
+    read("    longContextPrice: { above: 1000, input: 2, cachedInput: 0.1, output: 3 }")
+      ?.cachedInput,
+    0.1,
+  );
   assert.equal(read(""), undefined);
   for (const [value, field] of [
     ["{ input: 2, output: 3 }", "above"],
@@ -295,6 +351,7 @@ ${longContextPrice}
     ["{ above: 1000, output: 3 }", "input"],
     ["{ above: 1000, input: 2, output: -1 }", "output"],
     ["{ above: 1000, input: 2, output: lots }", "output"],
+    ["{ above: 1000, input: 2, cachedInput: -1, output: 3 }", "cachedInput"],
   ]) {
     assert.throws(
       () => read(`    longContextPrice: ${value}`),

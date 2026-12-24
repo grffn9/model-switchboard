@@ -88,19 +88,30 @@ function parseSkills(value: unknown, where: string): Partial<Record<Task, number
   return skills;
 }
 
-/** Every field is required, since a missing rate would silently cost long requests at $0. */
+function parseRate(value: unknown, where: string): number {
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
+    throw new ConfigError(`${where} must be a price of 0 or more`);
+  }
+  return value;
+}
+
+/**
+ * Every field but cachedInput is required, since a missing rate would silently cost long requests
+ * at $0. Without cachedInput, cached input costs the same as the rest.
+ */
 function parseLongContextPrice(value: unknown, where: string): LongContextPrice {
-  const { above, input, output } = asRecord(value, where);
+  const { above, input, cachedInput, output } = asRecord(value, where);
   if (typeof above !== "number" || !Number.isInteger(above) || above <= 0) {
     throw new ConfigError(`${where}.above must be a whole number of tokens above 0`);
   }
-  const rate = (price: unknown, field: string): number => {
-    if (typeof price !== "number" || !Number.isFinite(price) || price < 0) {
-      throw new ConfigError(`${where}.${field} must be a price of 0 or more`);
-    }
-    return price;
+  return {
+    above,
+    input: parseRate(input, `${where}.input`),
+    ...(cachedInput !== undefined && {
+      cachedInput: parseRate(cachedInput, `${where}.cachedInput`),
+    }),
+    output: parseRate(output, `${where}.output`),
   };
-  return { above, input: rate(input, "input"), output: rate(output, "output") };
 }
 
 /** Adds the router's scores, which model-backends leaves in each backend's extras. */
@@ -123,6 +134,9 @@ function routed(backend: Backend, extras: Raw): RoutedBackend {
     speed: Number(extras.speed ?? 5),
     bias: Number(extras.bias ?? 0),
     requestWeight: Number(extras.requestWeight ?? 1),
+    ...(extras.cachedInputPrice !== undefined && {
+      cachedInputPrice: parseRate(extras.cachedInputPrice, `${where}.cachedInputPrice`),
+    }),
     ...(extras.longContextPrice !== undefined && {
       longContextPrice: parseLongContextPrice(extras.longContextPrice, `${where}.longContextPrice`),
     }),

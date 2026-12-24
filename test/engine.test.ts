@@ -927,6 +927,44 @@ test("a call above the long-context size costs the long-context rates for all it
   assert.equal(await costOf(1_000_000, { longContextPrice: undefined }), 12);
 });
 
+test("cached input costs the cached-input price, and the full price when none is stated", async () => {
+  const costOf = async (
+    inputTokens: number,
+    cachedInputTokens: number | undefined,
+    overrides: Partial<RoutedBackend> = {},
+  ) => {
+    const backend = makeBackend({
+      id: "paid",
+      skills: { chat: 8 },
+      price: { input: 8, output: 40 },
+      cachedInputPrice: 0.5,
+      longContextPrice: { above: 272_000, input: 16, cachedInput: 1, output: 60 },
+      ...overrides,
+    });
+    const { engine, ledger } = setup(makeConfig([backend]), {
+      paid: async function* () {
+        yield { type: "text", text: "hi" };
+        yield { type: "usage", inputTokens, cachedInputTokens, outputTokens: 100_000 };
+      },
+    });
+    const events = await collect(engine, ask("hello"));
+    assert.equal(ledger.recent(1)[0]?.usd, eventOf(events, "done")?.usd);
+    return eventOf(events, "done")?.usd;
+  };
+  // Cached tokens are part of the input: 0.05 × $8 + 0.2 × $0.50 + 0.1 × $40.
+  assert.equal(await costOf(250_000, 200_000), 4.5);
+  // They count toward the long-context size too: 0.1 × $16 + 0.2 × $1 + 0.1 × $60.
+  assert.equal(await costOf(300_000, 200_000), 7.8);
+  // None reported, so all of it is at the full price: 0.25 × $8 + 0.1 × $40.
+  assert.equal(await costOf(250_000, undefined), 6);
+  // No cached price stated for that size: every token costs what it did.
+  assert.equal(await costOf(250_000, 200_000, { cachedInputPrice: undefined }), 6);
+  const longContextPrice = { above: 272_000, input: 16, output: 60 };
+  assert.equal(await costOf(300_000, 200_000, { longContextPrice }), 10.8);
+  // A provider whose cached count is more than its input is charged for the input alone.
+  assert.equal(await costOf(250_000, 300_000), 4.125);
+});
+
 test("a run's job and stage and the usage details its CLI reported reach the ledger", async () => {
   const backends = [...twoBackends(), makeBackend({ id: "router", skills: { chat: 1 } })];
   const { engine, ledger } = setup(makeConfig(backends, undefined, ["router"]), {

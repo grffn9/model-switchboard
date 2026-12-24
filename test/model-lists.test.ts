@@ -129,9 +129,15 @@ test("a metered account's added model carries its list price; a subscription's c
   });
 });
 
-test("an added model doesn't take on another model's long-context price", () => {
+test("an added model doesn't take on another model's long-context or cached-input price", () => {
   const longContextPrice = { above: 1000, input: 16, output: 60 };
-  const api = makeBackend({ id: "o", account: "api", baseUrl: "https://x/v1", longContextPrice });
+  const api = makeBackend({
+    id: "o",
+    account: "api",
+    baseUrl: "https://x/v1",
+    cachedInputPrice: 0.4,
+    longContextPrice,
+  });
   const { backends } = applyModelLists(
     [api],
     new Map([["api", makeAccount("api", { kind: "api" })]]),
@@ -142,6 +148,7 @@ test("an added model doesn't take on another model's long-context price", () => 
   const added = backends.find((backend) => backend.id === "api/new");
   assert.ok(added);
   assert.equal(added.longContextPrice, undefined);
+  assert.equal(added.cachedInputPrice, undefined);
 });
 
 async function engineWithList(models: ListedModel[]) {

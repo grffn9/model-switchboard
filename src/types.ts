@@ -62,6 +62,8 @@ export interface LongContextPrice {
   /** A request with more input tokens than this pays these rates for all its tokens. */
   above: number;
   input: number;
+  /** For input read from the prompt cache. Left out, it costs the same as the rest. */
+  cachedInput?: number;
   output: number;
 }
 
@@ -77,6 +79,11 @@ export interface RoutedBackend extends Backend {
    * scores, so you can pick it but routing never chooses it.
    */
   fromProvider?: boolean;
+  /**
+   * What input read from the prompt cache costs, in USD per million tokens, for a request that
+   * `price` applies to. Left out, it costs the same as the rest of the input.
+   */
+  cachedInputPrice?: number;
   /** Left out when the provider charges `price` whatever the size of the input. */
   longContextPrice?: LongContextPrice;
   /** The model id to look up in Artificial Analysis's list, when it differs from model. */

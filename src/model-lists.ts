@@ -117,7 +117,8 @@ export function applyModelLists(
         model: model.id,
         efforts: model.efforts,
         price: price ?? { input: 0, output: 0 },
-        // The template's own, which says nothing about this model.
+        // The template's own, which say nothing about this model.
+        cachedInputPrice: undefined,
         longContextPrice: undefined,
         skills: {},
         fromProvider: true,
