@@ -12,7 +12,9 @@ import {
   changedFiles,
   cleanDraft,
   copilotCredits,
+  copilotFixPrompt,
   fixChangedFilesPrompt,
+  fixChecksPrompt,
   goalCheckPrompt,
   goalHash,
   goalOf,
@@ -1300,6 +1302,56 @@ test("the PR body adds Closes only when the agent left it out", () => {
   assert.match(prBody({ ...base, description: "Closes #50" }), /^Closes #5\n\nCloses #50/);
 });
 
+/** Text too long for anywhere it's shown, with a first and a last line to look for. */
+const LONG_TEXT = `- The first point.\n${"- A minor point.\n".repeat(2_000)}- The last point.`;
+
+test("a long goal and long findings keep their start in the PR body, and check output its end", () => {
+  const body = (over: Partial<Parameters<typeof prBody>[0]>) =>
+    prBody({
+      issue: 5,
+      description: "Did it.",
+      goal: "Do it.",
+      checks: [],
+      review: null,
+      testChanges: [],
+      models: ["Claude Code"],
+      rounds: 0,
+      fixRounds: 2,
+      failure: null,
+      ...over,
+    });
+  const goal = body({ goal: LONG_TEXT });
+  assert.match(goal, /### Goal\n\n> - The first point\.\n/);
+  assert.doesNotMatch(goal, /The last point/);
+
+  const findings = body({
+    review: { verdict: "met", reviewer: "other-model", findings: LONG_TEXT },
+  });
+  assert.match(findings, /judged by other-model\.\n\n- The first point\.\n/);
+  assert.doesNotMatch(findings, /The last point/);
+
+  const output = body({
+    checks: [{ command: "npm test", status: "failed", code: 1, output: LONG_TEXT }],
+  });
+  assert.match(output, /- The last point\./);
+  assert.doesNotMatch(output, /The first point/);
+});
+
+test("a long Copilot comment keeps its start for the agent, and check output its end", () => {
+  const comment = copilotFixPrompt([{ path: "src/app.ts", line: 3, body: LONG_TEXT }]);
+  assert.match(comment, /line 3:\n\n- The first point\.\n/);
+  assert.doesNotMatch(comment, /The last point/);
+
+  const output = fixChecksPrompt({
+    command: "npm test",
+    status: "failed",
+    code: 1,
+    output: LONG_TEXT,
+  });
+  assert.match(output, /- The last point\./);
+  assert.doesNotMatch(output, /The first point/);
+});
+
 test("shutting down mid-build leaves the issue for the next start to hand back", async () => {
   const builder: Script = async function* (input) {
     yield { type: "text", text: "working" };
@@ -1653,6 +1705,36 @@ test("a goal judged impossible comes back to you, and the next build carries on 
   assert.match(prompt, /Goal:\n\nA dark theme, on the settings page\./);
   assert.equal(next.branch, "switchboard/12-add-dark-mode");
   assert.match(next.handback ?? "", /^other-model judged that the goal can't be met as written\./);
+});
+
+test("long findings keep their start in the issue comment and the next build's prompt", async () => {
+  const { github, agentCalls, run } = setup({
+    reviews: [`VERDICT: IMPOSSIBLE\n${LONG_TEXT}`],
+  });
+  const build = await run();
+  assert.equal(build.state, "refine-goal");
+  const comment = github.comments[0]?.body ?? "";
+  assert.match(comment, /other-model's findings:\n\n- The first point\.\n/);
+  assert.doesNotMatch(comment, /The last point/);
+
+  github.labels.get(12)?.add(READY);
+  clock.now += 60_000;
+  await run();
+  const prompt = lastPrompt(agentCalls()[1]!.input);
+  assert.match(prompt, /other-model's findings:\n- The first point\.\n/);
+  assert.doesNotMatch(prompt, /The last point/);
+});
+
+test("long check output keeps its end in the issue comment and what the next build is told", async () => {
+  const failing = { ok: false, code: 1, output: LONG_TEXT };
+  const { github, run } = setup({ checks: [failing, failing, failing] });
+  const build = await run();
+  assert.equal(build.state, "refine-goal");
+  for (const text of [github.comments[0]?.body ?? "", build.handback ?? ""]) {
+    assert.match(text, /The end of `npm test`'s output:/);
+    assert.match(text, /- The last point\./);
+    assert.doesNotMatch(text, /The first point/);
+  }
 });
 
 test("a branch checked out elsewhere carries on in a new branch made from it", async () => {
