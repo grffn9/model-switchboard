@@ -262,6 +262,34 @@ const OPENAI_CACHED_INPUT_PRICES: Record<string, { short: number; long: number }
   "gpt-5.6-luna": { short: 0.02, long: 0.04 },
 };
 
+/**
+ * The Standard 30-minute cache-write rates on the same page, read 2026-12-24, for short and long
+ * requests.
+ */
+const OPENAI_CACHE_WRITE_PRICES: Record<string, { short: number; long: number }> = {
+  "gpt-6.3-astra": { short: 10, long: 20 },
+  "gpt-6.2-sol": { short: 2.5, long: 5 },
+  "gpt-6.2-astra": { short: 10, long: 20 },
+  "gpt-6.1-sol": { short: 2.5, long: 5 },
+  "gpt-6.1-terra": { short: 1.25, long: 2.5 },
+  "gpt-6-sol": { short: 2.5, long: 5 },
+  "gpt-6-astra": { short: 12.5, long: 25 },
+  "gpt-6-luna": { short: 0.125, long: 0.25 },
+  "gpt-5.6-sol": { short: 6.25, long: 12.5 },
+  "gpt-5.6-terra": { short: 2.5, long: 5 },
+  "gpt-5.6-luna": { short: 0.25, long: 0.5 },
+};
+
+test("OpenAI API models state OpenAI's 30-minute cache-write rates", () => {
+  const stated = parseConfig(shipped, {})
+    .backends.filter((backend) => backend.account === "openai-api")
+    .map(({ model, cacheWritePrice, longContextPrice }) => [
+      model,
+      { short: cacheWritePrice, long: longContextPrice?.cacheWrite },
+    ]);
+  assert.deepEqual(Object.fromEntries(stated), OPENAI_CACHE_WRITE_PRICES);
+});
+
 test("OpenAI API models state OpenAI's cached-input rates", () => {
   const stated = parseConfig(shipped, {})
     .backends.filter((backend) => backend.account === "openai-api")
@@ -284,6 +312,7 @@ test("OpenAI API models state OpenAI's long-context rates, above 272,000 input t
         above: 272_000,
         ...OPENAI_LONG_CONTEXT_PRICES[model],
         cachedInput: OPENAI_CACHED_INPUT_PRICES[model]?.long,
+        cacheWrite: OPENAI_CACHE_WRITE_PRICES[model]?.long,
       },
       id,
     );
@@ -311,7 +340,7 @@ test("outside OpenAI, only the models with a published long-context rate state o
   assert.deepEqual(Object.fromEntries(stated), OTHER_LONG_CONTEXT_PRICES);
 });
 
-test("a backend can state a cached-input price", () => {
+test("a backend can state a cached-input price and a cache-write price", () => {
   const read = (line: string) =>
     parseConfig(
       `
@@ -321,15 +350,17 @@ backends:
 `,
       {},
     ).backends[0];
-  assert.equal(read(", cachedInputPrice: 0.1")?.cachedInputPrice, 0.1);
-  assert.equal(read(", cachedInputPrice: 0")?.cachedInputPrice, 0);
-  assert.equal("cachedInputPrice" in (read("") ?? {}), false);
-  for (const value of ["-1", "lots", "null"]) {
-    assert.throws(
-      () => read(`, cachedInputPrice: ${value}`),
-      /backend b\.cachedInputPrice must be a price of 0 or more/,
-      value,
-    );
+  for (const field of ["cachedInputPrice", "cacheWritePrice"] as const) {
+    assert.equal(read(`, ${field}: 0.1`)?.[field], 0.1);
+    assert.equal(read(`, ${field}: 0`)?.[field], 0);
+    assert.equal(field in (read("") ?? {}), false);
+    for (const value of ["-1", "lots", "null"]) {
+      assert.throws(
+        () => read(`, ${field}: ${value}`),
+        new RegExp(`backend b\\.${field} must be a price of 0 or more`),
+        value,
+      );
+    }
   }
 });
 
@@ -361,6 +392,10 @@ ${longContextPrice}
       ?.cachedInput,
     0.1,
   );
+  assert.equal(
+    read("    longContextPrice: { above: 1000, input: 2, cacheWrite: 2.5, output: 3 }")?.cacheWrite,
+    2.5,
+  );
   assert.equal(read(""), undefined);
   for (const [value, field] of [
     ["{ input: 2, output: 3 }", "above"],
@@ -369,6 +404,7 @@ ${longContextPrice}
     ["{ above: 1000, input: 2, output: -1 }", "output"],
     ["{ above: 1000, input: 2, output: lots }", "output"],
     ["{ above: 1000, input: 2, cachedInput: -1, output: 3 }", "cachedInput"],
+    ["{ above: 1000, input: 2, cacheWrite: -1, output: 3 }", "cacheWrite"],
   ]) {
     assert.throws(
       () => read(`    longContextPrice: ${value}`),

@@ -965,6 +965,63 @@ test("cached input costs the cached-input price, and the full price when none is
   assert.equal(await costOf(250_000, 300_000), 4.125);
 });
 
+test("cache writes cost the cache-write price, and no input token is charged twice", async () => {
+  const costOf = async (
+    inputTokens: number,
+    cachedInputTokens: number | undefined,
+    cacheWriteTokens: number | undefined,
+    overrides: Partial<RoutedBackend> = {},
+  ) => {
+    const backend = makeBackend({
+      id: "paid",
+      skills: { chat: 8 },
+      price: { input: 8, output: 40 },
+      cachedInputPrice: 0.5,
+      cacheWritePrice: 10,
+      longContextPrice: { above: 272_000, input: 16, cachedInput: 1, cacheWrite: 20, output: 60 },
+      ...overrides,
+    });
+    const { engine, ledger } = setup(makeConfig([backend]), {
+      paid: async function* () {
+        yield { type: "text", text: "hi" };
+        yield {
+          type: "usage",
+          inputTokens,
+          cachedInputTokens,
+          cacheWriteTokens,
+          outputTokens: 100_000,
+        };
+      },
+    });
+    const events = await collect(engine, ask("hello"));
+    assert.equal(ledger.recent(1)[0]?.usd, eventOf(events, "done")?.usd);
+    return eventOf(events, "done")?.usd;
+  };
+  // Written tokens are part of the input: 0.05 × $8 + 0.1 × $0.50 + 0.1 × $10 + 0.1 × $40.
+  assert.equal(await costOf(250_000, 100_000, 100_000), 5.45);
+  // At the long rates: 0.1 × $16 + 0.1 × $1 + 0.1 × $20 + 0.1 × $60.
+  assert.equal(await costOf(300_000, 100_000, 100_000), 9.7);
+  // None reported written: 0.15 × $8 + 0.1 × $0.50 + 0.1 × $40.
+  assert.equal(await costOf(250_000, 100_000, undefined), 5.25);
+
+  // No write price stated for that size: written tokens cost the same as the rest.
+  const unstated = { cacheWritePrice: undefined };
+  assert.equal(await costOf(250_000, 100_000, 100_000, unstated), 5.25);
+  assert.equal(await costOf(250_000, 200_000, 100_000, unstated), 4.5);
+  const longContextPrice = { above: 272_000, input: 16, cachedInput: 1, output: 60 };
+  assert.equal(await costOf(300_000, 100_000, 100_000, { longContextPrice }), 9.3);
+  // Only a write price stated: 0.15 × $8 + 0.1 × $10 + 0.1 × $40.
+  assert.equal(await costOf(250_000, 100_000, 100_000, { cachedInputPrice: undefined }), 6.2);
+
+  // Counts that add up to more than the input overlap, and a token in both was written:
+  // 0.05 × $0.50 + 0.2 × $10 + 0.1 × $40.
+  assert.equal(await costOf(250_000, 200_000, 200_000), 6.025);
+  // More written than there was input: 0.25 × $10 + 0.1 × $40.
+  assert.equal(await costOf(250_000, 100_000, 300_000), 6.5);
+  // Negative counts are none: 0.25 × $8 + 0.1 × $40.
+  assert.equal(await costOf(250_000, -100_000, -100_000), 6);
+});
+
 test("a run's job and stage and the usage details its CLI reported reach the ledger", async () => {
   const backends = [...twoBackends(), makeBackend({ id: "router", skills: { chat: 1 } })];
   const { engine, ledger } = setup(makeConfig(backends, undefined, ["router"]), {

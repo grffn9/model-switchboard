@@ -64,6 +64,8 @@ export interface LongContextPrice {
   input: number;
   /** For input read from the prompt cache. Left out, it costs the same as the rest. */
   cachedInput?: number;
+  /** For input written to the prompt cache. Left out, it costs the same as the rest. */
+  cacheWrite?: number;
   output: number;
 }
 
@@ -84,6 +86,8 @@ export interface RoutedBackend extends Backend {
    * `price` applies to. Left out, it costs the same as the rest of the input.
    */
   cachedInputPrice?: number;
+  /** The same for input written to the prompt cache, where its provider charges more for that. */
+  cacheWritePrice?: number;
   /** Left out when the provider charges `price` whatever the size of the input. */
   longContextPrice?: LongContextPrice;
   /** The model id to look up in Artificial Analysis's list, when it differs from model. */
