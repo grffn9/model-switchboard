@@ -172,7 +172,8 @@ const PROVIDER_MODELS: Record<string, string[]> = {
 
 /**
  * USD per million tokens from each provider's own pricing pages, checked 2026-11-25, or 2026-12-21
- * for OpenAI's own API (the gpt-6 and gpt-5.6 models).
+ * for OpenAI's own API (the gpt-6 and gpt-5.6 models), or 2026-12-24 for Groq (the openai/gpt-oss
+ * models, https://console.groq.com/docs/models).
  */
 const OFFICIAL_PRICES: Record<string, { input: number; output: number }> = {
   "gpt-6.3-astra": { input: 8, output: 40 },
@@ -190,8 +191,8 @@ const OFFICIAL_PRICES: Record<string, { input: number; output: number }> = {
   "mistral-large-4-0": { input: 0.7, output: 2.1 },
   "mistral-small-2603": { input: 0.15, output: 0.6 },
   "codestral-2508": { input: 0.3, output: 0.9 },
-  "openai/gpt-oss-120b": { input: 0.15, output: 0.6 },
-  "openai/gpt-oss-20b": { input: 0.075, output: 0.3 },
+  "openai/gpt-oss-120b": { input: 0.33, output: 0.71 },
+  "openai/gpt-oss-20b": { input: 0.17, output: 0.36 },
 };
 
 test("the added API providers use their official prices, their own keys and no guessed limits", () => {
@@ -210,6 +211,22 @@ test("the added API providers use their official prices, their own keys and no g
       assert.equal(backend.adapter, "openai", backend.id);
     }
   }
+});
+
+/**
+ * USD per million tokens for the default OpenRouter models, from its public model list,
+ * https://openrouter.ai/api/v1/models, read 2026-12-24.
+ */
+const OPENROUTER_PRICES: Record<string, { input: number; output: number }> = {
+  "meta-llama/llama-4-maverick": { input: 0.35, output: 1 },
+  "qwen/qwen3-coder": { input: 0.3, output: 1 },
+};
+
+test("the default OpenRouter models state OpenRouter's list prices", () => {
+  const stated = parseConfig(shipped, {})
+    .backends.filter((backend) => ["openrouter-llama", "openrouter-qwen"].includes(backend.id))
+    .map(({ model, price }) => [model, price]);
+  assert.deepEqual(Object.fromEntries(stated), OPENROUTER_PRICES);
 });
 
 /**
