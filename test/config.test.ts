@@ -244,6 +244,27 @@ test("OpenAI API models state OpenAI's long-context rates, above 272,000 input t
   }
 });
 
+/**
+ * The other metered backends whose provider charges more for long prompts: USD per million tokens
+ * above `above` input tokens, from each provider's own page, read 2026-12-24. xAI's rate starts at
+ * 200,000 tokens; Google's and Anthropic's start above theirs.
+ * https://docs.grok.com/developers/models
+ * https://aistudio.google.com/docs/pricing
+ * https://platform.claude.com/docs/en/about-claude/pricing#long-context-pricing
+ */
+const OTHER_LONG_CONTEXT_PRICES = {
+  "xai-grok-4.7": { above: 199_999, input: 4, output: 12 },
+  "gemini-paid-3.1-pro-preview": { above: 200_000, input: 4, output: 18 },
+  "claude-api-haiku-5-5": { above: 100_000, input: 0.5, output: 2.5 },
+};
+
+test("outside OpenAI, only the models with a published long-context rate state one", () => {
+  const stated = parseConfig(shipped, {})
+    .backends.filter((backend) => backend.account !== "openai-api" && backend.longContextPrice)
+    .map(({ id, longContextPrice }) => [id, longContextPrice]);
+  assert.deepEqual(Object.fromEntries(stated), OTHER_LONG_CONTEXT_PRICES);
+});
+
 test("a backend can state a long-context price, complete or not at all", () => {
   const read = (longContextPrice: string) =>
     parseConfig(

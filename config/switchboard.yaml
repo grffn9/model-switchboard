@@ -802,6 +802,9 @@ backends:
     label: Claude (second sign-in) · Haiku 4.5
 
   # Claude API: every Claude model. Mythos models need a verified organization.
+  # Haiku 5.5 is the only one here that costs more for long prompts: over 100,000 input tokens,
+  # cached ones included
+  # (https://platform.claude.com/docs/en/about-claude/pricing#long-context-pricing, read 2026-12-24).
   - <<: [*claude-api, *fable-5-2]
     id: claude-api-fable-5-2
     label: Claude API · Fable 5.2
@@ -861,6 +864,7 @@ backends:
     id: claude-api-haiku-5-5
     label: Claude API · Haiku 5.5
     price: { input: 0.1, output: 0.5 }
+    longContextPrice: { above: 100000, input: 0.5, output: 2.5 }
     skills: { <<: *haiku-5-5-skills, vision: 9, document: 8 }
   - <<: [*claude-api, *haiku-4-5]
     id: claude-api-haiku-4-5
@@ -895,6 +899,8 @@ backends:
     skills: { <<: *gemini-2-5-flash-lite-skills, vision: 6, document: 6, audio: 6 }
 
   # Gemini API paid tier: models with no free tier. Off until GEMINI_PAID_API_KEY is set.
+  # 3.1 Pro Preview is the only one here that costs more for long prompts, over 200K tokens
+  # (https://aistudio.google.com/docs/pricing, read 2026-12-24: Standard rates).
   - <<: [*gemini-paid, *gemini-4-carbon]
     id: gemini-paid-4-carbon
     label: Gemini API paid · 4 Carbon
@@ -914,6 +920,7 @@ backends:
     id: gemini-paid-3.1-pro-preview
     label: Gemini API paid · 3.1 Pro Preview
     price: { input: 2, output: 12 }
+    longContextPrice: { above: 200000, input: 4, output: 18 }
     skills: { <<: *gemini-3-1-pro-preview-skills, vision: 8, document: 8, audio: 8 }
   # Image output is priced per image token, so these prices are the image rates.
   - <<: *gemini-paid
@@ -1070,12 +1077,15 @@ backends:
     longContextPrice: { above: 272000, input: 0.4, output: 1.8 }
     skills: { <<: *gpt-5-6-luna-skills, vision: 6 }
 
-  # xAI: Grok 4.7, at xAI's price for prompts under 200K tokens.
+  # xAI: Grok 4.7. price is for prompts under 200,000 tokens; one that reaches 200,000 costs
+  # longContextPrice for all its tokens, so above is one less
+  # (https://docs.grok.com/developers/models, read 2026-12-24).
   - <<: [*xai, *grok-4-7]
     id: xai-grok-4.7
     label: xAI · Grok 4.7
     efforts: *grok-efforts
     price: { input: 2, output: 6 }
+    longContextPrice: { above: 199999, input: 4, output: 12 }
 
   # Mistral: its large, small and code models, at the prices on Mistral's model pages.
   - <<: *mistral
