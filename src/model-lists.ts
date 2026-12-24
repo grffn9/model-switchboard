@@ -119,6 +119,7 @@ export function applyModelLists(
         price: price ?? { input: 0, output: 0 },
         // The template's own, which say nothing about this model.
         cachedInputPrice: undefined,
+        cacheWritePrice: undefined,
         longContextPrice: undefined,
         skills: {},
         fromProvider: true,

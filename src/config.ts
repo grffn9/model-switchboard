@@ -96,11 +96,11 @@ function parseRate(value: unknown, where: string): number {
 }
 
 /**
- * Every field but cachedInput is required, since a missing rate would silently cost long requests
- * at $0. Without cachedInput, cached input costs the same as the rest.
+ * Every field but cachedInput and cacheWrite is required, since a missing rate would silently cost
+ * long requests at $0. Without those two, that input costs the same as the rest.
  */
 function parseLongContextPrice(value: unknown, where: string): LongContextPrice {
-  const { above, input, cachedInput, output } = asRecord(value, where);
+  const { above, input, cachedInput, cacheWrite, output } = asRecord(value, where);
   if (typeof above !== "number" || !Number.isInteger(above) || above <= 0) {
     throw new ConfigError(`${where}.above must be a whole number of tokens above 0`);
   }
@@ -109,6 +109,9 @@ function parseLongContextPrice(value: unknown, where: string): LongContextPrice 
     input: parseRate(input, `${where}.input`),
     ...(cachedInput !== undefined && {
       cachedInput: parseRate(cachedInput, `${where}.cachedInput`),
+    }),
+    ...(cacheWrite !== undefined && {
+      cacheWrite: parseRate(cacheWrite, `${where}.cacheWrite`),
     }),
     output: parseRate(output, `${where}.output`),
   };
@@ -136,6 +139,9 @@ function routed(backend: Backend, extras: Raw): RoutedBackend {
     requestWeight: Number(extras.requestWeight ?? 1),
     ...(extras.cachedInputPrice !== undefined && {
       cachedInputPrice: parseRate(extras.cachedInputPrice, `${where}.cachedInputPrice`),
+    }),
+    ...(extras.cacheWritePrice !== undefined && {
+      cacheWritePrice: parseRate(extras.cacheWritePrice, `${where}.cacheWritePrice`),
     }),
     ...(extras.longContextPrice !== undefined && {
       longContextPrice: parseLongContextPrice(extras.longContextPrice, `${where}.longContextPrice`),
