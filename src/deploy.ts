@@ -67,7 +67,10 @@ export interface DeployDeps {
   log?: (line: string) => void;
   sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
   now?: () => number;
-  /** Ends the wait for builds and sessions early, as when the deploy itself is stopped. */
+  /**
+   * Stops the deploy, as when systemd does: waits and npm ci end early, and nothing further is
+   * started. The next run finishes an update that was under way.
+   */
   signal?: AbortSignal;
   maxWaitMs?: number;
   pollMs?: number;
@@ -264,13 +267,13 @@ export async function deploy(deps: DeployDeps): Promise<DeployResult> {
     return signal?.aborted ? "Stopped while waiting for the dashboard to be idle." : null;
   };
 
-  /** True once the restarted dashboard answers, false if it doesn't within startupMs. */
+  /** True once the restarted dashboard answers, false if it doesn't within startupMs or a stop. */
   const comesUp = async (): Promise<boolean> => {
     const until = now() + startupMs;
     do {
-      await sleep(STARTUP_POLL_MS);
+      await sleep(STARTUP_POLL_MS, signal);
       if (await api.activity().catch(() => null)) return true;
-    } while (now() < until);
+    } while (now() < until && !signal?.aborted);
     return false;
   };
 
@@ -279,12 +282,16 @@ export async function deploy(deps: DeployDeps): Promise<DeployResult> {
     if (waited) return failed(waited);
     state.pending = { from: base, to: goal };
     save();
+    /** A step cut short by a stop says nothing about the version, and pending stays set. */
+    const stopped = (): DeployResult =>
+      failed(`Stopped partway through the update to ${short(goal)}. The next run finishes it.`);
     if (head !== goal) {
       try {
         // Going back only finishes a rollback that was cut short; it keeps local edits too.
         if (goal === base) await git("reset", "--keep", "--quiet", goal);
         else await git("merge", "--ff-only", "--quiet", goal);
       } catch (error) {
+        if (signal?.aborted) return stopped();
         // Nothing changed: git refuses before touching a file, such as one you edited locally.
         if (!pending) {
           state.pending = null;
@@ -299,7 +306,7 @@ export async function deploy(deps: DeployDeps): Promise<DeployResult> {
       (await git("diff", "--name-only", base, goal, "--", ...DEPENDENCY_FILES)) !== "";
     const install = async () => {
       log("Running npm ci.");
-      return runCheck("npm ci", cwd, new AbortController().signal);
+      return runCheck("npm ci", cwd, signal ?? new AbortController().signal);
     };
     const restartOn = async (commit: string): Promise<string | null> => {
       log(`Restarting on ${short(commit)}.`);
@@ -319,14 +326,19 @@ export async function deploy(deps: DeployDeps): Promise<DeployResult> {
 
     /** Goes back to base. Pending stays set when that fails too, for the next run to retry. */
     const rollBack = async (reason: string, restarted: boolean): Promise<DeployResult> => {
+      if (signal?.aborted) return stopped();
       if (goal === base) return failed(`${reason}. The next run tries again.`);
       log(`${reason}. Going back to ${short(base)}.`);
+      const stoppedGoingBack = () =>
+        failed(`Stopped partway through going back to ${short(base)}. The next run finishes it.`);
       state.failed = { commit: goal, reason, at: now() };
       save();
       // --keep, unlike --hard, keeps local edits. The fast-forward didn't touch any of them.
       await git("reset", "--keep", "--quiet", base);
+      if (signal?.aborted) return stoppedGoingBack();
       if (reinstall) {
         const installed = await install();
+        if (signal?.aborted) return stoppedGoingBack();
         if (!installed.ok) {
           return failed(
             `${reason}, and npm ci for ${short(base)} failed too: ${brief(installed.output)}`,
@@ -335,6 +347,7 @@ export async function deploy(deps: DeployDeps): Promise<DeployResult> {
       }
       if (restarted) {
         const again = await restartOn(base);
+        if (again && signal?.aborted) return stoppedGoingBack();
         if (again) return failed(`${reason}, and on ${short(base)}: ${again}`);
       }
       done();
