@@ -875,6 +875,92 @@ test("a lock in the version being installed that doesn't clear is reported", win
   assert.equal(placeFiles(root, source), "1.2.3");
 });
 
+/** Installs version 1.2.3 with a file of its own, to tell it from the one installed over it. */
+function installedBefore(t: TestContext) {
+  const root = tempRoot(t);
+  const source = unpacked(tempRoot(t));
+  placeFiles(root, source);
+  const { versions } = installPaths(root);
+  writeFileSync(path.join(versions, "1.2.3", "old"), "");
+  const kept = () => existsSync(path.join(versions, "1.2.3", "old"));
+  return { root, source, versions, kept };
+}
+
+test("installing again keeps the old version when the new one can't take its place", (t) => {
+  const { root, source, versions, kept } = installedBefore(t);
+  const locked = new Map([["1.2.3.partial", Infinity]]);
+  assert.throws(() => placeLocked(t, root, source, locked), /EBUSY: rename '.*\.partial'/);
+  assert.equal(kept(), true);
+  assert.equal(existsSync(path.join(versions, "1.2.3", nodeName())), true);
+  assert.equal(existsSync(path.join(versions, "1.2.3.old")), false);
+
+  assert.equal(placeFiles(root, source), "1.2.3");
+  assert.equal(kept(), false);
+  assert.deepEqual(readdirSync(versions), ["1.2.3"]);
+});
+
+test("a real lock on the new version leaves the old one in place", windowsLocks, (t) => {
+  const { root, source, kept } = installedBefore(t);
+  const lock = lockVersion(t, "1.2.3.partial");
+  try {
+    assert.throws(() => placeFiles(root, source), { code: "EPERM", syscall: "rename" });
+  } finally {
+    lock.end();
+  }
+  assert.ok(lock.tries() > 1);
+  assert.equal(kept(), true);
+});
+
+test("putting the old version back waits out a short lock", windowsLocks, (t) => {
+  const { root, source, kept } = installedBefore(t);
+  const locked = new Map([
+    ["1.2.3.partial", Infinity],
+    ["1.2.3.old", 2],
+  ]);
+  assert.throws(() => placeLocked(t, root, source, locked), /EBUSY: rename '.*\.partial'/);
+  assert.equal(kept(), true);
+});
+
+test("when the old version can't be put back either, the first error is the one reported", (t) => {
+  const { root, source, versions } = installedBefore(t);
+  const locked = new Map([
+    ["1.2.3.partial", Infinity],
+    ["1.2.3.old", Infinity],
+  ]);
+  assert.throws(() => placeLocked(t, root, source, locked), /EBUSY: rename '.*\.partial'/);
+  assert.equal(existsSync(path.join(versions, "1.2.3.old", "old")), true);
+
+  assert.equal(placeFiles(root, source), "1.2.3");
+  assert.deepEqual(readdirSync(versions), ["1.2.3"]);
+});
+
+test("an old version that can't be removed yet doesn't fail the install", windowsLocks, (t) => {
+  const { root, source, versions, kept } = installedBefore(t);
+  const real = fs.renameSync;
+  let lock: number | undefined;
+  t.mock.method(fs, "renameSync", (from: string, to: string) => {
+    real(from, to);
+    // libuv's UV_FS_O_EXLOCK, as above, taken once the old version is out of the way.
+    if (path.basename(to) === "1.2.3.old") {
+      lock = openSync(path.join(to, nodeName()), constants.O_RDONLY | 0x10000000);
+    }
+  });
+  syncBuiltinESMExports();
+  try {
+    assert.equal(placeFiles(root, source), "1.2.3");
+  } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+    if (lock !== undefined) closeSync(lock);
+  }
+  assert.notEqual(lock, undefined);
+  assert.equal(kept(), false);
+
+  // The next install removes what was left of it.
+  placeFiles(root, source);
+  assert.deepEqual(readdirSync(versions), ["1.2.3"]);
+});
+
 test(
   "an update waits out a short lock while the dashboard keeps running",
   windowsLocks,
