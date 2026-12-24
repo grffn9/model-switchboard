@@ -17,7 +17,7 @@ export type Status = ReturnType<Engine["status"]>;
 export type StatusBackend = Status["backends"][number];
 
 /** Answers one request: JSON to send back, or a Response for anything else. */
-type Route = (body: unknown, signal: AbortSignal | undefined) => unknown;
+export type Route = (body: unknown, signal: AbortSignal | undefined) => unknown;
 
 interface SentRequest {
   /** Method and path, without the query, such as "POST /api/sessions". */

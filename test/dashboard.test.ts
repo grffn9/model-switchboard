@@ -16,6 +16,7 @@ import {
   assertSameElement,
   type Dashboard,
   openDashboard,
+  type Route,
   RunStream,
   type Status,
   type StatusBackend,
@@ -990,7 +991,7 @@ test("the page marks its requests, and asks again a second after the server stop
 });
 
 /** A page loaded from a server that then stops, and a way to start it with some page files. */
-async function openThenRestart(t: TestContext, routes: Record<string, () => unknown> = {}) {
+async function openThenRestart(t: TestContext, routes: Record<string, Route> = {}) {
   let serves: string | null | undefined = "v1";
   const page = await openDashboard(t, {
     status,
@@ -1215,6 +1216,176 @@ test("a reload doesn't ask about Setup once it's saved", async (t) => {
   page.get(".provider-field button[type=submit]", page.all(".provider-field")[0]).click();
   await page.settled();
   page.get<HTMLTextAreaElement>("#setup-instructions").value = "Use French.";
+  page.get("#setup-finish").click();
+  await page.settled();
+  await restart("v2");
+  page.get("#update-reload").click();
+  assert.deepEqual(page.asked, []);
+  assert.equal(reloads(), 1);
+});
+
+/** Setup with two linked keys, and a server that saves what is posted to it. */
+async function openTwoKeySetup(t: TestContext, routes: Record<string, Route> = {}) {
+  const [claude] = SETUP_FILLED.providers;
+  assert.ok(claude);
+  const openai = {
+    ...claude,
+    account: "openai",
+    label: "OpenAI",
+    keys: [{ name: "OPENAI_API_KEY", set: false, source: null, url: null }],
+    folders: [],
+  };
+  let folder = "/home/me/.claude";
+  const view = (): SetupView => ({
+    ...SETUP_FILLED,
+    providers: [
+      { ...claude, folders: [{ name: "CLAUDE_CONFIG_DIR", value: folder, signIn: "claude" }] },
+      openai,
+    ],
+  });
+  const opened = await openThenRestart(t, {
+    "GET /api/setup": view,
+    "POST /api/setup/env": (body) => {
+      const { name, value } = body as { name: string; value: string };
+      if (name === "CLAUDE_CONFIG_DIR") folder = value.trim();
+      return view();
+    },
+    ...routes,
+  });
+  const { page } = opened;
+  page.get("#open-setup").click();
+  await page.settled();
+  // Looked up each time, since a redraw replaces the fields.
+  const field = (name: string) => page.get<HTMLInputElement>(`#setup-${name}`);
+  return {
+    ...opened,
+    view,
+    claudeKey: () => field("key-ANTHROPIC_API_KEY"),
+    openaiKey: () => field("key-OPENAI_API_KEY"),
+    folder: () => field("folder-CLAUDE_CONFIG_DIR"),
+    press: (input: HTMLInputElement, text: string) => {
+      const buttons = page.all("button", input.parentElement ?? undefined);
+      const button = buttons.find(({ textContent }) => textContent === text);
+      assert.ok(button, `${input.id} has a ${text} button`);
+      button.click();
+    },
+  };
+}
+
+test("saving a key or a sign-in folder keeps what you typed in the other Setup fields", async (t) => {
+  const { page, claudeKey, openaiKey, folder, press, reloads, restart } = await openTwoKeySetup(t);
+  claudeKey().value = "first";
+  openaiKey().value = "second";
+  folder().value = " /work/.claude ";
+
+  press(claudeKey(), "Save");
+  await page.settled();
+  assert.equal(claudeKey().value, "", "a saved key's box is empty");
+  assert.equal(openaiKey().value, "second");
+  assert.equal(folder().value, " /work/.claude ");
+
+  press(folder(), "Save");
+  await page.settled();
+  assert.equal(folder().value, "/work/.claude", "the saved folder is as the server has it");
+  assert.equal(openaiKey().value, "second");
+
+  await restart("v2");
+  page.get("#update-reload").click();
+  assert.equal(page.asked.length, 1, "the kept key would be lost");
+  press(openaiKey(), "Save");
+  await page.settled();
+  assert.equal(openaiKey().value, "");
+  page.get("#update-reload").click();
+  assert.equal(page.asked.length, 1, "nothing is asked about saved fields");
+  assert.equal(reloads(), 1);
+});
+
+test("removing a saved key keeps a new one typed over it", async (t) => {
+  const { page, claudeKey, press } = await openTwoKeySetup(t);
+  claudeKey().value = "new";
+  press(claudeKey(), "Remove");
+  await page.settled();
+  assert.deepEqual(page.posted("/api/setup/env"), [{ name: "ANTHROPIC_API_KEY", value: "" }]);
+  assert.equal(claudeKey().value, "new");
+});
+
+test("what you type in Setup while a save is on its way is kept, with your place in it", async (t) => {
+  const answer = Promise.withResolvers<SetupView>();
+  const { page, view, claudeKey, openaiKey, press } = await openTwoKeySetup(t, {
+    "POST /api/setup/env": () => answer.promise,
+  });
+  claudeKey().value = "first";
+  press(claudeKey(), "Save");
+  claudeKey().value = "corrected";
+  openaiKey().value = "second";
+  openaiKey().focus();
+  openaiKey().setSelectionRange(2, 4);
+  answer.resolve(view());
+  await page.settled();
+  assert.equal(claudeKey().value, "corrected", "this isn't what was saved");
+  assert.equal(openaiKey().value, "second");
+  assertFocused(page, openaiKey(), "you can carry on typing");
+  assert.deepEqual([openaiKey().selectionStart, openaiKey().selectionEnd], [2, 4]);
+});
+
+test("Check again, and adding or removing an MCP server, keep what you typed in Setup", async (t) => {
+  const server = {
+    name: "gh",
+    command: "npx",
+    args: [],
+    envNames: [],
+    source: "setup" as const,
+    connected: true,
+    promptCount: 2,
+    error: null,
+  };
+  const found = {
+    id: "id-1",
+    name: "gh",
+    command: "npx",
+    args: [],
+    envNames: [],
+    from: [],
+    blocked: null,
+  };
+  const withServer = () => ({ ...SETUP_FILLED, mcpServers: [server] });
+  const withFound = () => ({ ...SETUP_FILLED, foundServers: [found] });
+  const { page, claudeKey, folder, restart } = await openTwoKeySetup(t, {
+    "GET /api/setup": withFound,
+    "POST /api/setup/mcp": withServer,
+    "POST /api/setup/mcp/found": withServer,
+    "DELETE /api/setup/mcp/gh": withFound,
+  });
+  claudeKey().value = "typed";
+  folder().value = "";
+  await restart("v2");
+  const steps = [
+    ["Check again", "#setup-recheck"],
+    ["adding a found server", "#setup-found button"],
+    ["removing a server", "#setup-mcp button"],
+    ["adding a server", "#setup-mcp-form button[type=submit]"],
+  ] as const;
+  for (const [index, [step, selector]] of steps.entries()) {
+    const before = claudeKey();
+    if (step === "adding a server") {
+      page.get<HTMLInputElement>("#mcp-name").value = "gh";
+      page.get<HTMLInputElement>("#mcp-location").value = "npx";
+    }
+    page.get(selector).click();
+    await page.settled();
+    assertDifferentElement(claudeKey(), before, `${step} redraws the accounts`);
+    assert.equal(claudeKey().value, "typed", step);
+    assert.equal(folder().value, "", `${step} keeps a cleared folder cleared`);
+    page.get("#update-reload").click();
+    assert.equal(page.asked.length, index + 1, `a reload asks after ${step}`);
+  }
+});
+
+test("Finish drops what you typed in Setup and didn't save, so a reload doesn't ask about it", async (t) => {
+  const { page, claudeKey, reloads, restart } = await openTwoKeySetup(t, {
+    "POST /api/setup/complete": () => SETUP_FILLED,
+  });
+  claudeKey().value = "typed";
   page.get("#setup-finish").click();
   await page.settled();
   await restart("v2");

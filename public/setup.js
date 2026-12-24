@@ -156,11 +156,16 @@ export function createSetup({ api, el, onChange }) {
     field.defaultValue = field.value;
   }
 
-  /** Whether a field holds something you typed and haven't saved. */
-  function dirty() {
-    return [...$("setup").querySelectorAll("input, textarea")].some(
+  /** The fields in a container that hold something you typed and haven't saved. */
+  function edited(container) {
+    return [...container.querySelectorAll("input, textarea")].filter(
       (field) => field.value.trim() !== field.defaultValue.trim(),
     );
+  }
+
+  /** Whether any field holds something you typed and haven't saved. */
+  function dirty() {
+    return edited($("setup")).length > 0;
   }
 
   function setStep(step) {
@@ -175,18 +180,31 @@ export function createSetup({ api, el, onChange }) {
     $(step === 1 ? "setup-title" : "setup-extras-title").focus();
   }
 
-  function render(next) {
+  /** Shows what the server has. `saved` is the account field it just saved, if any. */
+  function render(next, saved = null) {
     view = next;
     // The name reads better in a sentence; the full path is a hover away.
     $("setup-env-file").textContent = baseName(view.envFile);
     $("setup-env-file").title = view.envFile;
-    renderProviders();
+    renderProviders(saved);
     renderServers();
     renderFound();
   }
 
-  function renderProviders() {
+  /**
+   * Redraws the accounts, keeping what you typed and haven't saved, and your place in the field
+   * you're in. The saved field shows the server's value, unless you changed it since sending it.
+   */
+  function renderProviders(saved) {
     const container = $("setup-providers");
+    const typed = edited(container)
+      .filter((field) => field.id !== saved?.id || field.value !== saved.value)
+      .map(({ id, value }) => ({ id, value }));
+    const active = document.activeElement;
+    const place =
+      active?.localName === "input" && container.contains(active)
+        ? { id: active.id, start: active.selectionStart, end: active.selectionEnd }
+        : null;
     container.replaceChildren();
     for (const group of groupProviders(view.providers)) {
       const section = el("section", "provider-group");
@@ -195,6 +213,16 @@ export function createSetup({ api, el, onChange }) {
       section.append(head);
       for (const provider of group.list) section.append(providerNode(provider));
       container.append(section);
+    }
+    // Only the value: the default stays what the server has, so the field still counts as edited.
+    for (const { id, value } of typed) {
+      const field = $(id);
+      if (field) field.value = value;
+    }
+    const field = place && $(place.id);
+    if (field) {
+      field.focus({ preventScroll: true });
+      field.setSelectionRange(place.start, place.end);
     }
     $("setup-summary").textContent = linkSummary(view.providers);
   }
@@ -217,12 +245,13 @@ export function createSetup({ api, el, onChange }) {
     return node;
   }
 
-  async function saveEnv(name, value, status) {
+  /** Saves a variable. `id` is the field its value came from, or null when it is being removed. */
+  async function saveEnv(name, value, status, id = null) {
     if (busy) return;
     busy = true;
     status.textContent = "Saving…";
     try {
-      render(await api("/api/setup/env", { name, value }));
+      render(await api("/api/setup/env", { name, value }), { id, value });
       onChange();
     } catch (error) {
       status.textContent = error.message;
@@ -269,7 +298,7 @@ export function createSetup({ api, el, onChange }) {
         status.textContent = "Paste a key first";
         return;
       }
-      saveEnv(key.name, input.value, status);
+      saveEnv(key.name, input.value, status, id);
     });
     form.append(label, row, note);
     return form;
@@ -296,7 +325,7 @@ export function createSetup({ api, el, onChange }) {
     steps.append("Sign in there once: ", el("code", "", folder.signIn));
     form.addEventListener("submit", (event) => {
       event.preventDefault();
-      saveEnv(folder.name, input.value, status);
+      saveEnv(folder.name, input.value, status, id);
     });
     form.append(label, row, steps, status);
     return form;
@@ -533,7 +562,10 @@ export function createSetup({ api, el, onChange }) {
     try {
       const box = $("setup-instructions");
       const instructions = box.value;
-      render(await api("/api/setup/complete", { instructions }));
+      const next = await api("/api/setup/complete", { instructions });
+      // Setup is closing, so what was typed for an account and not saved goes.
+      $("setup-providers").replaceChildren();
+      render(next);
       box.defaultValue = instructions;
       status.textContent = "";
       close();
