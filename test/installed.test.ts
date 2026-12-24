@@ -808,6 +808,133 @@ test("a lock on the Node that doesn't clear leaves the old one in place", window
   assert.equal(existsSync(`${node}.new`), false);
 });
 
+/**
+ * Opens the Node in a version folder as soon as something renames that folder, so that Windows
+ * refuses, and calls `onTry` at each try. Returns what gives the file back and ends the watching.
+ */
+function lockVersion(t: TestContext, folder: string, onTry: (tries: number) => void = () => {}) {
+  const real = fs.renameSync;
+  let lock: number | undefined;
+  let tries = 0;
+  const release = () => {
+    if (lock !== undefined) closeSync(lock);
+    lock = undefined;
+  };
+  t.mock.method(fs, "renameSync", (from: string, to: string) => {
+    if (path.basename(from) === folder) {
+      tries += 1;
+      // libuv's UV_FS_O_EXLOCK, as above, so removing the folder fails as well.
+      if (tries === 1)
+        lock = openSync(path.join(from, nodeName()), constants.O_RDONLY | 0x10000000);
+      onTry(tries);
+    }
+    real(from, to);
+  });
+  syncBuiltinESMExports();
+  return {
+    tries: () => tries,
+    release,
+    end: () => {
+      release();
+      t.mock.restoreAll();
+      syncBuiltinESMExports();
+    },
+  };
+}
+
+test("installing waits out a short lock in the version it puts in place", windowsLocks, (t) => {
+  const root = tempRoot(t);
+  const source = unpacked(tempRoot(t));
+  placeFiles(root, source);
+  const lock = lockVersion(t, "1.2.3.partial", (tries) => {
+    if (tries === 4) lock.release();
+  });
+  try {
+    assert.equal(placeFiles(root, source), "1.2.3");
+  } finally {
+    lock.end();
+  }
+  assert.equal(lock.tries(), 4);
+  const { versions } = installPaths(root);
+  assert.deepEqual(readdirSync(versions), ["1.2.3"]);
+  assert.equal(readFileSync(path.join(versions, "1.2.3", nodeName()), "utf8"), "node");
+});
+
+test("a lock in the version being installed that doesn't clear is reported", windowsLocks, (t) => {
+  const root = tempRoot(t);
+  const source = unpacked(tempRoot(t));
+  const lock = lockVersion(t, "1.2.3.partial");
+  try {
+    assert.throws(() => placeFiles(root, source), { code: "EPERM", syscall: "rename" });
+  } finally {
+    lock.end();
+  }
+  assert.ok(lock.tries() > 1);
+  assert.equal(existsSync(installPaths(root).current), false);
+  // Once it's free, installing again works.
+  assert.equal(placeFiles(root, source), "1.2.3");
+});
+
+test(
+  "an update waits out a short lock while the dashboard keeps running",
+  windowsLocks,
+  async (t) => {
+    const it = withUpdate(t);
+    // The timer that gives the file back only runs if the wait lets it.
+    const lock = lockVersion(t, ARCHIVE_FOLDER, (tries) => {
+      if (tries === 1) setTimeout(() => lock.release(), 100);
+    });
+    try {
+      await it.updater.check();
+    } finally {
+      lock.end();
+    }
+    assert.ok(lock.tries() > 1);
+    assert.equal(it.restarts(), 1, it.log.join("\n"));
+    assert.equal(readCurrent(it.file)?.version, "2.0.0");
+    const paths = installPaths(it.root);
+    assert.equal(existsSync(path.join(paths.versions, "2.0.0", nodeName())), true);
+    assert.equal(existsSync(paths.downloads), false);
+  },
+);
+
+test(
+  "a lock in an update that doesn't clear is logged, and the next check works",
+  windowsLocks,
+  async (t) => {
+    const it = withUpdate(t);
+    const lock = lockVersion(t, ARCHIVE_FOLDER);
+    try {
+      await it.updater.check();
+    } finally {
+      lock.end();
+    }
+    assert.ok(lock.tries() > 1);
+    // The rename's own error, not one from cleaning up after it.
+    assert.match(it.log.join("\n"), /Couldn't update: EPERM: .*, rename /);
+    assert.equal(it.restarts(), 0);
+    assert.deepEqual(readCurrent(it.file), current("1.0.0"));
+    assert.equal(existsSync(path.join(installPaths(it.root).versions, "2.0.0")), false);
+    await it.updater.check();
+    assert.equal(it.restarts(), 1, it.log.join("\n"));
+  },
+);
+
+test("an update waiting for a lock ends when the dashboard stops", windowsLocks, async (t) => {
+  const it = withUpdate(t);
+  const lock = lockVersion(t, ARCHIVE_FOLDER, (tries) => {
+    if (tries === 2) it.updater.stop();
+  });
+  try {
+    await it.updater.check();
+  } finally {
+    lock.end();
+  }
+  assert.equal(lock.tries(), 2);
+  assert.equal(it.restarts(), 0);
+  assert.deepEqual(it.log, []);
+});
+
 test("what Setup unpacked in place stays there, also through a link to another drive", (t) => {
   const real = tempRoot(t);
   const root = path.join(tempRoot(t), "AppData");

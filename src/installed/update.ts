@@ -13,6 +13,7 @@ import path from "node:path";
 import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import type { ReadableStream } from "node:stream/web";
+import { renameOnceFreeAsync } from "./rename.ts";
 import { installPaths, nodeName, readCurrent, writeCurrent } from "./supervisor.ts";
 
 /**
@@ -231,9 +232,13 @@ export class Updater {
         throw new Error(`the download isn't version ${release.version}`);
       }
       mkdirSync(this.paths.versions, { recursive: true });
-      renameSync(unpacked, folder);
+      await renameOnceFreeAsync(unpacked, folder, this.controller.signal);
     } finally {
-      rmSync(this.paths.downloads, { recursive: true, force: true });
+      try {
+        rmSync(this.paths.downloads, { recursive: true, force: true });
+      } catch {
+        // Locked as well. The next download removes it, and an error above says more.
+      }
     }
   }
 
