@@ -1708,7 +1708,7 @@ test("a goal judged impossible comes back to you, and the next build carries on 
 });
 
 test("long findings keep their start in the issue comment and the next build's prompt", async () => {
-  const { github, agentCalls, run } = setup({
+  const { deps, github, agentCalls, run } = setup({
     reviews: [`VERDICT: IMPOSSIBLE\n${LONG_TEXT}`],
   });
   const build = await run();
@@ -1717,6 +1717,11 @@ test("long findings keep their start in the issue comment and the next build's p
   assert.match(comment, /other-model's findings:\n\n- The first point\.\n/);
   assert.doesNotMatch(comment, /The last point/);
 
+  // The branch is there for the next build to carry on from.
+  deps.exec = async (file, args, options) =>
+    file === "git" && args[0] === "show-ref" && args[3] === `refs/heads/${build.branch}`
+      ? ""
+      : github.exec(file, args, options);
   github.labels.get(12)?.add(READY);
   clock.now += 60_000;
   await run();
