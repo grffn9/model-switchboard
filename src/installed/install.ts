@@ -201,6 +201,31 @@ ${strings}
   ];
 }
 
+/** Renames a version's new folder over its old one, which stays if the new one can't be placed. */
+function replaceVersion(from: string, to: string): void {
+  const old = `${to}.old`;
+  const replacing = existsSync(to);
+  if (replacing) {
+    rmSync(old, { recursive: true, force: true });
+    renameOnceFree(to, old);
+  }
+  try {
+    renameOnceFree(from, to);
+  } catch (error) {
+    try {
+      if (replacing) renameOnceFree(old, to);
+    } catch {
+      // Locked as well. It's still there as `old`, and the first error says more.
+    }
+    throw error;
+  }
+  try {
+    rmSync(old, { recursive: true, force: true });
+  } catch {
+    // Something still has a file in it open. The updater removes it later.
+  }
+}
+
 /** Puts this copy in place under `root`, leaving what is yours there alone. */
 export function placeFiles(root: string, source: string = SOURCE): string {
   const paths = installPaths(root);
@@ -218,8 +243,7 @@ export function placeFiles(root: string, source: string = SOURCE): string {
     const partial = `${folder}.partial`;
     rmSync(partial, { recursive: true, force: true });
     cpSync(source, partial, { recursive: true });
-    rmSync(folder, { recursive: true, force: true });
-    renameOnceFree(partial, folder);
+    replaceVersion(partial, folder);
   }
   replaceProgram(path.join(folder, nodeName()), paths.node);
   copyFileSync(path.join(folder, "src", "installed", "supervisor.ts"), paths.supervisor);
