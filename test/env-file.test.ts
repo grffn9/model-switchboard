@@ -138,3 +138,57 @@ test("a missing .env has no values and nothing to report", (t) => {
   assert.deepEqual(new EnvFile(path.join(tempFolder(), ".env"), {}).values(), {});
   assert.equal(logged.mock.callCount(), 0);
 });
+
+/** Starts as Node does: .env fills in only what the shell hasn't set. */
+function started(file: string, shell: Record<string, string | undefined>) {
+  const env = { ...parseEnv(readFileSync(file, "utf8")), ...shell };
+  return { env, envFile: new EnvFile(file, env) };
+}
+
+test("a key the shell sets to another value is the environment's, and comes back after a restart", () => {
+  const file = path.join(tempFolder(), ".env");
+  writeFileSync(file, "KEY=in-file\nONLY_FILE=x\n");
+  const shell = { KEY: "in-shell" };
+  const before = started(file, shell);
+  assert.equal(before.envFile.source("KEY"), "environment");
+  assert.equal(before.envFile.shellWins("KEY"), "now");
+  assert.equal(before.envFile.source("ONLY_FILE"), "file");
+  assert.equal(before.envFile.shellWins("ONLY_FILE"), null);
+
+  before.envFile.set("KEY", "saved");
+  assert.equal(before.env.KEY, "saved");
+  assert.equal(before.envFile.source("KEY"), "file");
+  assert.equal(before.envFile.shellWins("KEY"), "restart");
+
+  const after = started(file, shell);
+  assert.equal(after.env.KEY, "in-shell");
+  assert.equal(after.envFile.source("KEY"), "environment");
+  assert.equal(after.envFile.shellWins("KEY"), "now");
+
+  after.envFile.set("KEY", "");
+  assert.equal(after.envFile.source("KEY"), null);
+  assert.equal(after.envFile.shellWins("KEY"), "restart");
+
+  // The same value in both places leaves nothing to warn about.
+  after.envFile.set("KEY", "in-shell");
+  assert.equal(after.envFile.source("KEY"), "file");
+  assert.equal(after.envFile.shellWins("KEY"), null);
+});
+
+test("a key only the shell sets has nothing to replace until one is saved", () => {
+  const file = path.join(tempFolder(), ".env");
+  writeFileSync(file, "KEY=\n");
+  const { envFile } = started(file, { KEY: "in-shell" });
+  assert.equal(envFile.source("KEY"), "environment");
+  assert.equal(envFile.shellWins("KEY"), null);
+  envFile.set("KEY", "saved");
+  assert.equal(envFile.shellWins("KEY"), "restart");
+});
+
+test("a key the shell sets empty hides the one in .env", () => {
+  const file = path.join(tempFolder(), ".env");
+  writeFileSync(file, "KEY=in-file\n");
+  const { envFile } = started(file, { KEY: "" });
+  assert.equal(envFile.source("KEY"), null);
+  assert.equal(envFile.shellWins("KEY"), "now");
+});

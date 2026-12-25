@@ -42,6 +42,7 @@ const view = (patch: Partial<SetupView>): SetupView => ({
   complete: true,
   instructions: "",
   envFile: ".env",
+  shellWins: {},
   providers: [],
   mcpServers: [],
   foundServers: [],
@@ -161,4 +162,60 @@ test("a server that is connecting shows its result in Setup by itself, and nothi
   assert.equal(light.textContent, "Connected, 1 prompt");
   assert.equal(light.className, "status good");
   assertFocused(page, remove, "you keep your place");
+});
+
+test("saving, or removing, a value the shell also sets says the shell's returns after a restart", async (t) => {
+  const setup = (
+    source: "file" | "environment" | null,
+    folder: string,
+    wins: "now" | "restart",
+  ): SetupView =>
+    view({
+      shellWins: { OPENAI_API_KEY: wins, CLAUDE_PRO_CONFIG_DIR: wins },
+      providers: [
+        {
+          account: "a",
+          label: "A",
+          kind: "api",
+          linked: false,
+          reason: null,
+          models: 1,
+          ready: 0,
+          keys: [{ name: "OPENAI_API_KEY", set: source !== null, source, url: null }],
+          folders: [{ name: "CLAUDE_PRO_CONFIG_DIR", value: folder, signIn: "claude" }],
+          cli: null,
+          signIn: null,
+          catalog: null,
+          connect: [],
+        },
+      ],
+    });
+  const page = await openDashboard(t, {
+    status,
+    routes: {
+      "GET /api/setup": () => setup("environment", "/shell", "now"),
+      "POST /api/setup/env": (body) =>
+        (body as { value: string }).value
+          ? setup("file", "/saved", "restart")
+          : setup(null, "", "restart"),
+    },
+  });
+  page.get("#open-setup").click();
+  await page.settled();
+  const notes = () =>
+    page.all("#setup-providers [role=status]").map((note) => note.textContent ?? "");
+  const remove = () =>
+    page.all("#setup-providers button").find((button) => button.textContent === "Remove");
+  assert.equal(notes().length, 2);
+  for (const note of notes()) assert.match(note, /^Set in the environment.*instead of.*\.env$/);
+  assert.ok(remove(), "the value left in .env can still be removed");
+
+  page.get<HTMLInputElement>("#setup-key-OPENAI_API_KEY").value = "typed";
+  page.all("#setup-providers button[type=submit]")[0]?.click();
+  await page.settled();
+  for (const note of notes()) assert.match(note, /^Saved in \.env, but.*returns after a restart$/);
+
+  remove()?.click();
+  await page.settled();
+  for (const note of notes()) assert.match(note, /^Not set, but.*returns after a restart$/);
 });

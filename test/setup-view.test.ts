@@ -72,6 +72,25 @@ test("a key says where it is kept, never its value", () => {
   assert.equal(keyNote({ set: false, source: null }, ".env"), "Not set");
 });
 
+test("a key the shell also sets says which value is used, and what a restart brings back", () => {
+  assert.equal(
+    keyNote({ set: true, source: "environment" }, ".env", "now"),
+    "Set in the environment the app started in, which is used instead of the value saved in .env",
+  );
+  assert.equal(
+    keyNote({ set: false, source: null }, ".env", "now"),
+    "Set to nothing in the environment the app started in, which is used instead of the value saved in .env",
+  );
+  assert.equal(
+    keyNote({ set: true, source: "file" }, ".env", "restart"),
+    "Saved in .env, but the environment the app started in also sets it, and that value returns after a restart",
+  );
+  assert.equal(
+    keyNote({ set: false, source: null }, ".env", "restart"),
+    "Not set, but the environment the app started in also sets it, and that value returns after a restart",
+  );
+});
+
 test("an MCP server shows the command it runs and whether it is connected", () => {
   assert.equal(
     commandLine({ command: "node", args: ["C:\\My Servers\\notes.js", "--fast"] }),

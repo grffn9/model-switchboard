@@ -1175,6 +1175,7 @@ const SETUP_FILLED: SetupView = {
   complete: true,
   instructions: "Be brief.\r\nUse metric units.",
   envFile: ".env",
+  shellWins: {},
   providers: [
     {
       account: "claude",
