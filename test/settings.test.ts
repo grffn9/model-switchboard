@@ -46,7 +46,7 @@ test("settings persist across restarts, creating their folder", () => {
   assert.equal(JSON.parse(readFileSync(file, "utf8")).instructions, "Be brief.");
 });
 
-test("a server's working folder is kept, and one that isn't text drops the server", () => {
+test("a server's working folder is kept, and a server with one that isn't text isn't used", () => {
   const file = settingsFile();
   const server = { name: "notes", command: "npm", args: ["run", "mcp"], cwd: "/srv/notes" };
   const broken = { ...server, name: "broken", cwd: 5 as unknown as string };
@@ -134,6 +134,110 @@ test("a settings file that can't be read opens setup, and saving is refused and 
   assert.throws(() => store.update({ setupComplete: true }), /Couldn't read .*EISDIR/);
   assert.ok(statSync(file).isDirectory());
   assert.deepEqual(others(file), []);
+});
+
+/** Writes a settings file by hand, as an editor would. */
+function handEdit(file: string, text: string): void {
+  mkdirSync(path.dirname(file), { recursive: true });
+  writeFileSync(file, text);
+}
+
+const good = { name: "notes", command: "node", args: ["notes.js"], env: { KEY: "made-up-good" } };
+
+test("a server entry that can't be used is kept by every save, beside the ones that work", (t) => {
+  const logged = t.mock.method(console, "error", () => {});
+  const file = settingsFile();
+  const broken = {
+    name: "made-up-name",
+    command: "made-up-command",
+    args: ["--token=made-up-arg"],
+    cwd: 5,
+    env: { TOKEN: "made-up-token", PORT: 8080 },
+    note: "an extra field",
+  };
+  handEdit(file, JSON.stringify({ setupComplete: true, mcpServers: [broken, good, null] }));
+  const store = new SettingsStore(file);
+  assert.deepEqual(store.get().mcpServers, [good]);
+
+  const added = { name: "files", command: "node", args: [] };
+  const inFile = () => JSON.parse(readFileSync(file, "utf8")).mcpServers;
+  assert.deepEqual(store.update({ instructions: "Be brief." }).mcpServers, [good]);
+  assert.deepEqual(inFile(), [good, broken, null]);
+  assert.deepEqual(store.update({ mcpServers: [good, added] }).mcpServers, [good, added]);
+  assert.deepEqual(inFile(), [good, added, broken, null]);
+  assert.deepEqual(store.update({ mcpServers: [] }).mcpServers, []);
+  assert.deepEqual(inFile(), [broken, null]);
+  assert.deepEqual(new SettingsStore(file).get().mcpServers, []);
+
+  const output = logged.mock.calls.flatMap((call) => call.arguments).join("\n");
+  assert.doesNotMatch(output, /made-up|8080/);
+});
+
+test("a server entry that can't be used is logged once, by its place and the field at fault", (t) => {
+  const logged = t.mock.method(console, "error", () => {});
+  const file = settingsFile();
+  const bad = (change: object) => ({ ...good, ...change });
+  const mcpServers = [
+    good,
+    bad({ env: { TOKEN: 12345 } }),
+    bad({ cwd: 5 }),
+    bad({ args: "x" }),
+    bad({ command: 1 }),
+    bad({ name: null }),
+    "made-up-text",
+  ];
+  handEdit(file, JSON.stringify({ mcpServers }));
+  const store = new SettingsStore(file);
+  store.get();
+  store.get();
+  assert.equal(logged.mock.callCount(), 1);
+  const output = String(logged.mock.calls[0]?.arguments[0]);
+  assert.ok(output.includes(file));
+  assert.match(output, /#2 \(env\), #3 \(cwd\), #4 \(args\), #5 \(command\), #6 \(name\), #7/);
+  assert.doesNotMatch(output, /made-up|12345|TOKEN/);
+});
+
+test("a long number in a kept server entry keeps every digit", (t) => {
+  t.mock.method(console, "error", () => {});
+  const file = settingsFile();
+  handEdit(
+    file,
+    `{"mcpServers":[{"name":"a","command":"b","args":[],"env":{"TOKEN":12345678901234567890123}},
+      {"name":"c","command":"d","args":[],"env":98765432109876543210987}]}`,
+  );
+  const store = new SettingsStore(file);
+  store.update({ setupComplete: true });
+  store.update({ instructions: "Be brief." });
+  assert.deepEqual(store.get().mcpServers, []);
+  assert.match(readFileSync(file, "utf8"), /"TOKEN": 12345678901234567890123\n/);
+  assert.match(readFileSync(file, "utf8"), /"env": 98765432109876543210987\n/);
+});
+
+test("servers that aren't in a list are kept with the original file, and other settings carry on", (t) => {
+  const logged = t.mock.method(console, "error", () => {});
+  const file = settingsFile();
+  const original = JSON.stringify({
+    setupComplete: true,
+    instructions: "Be brief.",
+    mcpServers: { notes: { command: "node", env: { TOKEN: "made-up-token" } } },
+  });
+  handEdit(file, original);
+  const store = new SettingsStore(file);
+  assert.deepEqual(store.get().mcpServers, []);
+  assert.equal(logged.mock.callCount(), 1);
+
+  store.update({ mcpServers: [good] });
+  store.update({ setupComplete: true });
+  assert.deepEqual(store.get(), {
+    setupComplete: true,
+    instructions: "Be brief.",
+    mcpServers: [good],
+  });
+  const kept = others(file);
+  assert.equal(kept.length, 1);
+  assert.equal(readFileSync(path.join(path.dirname(file), kept[0] as string), "utf8"), original);
+  const output = logged.mock.calls.flatMap((call) => call.arguments).join("\n");
+  assert.doesNotMatch(output, /made-up/);
 });
 
 test("instructions that are too long are refused", () => {
