@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
 import type { McpPrompt } from "../src/mcp.ts";
 import type { Session } from "../src/sessions.ts";
-import type { Attachment } from "../src/types.ts";
+import type { Attachment, Decision } from "../src/types.ts";
 import {
   assertFocused,
   type Dashboard,
@@ -154,7 +154,13 @@ async function send(page: Dashboard, text?: string) {
 interface SentMessage {
   text: string;
   attachments: Attachment[];
-  hints: { backend: string; library?: { name: string; text: string } };
+  hints: {
+    backend: string;
+    effort: string;
+    priority: string;
+    private: boolean;
+    library?: { name: string; text: string };
+  };
 }
 
 /** The one message sent to session s1. */
@@ -603,6 +609,87 @@ test("a prompt goes as it was when you sent it, whatever changes while its sessi
   assert.deepEqual(chipNames(page), ["three.png"]);
 });
 
+const privateBox = (page: Dashboard) => page.get<HTMLInputElement>("#private");
+const routingOptions = (page: Dashboard) => ({
+  backend: page.get<HTMLSelectElement>("#backend"),
+  effort: page.get<HTMLSelectElement>("#effort"),
+  priority: page.get<HTMLSelectElement>("#priority"),
+});
+
+/** A new chat with a prompt sent, whose session isn't made until `create` is called. */
+async function openToCreate(t: TestContext, setUp: (page: Dashboard) => void) {
+  const created = Promise.withResolvers<unknown>();
+  const sessions = [makeSession({ id: "s2", title: "In a folder", folder: SITE })];
+  const efforts: StatusBackend["efforts"] = ["low", "high"];
+  const page = await openToSend(t, {
+    status: { ...status, backends: status.backends.map((entry) => ({ ...entry, efforts })) },
+    sessions,
+    routes: { "POST /api/sessions": () => created.promise },
+  });
+  setUp(page);
+  await send(page, "Fix the header");
+  const create = async () => {
+    const session = makeSession();
+    sessions.push(session);
+    created.resolve(session);
+    await page.settled();
+  };
+  return { page, create };
+}
+
+for (const marked of [true, false]) {
+  const [was, now] = marked ? ["marked", "unmarked"] : ["not marked", "marked"];
+  test(`a prompt ${was} Private goes that way if the box is ${now} while its session is made`, async (t) => {
+    const { page, create } = await openToCreate(t, (page) => {
+      privateBox(page).checked = marked;
+    });
+    privateBox(page).click();
+    assert.equal(privateBox(page).checked, !marked);
+    await create();
+
+    assert.equal(sentMessage(page).hints.private, marked);
+    assert.equal(privateBox(page).checked, !marked, "your change stays for the next prompt");
+  });
+}
+
+for (const { option, sent, next } of [
+  { option: "backend", sent: "haiku-api", next: "codex" },
+  { option: "effort", sent: "high", next: "low" },
+  { option: "priority", sent: "quality", next: "fast" },
+] as const) {
+  test(`a prompt goes with the ${option} picked when you sent it, not one picked while its session is made`, async (t) => {
+    const { page, create } = await openToCreate(t, (page) => {
+      page.pick(routingOptions(page)[option], sent);
+    });
+    page.pick(routingOptions(page)[option], next);
+    await create();
+
+    assert.equal(sentMessage(page).hints[option], sent);
+    assert.equal(routingOptions(page)[option].value, next, "your change stays for the next prompt");
+  });
+}
+
+test("a prompt keeps its options if you open a folder session while its session is made", async (t) => {
+  const { page, create } = await openToCreate(t, (page) => {
+    const { backend, effort, priority } = routingOptions(page);
+    page.pick(backend, "haiku-api");
+    page.pick(effort, "high");
+    page.pick(priority, "cheap");
+    privateBox(page).checked = true;
+  });
+  page.get('[data-id="s2"] .session-row').click();
+  await page.settled();
+  assert.equal(routingOptions(page).backend.value, "auto", "that model can't work in a folder");
+  await create();
+
+  assert.deepEqual(sentMessage(page).hints, {
+    backend: "haiku-api",
+    effort: "high",
+    priority: "cheap",
+    private: true,
+  });
+});
+
 test("a library prompt added to while it is sent keeps its name for the next send", async (t) => {
   const { page, finish } = await openToWait(t);
   await insertReview(page);
@@ -718,6 +805,99 @@ for (const { where, opener, hash, shows } of waysToLeave) {
     assert.equal(promptBox(page).value, "Fix the header", "you can send it again");
   });
 }
+
+const ROUTED: Decision = {
+  task: "chat",
+  complexity: 1,
+  priority: "balanced",
+  backend: "codex",
+  label: "codex",
+  effort: null,
+  reason: "Has quota left.",
+  decidedBy: "heuristic",
+  private: false,
+  privateReasons: [],
+  fallbacks: [],
+  candidates: [
+    {
+      id: "codex",
+      label: "codex",
+      account: "claude",
+      score: 5,
+      skill: 5,
+      headroom: 1,
+      quotaKnown: false,
+      costClass: "subscription",
+      listPrice: null,
+      effort: null,
+      benchmark: null,
+    },
+  ],
+  excluded: [],
+};
+
+/** Session s1 with an answered prompt, whose rerun waits until `finish` gives the server's answer. */
+async function openToRerun(t: TestContext) {
+  const answer = Promise.withResolvers<unknown>();
+  const session = makeSession({
+    messages: [
+      { role: "user", content: "Sort this list" },
+      { role: "assistant", content: "Sorted." },
+    ],
+    decision: ROUTED,
+  });
+  const page = await openToSend(t, {
+    sessions: [session, other()],
+    hash: "s1",
+    routes: { "POST /api/sessions/s1/rerun": () => answer.promise },
+  });
+  page.get<HTMLButtonElement>("#override button").click();
+  await page.settled();
+  const finish = async (reply: unknown = { ok: true }) => {
+    answer.resolve(reply);
+    await page.settled();
+    assert.equal(page.posted("/api/sessions/s1/rerun").length, 1, "one rerun was asked for");
+  };
+  return { page, session, finish };
+}
+
+for (const { where, opener, hash, shows } of waysToLeave) {
+  for (const { what, reply, says } of [
+    { what: "accepted", reply: () => ({ ok: true }), says: "" },
+    {
+      what: "refused",
+      reply: () => Response.json({ error: "No such model" }, { status: 400 }),
+      says: "Your rerun in another session didn't start: No such model",
+    },
+  ]) {
+    test(`a rerun ${what} after you open ${where} leaves you there`, async (t) => {
+      const { page, finish } = await openToRerun(t);
+      page.get(opener).click();
+      await page.settled();
+      await finish(reply());
+
+      assert.equal(page.window.location.hash, hash);
+      assert.ok(threadText(page).includes(shows), `${where} is still shown`);
+      assert.equal(composerStatus(page), says);
+    });
+  }
+}
+
+test("a rerun accepted while its session is open shows what the server has now", async (t) => {
+  const { page, session, finish } = await openToRerun(t);
+  session.messages.push({ role: "assistant", content: "Sorted again." });
+  await finish();
+
+  assert.equal(page.window.location.hash, "#s1");
+  assert.match(threadText(page), /Sorted again\./);
+});
+
+test("a rerun refused while its session is open says why", async (t) => {
+  const { page, finish } = await openToRerun(t);
+  await finish(Response.json({ error: "No such model" }, { status: 400 }));
+
+  assert.equal(composerStatus(page), "No such model");
+});
 
 test("a send that ends after you leave its session and come back shows the prompt", async (t) => {
   const session = makeSession();
