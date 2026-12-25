@@ -66,6 +66,8 @@ interface Scenario {
   maxWaitMs?: number;
   signal?: AbortSignal;
   onSleep?: () => void;
+  /** Stops the deploy, as systemd does, while the nth command starting with `during` runs. */
+  stop?: { during: string; nth?: number };
 }
 
 async function run(scenario: Scenario = {}, file = stateFile()) {
@@ -76,6 +78,14 @@ async function run(scenario: Scenario = {}, file = stateFile()) {
   const call = (line: string) => {
     calls.push(line);
     timeline.push(line);
+  };
+  const controller = new AbortController();
+  let untilStop = scenario.stop?.nth ?? 1;
+  /** Whether the deploy is stopped during this command, which kills the command too. */
+  const killed = (line: string): boolean => {
+    if (!scenario.stop || !line.startsWith(scenario.stop.during) || --untilStop) return false;
+    controller.abort();
+    return true;
   };
   const upstream = scenario.upstream === undefined ? NEW : scenario.upstream;
   const busy = [...(scenario.busy ?? [])];
@@ -89,7 +99,9 @@ async function run(scenario: Scenario = {}, file = stateFile()) {
   const exec: Exec = async (command, args) => {
     const line = `${command} ${args.join(" ")}`;
     call(line);
+    const dies = killed(line);
     if (command !== "git") {
+      if (dies) throw new ExecError(`${command} failed`, "Terminated");
       if (scenario.restartFails) throw new ExecError(`${command} failed`, "Job failed.");
       up = comesUp.shift() ?? true;
       return "";
@@ -109,6 +121,7 @@ async function run(scenario: Scenario = {}, file = stateFile()) {
       case "merge":
         if (scenario.mergeError) throw new ExecError("git merge failed", scenario.mergeError);
         head = args.at(-1) ?? head;
+        if (dies) throw new ExecError("git merge failed", "Terminated");
         return "";
       case "diff":
         return scenario.dependencies ?? "";
@@ -118,8 +131,12 @@ async function run(scenario: Scenario = {}, file = stateFile()) {
     }
     throw new Error(`unexpected ${line}`);
   };
-  const runCheck: RunCheck = async (command) => {
+  const runCheck: RunCheck = async (command, _cwd, signal) => {
     call(command);
+    if (killed(command)) {
+      assert.equal(signal.aborted, true, "the stop reaches npm ci");
+      return { ok: false, code: null, output: "Stopped." };
+    }
     const ok = installs.shift() ?? true;
     return { ok, code: ok ? 0 : 1, output: ok ? "" : "npm error code E404\nnpm error 404 nope" };
   };
@@ -155,7 +172,7 @@ async function run(scenario: Scenario = {}, file = stateFile()) {
       scenario.onSleep?.();
     },
     now: () => clock,
-    signal: scenario.signal,
+    signal: scenario.signal ?? controller.signal,
     maxWaitMs: scenario.maxWaitMs,
   });
   return { result, calls, logs, timeline, head, paused, state: readState(file) };
@@ -430,6 +447,87 @@ test("a stop that arrives during the last wait doesn't update", async () => {
   assert.equal(calls.filter((call) => /merge --ff|systemctl/.test(call)).length, 0);
   assert.equal(paused, false);
 });
+
+const STEPS = /^(git (merge --ff|reset)|npm|systemctl)/;
+const RESTARTING = RESTART.join(" ");
+const MERGING = `git merge --ff-only --quiet ${NEW}`;
+const RESETTING = `git reset --keep --quiet ${OLD}`;
+
+for (const { name, during, steps } of [
+  { name: "the fast-forward", during: "git merge --ff", steps: [MERGING] },
+  { name: "npm ci", during: "npm ci", steps: [MERGING, "npm ci"] },
+  { name: "the restart", during: "systemctl", steps: [MERGING, "npm ci", RESTARTING] },
+]) {
+  test(`a deploy stopped during ${name} is finished by the next run, not skipped`, async () => {
+    const file = stateFile();
+    const first = await run({ dependencies: "package-lock.json\n", stop: { during } }, file);
+    assert.equal(first.result.outcome, "failed");
+    assert.match(first.result.message, /^Stopped partway.*next run/);
+    assert.deepEqual(
+      first.calls.filter((call) => STEPS.test(call)),
+      steps,
+    );
+    assert.deepEqual(first.state, {
+      failed: null,
+      resume: false,
+      pending: { from: OLD, to: NEW },
+    });
+
+    const second = await run({ head: first.head }, file);
+    assert.equal(second.result.message, "Deployed bbbbbbb (was aaaaaaa).");
+    assert.equal(second.head, NEW);
+    assert.equal(restarted(second.calls), 1);
+    assert.deepEqual(second.state, { failed: null, resume: false, pending: null });
+  });
+}
+
+test("a deploy stopped before the restarted dashboard answers isn't rolled back", async () => {
+  const controller = new AbortController();
+  let sleeps = 0;
+  const { result, calls, head, state } = await run({
+    comesUp: [false],
+    signal: controller.signal,
+    onSleep: () => {
+      sleeps++;
+      controller.abort();
+    },
+  });
+  assert.equal(result.outcome, "failed");
+  assert.match(result.message, /^Stopped partway/);
+  assert.equal(sleeps, 1);
+  assert.equal(head, NEW);
+  assert.equal(restarted(calls), 1);
+  assert.equal(state.failed, null);
+  assert.deepEqual(state.pending, { from: OLD, to: NEW });
+});
+
+for (const { name, stop, steps } of [
+  { name: "the reset", stop: { during: "git reset" }, steps: [RESETTING] },
+  { name: "npm ci", stop: { during: "npm ci", nth: 2 }, steps: [RESETTING, "npm ci"] },
+  {
+    name: "the restart",
+    stop: { during: "systemctl", nth: 2 },
+    steps: [RESETTING, "npm ci", RESTARTING],
+  },
+]) {
+  test(`a rollback stopped during ${name} starts no more work, and the next run finishes it`, async () => {
+    const file = stateFile();
+    const first = await run({ dependencies: "package-lock.json\n", comesUp: [false], stop }, file);
+    assert.equal(first.result.outcome, "failed");
+    assert.match(first.result.message, /^Stopped partway/);
+    assert.deepEqual(
+      first.calls.filter((call) => STEPS.test(call)),
+      [MERGING, "npm ci", RESTARTING, ...steps],
+    );
+    // This version did fail before the stop, so it stays skipped.
+    assert.equal(first.state.failed?.commit, NEW);
+    assert.deepEqual(first.state.pending, { from: OLD, to: NEW });
+
+    const second = await run({ head: first.head }, file);
+    assert.match(second.result.message, /^Back on aaaaaaa/);
+    assert.equal(second.state.pending, null);
+  });
+}
 
 test("main needs a restart command", async () => {
   const errors: unknown[] = [];

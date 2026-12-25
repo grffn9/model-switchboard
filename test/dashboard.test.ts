@@ -1716,3 +1716,164 @@ test("an epic page's folds stay as you left them when it redraws, and keep focus
     assertFocused(page, page.get("summary", fold(name)), `${name} keeps focus when closed`);
   }
 });
+
+/** A session route that answers with an error while `down` is set. */
+function unsteadyRoute(session: Session) {
+  const server = { down: false };
+  const route: Route = () =>
+    server.down ? Response.json({ error: "Restarting" }, { status: 503 }) : session;
+  return { server, route };
+}
+
+/** Lets the page's next timed poll of the session list run. */
+async function pollSessions(page: Dashboard): Promise<void> {
+  mock.timers.tick(3_000);
+  await page.settled();
+}
+
+const openTitle = (page: Dashboard) =>
+  page.get("#session-list .session-row.active .session-title").textContent;
+
+function openFromList(page: Dashboard, title: string): void {
+  const row = page.all("#session-list .session-title").find((entry) => entry.textContent === title);
+  assert.ok(row, `${title} is in the list`);
+  row.click();
+}
+
+test("a session that fails to load after you left it changes nothing", async (t) => {
+  const first = makeSession({ messages: [question, answer] });
+  const second = makeSession({
+    id: "s2",
+    title: "Name a boat",
+    messages: [{ role: "user", content: "Name a boat" }],
+  });
+  const loads: PromiseWithResolvers<unknown>[] = [];
+  const page = await openDashboard(t, {
+    status,
+    sessions: [first, second],
+    routes: {
+      "GET /api/sessions/s1": () => {
+        const load = Promise.withResolvers<unknown>();
+        loads.push(load);
+        return load.promise;
+      },
+    },
+  });
+  const failure = () => Response.json({ error: "Restarting" }, { status: 503 });
+
+  openFromList(page, "Sort a list");
+  await page.settled();
+  openFromList(page, "Name a boat");
+  await page.settled();
+  loads[0]?.resolve(failure());
+  await page.settled();
+  assert.equal(openTitle(page), "Name a boat");
+  assert.equal(page.get("#thread .message.user .body").textContent, "Name a boat");
+  assert.equal(page.get("#composer-status").textContent, "");
+  assert.equal(page.window.location.hash, "#s2");
+
+  // Back on a session you left, only the latest load counts.
+  openFromList(page, "Sort a list");
+  await page.settled();
+  openFromList(page, "Name a boat");
+  await page.settled();
+  openFromList(page, "Sort a list");
+  await page.settled();
+  assert.equal(loads.length, 3);
+  loads[1]?.resolve(failure());
+  await page.settled();
+  assert.equal(page.window.location.hash, "#s1");
+  assert.equal(page.get("#composer-status").textContent, "");
+  loads[2]?.resolve(first);
+  await page.settled();
+  assert.equal(openTitle(page), "Sort a list");
+  assert.equal(page.get("#thread .message.user .body").textContent, "Sort a list");
+});
+
+test("a refresh that fails keeps the open session and your draft, and a later one recovers", async (t) => {
+  const session = makeSession({ folder: "/work/app", messages: [question] });
+  const { server, route } = unsteadyRoute(session);
+  const page = await openDashboard(t, {
+    status,
+    sessions: [session],
+    hash: "s1",
+    routes: {
+      "GET /api/sessions/s1": route,
+      "POST /api/sessions/s1/messages": () => ({ ok: true }),
+    },
+  });
+  promptBox(page).value = "Now reverse it";
+
+  server.down = true;
+  session.messages.push(answer);
+  session.updatedAt = 2;
+  await pollSessions(page);
+  assert.equal(page.get("#composer-status").textContent, "Restarting");
+  assert.equal(page.window.location.hash, "#s1");
+  assert.equal(openTitle(page), "Sort a list");
+  assert.equal(page.get("#thread .message.user .body").textContent, "Sort a list");
+  assert.equal(page.get("#folder").title, "/work/app");
+  assert.equal(promptBox(page).value, "Now reverse it");
+
+  server.down = false;
+  await pollSessions(page);
+  assert.equal(page.get("#thread .message.assistant .body").textContent?.trim(), "Use sort().");
+
+  page.get("#send").click();
+  await page.settled();
+  assert.deepEqual(page.posted("/api/sessions"), [], "the draft goes to the open session");
+  assert.equal(page.posted("/api/sessions/s1/messages").length, 1);
+});
+
+test("a session you just started stays open when its first load fails, and recovers", async (t) => {
+  const session = makeSession();
+  const sessions: Session[] = [];
+  const { server, route } = unsteadyRoute(session);
+  const page = await openDashboard(t, {
+    status,
+    sessions,
+    routes: {
+      "POST /api/sessions": () => {
+        sessions.push(session);
+        // The page gets a copy, as it would over the network.
+        return structuredClone(session);
+      },
+      "POST /api/sessions/s1/messages": () => {
+        session.messages.push(question, answer);
+        session.updatedAt = 2;
+        server.down = true;
+        return { ok: true };
+      },
+      "GET /api/sessions/s1": route,
+    },
+  });
+  promptBox(page).value = "Sort a list";
+  page.get("#send").click();
+  await page.settled();
+  assert.equal(page.get("#composer-status").textContent, "Restarting");
+  assert.equal(page.window.location.hash, "#s1");
+  assert.equal(openTitle(page), "Sort a list");
+
+  server.down = false;
+  await pollSessions(page);
+  assert.equal(page.get("#thread .message.assistant .body").textContent?.trim(), "Use sort().");
+});
+
+test("a session you picked that never loaded falls back to a new chat, with the reason", async (t) => {
+  const open = makeSession({ messages: [question] });
+  const broken = makeSession({ id: "s2", title: "Name a boat" });
+  const { server, route } = unsteadyRoute(broken);
+  server.down = true;
+  const page = await openDashboard(t, {
+    status,
+    sessions: [open, broken],
+    hash: "s1",
+    routes: { "GET /api/sessions/s2": route },
+  });
+  openFromList(page, "Name a boat");
+  await page.settled();
+  assert.equal(page.get("#composer-status").textContent, "Restarting");
+  assert.equal(page.window.location.hash, "");
+  assert.deepEqual(page.all("#thread .message"), []);
+  assert.deepEqual(page.all("#session-list .session-row.active"), []);
+});
