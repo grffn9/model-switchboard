@@ -202,6 +202,74 @@ for (const { how, folder, choose } of folderChoices) {
   });
 }
 
+for (const { where, folder, name } of [
+  { where: "a chat", folder: null, name: "No folder" },
+  { where: "a folder", folder: SITE, name: "site" },
+]) {
+  test(`a first send that fails in ${where} keeps its folder, and trying again uses it`, async (t) => {
+    let attempts = 0;
+    const page = await openToSend(t, {
+      routes: {
+        "POST /api/sessions/s1/messages": () =>
+          ++attempts === 1
+            ? Response.json({ error: "Attachment too large" }, { status: 413 })
+            : { ok: true },
+      },
+    });
+    if (folder) {
+      await openDialog(page, "#folder");
+      dialogButton(page, "#folder-dialog", name).click();
+    }
+
+    await send(page, "Fix the header");
+    assert.equal(composerStatus(page), "Attachment too large");
+    assert.equal(page.get<HTMLButtonElement>("#folder").disabled, true, "the folder is fixed");
+    await openDialog(page, "#folder");
+    assert.equal(page.all("dialog[open]").length, 0, "no other folder can be picked");
+    assert.equal(page.get("#folder-name").textContent, name);
+
+    await send(page);
+    assert.deepEqual(page.posted("/api/sessions"), [{ folder }], "one session was made");
+    assert.equal(page.posted("/api/sessions/s1/messages").length, 2);
+    assert.equal(page.get("#folder-name").textContent, name);
+  });
+}
+
+test("the folder picker stays closed if you send while it loads", async (t) => {
+  const folders = Promise.withResolvers<unknown>();
+  const page = await openToSend(t, {
+    routes: {
+      "GET /api/folders": () => folders.promise,
+      "POST /api/sessions/s1/messages": () =>
+        Response.json({ error: "Attachment too large" }, { status: 413 }),
+    },
+  });
+  await openDialog(page, "#folder");
+  await send(page, "Fix the header");
+  folders.resolve({
+    roots: [],
+    folders: [{ name: "site", path: SITE }],
+    recent: [],
+    canPick: true,
+  });
+  await page.settled();
+  assert.equal(page.all("dialog[open]").length, 0);
+  assert.equal(composerStatus(page), "Attachment too large");
+});
+
+test("the folder is fixed while a session is being made, and free again if that fails", async (t) => {
+  const created = Promise.withResolvers<unknown>();
+  const page = await openToSend(t, { routes: { "POST /api/sessions": () => created.promise } });
+  const button = page.get<HTMLButtonElement>("#folder");
+  await send(page, "Fix the header");
+  assert.equal(button.disabled, true);
+
+  created.resolve(Response.json({ error: "Restarting" }, { status: 503 }));
+  await page.settled();
+  assert.equal(composerStatus(page), "Restarting");
+  assert.equal(button.disabled, false);
+});
+
 test("choosing a folder turns Attach off and offers only models that work in folders", async (t) => {
   const page = await openToSend(t);
   const models = page.get<HTMLSelectElement>("#backend");

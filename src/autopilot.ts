@@ -230,6 +230,25 @@ export interface Issue {
   url: string;
 }
 
+/** Who did something to an issue, and when. A null login is an account GitHub no longer has. */
+interface IssueAct {
+  login: string | null;
+  at: number;
+}
+
+/** A labelled issue's text with who labelled and changed it, all from one answer by GitHub. */
+interface LabelledIssue {
+  issue: Issue;
+  /** Whether it is open and labelled ready. */
+  ready: boolean;
+  /** Who last added the ready label, or null when GitHub shows nobody adding it. */
+  labelled: IssueAct | null;
+  /** The body edits and title changes made since then. */
+  changes: (IssueAct & { what: "description" | "title" })[];
+  /** Whether there were more changes since then than GitHub sent. */
+  more: boolean;
+}
+
 interface RepoInfo {
   /** `owner/name`. */
   name: string;
@@ -1378,6 +1397,103 @@ export function prBody(input: {
   return lines.join("\n").slice(0, MAX_BODY);
 }
 
+/** A labelled issue's text, labels and history, read together so none is older than the rest. */
+const LABELLED_ISSUE_QUERY = `query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    issue(number: $number) {
+      title body url state lastEditedAt
+      labels(first: 100) { nodes { name } }
+      labeled: timelineItems(last: 100, itemTypes: [LABELED_EVENT]) {
+        nodes { ... on LabeledEvent { createdAt label { name } actor { __typename login } } }
+      }
+      edits: userContentEdits(first: 100) {
+        pageInfo { hasNextPage }
+        nodes { editedAt editor { __typename login } }
+      }
+      renames: timelineItems(last: 100, itemTypes: [RENAMED_TITLE_EVENT]) {
+        pageInfo { hasPreviousPage }
+        nodes { ... on RenamedTitleEvent { createdAt actor { __typename login } } }
+      }
+    }
+  }
+}`;
+
+interface GitHubActor {
+  __typename: string;
+  login: string;
+}
+
+/** What LABELLED_ISSUE_QUERY returns for an issue. */
+interface LabelledIssueAnswer {
+  title: string;
+  body: string;
+  url: string;
+  state: string;
+  lastEditedAt: string | null;
+  labels: { nodes: { name: string }[] };
+  labeled: { nodes: { createdAt: string; label: { name: string }; actor: GitHubActor | null }[] };
+  edits: {
+    pageInfo: { hasNextPage: boolean };
+    nodes: { editedAt: string; editor: GitHubActor | null }[];
+  };
+  renames: {
+    pageInfo: { hasPreviousPage: boolean };
+    nodes: { createdAt: string; actor: GitHubActor | null }[];
+  };
+}
+
+/** Reads GitHub's answer about a labelled issue. Throws when any of its history is missing. */
+function readLabelledIssue(answer: string, number: number): LabelledIssue {
+  const act = (who: GitHubActor | null, when: string): IssueAct => {
+    const at = Date.parse(when);
+    if (Number.isNaN(at)) throw new Error("a change has no time");
+    // An app's login lacks the [bot] it has everywhere else, and could pass for a person's.
+    const login = who && (who.__typename === "Bot" ? `${who.login}[bot]` : who.login);
+    return { login, at };
+  };
+  try {
+    const { data } = JSON.parse(answer) as {
+      data: { repository: { issue: LabelledIssueAnswer } };
+    };
+    const found = data.repository.issue;
+    const labels = found.labels.nodes.map((label) => label.name);
+    const added = found.labeled.nodes.filter((event) => event.label.name === LABELS.ready.name);
+    const last = added.at(-1);
+    const labelled = last ? act(last.actor, last.createdAt) : null;
+    const edits = found.edits.nodes.map((edit) => act(edit.editor, edit.editedAt));
+    const renames = found.renames.nodes.map((event) => act(event.actor, event.createdAt));
+    // GitHub's times are whole seconds, so a change in the label's own second counts as after it.
+    const since = (entry: IssueAct) => entry.at >= (labelled?.at ?? 0);
+    if (
+      found.lastEditedAt &&
+      since(act(null, found.lastEditedAt)) &&
+      !edits.some((edit) => since(edit))
+    ) {
+      throw new Error("its last edit isn't in it");
+    }
+    return {
+      issue: { number, title: found.title, body: found.body, url: found.url },
+      ready: labels.includes(LABELS.ready.name) && found.state === "OPEN",
+      labelled,
+      changes: [
+        ...edits.filter(since).map((edit) => ({ ...edit, what: "description" as const })),
+        ...renames.filter(since).map((rename) => ({ ...rename, what: "title" as const })),
+      ],
+      more:
+        (found.edits.pageInfo.hasNextPage && edits.every(since)) ||
+        (found.renames.pageInfo.hasPreviousPage && renames.every(since)),
+    };
+  } catch (error) {
+    throw new Error(`couldn't read the edit history of #${number}: ${message(error)}`, {
+      cause: error,
+    });
+  }
+}
+
+/** Whether a GitHub login is on a list, ignoring case. */
+const isOneOf = (login: string | null, list: string[]) =>
+  login !== null && list.some((entry) => entry.toLowerCase() === login.toLowerCase());
+
 /**
  * Builds issues labelled `autopilot: ready` into pull requests, working toward a goal you agreed.
  * An issue without a Goal section gets one drafted into it and comes back to you to refine; you
@@ -1782,20 +1898,18 @@ export class Autopilot {
     for (const issue of issues) {
       if (!this.canLaunch()) return;
       if (!this.mayStart(`${info.name}#${issue.number}`)) continue;
-      const labeler = await this.labeler(info, issue.number, repo.folder);
-      const allowed = await this.mayLabel(labeler, repo.folder);
-      // Those lookups take a moment: a pause or shutdown since then wins.
-      if (!this.canLaunch()) return;
-      if (!allowed) {
-        await this.skip(info, repo, issue, labeler);
-        continue;
-      }
-      // The list is a moment old, and a draft may have finished since: start only from the issue
-      // as GitHub has it now, and only while it's still labelled ready.
-      const now = await this.issueNow(info, issue.number, repo.folder);
+      // Its text and its history come in one answer, so what is checked is what gets built.
+      const now = await this.labelledIssue(info, issue.number, repo.folder);
+      const why = now.ready ? await this.whyNot(now, repo.folder) : null;
+      // Those lookups take a moment: a pause or shutdown since then wins, and so does a draft
+      // that finished meanwhile or a ready label that is gone.
       if (!this.canLaunch()) return;
       const id = `${info.name}#${issue.number}`;
       if (!now.ready || !this.mayStart(id)) continue;
+      if (why) {
+        await this.skip(info, repo, now.issue, why);
+        continue;
+      }
       const held = await this.heldForJudge(id, info, repo, now.issue);
       if (!held && this.canLaunch() && this.mayStart(id)) void this.launch(info, repo, now.issue);
     }
@@ -1903,32 +2017,69 @@ export class Autopilot {
     return { name, base };
   }
 
-  /** Who last added the ready label, from the issue's events. */
-  private async labeler(info: RepoInfo, issue: number, folder: string): Promise<string | null> {
-    const logins = await this.gh(
+  /** A listed issue as GitHub has it now, with who labelled it ready and who changed it since. */
+  private async labelledIssue(
+    info: RepoInfo,
+    number: number,
+    folder: string,
+  ): Promise<LabelledIssue> {
+    const [owner, name] = info.name.split("/");
+    const answer = await this.gh(
       [
         "api",
-        `repos/${info.name}/issues/${issue}/events?per_page=100`,
-        "--paginate",
-        "--jq",
-        `.[] | select(.event == "labeled" and .label.name == "${LABELS.ready.name}") | .actor.login`,
+        "graphql",
+        "-f",
+        `owner=${owner}`,
+        "-f",
+        `name=${name}`,
+        "-F",
+        `number=${number}`,
+        "-f",
+        `query=${LABELLED_ISSUE_QUERY}`,
       ],
       folder,
     );
-    return logins.split(/\r?\n/).filter(Boolean).at(-1) ?? null;
+    return readLabelledIssue(answer, number);
+  }
+
+  /** Why a ready issue mustn't be built: who labelled it, or who changed it since. */
+  private async whyNot(now: LabelledIssue, folder: string): Promise<string | null> {
+    const label = `\`${LABELS.ready.name}\` label`;
+    const name = (login: string | null) =>
+      login ? `\`${login}\`` : "someone autopilot couldn't identify";
+    const labeler = now.labelled?.login ?? null;
+    if (!(await this.mayLabel(labeler, folder))) {
+      return `The ${label} was added by ${name(labeler)}, who isn't allowed to start autopilot builds.`;
+    }
+    for (const { login, what } of now.changes) {
+      if (await this.mayEdit(login, folder)) continue;
+      const did = what === "title" ? "changed" : "edited";
+      return `The issue's ${what} was ${did} by ${name(login)} after the ${label} was added, and they aren't allowed to start autopilot builds.`;
+    }
+    if (!now.more) return null;
+    return `The issue was changed too many times after the ${label} was added for autopilot to check who made each change.`;
   }
 
   private async mayLabel(login: string | null, folder: string): Promise<boolean> {
-    if (!login) return false;
-    let allowed = this.config.labelers;
-    if (!allowed.length) {
-      this.viewer ??= (await this.gh(["api", "user", "--jq", ".login"], folder)).trim();
-      allowed = [this.viewer];
-    }
-    return allowed.some((entry) => entry.toLowerCase() === login.toLowerCase());
+    const { labelers } = this.config;
+    if (labelers.length) return isOneOf(login, labelers);
+    return isOneOf(login, [await this.signedIn(folder)]);
   }
 
-  /** Turns down an issue whose ready label came from someone not allowed to start builds. */
+  /**
+   * Whether a change to a labelled issue leaves it approved: made by someone who may label, or by
+   * the account `gh` is signed in as, which makes autopilot's own edits.
+   */
+  private async mayEdit(login: string | null, folder: string): Promise<boolean> {
+    return isOneOf(login, this.config.labelers) || isOneOf(login, [await this.signedIn(folder)]);
+  }
+
+  /** The account `gh` is signed in as. */
+  private async signedIn(folder: string): Promise<string> {
+    this.viewer ??= (await this.gh(["api", "user", "--jq", ".login"], folder)).trim();
+    return this.viewer;
+  }
+
   /**
    * A new record for the issue that keeps what the next build carries on from: the branch of
    * the last build that left one to carry on from, why that build stopped, who worked on it, and
@@ -1953,9 +2104,8 @@ export class Autopilot {
     return build;
   }
 
-  private async skip(info: RepoInfo, repo: AutopilotRepo, issue: Issue, labeler: string | null) {
-    const who = labeler ? `\`${labeler}\`` : "someone autopilot couldn't identify";
-    const reason = `The \`${LABELS.ready.name}\` label was added by ${who}, who isn't allowed to start autopilot builds.`;
+  /** Turns down a ready issue that mustn't be built: its label goes, and a comment says why. */
+  private async skip(info: RepoInfo, repo: AutopilotRepo, issue: Issue, reason: string) {
     // The branch an earlier build left is kept for the next allowed launch.
     const build: Build = {
       ...this.fresh(info, repo, issue, this.now()),
@@ -1964,7 +2114,7 @@ export class Autopilot {
       // The label goes first, so the issue isn't turned down again on every check.
       pending: {
         label: "",
-        comment: `Autopilot didn't start this issue. ${reason} Someone on the list in the autopilot config can add the label again.`,
+        comment: `Autopilot didn't start this issue. ${reason} Someone allowed to can read the issue as it is now and add the label again.`,
       },
     };
     this.saved.builds = [build, ...this.saved.builds.filter((entry) => entry.id !== build.id)];
