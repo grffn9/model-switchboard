@@ -19,12 +19,18 @@ type GitDirs = { gitDir: string; commonDir: string };
 type Shell = "Bash" | "PowerShell";
 /** One shell word without its quotes. It's dynamic if a variable or command fills part of it in. */
 type Word = { text: string; dynamic: boolean };
+/** Where a shell is: its folder (undefined if unknown) and the ones `pushd` saved. */
+type Place = { dir: string | undefined; stack: (string | undefined)[] };
 
 const FILE_TOOLS = new Set(["Edit", "MultiEdit", "Write", "NotebookEdit"]);
 const SHELL_TOOLS = new Set<string>(["Bash", "PowerShell"] satisfies Shell[]);
 /** Every tool the hook checks. The matcher in .claude/settings.json must list the same ones. */
 export const HOOKED_TOOLS = [...FILE_TOOLS, ...SHELL_TOOLS];
 const CD_COMMANDS = new Set(["cd", "chdir", "sl", "set-location"]);
+const PUSHD_COMMANDS = new Set(["pushd", "push-location"]);
+const POPD_COMMANDS = new Set(["popd", "pop-location"]);
+/** Bash words that can come before a command. PowerShell's keywords put it in a `{` block. */
+const BASH_KEYWORDS = new Set(["if", "then", "elif", "else", "while", "until", "do", "!", "{"]);
 /** git's global options that take their value as the next word. */
 const VALUE_OPTIONS = new Set([
   "-C",
@@ -98,6 +104,36 @@ function commitDir(from: string | undefined, args: Word[], shell: Shell): string
   return undefined;
 }
 
+/** The command `env` with these arguments runs, and the folder it runs in. */
+function envCommand(from: string | undefined, args: Word[], shell: Shell) {
+  let dir = from;
+  let i = 0;
+  for (; args[i]?.text.startsWith("-"); i++) {
+    const { text, dynamic } = args[i] as Word;
+    if (text === "-u" || text === "--unset") i++;
+    else if (text === "-C" || text === "--chdir") {
+      const value = args[++i];
+      dir = value && resolveDir(from, value, shell);
+    } else if (text.startsWith("--chdir=")) {
+      dir = resolveDir(from, { text: text.slice("--chdir=".length), dynamic }, shell);
+    }
+  }
+  return { dir, words: args.slice(i) };
+}
+
+/** The script `bash` or `sh` with these arguments gets from `-c`, if it's literal. */
+function inlineScript(args: Word[]): string | undefined {
+  let hasScript = false;
+  for (let i = 0; i < args.length; i++) {
+    const { text, dynamic } = args[i] as Word;
+    if (!/^[-+]/.test(text)) return hasScript && !dynamic ? text : undefined;
+    if (/^-[a-zA-Z]*c/.test(text)) hasScript = true;
+    // `-o` and `-O` take a value, also at the end of a group such as `-euo pipefail`.
+    if (/^[-+][a-zA-Z]*[oO]$/.test(text) || /^--(rcfile|init-file)$/.test(text)) i++;
+  }
+  return undefined;
+}
+
 /** Drops heredoc bodies and PowerShell here-strings: they are text, not commands. */
 function dropInlineText(command: string, shell: Shell): string {
   return shell === "Bash"
@@ -109,11 +145,16 @@ function dropInlineText(command: string, shell: Shell): string {
 }
 
 /**
- * The folders the `git commit`s in this shell command run in, following each `cd` before them.
- * This reads just enough shell to find commands: quotes, escapes, comments and subshells.
+ * The folders the `git commit`s in this shell command run in, following each `cd` and `pushd`
+ * before them. This reads just enough shell to find commands: quotes, escapes, comments,
+ * subshells, and commands run through `env` or `bash -c`.
  * Commits in a folder it can't work out, such as after `cd $DIR`, are left out.
  */
-export function gitCommitDirs(command: string, cwd: string, shell: Shell = "Bash"): string[] {
+export function gitCommitDirs(
+  command: string,
+  cwd: string | undefined,
+  shell: Shell = "Bash",
+): string[] {
   const isBash = shell === "Bash";
   const source = dropInlineText(command, shell);
   const escape = isBash ? "\\" : "`";
@@ -121,9 +162,43 @@ export function gitCommitDirs(command: string, cwd: string, shell: Shell = "Bash
   const found: string[] = [];
   let at = 0;
 
-  /** Reads commands up to the closing parenthesis or the end, and returns the folder it ends in. */
-  function walk(start: string | undefined): string | undefined {
-    let dir = start;
+  /** Notes the folder if this command is a commit, and moves `place` if it changes folder. */
+  function run(command: Word[], place: Place): void {
+    const start = isBash ? command.findIndex((w) => !BASH_KEYWORDS.has(w.text)) : 0;
+    const words = command.slice(start);
+    const first = words.findIndex((w) => !/^[A-Za-z_]\w*\+?=/.test(w.text));
+    const name = words[first]?.text ?? "";
+    const args = words.slice(first + 1);
+    const builtin = isBash ? name : name.toLowerCase();
+    const program = name
+      .replace(/^.*[\\/]/, "")
+      .replace(/\.exe$/i, "")
+      .toLowerCase();
+
+    if (program === "git") {
+      const target = commitDir(place.dir, args, shell);
+      if (target !== undefined) found.push(target);
+    } else if (program === "env") {
+      const inner = envCommand(place.dir, args, shell);
+      run(inner.words, { dir: inner.dir, stack: [] });
+    } else if (program === "bash" || program === "sh") {
+      const script = inlineScript(args);
+      if (script !== undefined) found.push(...gitCommitDirs(script, place.dir));
+    } else if (CD_COMMANDS.has(builtin)) {
+      place.dir = cdDir(place.dir, args, shell);
+    } else if (PUSHD_COMMANDS.has(builtin)) {
+      const from = place.dir;
+      if (args.length) place.dir = cdDir(from, args, shell);
+      // On its own, Bash's `pushd` swaps with the last saved folder; PowerShell's stays put.
+      else if (isBash && place.stack.length) place.dir = place.stack.pop();
+      place.stack.push(from);
+    } else if (POPD_COMMANDS.has(builtin) && place.stack.length) {
+      place.dir = place.stack.pop();
+    }
+  }
+
+  /** Reads commands up to the closing parenthesis or the end, moving `place` along. */
+  function walk(place: Place): void {
     let words: Word[] = [];
     let word: Word | undefined;
 
@@ -133,21 +208,12 @@ export function gitCommitDirs(command: string, cwd: string, shell: Shell = "Bash
     };
     const endCommand = () => {
       endWord();
-      const first = words.findIndex((w) => !/^[A-Za-z_]\w*\+?=/.test(w.text));
-      const name = words[first]?.text ?? "";
-      const args = words.slice(first + 1);
+      run(words, place);
       words = [];
-      if (/(^|[\\/])git(\.exe)?$/i.test(name)) {
-        const target = commitDir(dir, args, shell);
-        if (target !== undefined) found.push(target);
-      } else if (CD_COMMANDS.has(isBash ? name : name.toLowerCase())) {
-        dir = cdDir(dir, args, shell);
-      }
     };
     const nested = () => {
-      const end = walk(dir);
       // Parentheses are a subshell in Bash, but only grouping in PowerShell.
-      if (!isBash) dir = end;
+      walk(isBash ? { ...place, stack: [...place.stack] } : place);
     };
 
     while (at < source.length) {
@@ -200,12 +266,11 @@ export function gitCommitDirs(command: string, cwd: string, shell: Shell = "Bash
       }
     }
     endCommand();
-    return dir;
   }
 
   // A stray `)`, as in a Bash `case`, ends a walk early: carry on from there.
-  let dir: string | undefined = cwd;
-  while (at < source.length) dir = walk(dir);
+  const place: Place = { dir: cwd, stack: [] };
+  while (at < source.length) walk(place);
   return found;
 }
 

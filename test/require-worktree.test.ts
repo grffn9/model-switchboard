@@ -191,6 +191,75 @@ test("a cd in a subshell ends with it", () => {
   assert.deepEqual(gitCommitDirs("(cd sub); git commit", cwd, "PowerShell"), [sub]);
 });
 
+test("pushd and popd are followed", () => {
+  const cwd = path.resolve("/work");
+  const sub = path.resolve(cwd, "sub");
+  assert.deepEqual(gitCommitDirs("pushd sub && git commit; popd; git commit", cwd), [sub, cwd]);
+  assert.deepEqual(gitCommitDirs("pushd sub; pushd; git commit; pushd; git commit", cwd), [
+    cwd,
+    sub,
+  ]);
+  assert.deepEqual(gitCommitDirs("pushd $DIR; git commit; popd; git commit", cwd), [cwd]);
+  assert.deepEqual(gitCommitDirs("popd; git commit", cwd), [cwd]);
+  assert.deepEqual(gitCommitDirs("pushd sub; (popd; git commit); popd; git commit", cwd), [
+    cwd,
+    cwd,
+  ]);
+  assert.deepEqual(
+    gitCommitDirs(
+      "Push-Location -Path sub; git commit; Pop-Location; git commit",
+      cwd,
+      "PowerShell",
+    ),
+    [sub, cwd],
+  );
+  assert.deepEqual(gitCommitDirs("pushd; cd sub; popd; git commit", cwd, "PowerShell"), [cwd]);
+});
+
+test("a commit after env is checked", () => {
+  const cwd = path.resolve("/work");
+  const sub = path.resolve(cwd, "sub");
+  assert.deepEqual(gitCommitDirs("env A=1 B='two words' git commit", cwd), [cwd]);
+  assert.deepEqual(gitCommitDirs("/usr/bin/env -i -u HOME A=1 git commit", cwd), [cwd]);
+  assert.deepEqual(gitCommitDirs("env -C sub git commit; git commit", cwd), [sub, cwd]);
+  assert.deepEqual(gitCommitDirs("env --chdir=sub git commit", cwd), [sub]);
+  assert.deepEqual(gitCommitDirs("env -C $DIR git commit", cwd), []);
+  assert.deepEqual(gitCommitDirs("env A=1 echo git commit", cwd), []);
+});
+
+test("a commit after a Bash keyword or brace is checked", () => {
+  const cwd = path.resolve("/work");
+  const sub = path.resolve(cwd, "sub");
+  for (const command of [
+    "if git commit; then echo ok; fi",
+    "if npm test; then git commit; fi",
+    "if npm test; then echo ok; else A=1 git commit; fi",
+    "for x in 1 2; do git commit; done",
+    "if ! git commit; then echo no; fi",
+    "{ git commit; }",
+  ]) {
+    assert.deepEqual(gitCommitDirs(command, cwd), [cwd], command);
+  }
+  assert.deepEqual(gitCommitDirs("{ cd sub; git commit; }", cwd), [sub]);
+  assert.deepEqual(gitCommitDirs("echo if then { git commit", cwd), []);
+});
+
+test("a commit in a literal bash -c or sh -c script is checked", () => {
+  const cwd = path.resolve("/work");
+  const sub = path.resolve(cwd, "sub");
+  assert.deepEqual(gitCommitDirs('bash -c "git commit -m \\"x\\""', cwd), [cwd]);
+  assert.deepEqual(gitCommitDirs("sh -c 'cd sub && git commit'; git commit", cwd), [sub, cwd]);
+  assert.deepEqual(gitCommitDirs("env A=1 bash -euo pipefail -c 'git commit'", cwd), [cwd]);
+  assert.deepEqual(gitCommitDirs("/bin/bash --login -c 'git commit'", cwd), [cwd]);
+  assert.deepEqual(gitCommitDirs("bash -c 'if true; then git commit; fi'", cwd, "PowerShell"), [
+    cwd,
+  ]);
+  assert.deepEqual(gitCommitDirs("bash -c \"echo 'git commit'\"", cwd), []);
+  assert.deepEqual(gitCommitDirs("bash run.sh -c 'git commit'", cwd), []);
+  assert.deepEqual(gitCommitDirs('bash -c "$SCRIPT; git commit"', cwd), []);
+  assert.deepEqual(gitCommitDirs("echo bash -c 'git commit'", cwd), []);
+});
+
 test("quoted text, comments and heredocs are not read as commands", () => {
   const cwd = path.resolve("/work");
   const heredoc = "cat > msg <<'EOF'\ndon't\ncd sub\nEOF\ngit commit -m 'x'";
