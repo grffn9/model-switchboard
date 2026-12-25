@@ -36,7 +36,7 @@
 
 /** @typedef {{ block: Block, next: number }} Parsed */
 
-const ATX = /^ {0,3}(#{1,6})(?:[ \t]+(.*?))?[ \t]*$/;
+const ATX = /^ {0,3}(#{1,6})(?:[ \t](.*))?$/;
 const RULE = /^ {0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*$/;
 /** At least three, so a list item still streaming in ("-") doesn't flash up as a heading. */
 const SETEXT = /^ {0,3}(={3,}|-{3,})[ \t]*$/;
@@ -44,13 +44,15 @@ const QUOTE = /^ {0,3}> ?/;
 const ITEM = /^([ \t]*)([-*+]|(\d{1,9})([.)]))([ \t]*)(.*)$/;
 const OPEN_FENCE = /^( {0,3})(`{3,}|~{3,})(.*)$/;
 const CLOSE_FENCE = /^ {0,3}(`{3,}|~{3,})[ \t]*$/;
-const DELIMITER_ROW = /^ {0,3}\|?[ \t]*:?-+:?[ \t]*(?:\|[ \t]*:?-+:?[ \t]*)*\|?[ \t]*$/;
+const DELIMITER_ROW = /^ {0,3}\|?[ \t]*:?-+:?[ \t]*(?:\|[ \t]*:?-+:?[ \t]*)*(?:\|[ \t]*)?$/;
 const PUNCTUATION = /^[!-/:-@[-`{-~]$/;
 const WORD = /[\p{L}\p{N}]/u;
 const AUTOLINK = /<((?:https?:\/\/|mailto:)[^\s<>]+)>/y;
 const BARE_URL = /https?:\/\/[^\s<>]+/y;
 /** How many quotes and lists can nest. Markers deeper than this stay text. */
 const MAX_DEPTH = 32;
+/** How many empty cells a table's short rows can be given. Rows after that stay short. */
+const MAX_PADDING = 10_000;
 
 /**
  * @param {string} text
@@ -106,7 +108,7 @@ function parseBlock(lines, i, depth) {
   if (fence) return parseFence(lines, i, fence);
   const heading = ATX.exec(line);
   if (heading) {
-    const content = (heading[2] ?? "").replace(/(?:^|[ \t]+)#+$/, "").trim();
+    const content = withoutClosingHashes(trimEndSpaces(heading[2] ?? "")).trim();
     const level = (heading[1] ?? "#").length;
     return { block: { type: "heading", level, children: parseInline(content) }, next: i + 1 };
   }
@@ -117,6 +119,23 @@ function parseBlock(lines, i, depth) {
   const align = tableAlign(lines, i);
   if (align) return parseTable(lines, i, align);
   return parseParagraph(lines, i, nests);
+}
+
+/**
+ * Text without the spaces and tabs at its end. A pattern like `/[ \t]+$/` would try again from
+ * every space of a long run that has something after it.
+ */
+function trimEndSpaces(/** @type {string} */ text) {
+  let end = text.length;
+  while (text[end - 1] === " " || text[end - 1] === "\t") end--;
+  return text.slice(0, end);
+}
+
+/** A heading's text without the `#`s that close it, which need a space before them. */
+function withoutClosingHashes(/** @type {string} */ text) {
+  let end = text.length;
+  while (text[end - 1] === "#") end--;
+  return end === 0 || /[ \t]/.test(text.charAt(end - 1)) ? text.slice(0, end) : text;
 }
 
 /**
@@ -351,10 +370,14 @@ function tableAlign(lines, i) {
  * @returns {Parsed}
  */
 function parseTable(lines, i, align) {
-  /** Every row gets the header's columns: short rows are padded, long ones cut. */
+  let padding = MAX_PADDING;
+  /** Every row gets the header's columns: short rows are padded, up to a limit, long ones cut. */
   const cells = (/** @type {string} */ line) => {
-    const raw = splitCells(line);
-    return align.map((_, column) => parseInline(raw[column] ?? ""));
+    const row = splitCells(line)
+      .slice(0, align.length)
+      .map((cell) => parseInline(cell));
+    for (; row.length < align.length && padding > 0; padding--) row.push([]);
+    return row;
   };
   const head = cells(lineAt(lines, i));
   const rows = [];
@@ -566,7 +589,7 @@ function parseInline(text, links = true) {
       continue;
     }
     if (char === "\n") {
-      buffer = buffer.replace(/[ \t]+$/, "");
+      buffer = trimEndSpaces(buffer);
       emit({ type: "break" });
       i++;
       continue;

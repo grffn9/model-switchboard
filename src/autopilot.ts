@@ -1,12 +1,5 @@
 import { createHash } from "node:crypto";
-import {
-  existsSync,
-  mkdirSync,
-  readFileSync,
-  realpathSync,
-  renameSync,
-  writeFileSync,
-} from "node:fs";
+import { existsSync, mkdirSync, realpathSync } from "node:fs";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { withoutSecrets } from "model-backends";
@@ -30,6 +23,7 @@ import { raiseEffort, sizeEffort } from "./effort.ts";
 import type { Engine } from "./engine.ts";
 import { folderName } from "./folders.ts";
 import type { SessionStore } from "./sessions.ts";
+import { hasAll, isListOf, isRecord, StateFile } from "./state-file.ts";
 import { buildJob, summarize } from "./token-usage.ts";
 import type { TokenSummary } from "./token-usage.ts";
 import type {
@@ -281,6 +275,24 @@ function currentLabel(label: string): string {
 
 function validCap(value: unknown): value is number {
   return Number.isInteger(value) && (value as number) >= 1 && (value as number) <= MAX_PER_DAY;
+}
+
+/** A build as saved by this version or an older one. */
+type SavedBuild = Build & { makers?: string[] | null };
+
+/** Whether a saved entry has what every version kept of a build, so nothing fails on it later. */
+function isBuild(value: unknown): value is SavedBuild {
+  const isText = (entry: unknown) => typeof entry === "string";
+  return (
+    isRecord(value) &&
+    hasAll(value, "string", ["id", "repo", "folder", "title", "url"]) &&
+    hasAll(value, "string", ["state", "branch", "worktree", "note"]) &&
+    hasAll(value, "number", ["issue", "round", "startedAt", "updatedAt"]) &&
+    isListOf(value.models, isText) &&
+    isListOf(value.builders ?? [], isText) &&
+    (value.pending == null || isRecord(value.pending)) &&
+    (value.advice == null || (isRecord(value.advice) && Array.isArray(value.advice.options)))
+  );
 }
 
 interface Saved {
@@ -1519,6 +1531,7 @@ const isOneOf = (login: string | null, list: string[]) =>
 export class Autopilot {
   private readonly deps: AutopilotDeps;
   private readonly config: AutopilotConfig;
+  private readonly state: StateFile | null;
   private saved: Saved;
   /** Builds in progress, by id. */
   private readonly running = new Map<string, Promise<void>>();
@@ -1545,6 +1558,7 @@ export class Autopilot {
   constructor(deps: AutopilotDeps) {
     this.deps = deps;
     this.config = deps.config;
+    this.state = deps.file ? new StateFile(deps.file) : null;
     this.saved = this.load();
   }
 
@@ -1561,50 +1575,53 @@ export class Autopilot {
       tracksBuilders: true,
       advises: true,
     };
-    if (!this.deps.file) return empty;
-    try {
-      type SavedBuild = Build & { makers?: string[] | null };
-      const data = JSON.parse(readFileSync(this.deps.file, "utf8")) as Omit<
-        Partial<Saved>,
-        "builds"
-      > & { tracksMakers?: boolean; builds?: SavedBuild[] };
-      // Worked out once, as the file is first read: a model that starts later says nothing about
-      // the ones before it, so builders that can't be known now stay unknown. Files from before
-      // builders were recorded have their models' labels, and makers or nothing.
-      const builders = (build: SavedBuild): string[] | null => {
-        if (data.tracksBuilders) return build.builders ?? null;
-        if (build.makers === null) return null;
-        if (!build.models.length) return data.tracksMakers ? [] : null;
-        return this.buildersOf(build.models);
-      };
-      return {
-        paused: data.paused === true,
-        maxPerDay: validCap(data.maxPerDay) ? data.maxPerDay : null,
-        started: Array.isArray(data.started) ? data.started.filter(Number.isFinite) : [],
-        // Builds saved before handoffs were retried, goals or builders lack those fields.
-        builds: Array.isArray(data.builds)
-          ? data.builds.map((saved) => {
-              // Makers were what an older file had in place of builders, and aren't kept.
-              const build: SavedBuild = { ...saved };
-              delete build.makers;
-              return {
-                ...build,
-                reuse: build.reuse ?? null,
-                pending: build.pending ?? null,
-                handback: build.handback ?? null,
-                cleanup: build.cleanup ?? false,
-                builders: builders(saved),
-                // Hand-backs from before options aren't all laid out at once on the first start.
-                advice: data.advises ? build.advice : (build.advice ?? null),
-              };
-            })
-          : [],
-        tracksBuilders: true,
-        advises: true,
-      };
-    } catch {
-      return empty;
-    }
+    const data = this.state?.read() ?? null;
+    if (!this.state || data === null) return empty;
+    // Your pause and cap may have been in what's lost, so nothing starts until you resume it.
+    if (data === "damaged") return { ...empty, paused: true };
+    const { paused, started, builds } = data;
+    const maxPerDay = data.maxPerDay ?? null;
+    const damaged = [
+      typeof paused !== "boolean" && "paused",
+      maxPerDay !== null && !validCap(maxPerDay) && "maxPerDay",
+      !isListOf(started, Number.isFinite) && "started",
+      !Array.isArray(builds) && "builds",
+    ].filter((field) => field !== false);
+    if (damaged.length) this.state.damaged(`has a damaged ${damaged.join(", ")}`);
+    // Worked out once, as the file is first read: a model that starts later says nothing about
+    // the ones before it, so builders that can't be known now stay unknown. Files from before
+    // builders were recorded have their models' labels, and makers or nothing.
+    const builders = (build: SavedBuild): string[] | null => {
+      if (data.tracksBuilders) return build.builders ?? null;
+      if (build.makers === null) return null;
+      if (!build.models.length) return data.tracksMakers ? [] : null;
+      return this.buildersOf(build.models);
+    };
+    return {
+      paused: paused === true || damaged.length > 0,
+      maxPerDay: validCap(maxPerDay) ? maxPerDay : null,
+      started: Array.isArray(started) ? started.filter(Number.isFinite) : [],
+      // Builds saved before handoffs were retried, goals or builders lack those fields.
+      builds: this.state
+        .entries(Array.isArray(builds) ? builds : [], "build", isBuild)
+        .map((saved) => {
+          // Makers were what an older file had in place of builders, and aren't kept.
+          const build: SavedBuild = { ...saved };
+          delete build.makers;
+          return {
+            ...build,
+            reuse: build.reuse ?? null,
+            pending: build.pending ?? null,
+            handback: build.handback ?? null,
+            cleanup: build.cleanup ?? false,
+            builders: builders(saved),
+            // Hand-backs from before options aren't all laid out at once on the first start.
+            advice: data.advises ? build.advice : (build.advice ?? null),
+          };
+        }),
+      tracksBuilders: true,
+      advises: true,
+    };
   }
 
   private save(): void {
@@ -1625,12 +1642,8 @@ export class Autopilot {
     for (const build of this.saved.builds) {
       if (!ACTIVE.includes(build.state) && !resumable(build)) delete build.lastVerdict;
     }
-    if (!this.deps.file) return;
     try {
-      mkdirSync(path.dirname(this.deps.file), { recursive: true });
-      const temporary = `${this.deps.file}.tmp`;
-      writeFileSync(temporary, JSON.stringify(this.saved));
-      renameSync(temporary, this.deps.file);
+      this.state?.write(this.saved);
     } catch (error) {
       console.error("Could not save autopilot state:", error);
     }

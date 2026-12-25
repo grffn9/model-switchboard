@@ -312,6 +312,11 @@ const SLOW_INPUTS: Record<string, (size: number) => string> = {
   "unclosed links": repeated("[a]("),
   "unclosed links before spaces": (size) => "[a](".repeat(size / 8) + " ".repeat(size / 2),
   "closing brackets after a link": (size) => `https://a${")".repeat(size)}`,
+  "spaces inside a heading": (size) => `# a${" ".repeat(size)}b`,
+  "spaces inside a line before another": (size) => `a${" ".repeat(size)}b\nc`,
+  "spaces in a line under a pipe": (size) => `a | b\n- | -${" ".repeat(size)}c`,
+  "a wide table with short rows": (size) =>
+    `${"a|".repeat(size / 8)}\n${"-|".repeat(size / 8)}\n${"|\n".repeat(size / 4)}`,
 };
 
 for (const [name, input] of Object.entries(SLOW_INPUTS)) {
@@ -344,4 +349,38 @@ test("an unclosed opener leaves the emphasis, code and links after it as they we
     link("https://g.dev/(h)", t("https://g.dev/(h)")),
     t("))"),
   ]);
+});
+
+test("padding a table's short rows stops at 10,000 cells, and the rows keep their own cells", () => {
+  const wide = (columns: number, rows: number) => {
+    const text = [
+      "|a".repeat(columns) + "|",
+      "|-".repeat(columns) + "|",
+      ...Array.from({ length: rows }, () => "| **x** |"),
+    ].join("\n");
+    const [table, ...rest] = parseMarkdown(text);
+    assert.equal(rest.length, 0);
+    assert.ok(table?.type === "table");
+    assert.equal(table.head.length, columns);
+    assert.equal(table.rows.length, rows);
+    for (const row of table.rows) assert.deepEqual(row[0], [strong(t("x"))]);
+    return table.rows.map((row) => row.length);
+  };
+  assert.deepEqual(wide(101, 100), Array(100).fill(101));
+  assert.deepEqual(wide(4001, 5), [4001, 4001, 2001, 1, 1]);
+});
+
+test("headings and line breaks drop only the spaces, tabs and closing #s at their ends", () => {
+  assert.deepEqual(
+    parseMarkdown("# a  b \t##\t \n# a#\n# a # b\n# ##\n#\n#\t c\n\nd  e \t\nf\\  \ng"),
+    [
+      heading(1, t("a  b")),
+      heading(1, t("a#")),
+      heading(1, t("a # b")),
+      heading(1),
+      heading(1),
+      heading(1, t("c")),
+      p(t("d  e"), br, t("f"), br, t("g")),
+    ],
+  );
 });
