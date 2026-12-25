@@ -549,6 +549,8 @@ export function createEpics({
     /** The draft as it was then, sent with a save so one in another tab isn't overwritten. */
     let was = { name: app?.name, charter: "", folder: app?.existing ? app.folder : null };
     let wasWriting = false;
+    /** The idea this tab sent, while a model writes the charter from it. */
+    let sent = null;
 
     const changed = () => JSON.stringify(read()) !== saved;
 
@@ -639,12 +641,16 @@ export function createEpics({
       if (busy === wasWriting) return;
       wasWriting = busy;
       lock(busy);
+      if (busy) return;
+      const asked = sent;
+      sent = null;
       // A charter asked for in another tab doesn't replace what you've typed in this one.
-      if (!busy && !changed()) {
+      if (!changed()) {
         const before = charter.value;
         run(load).then(() => {
-          // What you asked for is in the charter now, unless it couldn't be written.
-          if (charter.value !== before) idea.value = "";
+          // What you asked for is in the charter now, unless it couldn't be written. An idea you
+          // haven't sent isn't, such as when the charter was asked for in another tab.
+          if (charter.value !== before && idea.value === asked) idea.value = "";
         });
       }
     }
@@ -661,7 +667,10 @@ export function createEpics({
       run(async () => {
         if (!idea.value.trim()) throw new Error("Say what you want built first");
         await keep();
-        render(await api(`/api/apps/${self.id}/write`, { idea: idea.value }));
+        const asked = idea.value;
+        const next = await api(`/api/apps/${self.id}/write`, { idea: asked });
+        sent = asked;
+        render(next);
       }),
     );
     repo.addEventListener("change", describe);
