@@ -640,7 +640,7 @@ const waysToLeave = [
   { where: "another session", opener: '[data-id="s2"] .session-row', hash: "#s2", shows: "Hello" },
 ];
 const other = () =>
-  makeSession({ id: "s2", title: "Other", messages: [{ role: "user", content: "Hello", at: 1 }] });
+  makeSession({ id: "s2", title: "Other", messages: [{ role: "user", content: "Hello" }] });
 
 for (const { where, opener, hash, shows } of waysToLeave) {
   const assertStayed = (page: Dashboard) => {
@@ -709,7 +709,7 @@ test("a send that ends after you leave its session and come back shows the promp
   page.get("#new-session").click();
   page.get('[data-id="s1"] .session-row').click();
   await page.settled();
-  session.messages.push({ role: "user", content: "Fix the header", at: 1 });
+  session.messages.push({ role: "user", content: "Fix the header" });
   await finish();
 
   assert.equal(page.window.location.hash, "#s1");
