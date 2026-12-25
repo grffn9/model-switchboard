@@ -812,86 +812,102 @@ backends:
   # cached ones included
   # (https://platform.claude.com/docs/en/about-claude/pricing#long-context-pricing, read 2026-12-24).
   # cachedInputPrice is the "Cache hits and refreshes" rate on the same page, read 2026-12-24.
-  # There is no cacheWritePrice: these calls don't turn caching on, so Claude shouldn't report any
-  # cache writes, and any it did report would cost the full input rate.
+  # cacheWritePrice is the "5m cache writes" rate there, read 2026-12-25. The claude-api adapter
+  # doesn't turn caching on, so Claude shouldn't report any cache writes yet. 5 minutes is Anthropic's
+  # default lifetime (https://platform.claude.com/docs/en/build-with-claude/prompt-caching). Whoever
+  # turns caching on should recheck these: a 1-hour lifetime costs more, the "1h cache writes" rate.
   - <<: [*claude-api, *fable-5-2]
     id: claude-api-fable-5-2
     label: Claude API · Fable 5.2
     price: { input: 8, output: 40 }
     cachedInputPrice: 0.2
+    cacheWritePrice: 10
     skills: { <<: *fable-5-2-skills, vision: 9, document: 10 }
   - <<: [*claude-api, *fable-5-1]
     id: claude-api-fable-5-1
     label: Claude API · Fable 5.1
     price: { input: 10, output: 50 }
     cachedInputPrice: 0.25
+    cacheWritePrice: 12.5
     skills: { <<: *fable-5-1-skills, vision: 9, document: 10 }
   - <<: [*claude-api, *fable-5]
     id: claude-api-fable-5
     label: Claude API · Fable 5
     price: { input: 10, output: 50 }
     cachedInputPrice: 1
+    cacheWritePrice: 12.5
     skills: { <<: *fable-5-skills, vision: 9, document: 10 }
   - <<: [*claude-api, *opus-5-5]
     id: claude-api-opus-5-5
     label: Claude API · Opus 5.5
     price: { input: 4, output: 20 }
     cachedInputPrice: 0.2
+    cacheWritePrice: 5
     skills: { <<: *opus-5-5-skills, vision: 9, document: 10 }
   - <<: [*claude-api, *opus-5]
     id: claude-api-opus-5
     label: Claude API · Opus 5
     price: { input: 5, output: 25 }
     cachedInputPrice: 0.5
+    cacheWritePrice: 6.25
     skills: { <<: *opus-5-skills, vision: 9, document: 10 }
   - <<: [*claude-api, *opus-4-8]
     id: claude-api-opus-4-8
     label: Claude API · Opus 4.8
     price: { input: 5, output: 25 }
     cachedInputPrice: 0.5
+    cacheWritePrice: 6.25
     skills: { <<: *opus-4-8-skills, vision: 9, document: 10 }
   - <<: [*claude-api, *opus-4-7]
     id: claude-api-opus-4-7
     label: Claude API · Opus 4.7
     price: { input: 5, output: 25 }
     cachedInputPrice: 0.5
+    cacheWritePrice: 6.25
     skills: { <<: *opus-4-7-skills, vision: 9, document: 10 }
   - <<: [*claude-api, *opus-4-6]
     id: claude-api-opus-4-6
     label: Claude API · Opus 4.6
     price: { input: 5, output: 25 }
     cachedInputPrice: 0.5
+    cacheWritePrice: 6.25
     skills: { <<: *opus-4-6-skills, vision: 9, document: 10 }
   - <<: [*claude-api, *sonnet-5-5]
     id: claude-api-sonnet-5-5
     label: Claude API · Sonnet 5.5
     price: { input: 2, output: 10 }
     cachedInputPrice: 0.1
+    cacheWritePrice: 2.5
     skills: { <<: *sonnet-5-5-skills, vision: 9, document: 10 }
   - <<: [*claude-api, *sonnet-5]
     id: claude-api-sonnet-5
     label: Claude API · Sonnet 5
     price: { input: 2, output: 10 }
     cachedInputPrice: 0.2
+    cacheWritePrice: 2.5
     skills: { <<: *sonnet-5-skills, vision: 9, document: 10 }
   - <<: [*claude-api, *sonnet-4-6]
     id: claude-api-sonnet-4-6
     label: Claude API · Sonnet 4.6
     price: { input: 3, output: 15 }
     cachedInputPrice: 0.3
+    cacheWritePrice: 3.75
     skills: { <<: *sonnet-4-6-skills, vision: 9, document: 8 }
   - <<: [*claude-api, *haiku-5-5]
     id: claude-api-haiku-5-5
     label: Claude API · Haiku 5.5
     price: { input: 0.1, output: 0.5 }
     cachedInputPrice: 0.01
-    longContextPrice: { above: 100000, input: 0.5, cachedInput: 0.05, output: 2.5 }
+    cacheWritePrice: 0.125
+    longContextPrice:
+      { above: 100000, input: 0.5, cachedInput: 0.05, cacheWrite: 0.625, output: 2.5 }
     skills: { <<: *haiku-5-5-skills, vision: 9, document: 8 }
   - <<: [*claude-api, *haiku-4-5]
     id: claude-api-haiku-4-5
     label: Claude API · Haiku 4.5
     price: { input: 1, output: 5 }
     cachedInputPrice: 0.1
+    cacheWritePrice: 1.25
     skills: { <<: *haiku-4-5-skills, vision: 6, document: 6 }
 
   # Gemini API free tier: every text model it serves for free.
