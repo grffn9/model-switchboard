@@ -44,6 +44,7 @@ const SETUP_DONE: SetupView = {
   complete: true,
   instructions: "",
   envFile: ".env",
+  shellWins: {},
   providers: [],
   mcpServers: [],
   foundServers: [],
