@@ -1,5 +1,13 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { parseEnv } from "node:util";
@@ -101,4 +109,32 @@ test("a missing .env with no example starts empty", () => {
   const file = path.join(folder, ".env");
   new EnvFile(file, {}, path.join(folder, "none")).set("GROQ_API_KEY", "gsk-1");
   assert.equal(readFileSync(file, "utf8"), "GROQ_API_KEY=gsk-1\n");
+});
+
+test("a .env that can't be read is reported and left alone, never replaced by the example", (t) => {
+  const logged = t.mock.method(console, "error", () => {});
+  const folder = tempFolder();
+  const file = path.join(folder, ".env");
+  // A folder in its place can't be read as a file on any OS.
+  mkdirSync(file);
+  writeFileSync(path.join(folder, ".env.example"), "GROQ_API_KEY=\n");
+  const env: Record<string, string | undefined> = { GROQ_API_KEY: "gsk-old" };
+  const envFile = new EnvFile(file, env, path.join(folder, ".env.example"));
+
+  assert.throws(() => envFile.set("GROQ_API_KEY", "gsk-new"), /Couldn't read .*EISDIR/);
+  assert.equal(env.GROQ_API_KEY, "gsk-old");
+  assert.ok(statSync(file).isDirectory());
+  assert.deepEqual(readdirSync(folder).sort(), [".env", ".env.example"]);
+
+  // Setup still opens, and the log says why no value shows as saved, once for the same problem.
+  assert.deepEqual(envFile.values(), {});
+  assert.equal(envFile.source("GROQ_API_KEY"), "environment");
+  assert.equal(logged.mock.callCount(), 1);
+  assert.match(String(logged.mock.calls[0]?.arguments[0]), /Couldn't read .*EISDIR/);
+});
+
+test("a missing .env has no values and nothing to report", (t) => {
+  const logged = t.mock.method(console, "error", () => {});
+  assert.deepEqual(new EnvFile(path.join(tempFolder(), ".env"), {}).values(), {});
+  assert.equal(logged.mock.callCount(), 0);
 });
