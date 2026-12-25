@@ -121,6 +121,7 @@ export function applyModelLists(
         cachedInputPrice: undefined,
         cacheWritePrice: undefined,
         longContextPrice: undefined,
+        benchmarkModel: undefined,
         skills: {},
         fromProvider: true,
       });
