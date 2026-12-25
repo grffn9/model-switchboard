@@ -374,6 +374,27 @@ test("Claude API and paid Gemini API models state their provider's cached-input 
   assert.deepEqual(Object.fromEntries(stated), CLAUDE_AND_GEMINI_CACHED_INPUT_PRICES);
 });
 
+/**
+ * USD per million tokens written to the cache, 1.25x the input rate, which Google charges on Gemini 4
+ * models from January 12, 2027 (read 2026-12-25). Gemini 3 and earlier have no such charge.
+ * https://aistudio.google.com/docs/caching#gemini-4-caching-pricing-changes
+ */
+const GEMINI_CACHE_WRITE_PRICES = {
+  "gemini-4-carbon": 5,
+  "gemini-4-neon": 3.75,
+  "gemini-4-argon": 5,
+};
+
+test("only the Gemini 4 models on the paid Gemini API state a cache-write rate", () => {
+  const stated = parseConfig(shipped, {})
+    .backends.filter(
+      ({ account, cacheWritePrice }) =>
+        account === "gemini-api-paid" && cacheWritePrice !== undefined,
+    )
+    .map(({ model, cacheWritePrice }) => [model, cacheWritePrice]);
+  assert.deepEqual(Object.fromEntries(stated), GEMINI_CACHE_WRITE_PRICES);
+});
+
 test("outside OpenAI, only the models with a published long-context rate state one", () => {
   const stated = parseConfig(shipped, {})
     .backends.filter((backend) => backend.account !== "openai-api" && backend.longContextPrice)
