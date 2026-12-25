@@ -344,8 +344,8 @@ type Turn = { kind: "first" } | { kind: "keep" } | { kind: "raise"; after: strin
 /** Where a build's work is at, kept from one stretch of it to the next. */
 interface Run {
   worktree: string;
-  /** Whether the base has work that merging into the branch conflicts with. */
-  behind: boolean;
+  /** Branches on GitHub with work that merging in conflicts with: the base, or the build's own. */
+  conflicts: string[];
   /** Whether the branch's work only needs checking and judging, with no agent first. */
   judgeFirst: boolean;
   /** The pull request description so far. */
@@ -743,8 +743,8 @@ export interface BuildPromptInput {
    * back, or "" when that isn't known.
    */
   resumed?: string | null;
-  /** Whether the branch is behind the base, which merging in would conflict with. */
-  behind?: boolean;
+  /** Branches on GitHub it lacks work from, which merging in conflicts with. */
+  conflicts?: string[];
 }
 
 /** The name the router is given for autopilot's build instructions. */
@@ -756,7 +756,7 @@ export const BUILD_FRAME = "Autopilot's build instructions";
  * instructions don't make every goal look long and hard.
  */
 export function buildParts(input: BuildPromptInput): { frame: string; request: string } {
-  const { repo, issue, goal, branch, base, checks, locked = [], resumed, behind } = input;
+  const { repo, issue, goal, branch, base, checks, locked = [], resumed, conflicts = [] } = input;
   const where =
     typeof resumed === "string"
       ? `You are in a git worktree on branch ${branch}, which already has the commits of an earlier build toward this goal: carry on from them. The goal may have been refined since.`
@@ -770,12 +770,12 @@ export function buildParts(input: BuildPromptInput): { frame: string; request: s
     `Work on GitHub issue #${issue.number} in ${repo} until its goal is met. ${where} No one is watching, so make the decisions yourself instead of asking questions.`,
     "",
     ...(resumed ? ["Why the earlier build stopped:", "", resumed.trim(), ""] : []),
-    ...(behind
-      ? [
-          `This branch is behind ${base}, and merging it in conflicts. Start by merging origin/${base} and resolving the conflicts, then carry on.`,
-          "",
-        ]
-      : []),
+    ...conflicts.flatMap((name) => [
+      name === base
+        ? `This branch is behind ${base}, and merging it in conflicts. Start by merging origin/${base} and resolving the conflicts, then carry on.`
+        : `Commits were added to ${name} on GitHub, and merging them in conflicts. Start by merging origin/${name} and resolving the conflicts, then carry on.`,
+      "",
+    ]),
     "The goal, which comes after these instructions, is the definition of done, and its author agreed it before this build started. When you finish, the repo's checks run and a model from another company checks your diff against every point of the goal. Anything it finds unmet comes back to you.",
     "",
     "How to work:",
@@ -905,9 +905,19 @@ export function fixLockedPrompt(paths: string[], base: string): string {
   return `You changed paths that are locked: ${paths.join(", ")}. Builds may not change them, since they hold the acceptance tests that check the work from outside. Put each back as it is on ${base} (\`git checkout origin/${base} -- <path>\`, or delete a file you added), and meet the goal without changing them. Then commit, and reply again with only the full pull request description.`;
 }
 
-/** Has the agent take in what merged to the base while it worked, when git can't. */
-export function catchUpPrompt(base: string): string {
-  return `Other work merged into ${base} while you worked, and merging it into this branch conflicts. Merge origin/${base}, resolve the conflicts so that both that work and yours do what they're for, and commit. Then reply again with only the full pull request description.`;
+/**
+ * Has the agent take in what was added on GitHub while it worked, when git can't: to the base, or
+ * to the build's own branch.
+ */
+export function catchUpPrompt(base: string, conflicts: string[]): string {
+  const merges = conflicts.map((name) => {
+    const added =
+      name === base
+        ? `Other work merged into ${base} while you worked, and merging it`
+        : `Commits were added to ${name} on GitHub while you worked, and merging them`;
+    return `${added} into this branch conflicts. Merge origin/${name}, resolve the conflicts so that both that work and yours do what they're for, and commit.`;
+  });
+  return `${merges.join("\n\n")} Then reply again with only the full pull request description.`;
 }
 
 /** Sends the goal points a reviewer found unmet back to the agent. */
@@ -2346,11 +2356,12 @@ export class Autopilot {
       this.live();
       // Carried-on work is brought up to date, so it is checked and judged against the base as
       // it is now, acceptance tests included.
-      const behind = carryOn && !(await this.mergeBase(worktree, info.base));
+      // Commits you added to its pull request come first: without them the push is rejected.
+      const conflicts = earlier ? await this.takeIn(worktree, earlier, info.base) : [];
       const run: Run = {
         worktree,
-        behind,
-        judgeFirst: judgeFirst && !behind,
+        conflicts,
+        judgeFirst: judgeFirst && !conflicts.length,
         description: pr?.description ?? "",
         session: null,
         effort: null,
@@ -2391,16 +2402,23 @@ export class Autopilot {
           // With nothing to fix, what was checked and judged goes on to merge.
           if (!comments.length) continue;
           run.ask = copilotFixPrompt(comments);
-        } else if (landed === "behind") {
+          // You may have added commits while it waited, which the fix is then checked with.
+          await this.git(["fetch", "origin", "--prune"], worktree);
+          run.conflicts = await this.takeIn(worktree, build.branch, info.base);
+        } else if (landed === "behind" || landed === "ahead") {
           catchUps += 1;
-          // Its pull request is open by now, so from here on that is what's brought up to date.
+          const met = current.review?.verdict === "met";
           this.update(build, {
             state: "building",
-            reuse: "judge",
-            note: `Other work merged into ${info.base}. Taking it in`,
+            // With a pull request open and the goal met, that is what's brought up to date.
+            ...(build.prUrl && met && { reuse: "judge" as const }),
+            note:
+              landed === "behind"
+                ? `Other work merged into ${info.base}. Taking it in`
+                : `Commits were added to ${build.branch} on GitHub. Taking them in`,
           });
-          run.behind = !(await this.mergeBase(worktree, info.base));
-          run.judgeFirst = !run.behind;
+          run.conflicts = await this.takeIn(worktree, build.branch, info.base);
+          run.judgeFirst = !run.conflicts.length;
           // What it takes in is always published again, as its checks and verdict may differ.
           run.published = null;
         } else break;
@@ -2560,7 +2578,7 @@ export class Autopilot {
     resumed: string | null,
     run: Run,
   ): Promise<Outcome> {
-    const { worktree, behind, judgeFirst } = run;
+    const { worktree, conflicts, judgeFirst } = run;
     const { fixRounds } = this.config;
     // Saved as each model starts, so a shutdown or crash partway never loses who worked on it.
     const joined = (id: string) => {
@@ -2584,7 +2602,7 @@ export class Autopilot {
         checks: repo.checks,
         locked: repo.locked,
         resumed: why,
-        behind,
+        conflicts,
       });
       frame = parts.frame;
       return `${parts.frame}\n\n${parts.request}`;
@@ -2594,7 +2612,12 @@ export class Autopilot {
     run.ask = null;
     /** What the agent is asked next; null when there is nothing to ask before judging. */
     let prompt =
-      asked ?? (judgeFirst ? null : run.session ? catchUpPrompt(info.base) : start(resumed));
+      asked ??
+      (judgeFirst ? null : run.session ? catchUpPrompt(info.base, conflicts) : start(resumed));
+    // An agent new to the work is told of these with the rest of it.
+    if (asked && run.session && conflicts.length) {
+      prompt = `${catchUpPrompt(info.base, conflicts)}\n\n${asked}`;
+    }
     /** What the first turn is, in the ledger. Each turn after it is a fix round. */
     const first = asked ? "Copilot fix" : run.session ? "catch-up" : "build";
     const firstRound = run.round;
@@ -2748,8 +2771,9 @@ export class Autopilot {
    * Pushes the commit that was checked and judged, never anything added after, and opens the pull
    * request; or hands the goal back to you to refine, or the issue when there is nothing to open.
    * With `mayCatchUp`, returns "behind" when the pull request can't merge yet because the base has
-   * moved on from what was checked. Returns "review" when Copilot has been asked to review it
-   * before it merges, which the caller waits for.
+   * moved on from what was checked, and "ahead" when the branch on GitHub has commits that what
+   * was checked lacks, so it can't be pushed. Returns "review" when Copilot has been asked to
+   * review it before it merges, which the caller waits for.
    */
   private async finish(
     build: Build,
@@ -2761,7 +2785,7 @@ export class Autopilot {
     outcome: Outcome,
     mayCatchUp: boolean,
     run: Run,
-  ): Promise<void | "behind" | "review"> {
+  ): Promise<void | "behind" | "ahead" | "review"> {
     if (outcome.refine) {
       const unsaved = await this.saveWork(
         worktree,
@@ -2831,6 +2855,29 @@ export class Autopilot {
     }
     const draft = outcome.failure !== null;
     const earlierPr = build.prUrl;
+    // Commits added to its branch on GitHub meanwhile go in first: a push without them is rejected.
+    await this.git(["fetch", "origin", "--prune"], worktree);
+    if (await this.lacksPushed(worktree, build.branch, sha)) {
+      if (outcome.sha) {
+        if (mayCatchUp) return "ahead";
+        const met = outcome.review?.verdict === "met";
+        if (earlierPr && met) this.update(build, { reuse: "judge" });
+        return this.giveUp(
+          build,
+          `Commits kept being added to ${build.branch} on GitHub while this built, so its work wasn't pushed: it was never checked with them. It is on the local branch \`${build.branch}\`.`,
+          "Commits kept being added to its branch while it built, so its work wasn't pushed",
+        );
+      }
+      // Nothing was checked, so there is nothing to check again: the draft shows both as they are.
+      if ((await this.takeIn(worktree, build.branch)).length) {
+        return this.giveUp(
+          build,
+          `${outcome.failure}. Its work wasn't pushed, since merging the commits added to ${build.branch} on GitHub conflicts. It is on the local branch \`${build.branch}\`.`,
+          "The agent's run failed, and its work conflicts with commits added to its branch",
+        );
+      }
+      sha = (await this.git(["rev-parse", "HEAD"], worktree)).trim();
+    }
     let prUrl: string;
     if (earlierPr && !draft && run.published === sha) {
       // Published as it is before it waited for Copilot: pushing and describing it again would
@@ -3296,18 +3343,31 @@ export class Autopilot {
     }
   }
 
+  /** Whether the branch on GitHub, as last fetched, has commits that `commit` lacks. */
+  private async lacksPushed(worktree: string, branch: string, commit: string): Promise<boolean> {
+    const pushed = `refs/remotes/origin/${branch}`;
+    return (
+      (await this.refExists(worktree, pushed)) && !(await this.contains(worktree, commit, pushed))
+    );
+  }
+
   /**
-   * Merges the base into a carried-on branch. Returns whether it went in; on a conflict
-   * the merge is undone, and the agent is asked to do it.
+   * Merges in the build's own branch as last fetched from GitHub, when it's there, and then the
+   * base, when given. Returns the ones that conflict: each of those merges is undone, and the
+   * agent is asked to do it.
    */
-  private async mergeBase(worktree: string, base: string): Promise<boolean> {
-    try {
-      await this.git(["merge", "--no-edit", `origin/${base}`], worktree);
-      return true;
-    } catch {
-      await this.git(["merge", "--abort"], worktree).catch(() => "");
-      return false;
+  private async takeIn(worktree: string, own: string, base?: string): Promise<string[]> {
+    const conflicts: string[] = [];
+    const pushed = await this.refExists(worktree, `refs/remotes/origin/${own}`);
+    for (const branch of [...(pushed ? [own] : []), ...(base ? [base] : [])]) {
+      try {
+        await this.git(["merge", "--no-edit", `origin/${branch}`], worktree);
+      } catch {
+        await this.git(["merge", "--abort"], worktree).catch(() => "");
+        conflicts.push(branch);
+      }
     }
+    return conflicts;
   }
 
   /**
