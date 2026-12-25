@@ -410,3 +410,188 @@ test("against real git, an epic in a repo of yours leaves your checkout exactly 
   assert.deepEqual(readdirSync(worktrees), []);
   assert.equal(git(folder, "worktree", "list").trim().split("\n").length, 1);
 });
+
+const APP_CODE = "export const stops = [];\n";
+const WRONG_TEST = "// matches the host too\n";
+const RIGHT_TEST = "// matches only the path\n";
+
+/**
+ * An app of its own whose build said a locked test is wrong. `turns` is what the agent that checks
+ * the test does on each of its turns, in its checkout, and what it replies.
+ */
+function lockedRepair(name: string, turns: ((folder: string, prompt: string) => string)[]) {
+  const remote = path.join(base, `${name}.git`);
+  mkdirSync(remote);
+  git(remote, "init", "--quiet", "--bare", "-b", "main");
+  const folder = path.join(base, name);
+  mkdirSync(path.join(folder, "acceptance"), { recursive: true });
+  mkdirSync(path.join(folder, ".switchboard"));
+  git(folder, "init", "--quiet", "-b", "main");
+  writeFileSync(path.join(folder, "CHARTER.md"), "# App\n");
+  writeFileSync(path.join(folder, "app.js"), APP_CODE);
+  writeFileSync(path.join(folder, "acceptance", "stops.test.js"), WRONG_TEST);
+  writeFileSync(
+    path.join(folder, ".switchboard", "app.json"),
+    JSON.stringify({ checks: [], acceptance: ACCEPTANCE }),
+  );
+  git(folder, "add", "--all");
+  git(folder, "commit", "--quiet", "-m", "The app");
+  git(folder, "remote", "add", "origin", remote);
+  git(folder, "push", "--quiet", "-u", "origin", "main");
+
+  const file = path.join(base, `${name}.json`);
+  const app: App = {
+    id: name,
+    name: "App",
+    folder,
+    repo: `me/${name}`,
+    url: null,
+    base: "main",
+    step: "scaffold",
+    paused: false,
+    note: "",
+    checks: [],
+    acceptance: ACCEPTANCE,
+    goals: [{ issue: 1, title: "Add stops", url: "", tries: 0, state: "building", repairs: 1 }],
+    repairs: [{ issue: 1, report: "acceptance/stops.test.js matches the host" }],
+    maxGoals: 40,
+    questions: [],
+    decisions: [],
+    findings: null,
+    failures: 0,
+    retryAt: 0,
+    sessionId: null,
+    createdAt: 0,
+    updatedAt: 0,
+  };
+  writeFileSync(file, JSON.stringify({ apps: [app] }));
+
+  const prompts: string[] = [];
+  const script: Script = async function* (input) {
+    const text = input.messages.at(-1)?.content ?? "";
+    prompts.push(text);
+    let reply = JSON.stringify({ question: "What now?" });
+    if (/^(Builds of|The fix changed)/.test(text) && input.folder) {
+      reply = turns.shift()?.(input.folder, text) ?? "Done.";
+    }
+    yield { type: "text", text: reply };
+  };
+  const ledger = new UsageLedger(":memory:");
+  ledgers.push(ledger);
+  const engine = new Engine({
+    config: makeConfig([makeBackend({ id: "builder", adapter: "claude-cli", model: "claude-x" })]),
+    ledger,
+    adapters: scriptedAdapters({ builder: script }).adapters,
+    env: {},
+    hasCommand: () => true,
+  });
+  let built = 0;
+  let now = Date.now();
+  /** Starts the dashboard an hour on, when a failed step may be tried again, and lets it work. */
+  const run = async (): Promise<App> => {
+    now += 60 * 60_000;
+    const orchestrator = new Orchestrator({
+      config: { folder: base, private: true, maxGoals: 40, goalTries: 3, planAhead: 0 },
+      engine,
+      sessions: new SessionStore(engine, null),
+      autopilot: {
+        buildIssue: async () => {
+          built += 1;
+          return null;
+        },
+        reviewByCopilot: async () => ({ comments: [], note: "Copilot wasn't asked." }),
+      },
+      exec: async (command, args, options) => {
+        if (command === "git") return execText(command, args, { ...options, env });
+        return args[1] === "view" ? JSON.stringify({ body: "Stops exist.", state: "OPEN" }) : "";
+      },
+      runCheck: async () => ({ ok: false, code: 1, output: "1 failing" }),
+      file,
+      worktrees: path.join(base, `${name}-worktrees`),
+      env,
+      now: () => now,
+    });
+    orchestrator.start();
+    await orchestrator.idle();
+    orchestrator.stop();
+    return orchestrator.view().apps[0] as App;
+  };
+  return {
+    folder,
+    prompts,
+    run,
+    built: () => built,
+    onMain: (name: string) => git(remote, "show", `main:${name}`),
+    filesOnMain: () => git(remote, "ls-tree", "-r", "--name-only", "main").trim().split("\n"),
+    mainAt: () => git(remote, "rev-parse", "main").trim(),
+  };
+}
+
+const fixTest = (folder: string) =>
+  writeFileSync(path.join(folder, "acceptance", "stops.test.js"), RIGHT_TEST);
+
+test("against real git, a retried fix of the locked tests is sent back for what the last try left", async () => {
+  const repair = lockedRepair("locked-retry", [
+    (folder) => {
+      fixTest(folder);
+      writeFileSync(path.join(folder, "app.js"), "export const stops = [1];\n");
+      return "Fixed the test, and the app.";
+    },
+    () => "I'd rather keep the app's change.",
+    () => "The test is fixed already.",
+    (folder, prompt) => {
+      const from = /git checkout (\w+) --/.exec(prompt)?.[1] ?? "";
+      git(folder, "checkout", from, "--", "app.js");
+      return "Put app.js back.";
+    },
+  ]);
+  const before = repair.mainAt();
+  const failed = await repair.run();
+  assert.match(failed.note, /changed files outside acceptance\/ and \.switchboard\/: app\.js/);
+  assert.equal(repair.mainAt(), before, "nothing is pushed");
+
+  const app = await repair.run();
+  assert.deepEqual(
+    repair.prompts.slice(0, 4).map((text) => text.split(" ", 3).join(" ")),
+    ["Builds of App", "The fix changed", "Builds of App", "The fix changed"],
+  );
+  assert.equal(repair.onMain("app.js"), APP_CODE);
+  assert.equal(repair.onMain("acceptance/stops.test.js"), RIGHT_TEST);
+  assert.deepEqual(app.repairs, []);
+  assert.ok(repair.built() > 0, "the goal is built again on the first try's fix");
+});
+
+test("against real git, a fix of the locked tests that cancels out counts as none", async () => {
+  const repair = lockedRepair("locked-cancelled", [
+    (folder) => {
+      fixTest(folder);
+      git(folder, "commit", "--quiet", "--all", "-m", "Change the test");
+      git(folder, "revert", "--no-edit", "HEAD");
+      return "The test is right after all.";
+    },
+  ]);
+  await repair.run();
+  const rewrite = repair.prompts.find((text) => text.startsWith("An AI agent was building"));
+  assert.match(rewrite ?? "", /kept them as they are: The test is right after all\./);
+  assert.equal(repair.built(), 0);
+});
+
+test("against real git, a fix of the locked tests that stops to ask pushes nothing else", async () => {
+  const repair = lockedRepair("locked-question", [
+    (folder) => {
+      fixTest(folder);
+      writeFileSync(path.join(folder, "app.js"), "export const stops = [1];\n");
+      git(folder, "commit", "--quiet", "--all", "-m", "Change the app too");
+      writeFileSync(path.join(folder, "extra.js"), "// extra\n");
+      return "CHARTER QUESTION: Does the host count?";
+    },
+  ]);
+  const app = await repair.run();
+  assert.equal(app.questions[0]?.text, "Does the host count?");
+  assert.equal(repair.onMain("app.js"), APP_CODE);
+  assert.equal(repair.onMain("acceptance/stops.test.js"), RIGHT_TEST);
+  assert.ok(!repair.filesOnMain().includes("extra.js"));
+  // The checkout is what was pushed, so the answer's commit can still be fast-forwarded to.
+  assert.equal(git(repair.folder, "rev-parse", "HEAD").trim(), repair.mainAt());
+  assert.equal(git(repair.folder, "status", "--porcelain"), "");
+});
