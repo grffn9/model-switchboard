@@ -2472,6 +2472,30 @@ export class Autopilot {
     return { description: agentPart(data.body ?? "") };
   }
 
+  /** The address of the repo's open pull request from a branch into the base, or null. */
+  private async findPr(info: RepoInfo, branch: string, cwd: string): Promise<string | null> {
+    const listed = await this.gh(
+      [
+        "pr",
+        "list",
+        "--repo",
+        info.name,
+        "--head",
+        branch,
+        "--base",
+        info.base,
+        "--state",
+        "open",
+        "--json",
+        "url,isCrossRepository",
+      ],
+      cwd,
+    );
+    const open = JSON.parse(listed) as { url: string; isCrossRepository: boolean }[];
+    // A fork's branch can have the same name.
+    return open.find((pr) => !pr.isCrossRepository)?.url ?? null;
+  }
+
   /** The session a build's agent works in, held so nothing else edits its worktree. */
   private openSession(
     build: Build,
@@ -2892,6 +2916,10 @@ export class Autopilot {
         note: earlierPr ? "Updating the pull request" : "Opening the pull request",
       });
       await this.git(["push", "origin", `${sha}:refs/heads/${build.branch}`], worktree);
+      // An earlier build may have opened one without hearing back from GitHub.
+      const openPr = earlierPr ?? (await this.findPr(info, build.branch, worktree));
+      // Carried on from like one it knew of all along.
+      if (openPr && !earlierPr) this.update(build, { prUrl: openPr, reuse: "build" });
       const body = prBody({
         issue: issue.number,
         // Links into this worktree would point at this machine; they point at the pushed commit.
@@ -2905,8 +2933,8 @@ export class Autopilot {
         fixRounds: this.config.fixRounds,
         failure: outcome.failure,
       });
-      if (earlierPr) {
-        const number = prNumber(earlierPr);
+      if (openPr) {
+        const number = prNumber(openPr);
         await this.gh(
           // Into the base as it is now: an earlier build's may have been into another.
           ["pr", "edit", number, "--repo", info.name, "--base", info.base, "--body-file", "-"],
@@ -2936,13 +2964,25 @@ export class Autopilot {
           worktree,
           body,
         );
-      const created = earlierPr ?? (await create());
+      const created =
+        openPr ??
+        (await create().catch(async (error: unknown) => {
+          if (this.stopping) throw error;
+          // The call can fail after GitHub made it, such as when its reply is lost.
+          const made = await this.findPr(info, build.branch, worktree).catch(() => null);
+          if (!made) throw error;
+          return made;
+        }));
       prUrl = created.match(/https:\/\/\S+/)?.[0] ?? created.trim();
+      const { reuse } = build;
+      // Saved at once, so a restart before the outcome is saved carries on with it.
+      this.update(build, { prUrl, reuse: reuse ?? (draft ? "build" : "judge") });
       // Anything the checks left behind stays on the local branch, not in the pull request.
       await this.saveWork(
         worktree,
         "Keep files left after the last checks (not in the pull request)",
       );
+      this.update(build, { reuse });
       run.published = sha;
     }
     if (draft) {
