@@ -263,13 +263,45 @@ function addMessage(role, text = "", meta = "") {
   wrapper.append(body, foot);
   if (text) (role === "assistant" ? renderMarkdown : renderText)(body, text);
   $("thread").append(wrapper);
-  scrollThread();
   return { wrapper, metaNode, body, foot };
 }
+
+/** Where the last scroll to the bottom ended. Infinity once you've scrolled up from there. */
+let followedTo = Infinity;
 
 function scrollThread() {
   const thread = $("thread");
   thread.scrollTop = thread.scrollHeight;
+  followedTo = thread.scrollTop;
+}
+
+/**
+ * True while you're at the bottom, or haven't scrolled up since the page last took you there: an
+ * image that loads or a composer that grows moves the bottom without you moving.
+ */
+function following() {
+  const { scrollTop, scrollHeight, clientHeight } = $("thread");
+  // Hidden behind an epic, it has no size or position. The browser gives your place back after.
+  if (!clientHeight) return false;
+  // Browsers round positions, so they can be a pixel or so out.
+  if (scrollHeight - clientHeight - scrollTop <= 2) return true;
+  if (scrollTop < followedTo - 2) followedTo = Infinity;
+  return scrollTop >= followedTo - 2;
+}
+
+/** Draws part of a reply, and keeps the bottom in view if that's where you were. */
+function drawFollowing(draw) {
+  const follow = following();
+  const drawn = draw();
+  if (follow) scrollThread();
+  return drawn;
+}
+
+/** The conversation's folds, each under a key that is the same after a redraw. */
+function threadFolds() {
+  return [...$("thread").children].flatMap((message, index) =>
+    [...message.querySelectorAll("details")].map((fold) => [`${index} ${fold.className}`, fold]),
+  );
 }
 
 function formatWindow(window) {
@@ -1349,7 +1381,7 @@ function foldReplaced(node, message) {
  * the run ends or the page stops following it.
  */
 function liveReply(userNode) {
-  const reply = addMessage("assistant", "", "Routing…");
+  const reply = drawFollowing(() => addMessage("assistant", "", "Routing…"));
   let content = emptyReply();
   let timer = null;
   const stop = () => {
@@ -1392,14 +1424,12 @@ function liveReply(userNode) {
         $("composer-status").textContent = `${event.from} failed, trying the next model…`;
         break;
       case "step":
-        addStep(reply, event, true);
-        scrollThread();
+        drawFollowing(() => addStep(reply, event, true));
         break;
       case "text":
       case "image":
         content = addToReply(content, event);
-        drawReply(reply.body, content);
-        scrollThread();
+        drawFollowing(() => drawReply(reply.body, content));
         break;
       case "done":
         stop();
@@ -1458,7 +1488,7 @@ async function followRun(id, userNode) {
     live.stop();
     if (state.follow === controller) state.follow = null;
   }
-  if (state.activeId === id) await openSession(id);
+  if (state.activeId === id) await openSession(id, { keepPlace: true });
   refresh();
 }
 
@@ -1496,11 +1526,19 @@ function renderFolder() {
 
 function showSession(session) {
   stopFollowing();
+  const thread = $("thread");
+  // Redrawing the session you're reading leaves you where you were, with the same folds open.
+  const place =
+    state.session?.id === session.id && !following()
+      ? {
+          top: thread.scrollTop,
+          folds: new Map(threadFolds().map(([key, fold]) => [key, fold.open])),
+        }
+      : null;
   state.activeId = session.id;
   state.activeFolder = session.folder;
   state.activeStatus = session.status;
   state.session = session;
-  const thread = $("thread");
   thread.replaceChildren();
   if (!session.messages.length) thread.append(EMPTY.cloneNode(true));
   // A run, first or rerun, belongs to the latest prompt.
@@ -1509,7 +1547,10 @@ function showSession(session) {
     const node = renderStored(message);
     if (message.role === "user") prompt = node;
   }
-  scrollThread();
+  if (place) {
+    for (const [key, fold] of threadFolds()) fold.open = place.folds.get(key) ?? fold.open;
+    thread.scrollTop = place.top;
+  } else scrollThread();
   renderRoute(session.decision);
   renderFolder();
   setBusy(session.status === "running");
@@ -1540,13 +1581,16 @@ let loads = 0;
 
 /**
  * Loads a session and shows it. When that fails, a session already open stays open, for a later
- * refresh to pick up; one that never loaded gives way to a new chat.
+ * refresh to pick up; one that never loaded gives way to a new chat. It opens at the bottom, unless
+ * `keepPlace` says this only refreshes the open one.
  */
-async function openSession(id) {
+async function openSession(id, { keepPlace = false } = {}) {
   const load = ++loads;
   // You may have opened something else, or this session again, by the time the answer comes.
   const left = () => state.activeId !== id || load !== loads;
   stopFollowing();
+  // Done before loading, so a refresh that overtakes this load ends up at the bottom too.
+  if (!keepPlace && state.session?.id === id) scrollThread();
   state.activeId = id;
   // A session reloading by itself stays behind an open epic.
   if (!epics.shown()) setAddress(id);
@@ -2097,7 +2141,7 @@ async function refreshSessions({ onlyIfChanged = false } = {}) {
     const active = sessions.find((session) => session.id === state.activeId);
     const busy = Boolean(state.follow) || state.sending || reloading !== null;
     if (shouldReload(active, state.session, busy)) {
-      reloading = openSession(state.activeId).finally(() => {
+      reloading = openSession(state.activeId, { keepPlace: true }).finally(() => {
         reloading = null;
       });
     }
