@@ -226,6 +226,97 @@ test("a decision model's probabilities count by how confident it is", async () =
   assert.match(sure.reason, /Chosen by jev, 90% confident/);
 });
 
+/** Routes a prompt with a typed decision model that is 95% sure of `choice`. */
+async function routeSurePick(
+  choice: string,
+  { used = 0, size = 1, extra = [] as RoutedBackend[], credits = false } = {},
+) {
+  const reading = (window: LimitUsage["window"], percent: number): LimitUsage => ({
+    window,
+    metric: "percent",
+    used: percent,
+    limit: 100,
+    remaining: (100 - percent) / 100,
+    resetsAt: null,
+  });
+  const balance: LimitUsage = {
+    window: "balance",
+    metric: "credits",
+    used: 0,
+    limit: 50,
+    remaining: 1,
+    resetsAt: null,
+  };
+  const accounts = [makeAccount("codex", { liveUsage: { source: "codex" } }), makeAccount("main")];
+  const backends = [
+    makeBackend({ id: "strong", account: "codex", adapter: "codex", skills: { code: 10 } }),
+    makeBackend({ id: "steady", skills: { code: 8 } }),
+    ...extra,
+    makeBackend({ id: "jev", adapter: "decisions", trust: "low", skills: {} }),
+  ];
+  const config = makeConfig(backends, accounts, ["jev"]);
+  if (credits) config.creditAccounts.add("codex");
+  const limits = [reading("week", used), ...(credits ? [balance] : [])];
+  const liveUsage = new LiveUsage({ codex: async () => limits }, { now: () => NOW });
+  const answers = {
+    backend: {
+      type: "choice",
+      choice,
+      confidence: 0.95,
+      probabilities: { [choice]: 1 },
+    },
+    task: { type: "choice", choice: "code" },
+    complexity: { type: "score", score: size - 1 },
+  };
+  const scripts = { jev: replies(JSON.stringify(answers)) };
+  const { engine } = setup(config, scripts, undefined, liveUsage);
+  return engine.route(ask("Fix this bug"));
+}
+
+test("a typed decision model's sure pick that is running low is overruled for its quota", async () => {
+  const large = await routeSurePick("strong", { used: 90, size: 3 });
+  assert.equal(large.backend, "steady");
+  assert.equal(large.decidedBy, "heuristic");
+  assert.equal(
+    large.reason,
+    "Top score for code; jev picked a backend running low on quota for a large task",
+  );
+
+  // Under the reserve, even a small task is kept off it, so the size isn't what ruled it out.
+  const small = await routeSurePick("strong", { used: 97 });
+  assert.equal(small.backend, "steady");
+  assert.equal(small.reason, "Top score for code; jev picked a backend running low on quota");
+});
+
+test("a typed decision model's sure pick that would spend credits is overruled for that", async () => {
+  const decision = await routeSurePick("strong", { used: 100, credits: true });
+  assert.equal(decision.backend, "steady");
+  assert.equal(
+    decision.reason,
+    "Top score for code; jev picked a backend that would spend credits while others have quota left",
+  );
+});
+
+test("a typed decision model's sure pick that can't take the task is overruled for that", async () => {
+  const talker = makeBackend({ id: "talker", skills: { chat: 9 } });
+  const decision = await routeSurePick("talker", { extra: [talker] });
+  assert.equal(decision.backend, "strong");
+  assert.equal(decision.reason, "Top score for code; jev picked an ineligible backend");
+});
+
+test("a typed decision model's sure pick below the shortlist is overruled for its score", async () => {
+  const others = Array.from({ length: 15 }, (_, index) =>
+    makeBackend({ id: `other-${index}`, skills: { code: 7 } }),
+  );
+  const weak = makeBackend({ id: "weak", skills: { code: 1 } });
+  const decision = await routeSurePick("weak", { extra: [...others, weak] });
+  assert.notEqual(decision.backend, "weak");
+  assert.equal(
+    decision.reason,
+    "Top score for code; jev picked a backend outside the 15 top-scored",
+  );
+});
+
 test("subscription models are ranked and described by their list price", async () => {
   const backends = [
     makeBackend({ id: "heavy", model: "vendor/heavy-1", skills: { code: 9 }, speed: 4 }),
