@@ -187,22 +187,21 @@ export function parseAdvice(text: string): Omit<QuestionAdvice, "by"> | null {
   const decision = oneLine(data.decision, ADVICE_LIMITS.decision);
   const why = oneLine(data.why, ADVICE_LIMITS.why);
   const listed: unknown[] = Array.isArray(data.options) ? data.options : [];
-  const options = listed
-    .map((entry) => {
-      const { label, detail, action } = (entry ?? {}) as Record<string, unknown>;
-      return {
-        label: oneLine(label, ADVICE_LIMITS.label),
-        detail: oneLine(detail, ADVICE_LIMITS.detail),
-        // Anything else a model gives is no action, so that option is only described.
-        ...(action === "ready" && { action: "ready" as const }),
-      };
-    })
-    .filter((option) => option.label);
-  const { recommended } = data;
+  const given = listed.map((entry) => {
+    const { label, detail, action } = (entry ?? {}) as Record<string, unknown>;
+    return {
+      label: oneLine(label, ADVICE_LIMITS.label),
+      detail: oneLine(detail, ADVICE_LIMITS.detail),
+      // Anything else a model gives is no action, so that option is only described.
+      ...(action === "ready" && { action: "ready" as const }),
+    };
+  });
+  const options = given.filter((option) => option.label).slice(0, ADVICE_LIMITS.options);
   if (!decision || !why || options.length < 2) return null;
-  if (typeof recommended !== "number" || !Number.isInteger(recommended)) return null;
-  if (recommended < 0 || recommended >= Math.min(options.length, ADVICE_LIMITS.options)) {
-    return null;
-  }
-  return { decision, options: options.slice(0, ADVICE_LIMITS.options), recommended, why };
+  if (typeof data.recommended !== "number") return null;
+  // The model counts the blank options that were dropped, so find its choice among those kept.
+  const chosen = given[data.recommended];
+  const recommended = chosen ? options.indexOf(chosen) : -1;
+  if (recommended < 0) return null;
+  return { decision, options, recommended, why };
 }
