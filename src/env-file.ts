@@ -50,6 +50,16 @@ export function setEnvLine(source: string, name: string, value: string): string 
   return lines.join(eol) + (endsWithNewline ? eol : "");
 }
 
+const trimmed = (value: string | undefined) => value?.trim() ?? "";
+/** Windows ignores case in variable names. */
+const shellKey = (name: string) => (process.platform === "win32" ? name.toUpperCase() : name);
+
+/**
+ * When the shell's value is used over the one in .env: already, or from the next restart, because
+ * a value saved or cleared here applies until then.
+ */
+export type ShellWins = "now" | "restart";
+
 /**
  * The local .env file that `npm start` loads. Setting a value writes it there and into the
  * running environment, so it applies without a restart.
@@ -60,11 +70,23 @@ export class EnvFile {
   private readonly example?: string;
   /** The last read problem logged, so one that lasts isn't logged on every look. */
   private logged = "";
+  /**
+   * What the shell set, which .env can't override. Node doesn't say where a value came from, so
+   * this is every variable that didn't match the file at startup; one set to the same value in
+   * both places can't be told apart. Never shown or logged.
+   */
+  private readonly shell = new Map<string, string>();
 
   constructor(file: string, env: Env = process.env, example?: string) {
     this.file = file;
     this.env = env;
     this.example = example;
+    const values = this.values();
+    for (const [name, value] of Object.entries(env)) {
+      if (value !== undefined && trimmed(value) !== trimmed(values[name])) {
+        this.shell.set(shellKey(name), trimmed(value));
+      }
+    }
   }
 
   /** The file's text, or null when there is no file. Any other problem is thrown. */
@@ -96,12 +118,24 @@ export class EnvFile {
   }
 
   /**
-   * Where a set value comes from: this file, the environment it was started in, or nowhere.
+   * Where the value in use comes from: this file, the environment it was started in, or nowhere.
    * Pass `values` from one read to check many names against the same file.
    */
   source(name: string, values: Env = this.values()): "file" | "environment" | null {
-    if (values[name]?.trim()) return "file";
-    return this.env[name]?.trim() ? "environment" : null;
+    if (trimmed(values[name]) && this.shellWins(name, values) !== "now") return "file";
+    return trimmed(this.env[name]) ? "environment" : null;
+  }
+
+  /**
+   * Whether the shell's value is used instead of what this file says, or will be after a restart.
+   * Null when it isn't, or when the file has nothing for it to replace.
+   */
+  shellWins(name: string, values: Env = this.values()): ShellWins | null {
+    const shell = this.shell.get(shellKey(name));
+    if (shell === undefined) return null;
+    if (trimmed(this.env[name]) !== shell) return "restart";
+    const saved = trimmed(values[name]);
+    return saved && saved !== shell ? "now" : null;
   }
 
   /**
