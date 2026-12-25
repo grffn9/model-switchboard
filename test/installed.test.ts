@@ -737,6 +737,61 @@ test("a copy that fails leaves no part of the new version behind", (t) => {
   assert.equal(kept(), true);
 });
 
+const windowsLocks = {
+  skip: process.platform !== "win32" && "only Windows lets a program keep a file to itself",
+};
+
+test("a supervisor that can't be copied leaves the old one in place", (t) => {
+  const { root, source } = installedBefore(t);
+  const { supervisor } = installPaths(root);
+  writeFileSync(supervisor, "// old");
+  const copy = fs.copyFileSync;
+  t.mock.method(fs, "copyFileSync", (...args: Parameters<typeof copy>) => {
+    const [from, to] = args;
+    if (path.basename(String(from)) !== "supervisor.ts") return copy(...args);
+    // As on a full disk: what was there is gone, and only a part of the new file was written.
+    writeFileSync(to, "// n");
+    throw Object.assign(new Error("ENOSPC: no space left on device"), { code: "ENOSPC" });
+  });
+  syncBuiltinESMExports();
+  try {
+    assert.throws(() => placeFiles(root, source), { code: "ENOSPC" });
+  } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  }
+  assert.equal(readFileSync(supervisor, "utf8"), "// old");
+  assert.equal(existsSync(`${supervisor}.new`), false);
+
+  assert.equal(placeFiles(root, source), "1.2.3");
+  assert.equal(readFileSync(supervisor, "utf8"), "// new");
+});
+
+test("installing waits out a short lock on the supervisor it puts in place", windowsLocks, (t) => {
+  const { root, source } = installedBefore(t);
+  const { supervisor } = installPaths(root);
+  writeFileSync(supervisor, "// old");
+  const locked = new Map([["supervisor.mts.new", 3]]);
+  assert.equal(placeLocked(t, root, source, locked), "1.2.3");
+  assert.deepEqual([...locked.values()], [0]);
+  assert.equal(readFileSync(supervisor, "utf8"), "// new");
+});
+
+test("a lock on the supervisor that doesn't clear leaves the old one", windowsLocks, (t) => {
+  const { root, source } = installedBefore(t);
+  const { supervisor } = installPaths(root);
+  writeFileSync(supervisor, "// old");
+  // libuv's UV_FS_O_EXLOCK: no other program can open, rename or delete the file.
+  const lock = openSync(supervisor, constants.O_RDONLY | 0x10000000);
+  try {
+    assert.throws(() => placeFiles(root, source), { syscall: "rename" });
+  } finally {
+    closeSync(lock);
+  }
+  assert.equal(readFileSync(supervisor, "utf8"), "// old");
+  assert.equal(existsSync(`${supervisor}.new`), false);
+});
+
 test("installing again works while something still runs the Node it replaces", async (t) => {
   const root = tempRoot(t);
   const source = unpacked(tempRoot(t));
@@ -766,10 +821,6 @@ test(
     assert.deepEqual(readCurrent(paths.current), current("1.0.0"));
   },
 );
-
-const windowsLocks = {
-  skip: process.platform !== "win32" && "only Windows lets a program keep a file to itself",
-};
 
 /** Installs while renames fail as they do for a locked file, as often as `failures` says. */
 function placeLocked(t: TestContext, root: string, source: string, failures: Map<string, number>) {
