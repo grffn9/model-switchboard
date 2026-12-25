@@ -4897,3 +4897,45 @@ test("an autopilot file that can't be read starts it paused and is never replace
   assert.ok(statSync(file).isDirectory());
   assert.deepEqual(found.kept(), []);
 });
+
+test("the view says autopilot is paused by damage until you resume it, across restarts", (t) => {
+  const { autopilot, deps } = withState(t, () => '{"paused": false, "dark mode');
+  assert.equal(autopilot.view().pausedByDamage, true);
+  autopilot.setMaxPerDay(3);
+  const restarted = new Autopilot(deps);
+  assert.equal(restarted.view().damage, null, "the file saved since is whole");
+  assert.equal(restarted.view().pausedByDamage, true);
+  restarted.setPaused(true);
+  assert.equal(restarted.view().pausedByDamage, true, "pausing again changes nothing");
+  restarted.setPaused(false);
+  assert.equal(restarted.view().pausedByDamage, false);
+  restarted.setPaused(true);
+  assert.equal(restarted.view().pausedByDamage, false, "this pause is yours");
+  assert.equal(new Autopilot(deps).view().pausedByDamage, false);
+});
+
+test("the view says what of a damaged autopilot file was left out, and where it's kept once it is", (t) => {
+  const cases: [damage: object, lost: number | "all", pausedByDamage: boolean][] = [
+    [{ builds: ["dark mode", null] }, 2, false],
+    [{ builds: { dark: "mode" } }, "all", true],
+    [{ started: ["dark mode"] }, 0, true],
+    // The pause was read, so it's the one you set.
+    [{ paused: true, started: ["dark mode"] }, 0, false],
+  ];
+  for (const [damage, lost, pausedByDamage] of cases) {
+    const { autopilot, deps, found } = withState(t, () =>
+      JSON.stringify({ paused: false, started: [], builds: [], ...damage }),
+    );
+    const view = autopilot.view();
+    assert.deepEqual(view.damage, { lost, unkept: true, kept: null });
+    assert.equal(view.pausedByDamage, pausedByDamage, JSON.stringify(damage));
+    const { damage: after } = autopilot.setMaxPerDay(3);
+    const [kept] = found.paths();
+    assert.ok(kept);
+    assert.deepEqual(after, { lost, unkept: false, kept });
+    assert.equal(new Autopilot(deps).view().damage, null);
+    t.mock.restoreAll();
+  }
+  assert.equal(setup().autopilot.view().damage, null);
+  assert.equal(setup().autopilot.view().pausedByDamage, false);
+});

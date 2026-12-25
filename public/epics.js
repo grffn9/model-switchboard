@@ -25,6 +25,7 @@ import {
   waitingEdit,
   waitsForYou,
 } from "./apps.js";
+import { damageNote } from "./autopilot.js";
 import { tokensBlock } from "./tokens.js";
 
 const LEDE =
@@ -416,13 +417,18 @@ export function createEpics({
     const key = renderKey(view);
     if (key === drawn && !focus?.startsWith("rail:")) return;
     drawn = key;
+    const damage = damageNote(view.damage, "app");
+    const notice = damage ? [el("p", "footnote", damage)] : [];
     if (!view.apps.length) {
-      redraw(container, [el("p", "muted autopilot-empty", "No epics yet. Start with New epic.")]);
+      redraw(container, [
+        ...notice,
+        el("p", "muted autopilot-empty", "No epics yet. Start with New epic."),
+      ]);
       return;
     }
     const list = el("ul", "autopilot-builds");
     list.append(...view.apps.map(panelItem));
-    redraw(container, [list], focus?.startsWith("rail:") ? focus : null);
+    redraw(container, [...notice, list], focus?.startsWith("rail:") ? focus : null);
   }
 
   /** Draws the panel, and the page if it's open, when what they show has changed. */

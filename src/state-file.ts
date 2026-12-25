@@ -27,6 +27,16 @@ export function isListOf(value: unknown, check: (entry: unknown) => boolean): bo
 /** A state file's contents: null when there is no file, "damaged" when there are none to use. */
 export type StateRead = Fields | null | "damaged";
 
+/** What the dashboard says about a damaged state file. Never anything from inside it. */
+export interface StateDamage {
+  /** How many list entries were left out, or "all" when none of the list could be used. */
+  lost: number | "all";
+  /** Whether the original is still in place, to be kept by the next write. */
+  unkept: boolean;
+  /** Where the original was kept, or null when it hasn't been or was moved away by hand. */
+  kept: string | null;
+}
+
 /**
  * A JSON file of state that is nowhere else. Whatever couldn't be used of it when it was read is
  * never lost: the first write after that copies the file, permissions and all, to a name beside
@@ -37,6 +47,11 @@ export class StateFile {
   private readonly file: string;
   /** Whether the file on disk holds something that couldn't be used, not kept elsewhere yet. */
   private unkept = false;
+  /** Whether anything was wrong with the file when it was read. */
+  private found = false;
+  private lost: StateDamage["lost"] = 0;
+  /** Where this run kept the original. */
+  private kept: string | null = null;
 
   constructor(file: string) {
     this.file = file;
@@ -48,7 +63,10 @@ export class StateFile {
       text = readFileSync(this.file, "utf8");
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
-      this.damaged(`can't be read (${error instanceof Error ? error.message : String(error)})`);
+      this.damaged(
+        `can't be read (${error instanceof Error ? error.message : String(error)})`,
+        "all",
+      );
       return "damaged";
     }
     try {
@@ -57,13 +75,24 @@ export class StateFile {
     } catch {
       // The parse error quotes the file, so it isn't logged.
     }
-    this.damaged("isn't valid saved state");
+    this.damaged("isn't valid saved state", "all");
     return "damaged";
   }
 
-  /** Logs what is wrong with the file, and has the next write keep the original. */
-  damaged(problem: string): void {
+  /** What was wrong with the file when it was read, until a restart. Null when nothing was. */
+  get damage(): StateDamage | null {
+    const { lost, unkept, kept } = this;
+    return this.found ? { lost, unkept, kept } : null;
+  }
+
+  /**
+   * Logs what is wrong with the file, and has the next write keep the original. `lost` is how many
+   * list entries that leaves out.
+   */
+  damaged(problem: string, lost: StateDamage["lost"] = 0): void {
+    this.found = true;
     this.unkept = true;
+    this.lost = lost === "all" || this.lost === "all" ? "all" : this.lost + lost;
     console.error(`${this.file} ${problem}. The original is kept when anything is next saved`);
   }
 
@@ -71,7 +100,7 @@ export class StateFile {
   entries<T>(list: unknown[], what: string, check: (entry: unknown) => entry is T): T[] {
     return list.filter((entry, index): entry is T => {
       if (check(entry)) return true;
-      this.damaged(`has a damaged entry, ${what} ${index + 1} of ${list.length}, left out`);
+      this.damaged(`has a damaged entry, ${what} ${index + 1} of ${list.length}, left out`, 1);
       return false;
     });
   }
@@ -94,6 +123,7 @@ export class StateFile {
       const kept = count === 1 ? base : `${base}-${count}`;
       try {
         copyFileSync(this.file, kept, constants.COPYFILE_EXCL);
+        this.kept = kept;
         console.error(`${this.file} was damaged. The original is kept as ${kept}`);
       } catch (error) {
         const { code } = error as NodeJS.ErrnoException;

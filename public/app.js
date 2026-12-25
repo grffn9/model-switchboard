@@ -1147,6 +1147,8 @@ function renderAutopilot(view, focus = null) {
   const waiting = view.builds.filter((build) => WAITS_FOR_YOU.has(build.state)).length;
   tabs.flag("tab-automation", "builds", waiting ? `Builds that need you: ${waiting}` : "");
   tabs.flag("tab-automation", "check", view.error ? "Autopilot's last check failed" : "");
+  const damaged = "Autopilot is paused because its saved state was damaged";
+  tabs.flag("tab-automation", "damage", view.pausedByDamage ? damaged : "");
   // Left alone while you're typing in it.
   const cap = $("autopilot-cap-input");
   if (document.activeElement !== cap) cap.value = view.maxPerDay;

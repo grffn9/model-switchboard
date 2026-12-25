@@ -3865,3 +3865,35 @@ test("an apps file that can't be read is logged and never replaced, and a missin
   assert.ok(statSync(file).isDirectory());
   assert.deepEqual(found.kept(), []);
 });
+
+test("the view says how many apps a damaged file lost, and where it's kept once it is", async (t) => {
+  const { file, deps, saved } = await savedApps();
+  assert.equal(new Orchestrator(deps).view().damage, null);
+  const found = damagedState(t, file);
+  const cases: [text: string, lost: number | "all"][] = [
+    [JSON.stringify(saved).slice(0, -20), "all"],
+    [JSON.stringify({ apps: { first: saved.apps[0] } }), "all"],
+    [JSON.stringify({ apps: ["Only kept here", null, saved.apps[0]] }), 2],
+  ];
+  for (const [index, [text, lost]] of cases.entries()) {
+    writeFileSync(file, text);
+    const restarted = new Orchestrator(deps);
+    assert.deepEqual(restarted.view().damage, { lost, unkept: true, kept: null });
+    const name = `Third ${index}`;
+    const { damage } = await restarted.create({ name, charter: "# Third", draft: true });
+    const kept = damage?.kept ?? "";
+    assert.deepEqual(damage, { lost, unkept: false, kept });
+    assert.ok(found.paths().includes(kept));
+    assert.equal(readFileSync(kept, "utf8"), text);
+  }
+});
+
+test("an apps file moved away by hand before it was kept isn't said to be kept", async (t) => {
+  const { file, deps } = await savedApps();
+  damagedState(t, file);
+  writeFileSync(file, "{");
+  const restarted = new Orchestrator(deps);
+  rmSync(file);
+  const { damage } = await restarted.create({ name: "Third", charter: "# Third", draft: true });
+  assert.deepEqual(damage, { lost: "all", unkept: false, kept: null });
+});

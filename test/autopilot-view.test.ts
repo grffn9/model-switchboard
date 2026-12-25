@@ -4,6 +4,7 @@ import {
   autopilotStatus,
   autopilotSummary,
   capsText,
+  damageNote,
   handbackAdvice,
   lastChecked,
   readyNote,
@@ -159,4 +160,38 @@ test("a hand-back says how labelling it ready stands", () => {
   assert.match(held, /once a model that didn't build it is free/);
   const refused = readyNote({ handoffError: "#12 is closed on GitHub", relabel: "refused" }, view);
   assert.equal(refused, "Not labelled ready: #12 is closed on GitHub.");
+});
+
+test("a pause that damage caused says so, with polling on or off", () => {
+  const paused = { ...view, paused: true, pausedByDamage: true };
+  for (const enabled of [true, false]) {
+    assert.match(
+      autopilotSummary({ ...paused, enabled }),
+      /^Paused because its saved state was damaged: .* until you resume\./,
+    );
+  }
+  assert.doesNotMatch(autopilotSummary({ ...paused, pausedByDamage: false }), /damaged/);
+});
+
+test("the panel says what damage left out and where the original is", () => {
+  const damage = { lost: 2, unkept: true, kept: null };
+  assert.equal(damageNote(null, "build"), "");
+  assert.equal(
+    damageNote(damage, "build"),
+    "2 saved builds were damaged and left out. The original file is still in place, and is copied before anything is saved over it.",
+  );
+  const kept = { unkept: false, kept: "/data/autopilot.json.damaged-1" };
+  assert.equal(
+    damageNote({ lost: 1, ...kept }, "build"),
+    "1 saved build was damaged and left out. The original file is kept as /data/autopilot.json.damaged-1.",
+  );
+  assert.match(damageNote({ lost: "all", ...kept }, "app"), /^The saved list of apps was damaged/);
+  assert.match(damageNote({ lost: 0, ...kept }, "build"), /^Some saved settings were damaged/);
+  assert.equal(
+    damageNote({ lost: 1, unkept: false, kept: null }, "app"),
+    "1 saved app was damaged and left out.",
+  );
+  // Whatever else the panel says, on or paused.
+  assert.match(autopilotSummary({ ...view, damage }), /^Watching .* 2 saved builds were damaged/);
+  assert.match(autopilotSummary({ ...view, paused: true, damage }), /^Paused: .* 2 saved builds/);
 });
