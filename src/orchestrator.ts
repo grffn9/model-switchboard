@@ -4,7 +4,6 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
-  renameSync,
   rmSync,
   statSync,
   writeFileSync,
@@ -44,6 +43,7 @@ import type { Engine } from "./engine.ts";
 import { firstExistingFolder, listFolders } from "./folders.ts";
 import type { FolderEntry } from "./folders.ts";
 import type { SessionStore } from "./sessions.ts";
+import { hasAll, isListOf, isRecord, StateFile } from "./state-file.ts";
 import { appJob, appTokens } from "./token-usage.ts";
 import type { TokenSummary } from "./token-usage.ts";
 import { APP_FILE } from "./trim-checks.ts";
@@ -1061,6 +1061,51 @@ export function withDecisions(
     .concat("\n");
 }
 
+/** Whether a saved entry has what every version kept of an app, so nothing fails on it later. */
+function isApp(value: unknown): value is App {
+  return (
+    isRecord(value) &&
+    hasAll(value, "string", ["id", "name", "folder", "base", "note"]) &&
+    hasAll(value, "number", ["maxGoals", "failures", "retryAt", "createdAt", "updatedAt"]) &&
+    typeof value.paused === "boolean" &&
+    typeof value.step === "string" &&
+    // "answer" is a step older versions had.
+    (Object.hasOwn(STEP_NAMES, value.step) || value.step === "answer") &&
+    isListOf(value.checks, (check) => typeof check === "string") &&
+    isListOf(
+      value.goals,
+      (goal) =>
+        isRecord(goal) &&
+        hasAll(goal, "string", ["title", "url", "state"]) &&
+        hasAll(goal, "number", ["issue", "tries"]),
+    ) &&
+    isListOf(
+      value.questions,
+      (question) => isRecord(question) && hasAll(question, "string", ["id", "text", "kind"]),
+    ) &&
+    isListOf(
+      value.decisions,
+      (decision) => isRecord(decision) && hasAll(decision, "string", ["question", "answer"]),
+    ) &&
+    isListOf(
+      value.repairs ?? [],
+      (repair) =>
+        isRecord(repair) &&
+        hasAll(repair, "number", ["issue"]) &&
+        hasAll(repair, "string", ["report"]),
+    ) &&
+    (value.queue == null ||
+      (isRecord(value.queue) &&
+        isListOf(
+          value.queue.goals,
+          (goal) =>
+            isRecord(goal) &&
+            hasAll(goal, "string", ["key", "title", "text"]) &&
+            isListOf(goal.needs, (need) => typeof need === "string"),
+        )))
+  );
+}
+
 /** An app as it was saved, brought up to what this version keeps. */
 function restored(app: App): App {
   const { handback, step, ...rest } = app as Omit<App, "step"> & {
@@ -1157,6 +1202,7 @@ function named(goals: AppGoal[]): string {
  */
 export class Orchestrator {
   private readonly deps: OrchestratorDeps;
+  private readonly state: StateFile | null;
   private apps: App[];
   /** Work in progress: each app's step by the app's id, and each goal's by `id#issue`. */
   private readonly running = new Map<string, Promise<void>>();
@@ -1167,6 +1213,7 @@ export class Orchestrator {
 
   constructor(deps: OrchestratorDeps) {
     this.deps = deps;
+    this.state = deps.file ? new StateFile(deps.file) : null;
     this.apps = this.load();
   }
 
@@ -1175,23 +1222,18 @@ export class Orchestrator {
   }
 
   private load(): App[] {
-    if (!this.deps.file) return [];
-    try {
-      const data = JSON.parse(readFileSync(this.deps.file, "utf8")) as { apps?: App[] };
-      const apps = Array.isArray(data.apps) ? data.apps : [];
-      return apps.map(restored);
-    } catch {
+    const data = this.state?.read() ?? null;
+    if (!this.state || data === null || data === "damaged") return [];
+    if (!Array.isArray(data.apps)) {
+      this.state.damaged("has a damaged list of apps");
       return [];
     }
+    return this.state.entries(data.apps, "app", isApp).map(restored);
   }
 
   private save(): void {
-    if (!this.deps.file) return;
     try {
-      mkdirSync(path.dirname(this.deps.file), { recursive: true });
-      const temporary = `${this.deps.file}.tmp`;
-      writeFileSync(temporary, JSON.stringify({ apps: this.apps }));
-      renameSync(temporary, this.deps.file);
+      this.state?.write({ apps: this.apps });
     } catch (error) {
       console.error("Could not save apps:", error);
     }

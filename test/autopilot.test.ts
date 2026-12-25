@@ -1,9 +1,18 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { after, test } from "node:test";
+import type { TestContext } from "node:test";
 import { UsageLedger } from "model-backends";
 import { HANDBACK_ADVICE_SCHEMA } from "../src/advice.ts";
 import {
@@ -44,7 +53,7 @@ import { SessionStore } from "../src/sessions.ts";
 import { BackendError } from "../src/types.ts";
 import type { AutopilotConfig, AutopilotRepo, Effort, RoutedInput } from "../src/types.ts";
 import { unattendedSettings } from "../src/trim-checks.ts";
-import { makeBackend, makeConfig, scriptedAdapters } from "./helpers.ts";
+import { damagedState, makeBackend, makeConfig, scriptedAdapters } from "./helpers.ts";
 import type { Script } from "./helpers.ts";
 
 const temp: string[] = [];
@@ -4727,4 +4736,104 @@ test("a waiting ready label is dropped if the issue changed meanwhile, and done 
   half.autopilot.setPaused(true);
   await half.autopilot.poll();
   assert.deepEqual([...half.github.labels.get(12)!], [READY]);
+});
+
+/** Autopilot with polling on, over a state file holding `text`. */
+function withState(t: TestContext, text: (repo: string) => string) {
+  const file = path.join(tempDir("autopilot-state-"), "autopilot.json");
+  const all = setup({ file });
+  const written = text(all.repo);
+  writeFileSync(file, written);
+  const found = damagedState(t, file);
+  return { ...all, file, written, found, autopilot: new Autopilot(all.deps) };
+}
+
+test("a truncated autopilot file starts it paused, and is kept beside the one saved over it", async (t) => {
+  const { autopilot, deps, file, github, written, found } = withState(t, (repo) =>
+    JSON.stringify({
+      paused: true,
+      maxPerDay: 2,
+      started: [],
+      builds: [savedBuild(repo, {})],
+    }).slice(0, -20),
+  );
+  assert.equal(autopilot.view().paused, true);
+  await autopilot.poll();
+  await autopilot.idle();
+  assert.equal(github.ran(/^git worktree add/).length, 0, "nothing is built");
+  assert.equal(readFileSync(file, "utf8"), written, "reading moves nothing");
+  assert.equal(new Autopilot(deps).view().paused, true, "nor does another restart start it");
+
+  autopilot.setMaxPerDay(3);
+  autopilot.setMaxPerDay(4);
+  assert.deepEqual(found.kept(), [written], "kept once");
+  assert.equal(new Autopilot(deps).view().paused, true, "it stays paused until you resume it");
+  autopilot.setPaused(false);
+  assert.equal(new Autopilot(deps).view().paused, false);
+  assert.match(found.log(), /autopilot\.json isn't valid saved state/);
+  assert.doesNotMatch(found.log(), /dark mode/);
+});
+
+test("a damaged build is left out without dropping the others, your pause or your cap", (t) => {
+  for (const damage of [null, "dark mode", { id: "x" }, { models: null }, { pending: "dark" }]) {
+    for (const paused of [false, true]) {
+      const { autopilot, written, found } = withState(t, (repo) => {
+        const good = savedBuild(repo, { id: "me/app#13", issue: 13 });
+        const bad =
+          damage && typeof damage === "object" && !("id" in damage)
+            ? { ...savedBuild(repo, {}), ...damage }
+            : damage;
+        return JSON.stringify({ paused, maxPerDay: 2, started: [], builds: [bad, good] });
+      });
+      const view = autopilot.view();
+      assert.deepEqual(
+        view.builds.map((build) => build.id),
+        ["me/app#13"],
+      );
+      assert.equal(view.paused, paused);
+      assert.equal(view.maxPerDay, 2);
+      autopilot.setMaxPerDay(3);
+      assert.deepEqual(found.kept(), [written]);
+      assert.match(found.log(), /damaged entry, build 1 of 2/);
+      assert.doesNotMatch(found.log(), /dark mode/);
+      t.mock.restoreAll();
+    }
+  }
+});
+
+test("an autopilot file whose pause, cap or list of starts is damaged starts it paused, with its builds", (t) => {
+  for (const damage of [
+    { paused: "no" },
+    { maxPerDay: "2" },
+    { started: null },
+    { started: [null] },
+    { builds: {} },
+  ]) {
+    const { autopilot, found } = withState(t, (repo) =>
+      JSON.stringify({ paused: false, started: [], builds: [savedBuild(repo, {})], ...damage }),
+    );
+    const view = autopilot.view();
+    assert.equal(view.paused, true, JSON.stringify(damage));
+    assert.equal(view.builds.length, "builds" in damage ? 0 : 1);
+    assert.match(found.log(), new RegExp(`damaged ${Object.keys(damage)[0]}`));
+    t.mock.restoreAll();
+  }
+});
+
+test("an autopilot file that can't be read starts it paused and is never replaced; a missing one doesn't", (t) => {
+  const file = path.join(tempDir("autopilot-state-"), "autopilot.json");
+  const found = damagedState(t, file);
+  const { autopilot, deps } = setup({ file });
+  assert.equal(autopilot.view().paused, false);
+  assert.equal(found.log(), "", "a missing file is nothing to report");
+
+  // A folder in its place can't be read as a file on any OS.
+  mkdirSync(file);
+  const restarted = new Autopilot(deps);
+  assert.equal(restarted.view().paused, true);
+  assert.match(found.log(), /autopilot\.json can't be read/);
+  restarted.setPaused(false);
+  assert.match(found.log(), /Could not save autopilot state/);
+  assert.ok(statSync(file).isDirectory());
+  assert.deepEqual(found.kept(), []);
 });

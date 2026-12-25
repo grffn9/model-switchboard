@@ -1,6 +1,8 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import type { TestContext } from "node:test";
 import type {
   Account,
   Config,
@@ -124,5 +126,20 @@ export function fails(error: Error): Script {
   // eslint-disable-next-line require-yield
   return async function* () {
     throw error;
+  };
+}
+
+/** What a test finds beside a damaged state file, and what was logged about it. */
+export function damagedState(t: TestContext, file: string) {
+  const logged = t.mock.method(console, "error", () => {});
+  return {
+    /** The text of each kept original. Fails on any other file left beside the state file. */
+    kept(): string[] {
+      const { dir, base } = path.parse(file);
+      const others = readdirSync(dir).filter((name) => name !== base);
+      for (const name of others) assert.ok(name.startsWith(`${base}.damaged-`), name);
+      return others.map((name) => readFileSync(path.join(dir, name), "utf8"));
+    },
+    log: () => logged.mock.calls.flatMap((call) => call.arguments.map(String)).join("\n"),
   };
 }
