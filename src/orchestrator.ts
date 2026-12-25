@@ -2302,7 +2302,9 @@ export class Orchestrator {
   ): () => Promise<{ why: string; detail: string } | null> {
     return async () => {
       await this.commitLeftovers(tree, "Fix the acceptance tests");
-      const diff = await this.git(["diff", "-z", "--name-only", from, "HEAD"], tree);
+      // A rename would show only its new name, hiding a file moved in with the locked tests.
+      const range = ["--no-renames", from, "HEAD"];
+      const diff = await this.git(["diff", "-z", "--name-only", ...range], tree);
       const files = unlockedFiles(diff);
       if (!files.length) return null;
       return {

@@ -595,3 +595,45 @@ test("against real git, a fix of the locked tests that stops to ask pushes nothi
   assert.equal(git(repair.folder, "rev-parse", "HEAD").trim(), repair.mainAt());
   assert.equal(git(repair.folder, "status", "--porcelain"), "");
 });
+
+/** Moves the app's code in with the locked tests, as a commit that git reads as a rename. */
+const moveAppIn = (folder: string) => {
+  git(folder, "mv", "app.js", "acceptance/app.js");
+  git(folder, "commit", "--quiet", "-m", "Move the app in with its tests");
+};
+
+test("against real git, a fix of the locked tests that moves a file in with them is sent back", async () => {
+  const repair = lockedRepair("locked-moved", [
+    (folder) => {
+      fixTest(folder);
+      moveAppIn(folder);
+      return "Fixed the test, and moved the app.";
+    },
+    (folder) => {
+      git(folder, "mv", "acceptance/app.js", "app.js");
+      return "Moved app.js back.";
+    },
+  ]);
+  const app = await repair.run();
+  assert.match(
+    repair.prompts[1] ?? "",
+    /^The fix changed files outside acceptance\/ and \.switchboard\/: app\.js\. Fix it/,
+  );
+  assert.equal(repair.onMain("app.js"), APP_CODE);
+  assert.ok(!repair.filesOnMain().includes("acceptance/app.js"));
+  assert.equal(repair.onMain("acceptance/stops.test.js"), RIGHT_TEST);
+  assert.deepEqual(app.repairs, []);
+});
+
+test("against real git, a fix of the locked tests that moves a file and stops to ask leaves it in place", async () => {
+  const repair = lockedRepair("locked-moved-question", [
+    (folder) => {
+      moveAppIn(folder);
+      return "CHARTER QUESTION: Does the host count?";
+    },
+  ]);
+  const app = await repair.run();
+  assert.equal(app.questions[0]?.text, "Does the host count?");
+  assert.equal(repair.onMain("app.js"), APP_CODE);
+  assert.equal(git(repair.folder, "status", "--porcelain"), "");
+});
