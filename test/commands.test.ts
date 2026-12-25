@@ -304,9 +304,11 @@ test("stopping a check ends everything it started", async () => {
   const { command, files, grandchild } = treeCheck("abort");
   await killingAfter(files, async () => {
     const controller = new AbortController();
-    const running = shellCheck(baseEnv, 60_000, GRACE_MS)(command, dir, controller.signal);
-    // Stopped once the whole tree is up, however long that takes.
-    await until(() => pidsIn([grandchild]).length > 0, 30_000, "the grandchild started");
+    const running = shellCheck(baseEnv, 5 * 60_000, GRACE_MS)(command, dir, controller.signal);
+    // Stopped once the whole tree is up. On Windows the job is compiled before that, and on a busy
+    // machine it all has taken over 30 seconds. The check's own limit is longer than this wait, so
+    // it can't be what ends the tree.
+    await until(() => pidsIn([grandchild]).length > 0, 2 * 60_000, "the grandchild started");
     controller.abort();
     const result = await running;
     assert.equal(result.ok, false);

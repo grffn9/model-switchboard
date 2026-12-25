@@ -6,6 +6,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import {
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -417,9 +418,14 @@ const RIGHT_TEST = "// matches only the path\n";
 
 /**
  * An app of its own whose build said a locked test is wrong. `turns` is what the agent that checks
- * the test does on each of its turns, in its checkout, and what it replies.
+ * the test does on each of its turns, in its checkout, and what it replies. `changes` make it an
+ * app at another point, such as one not set up yet.
  */
-function lockedRepair(name: string, turns: ((folder: string, prompt: string) => string)[]) {
+function lockedRepair(
+  name: string,
+  turns: ((folder: string, prompt: string) => string)[],
+  changes: Partial<App> = {},
+) {
   const remote = path.join(base, `${name}.git`);
   mkdirSync(remote);
   git(remote, "init", "--quiet", "--bare", "-b", "main");
@@ -463,6 +469,7 @@ function lockedRepair(name: string, turns: ((folder: string, prompt: string) => 
     sessionId: null,
     createdAt: 0,
     updatedAt: 0,
+    ...changes,
   };
   writeFileSync(file, JSON.stringify({ apps: [app] }));
 
@@ -471,7 +478,7 @@ function lockedRepair(name: string, turns: ((folder: string, prompt: string) => 
     const text = input.messages.at(-1)?.content ?? "";
     prompts.push(text);
     let reply = JSON.stringify({ question: "What now?" });
-    if (/^(Builds of|The fix changed)/.test(text) && input.folder) {
+    if (/^(Set up this repo|Builds of|The fix changed)/.test(text) && input.folder) {
       reply = turns.shift()?.(input.folder, text) ?? "Done.";
     }
     yield { type: "text", text: reply };
@@ -487,8 +494,11 @@ function lockedRepair(name: string, turns: ((folder: string, prompt: string) => 
   });
   let built = 0;
   let now = Date.now();
-  /** Starts the dashboard an hour on, when a failed step may be tried again, and lets it work. */
-  const run = async (): Promise<App> => {
+  /**
+   * Starts the dashboard an hour on, when a failed step may be tried again, and lets it work.
+   * `first` is what you do there before its next step.
+   */
+  const run = async (first?: (orchestrator: Orchestrator) => Promise<unknown>): Promise<App> => {
     now += 60 * 60_000;
     const orchestrator = new Orchestrator({
       config: { folder: base, private: true, maxGoals: 40, goalTries: 3, planAhead: 0 },
@@ -511,6 +521,7 @@ function lockedRepair(name: string, turns: ((folder: string, prompt: string) => 
       env,
       now: () => now,
     });
+    await first?.(orchestrator);
     orchestrator.start();
     await orchestrator.idle();
     orchestrator.stop();
@@ -524,6 +535,15 @@ function lockedRepair(name: string, turns: ((folder: string, prompt: string) => 
     onMain: (name: string) => git(remote, "show", `main:${name}`),
     filesOnMain: () => git(remote, "ls-tree", "-r", "--name-only", "main").trim().split("\n"),
     mainAt: () => git(remote, "rev-parse", "main").trim(),
+    /** Someone else's commit reaches the main branch on GitHub. */
+    pushFile: (file: string, text: string) => {
+      const clone = path.join(base, `${name}-clone`);
+      git(base, "clone", "--quiet", remote, clone);
+      writeFileSync(path.join(clone, file), text);
+      git(clone, "add", file);
+      git(clone, "commit", "--quiet", "-m", `Change ${file}`);
+      git(clone, "push", "--quiet", "origin", "main");
+    },
   };
 }
 
@@ -594,4 +614,195 @@ test("against real git, a fix of the locked tests that stops to ask pushes nothi
   // The checkout is what was pushed, so the answer's commit can still be fast-forwarded to.
   assert.equal(git(repair.folder, "rev-parse", "HEAD").trim(), repair.mainAt());
   assert.equal(git(repair.folder, "status", "--porcelain"), "");
+});
+
+/** Moves the app's code in with the locked tests, as a commit that git reads as a rename. */
+const moveAppIn = (folder: string) => {
+  git(folder, "mv", "app.js", "acceptance/app.js");
+  git(folder, "commit", "--quiet", "-m", "Move the app in with its tests");
+};
+
+test("against real git, a fix of the locked tests that moves a file in with them is sent back", async () => {
+  const repair = lockedRepair("locked-moved", [
+    (folder) => {
+      fixTest(folder);
+      moveAppIn(folder);
+      return "Fixed the test, and moved the app.";
+    },
+    (folder) => {
+      git(folder, "mv", "acceptance/app.js", "app.js");
+      return "Moved app.js back.";
+    },
+  ]);
+  const app = await repair.run();
+  assert.match(
+    repair.prompts[1] ?? "",
+    /^The fix changed files outside acceptance\/ and \.switchboard\/: app\.js\. Fix it/,
+  );
+  assert.equal(repair.onMain("app.js"), APP_CODE);
+  assert.ok(!repair.filesOnMain().includes("acceptance/app.js"));
+  assert.equal(repair.onMain("acceptance/stops.test.js"), RIGHT_TEST);
+  assert.deepEqual(app.repairs, []);
+});
+
+test("against real git, a fix of the locked tests that moves a file and stops to ask leaves it in place", async () => {
+  const repair = lockedRepair("locked-moved-question", [
+    (folder) => {
+      moveAppIn(folder);
+      return "CHARTER QUESTION: Does the host count?";
+    },
+  ]);
+  const app = await repair.run();
+  assert.equal(app.questions[0]?.text, "Does the host count?");
+  assert.equal(repair.onMain("app.js"), APP_CODE);
+  assert.equal(git(repair.folder, "status", "--porcelain"), "");
+});
+
+/** An app not set up yet, for `lockedRepair`. */
+const NEW_APP: Partial<App> = { acceptance: null, goals: [], repairs: [] };
+
+const editCharter = (text: string) => async (orchestrator: Orchestrator) => {
+  const { id } = orchestrator.view().apps[0] as App;
+  const { charter } = await orchestrator.charter(id);
+  await orchestrator.editCharter(id, { charter: text, was: charter });
+};
+
+const commitFile = (folder: string, file: string, text: string) => {
+  writeFileSync(path.join(folder, file), text);
+  git(folder, "add", file);
+  git(folder, "commit", "--quiet", "-m", `Change ${file}`);
+};
+
+test("against real git, a setup that failed after committing goes on once its charter is edited", async () => {
+  const setup = lockedRepair(
+    "setup-diverged",
+    [
+      (folder) => {
+        commitFile(folder, "skeleton.js", "// skeleton\n");
+        // Work it hadn't committed yet, some of it staged, doesn't hold the next try up either.
+        writeFileSync(path.join(folder, "staged.js"), "// staged\n");
+        git(folder, "add", "staged.js");
+        writeFileSync(path.join(folder, "loose.js"), "// loose\n");
+        throw new Error("out of credits");
+      },
+      (folder) => {
+        assert.match(readFileSync(path.join(folder, "CHARTER.md"), "utf8"), /Stops too/);
+        assert.equal(readFileSync(path.join(folder, "skeleton.js"), "utf8"), "// skeleton\n");
+        return "Set up.";
+      },
+    ],
+    NEW_APP,
+  );
+  const before = setup.mainAt();
+  const failed = await setup.run();
+  assert.match(failed.note, /setup .*failed/i);
+  assert.equal(setup.mainAt(), before, "nothing is pushed");
+
+  const app = await setup.run(editCharter("# App\n\nStops too.\n"));
+  assert.equal(app.acceptance, ACCEPTANCE, app.note);
+  assert.equal(setup.onMain("CHARTER.md"), "# App\n\nStops too.\n");
+  assert.equal(setup.onMain("skeleton.js"), "// skeleton\n");
+  assert.equal(setup.onMain("staged.js"), "// staged\n");
+  assert.equal(setup.onMain("loose.js"), "// loose\n");
+  assert.equal(git(setup.folder, "rev-parse", "HEAD").trim(), setup.mainAt());
+  assert.equal(git(setup.folder, "status", "--porcelain"), "");
+});
+
+test("against real git, a setup whose commits conflict with GitHub's says so and leaves its checkout clean", async () => {
+  const setup = lockedRepair(
+    "setup-conflict",
+    [
+      (folder) => {
+        commitFile(folder, "CHARTER.md", "# The agent's\n");
+        throw new Error("out of credits");
+      },
+      () => "Set up.",
+    ],
+    NEW_APP,
+  );
+  await setup.run();
+  const local = git(setup.folder, "rev-parse", "HEAD");
+  const clean = () => {
+    assert.equal(git(setup.folder, "status", "--porcelain"), "");
+    assert.equal(git(setup.folder, "rev-parse", "HEAD"), local);
+    assert.ok(!existsSync(path.join(setup.folder, ".git", "MERGE_HEAD")));
+  };
+
+  const app = await setup.run(editCharter("# Yours\n"));
+  assert.match(app.note, /both changed CHARTER\.md/);
+  clean();
+  assert.equal(setup.onMain("CHARTER.md"), "# Yours\n");
+  // Another try finds the same, not a merge left half done.
+  assert.match((await setup.run()).note, /both changed CHARTER\.md/);
+  clean();
+  assert.equal(setup.prompts.length, 1, "no agent runs on a checkout that's behind");
+
+  commitFile(setup.folder, "CHARTER.md", "# Yours\n");
+  // That was the third failure in a row, so the app asked before trying again.
+  const settled = await setup.run(async (orchestrator) => {
+    const { id, questions } = orchestrator.view().apps[0] as App;
+    orchestrator.answer(id, questions.at(-1)?.id, "");
+  });
+  assert.equal(settled.acceptance, ACCEPTANCE, settled.note);
+  assert.equal(setup.onMain("CHARTER.md"), "# Yours\n");
+});
+
+test("against real git, a merge you're partway through in a setup's checkout is left alone", async () => {
+  const setup = lockedRepair("setup-merging", [() => "Set up."], NEW_APP);
+  commitFile(setup.folder, "app.js", "// mine\n");
+  setup.pushFile("app.js", "// theirs\n");
+  git(setup.folder, "fetch", "--quiet", "origin");
+  assert.throws(() => git(setup.folder, "merge", "origin/main"));
+  writeFileSync(path.join(setup.folder, "app.js"), "// half resolved\n");
+  const before = setup.mainAt();
+
+  const app = await setup.run();
+  assert.match(app.note, /unfinished merge.*app\.js/);
+  assert.equal(readFileSync(path.join(setup.folder, "app.js"), "utf8"), "// half resolved\n");
+  assert.match(git(setup.folder, "status", "--porcelain"), /^UU app\.js/m);
+  assert.equal(setup.mainAt(), before);
+});
+
+/** What a fix of the locked tests that fails leaves: the test fixed, and the app changed too. */
+const fixTooMuch = (folder: string): string => {
+  fixTest(folder);
+  commitFile(folder, "app.js", "export const stops = [1];\n");
+  git(folder, "commit", "--quiet", "--all", "--allow-empty", "-m", "Fix the test");
+  throw new Error("out of credits");
+};
+
+test("against real git, a retried fix merged with newer commits is sent back only for its own changes", async () => {
+  const repair = lockedRepair("locked-diverged", [
+    fixTooMuch,
+    () => "The test is fixed already.",
+    (folder, prompt) => {
+      const from = /git checkout (\w+) --/.exec(prompt)?.[1] ?? "";
+      git(folder, "checkout", from, "--", "app.js");
+      return "Put app.js back.";
+    },
+  ]);
+  await repair.run();
+  repair.pushFile("newer.js", "// newer\n");
+
+  const app = await repair.run();
+  assert.match(repair.prompts[2] ?? "", /^The fix changed files outside [^:]*: app\.js\. Fix it/);
+  assert.deepEqual(app.repairs, []);
+  assert.equal(repair.onMain("app.js"), APP_CODE);
+  assert.equal(repair.onMain("newer.js"), "// newer\n");
+  assert.equal(repair.onMain("acceptance/stops.test.js"), RIGHT_TEST);
+});
+
+test("against real git, a retried fix merged with newer commits that stops to ask keeps them", async () => {
+  const repair = lockedRepair("locked-diverged-question", [
+    fixTooMuch,
+    () => "CHARTER QUESTION: Does the host count?",
+  ]);
+  await repair.run();
+  repair.pushFile("newer.js", "// newer\n");
+
+  const app = await repair.run();
+  assert.equal(app.questions[0]?.text, "Does the host count?");
+  assert.equal(repair.onMain("app.js"), APP_CODE);
+  assert.equal(repair.onMain("newer.js"), "// newer\n");
+  assert.equal(repair.onMain("acceptance/stops.test.js"), RIGHT_TEST);
 });

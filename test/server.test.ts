@@ -924,6 +924,31 @@ test("without the orchestrator, the apps routes are not found", async () => {
   assert.equal((await request("GET", "/api/apps", { headers: { host: "localhost" } })).status, 404);
 });
 
+test("activity gives counts only, to local requests only", async () => {
+  const res = await request("GET", "/api/activity");
+  assert.equal(res.status, 200);
+  assert.deepEqual(JSON.parse(res.body), {
+    paused: false,
+    builds: 0,
+    sessions: 0,
+    runs: 0,
+    charters: 0,
+  });
+  const foreign: Record<string, string>[] = [
+    { host: "evil.test" },
+    { origin: "https://evil.test" },
+  ];
+  for (const headers of foreign) {
+    assert.equal((await request("GET", "/api/activity", { headers })).status, 403);
+  }
+  // Read-only: nothing else is answered there.
+  const post = await request("POST", "/api/activity", {
+    headers: { "content-type": "application/json" },
+    body: "{}",
+  });
+  assert.equal(post.status, 404);
+});
+
 test("without autopilot, its routes are not found", async () => {
   assert.equal(
     (await request("GET", "/api/autopilot", { headers: { host: "localhost" } })).status,

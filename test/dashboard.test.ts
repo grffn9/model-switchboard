@@ -319,6 +319,50 @@ test("an all-backends-failed error shows each failure on its own line, live and 
   assert.deepEqual(shown(), [message]);
 });
 
+test("a session opens when a reply nests thousands of quotes or list items", async (t) => {
+  const contents = [">".repeat(4_000), "+ ".repeat(2_000)];
+  const messages = [question, ...contents.map((content) => ({ ...answer, content })), answer];
+  const page = await openDashboard(t, {
+    status,
+    sessions: [makeSession({ messages })],
+    hash: "s1",
+  });
+  const replies = page.all("#thread .message.assistant .body");
+  assert.equal(replies.length, 3);
+  assert.equal(page.all("blockquote", replies[0]).length, 32);
+  assert.equal(replies[0]?.textContent, ">".repeat(3_968));
+  assert.equal(page.all("ul", replies[1]).length, 32);
+  assert.equal(replies[2]?.textContent, "Use sort().");
+});
+
+test("a reply that can't be drawn as Markdown shows as plain text, live and reopened", async (t) => {
+  // More line breaks in one paragraph than a browser takes as arguments to one append() call.
+  const content = `**<b>odd</b>**\n${"a\n".repeat(100_000)}end`;
+  const { page, run, session } = await openToSend(t);
+  promptBox(page).value = "Sort a list";
+  page.get("#send").click();
+  await page.settled();
+  run.send({ type: "text", text: content });
+  await page.settled();
+  const assertPlain = () => {
+    const [paragraph, ...rest] = page.all("#thread .message.assistant .body > *");
+    assert.equal(rest.length, 0);
+    // Compared without a diff, which would take minutes on text this long.
+    assert.ok(paragraph?.textContent === content, "the reply shows as it was written");
+    assert.equal(paragraph.children.length, 0);
+  };
+  assertPlain();
+
+  Object.assign(session, { status: "idle", updatedAt: 2 });
+  session.messages.push({ ...answer, content }, { ...answer, content: "**Next**" });
+  run.end();
+  await page.settled();
+  const [, next] = page.all("#thread .message.assistant .body");
+  assert.equal(next?.innerHTML, "<p><strong>Next</strong></p>");
+  next?.closest(".message")?.remove();
+  assertPlain();
+});
+
 test("Disagree? Rerun on is hidden while a prompt runs, and shown once it has an answer", async (t) => {
   const run = new RunStream();
   // Routed before, so only the run itself keeps the form away.

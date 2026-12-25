@@ -78,6 +78,98 @@ test("leaves text and code that only mention a password alone", () => {
   for (const text of mentions) assert.deepEqual(detectSensitive(text), [], text);
 });
 
+test("flags tokens, DB_PASS and encryption keys by name", () => {
+  const pasted = [
+    "SLACK_BOT_TOKEN=fakevalue1",
+    "access_token: fakevalue1",
+    '{"refresh_token":"fakevalue1"}',
+    'const accessToken = "fakevalue";',
+    "TOKEN=fakevalue",
+    "token: fakevalue1",
+    "deploy --token=fakevalue",
+    "DB_PASS=fakevalue1",
+    "DB_PASS=12345678",
+    "DB_PASS=fake.value",
+    "DBPASS=fakevalue1",
+    'dbPass: "fakevalue1"',
+    "ENCRYPTION_KEY=fakevalue1",
+    "private_key: fakevalue1",
+    "signingKey = 'fakevalue1'",
+    // The first is only a setting; the second is a value.
+    "max_token: 4096, access_token: fakevalue1",
+  ];
+  for (const text of pasted) assert.deepEqual(detectSensitive(text), ["password"], text);
+});
+
+test("leaves ordinary uses of token, pass and key alone", () => {
+  const mentions = [
+    "max_tokens: 4096",
+    "max_token: 4096",
+    "MAX_TOKEN=4096",
+    "token: string",
+    "interface Auth { accessToken: string; refresh_token?: string | null }",
+    "pass: true",
+    "Tests pass: 1055, fail: 0",
+    "On the first pass: check the imports",
+    "The next token: whatever the lexer returns",
+    "primaryKey: userId",
+    "public_key: fakevalue1",
+    "compass: north1",
+    "BYPASS=fakevalue1",
+    "permissions:\n  id-token: write",
+    "GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}",
+    "SLACK_BOT_TOKEN=\nDB_PASS=\nENCRYPTION_KEY=",
+    "DB_PASS=$DB_PASS",
+    "const token = lexer.next();",
+    "const nextToken = tokens[index];",
+    "const accessToken = await getAccessToken();",
+    "const accessToken = session.accessToken;",
+    "login({ accessToken: token, refresh_token: refresh_token })",
+    "const encryptionKey = process.env.ENCRYPTION_KEY;",
+  ];
+  for (const text of mentions) assert.deepEqual(detectSensitive(text), [], text);
+});
+
+// Joined from parts so the source never holds a whole URL for a secret scanner to find.
+const urlWith = (scheme: string, login: string, rest: string) => `${scheme}://${login}@${rest}`;
+
+test("flags passwords inside connection URLs", () => {
+  const urls = [
+    urlWith("postgres", "sam:fakevalue1", "db/app"),
+    urlWith("postgresql+asyncpg", "sam:fakevalue1", "db:5432/app"),
+    urlWith("mysql", "sam:fakevalue1", "db:3306/app"),
+    urlWith("mongodb+srv", "sam:fakevalue1", "cluster.example.com/app"),
+    urlWith("redis", ":fakevalue1", "cache:6379/0"),
+    urlWith("amqp", "sam:fakevalue1", "queue"),
+    urlWith("https", "sam:fakevalue1", "example.com/repo.git"),
+    urlWith("postgres", "sam:fake@value:1", "db/app"),
+    urlWith("postgres", "sam:${UNSET:-fakevalue1}", "db/app"),
+    `DATABASE_URL="${urlWith("postgres", "sam:fakevalue1", "db/app")}"`,
+    `postgres://localhost/app then ${urlWith("postgres", "sam:fakevalue1", "db/app")}`,
+  ];
+  for (const text of urls) assert.deepEqual(detectSensitive(text), ["password"], text);
+});
+
+test("leaves URLs without a real password alone", () => {
+  const urls = [
+    "postgres://localhost/app",
+    "postgres://localhost:5432/app",
+    "postgres://sam@db:5432/app",
+    "ssh://git@example.com:2222/repo.git",
+    "http://localhost:3000/@sam",
+    "http://localhost:3000?email=sam@example.com",
+    '{"url":"http://localhost:3000","email":"sam@example.com"}',
+    "http://localhost:3000 or sam@example.com",
+    urlWith("postgres", "user:password", "localhost/app"),
+    urlWith("postgres", "<user>:<password>", "db/app"),
+    urlWith("postgres", "sam:****", "db/app"),
+    urlWith("postgres", "sam:$DB_PASS", "db/app"),
+    urlWith("postgres", "${user}:${encodeURIComponent(password)}", "db/app"),
+    urlWith("postgres", "{user}:{password}", "db/app"),
+  ];
+  for (const text of urls) assert.deepEqual(detectSensitive(text), [], text);
+});
+
 test("labels never include the matched text", () => {
   const text = `DB_PASSWORD=fakevalue1 {"client_secret": "fakevalue2"} ${"sk_live_"}${"FAKE".repeat(6)}`;
   assert.deepEqual(detectSensitive(text), ["API key", "password"]);
@@ -93,6 +185,16 @@ test("checks long prompts in linear time", () => {
     "_",
     "sk_live_",
     "password: string ",
+    "token",
+    "token=",
+    "pass: true ",
+    "encryption_key",
+    "access_token: 4096 ",
+    "://",
+    "://a:",
+    "://a:b",
+    ":",
+    "a@",
   ];
   for (const part of texts) {
     const text = part.repeat(Math.ceil(size / part.length));
@@ -104,4 +206,10 @@ test("checks long prompts in linear time", () => {
   const start = performance.now();
   detectSensitive(`password${" ".repeat(size)}password:${"\n".repeat(size)}`);
   assert.ok(performance.now() - start < 2_000, "whitespace");
+  for (const part of ["a", ":", "@", "a@"]) {
+    const urlStart = performance.now();
+    detectSensitive(`://a:${part.repeat(size)}`);
+    detectSensitive(`://${part.repeat(size)}`);
+    assert.ok(performance.now() - urlStart < 2_000, `one long URL of ${part}`);
+  }
 });

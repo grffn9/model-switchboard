@@ -2244,10 +2244,11 @@ export class Orchestrator {
     // The setup works in the app's checkout and pushes it, so it must be the main branch, up to
     // date with any charter edits on GitHub.
     await this.onBase(app);
-    await this.git(["merge", "--ff-only", `origin/${app.base}`], app.folder);
+    await this.catchUp(app);
     const again = app.revise && app.acceptance !== null;
     const repair = !again && this.repairing(app);
-    // A fix is measured from what's on GitHub: an earlier try that failed may have left commits here.
+    // A fix is measured from what's on GitHub: an earlier try that failed may have left commits
+    // here. What's there is merged in by now, so the difference is only what the tries changed.
     const from = repair
       ? (await this.git(["rev-parse", `origin/${app.base}`], app.folder)).trim()
       : "";
@@ -2281,6 +2282,54 @@ export class Orchestrator {
     }
   }
 
+  /**
+   * Brings the app's checkout up to date with GitHub. A setup that failed may have left work here
+   * that was never pushed, and your charter edits go straight to GitHub, so the two are merged,
+   * keeping both. A merge that conflicts is undone, so the checkout is as good for the next try.
+   */
+  private async catchUp(app: App): Promise<void> {
+    const { folder } = app;
+    const theirs = `origin/${app.base}`;
+    const behind = await this.git(["rev-list", "--count", `HEAD..${theirs}`], folder);
+    if (Number(behind) === 0) return;
+    const unfinished = await this.conflicts(folder);
+    if (unfinished.length) {
+      throw new Error(
+        `the app's checkout at ${folder} has an unfinished merge, with conflicts in ${unfinished.join(", ")}. Finish or abort it there`,
+      );
+    }
+    // git won't merge over changes that aren't committed.
+    await this.commitLeftovers(folder, "Save the setup so far");
+    try {
+      // --ff, so a merge.ff setting of yours can't refuse the merge.
+      await this.git(["merge", "--ff", "--no-edit", theirs], folder);
+    } catch (error) {
+      const files = this.stopping ? [] : await this.conflicts(folder).catch(() => []);
+      await this.undoMerge(folder);
+      if (!files.length) throw error;
+      throw new Error(
+        `the app's checkout at ${folder} and GitHub both changed ${files.join(", ")}, and git couldn't merge the two. Merge ${theirs} there yourself`,
+        { cause: error },
+      );
+    }
+  }
+
+  /** The files a merge in `folder` left with conflicts. */
+  private async conflicts(folder: string): Promise<string[]> {
+    const files = await this.git(["diff", "-z", "--name-only", "--diff-filter=U"], folder);
+    return files.split("\0").filter(Boolean);
+  }
+
+  /** Undoes a merge that failed, also while shutting down, if it got as far as starting. */
+  private async undoMerge(folder: string): Promise<void> {
+    if (!existsSync(path.join(folder, ".git", "MERGE_HEAD"))) return;
+    try {
+      await this.deps.exec("git", ["merge", "--abort"], { cwd: folder, env: this.gitEnv() });
+    } catch (error) {
+      console.error(`Couldn't undo the merge in ${folder}:`, message(error));
+    }
+  }
+
   /** Whether the setup's next run checks locked tests builds said were wrong. */
   private repairing(app: App): boolean {
     return app.acceptance !== null && Boolean(app.repairs?.length);
@@ -2302,7 +2351,9 @@ export class Orchestrator {
   ): () => Promise<{ why: string; detail: string } | null> {
     return async () => {
       await this.commitLeftovers(tree, "Fix the acceptance tests");
-      const diff = await this.git(["diff", "-z", "--name-only", from, "HEAD"], tree);
+      // A rename would show only its new name, hiding a file moved in with the locked tests.
+      const range = ["--no-renames", from, "HEAD"];
+      const diff = await this.git(["diff", "-z", "--name-only", ...range], tree);
       const files = unlockedFiles(diff);
       if (!files.length) return null;
       return {
