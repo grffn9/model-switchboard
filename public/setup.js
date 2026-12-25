@@ -69,15 +69,26 @@ export function linkSummary(providers) {
 }
 
 /**
- * Where a key is kept. The server never sends the value itself.
+ * Where a key is kept. The server never sends the value itself. `shellWins` is set when the shell
+ * also sets the key: "now" when its value is in use, "restart" when it returns after one.
  * @param {{ set: boolean, source: string | null }} key
  * @param {string} envFile
+ * @param {"now" | "restart"} [shellWins]
  * @returns {string}
  */
-export function keyNote(key, envFile) {
-  if (key.source === "file") return `Saved in ${envFile}`;
-  if (key.source === "environment") return "Set in the environment the app started in";
-  return "Not set";
+export function keyNote(key, envFile, shellWins) {
+  const environment = "the environment the app started in";
+  if (shellWins === "now") {
+    const set = key.set ? "Set" : "Set to nothing";
+    return `${set} in ${environment}, which is used instead of the value saved in ${envFile}`;
+  }
+  const returns =
+    shellWins === "restart"
+      ? `, but ${environment} also sets it, and that value returns after a restart`
+      : "";
+  if (key.source === "file") return `Saved in ${envFile}${returns}`;
+  if (key.source === "environment") return `Set in ${environment}`;
+  return `Not set${returns}`;
 }
 
 /**
@@ -276,10 +287,12 @@ export function createSetup({ api, el, onChange }) {
     const row = el("div", "field-row");
     row.append(input, save);
     const note = el("p", "field-note");
-    const status = el("span", "", keyNote(key, baseName(view.envFile)));
+    const shellWins = view.shellWins[key.name];
+    const status = el("span", "", keyNote(key, baseName(view.envFile), shellWins));
     status.setAttribute("role", "status");
     note.append(status);
-    if (key.source === "file") {
+    // A value in .env that the shell's hides can be removed too.
+    if (key.source === "file" || shellWins === "now") {
       const remove = el("button", "quiet", "Remove");
       remove.type = "button";
       remove.addEventListener("click", () => saveEnv(key.name, "", status));
@@ -319,7 +332,13 @@ export function createSetup({ api, el, onChange }) {
     save.type = "submit";
     const row = el("div", "field-row");
     row.append(input, save);
-    const status = el("p", "field-note");
+    const shellWins = view.shellWins[folder.name];
+    const kept = { set: Boolean(folder.value), source: folder.value ? "file" : null };
+    const status = el(
+      "p",
+      "field-note",
+      shellWins ? keyNote(kept, baseName(view.envFile), shellWins) : "",
+    );
     status.setAttribute("role", "status");
     const steps = el("p", "field-note");
     steps.append("Sign in there once: ", el("code", "", folder.signIn));

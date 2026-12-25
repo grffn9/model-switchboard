@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { RequestError } from "./engine.ts";
 import type { Engine } from "./engine.ts";
-import type { EnvFile } from "./env-file.ts";
+import type { EnvFile, ShellWins } from "./env-file.ts";
 import { launchKey } from "./found-servers.ts";
 import type { FoundServer } from "./found-servers.ts";
 import type { McpHub } from "./mcp.ts";
@@ -182,6 +182,8 @@ export interface SetupView {
   instructions: string;
   /** Where keys are saved. */
   envFile: string;
+  /** Keys and folders the shell also sets, by name, and when its value is used over .env's. */
+  shellWins: Record<string, ShellWins>;
   providers: Provider[];
   mcpServers: McpServerView[];
   foundServers: FoundServerView[];
@@ -270,10 +272,16 @@ export class SetupService {
       };
     };
     const saved = this.deps.envFile.values();
+    const shellWins: SetupView["shellWins"] = {};
+    for (const name of settableEnv(this.config)) {
+      const wins = this.deps.envFile.shellWins(name, saved);
+      if (wins) shellWins[name] = wins;
+    }
     return {
       complete: settings.setupComplete,
       instructions: settings.instructions,
       envFile: this.deps.envFile.file,
+      shellWins,
       // Decision models only answer routing questions, so they are not counted as models.
       providers: describeProviders(
         {

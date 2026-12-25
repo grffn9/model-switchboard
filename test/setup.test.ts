@@ -232,6 +232,41 @@ test("saving a key writes .env, links the provider at once and never echoes the 
   assert.doesNotMatch(status2.text, /sk-very-secret/);
 });
 
+test("a key the shell also sets says so before and after it's saved or cleared, never its value", async () => {
+  const place = mkdtempSync(path.join(folder, "shell-"));
+  const file = path.join(place, ".env");
+  writeFileSync(file, "TEST_OPENAI_KEY=sk-in-file\n");
+  const vars: Record<string, string | undefined> = { TEST_OPENAI_KEY: "sk-in-shell" };
+  const config = parseConfig(CONFIG, vars);
+  const hub = new McpHub([], root);
+  // This only checks keys, so the config's MCP server isn't started.
+  hub.setServers = async () => {};
+  const service = new SetupService(config, {
+    engine: new Engine({
+      config,
+      ledger,
+      adapters: scriptedAdapters({ o1: replies("ok") }).adapters,
+      env: vars,
+    }),
+    mcp: hub,
+    settings: new SettingsStore(path.join(place, "settings.json")),
+    envFile: new EnvFile(file, vars),
+    loadConfig: () => parseConfig(CONFIG, vars),
+    env: vars,
+    hasCommand: () => false,
+    platform: "linux",
+  });
+  const seen = (view: SetupView) => {
+    assert.doesNotMatch(JSON.stringify(view), /sk-/);
+    return [view.providers[0]?.keys[0]?.source, view.shellWins];
+  };
+  assert.deepEqual(seen(service.view()), ["environment", { TEST_OPENAI_KEY: "now" }]);
+  const saved = await service.setEnv("TEST_OPENAI_KEY", "sk-saved");
+  assert.deepEqual(seen(saved), ["file", { TEST_OPENAI_KEY: "restart" }]);
+  const cleared = await service.setEnv("TEST_OPENAI_KEY", "");
+  assert.deepEqual(seen(cleared), [null, { TEST_OPENAI_KEY: "restart" }]);
+});
+
 test("only the config's key and folder variables can be written, one line each", async () => {
   const blocked = await call("POST", "/api/setup/env", { name: "NODE_OPTIONS", value: "--x" });
   assert.equal(blocked.status, 400);
