@@ -26,6 +26,7 @@ import { ExecError } from "../src/commands.ts";
 import type { CheckOutcome, Exec } from "../src/commands.ts";
 import { Engine } from "../src/engine.ts";
 import {
+  appCheckPrompt,
   AppError,
   appJob,
   charterQuestion,
@@ -1314,6 +1315,64 @@ test("the judge's findings go to the next plan when the acceptance tests pass bu
     /judged that the app doesn't meet its charter yet:\n\n- Sharing a trip is missing\./,
   );
   assert.match(plans[1]?.text ?? "", /#1 Add stops \(merged\)/);
+});
+
+/** Text too long for anywhere it's shown, with a first and a last line to look for. */
+const LONG_TEXT = `- The first point.\n${"- A minor point.\n".repeat(1_000)}- The last point.`;
+
+test("long charter findings keep their start for the next plan, and check output its end", async () => {
+  const { asked, start } = setup({
+    models: {
+      plans: [plan("Add stops"), plan("Add sharing")],
+      verdicts: [`VERDICT: NOT DONE\n${LONG_TEXT}`, "VERDICT: DONE"],
+    },
+    checks: { [ACCEPTANCE]: failing(LONG_TEXT) },
+  });
+  const app = await start();
+  assert.equal(app.step, "done", app.note);
+  const [output = "", findings = ""] = asked
+    .filter((entry) => entry.kind === "plan")
+    .map((entry) => entry.text);
+  assert.match(output, /The end of its output:\n\n…[^]*- The last point\./);
+  assert.doesNotMatch(output, /The first point/);
+  assert.match(findings, /doesn't meet its charter yet:\n\n- The first point\.\n/);
+  assert.doesNotMatch(findings, /The last point/);
+});
+
+test("the judge is shown the end of long acceptance test output", () => {
+  const text = appCheckPrompt({ charter: CHARTER, goals: [], output: LONG_TEXT, files: "" });
+  assert.match(text, /- The last point\./);
+  assert.doesNotMatch(text, /The first point/);
+});
+
+test("long reasons for keeping a locked test keep their start in the goal's rewrite", async () => {
+  const { asked, start } = setup({
+    models: {
+      plans: [plan("Add stops")],
+      repairs: [LONG_TEXT],
+      rewrites: [JSON.stringify({ goal: "Trips 404 for others.\n\nDone when:\n- A 404." })],
+    },
+    builds: [lockedBuild],
+    checks: { [ACCEPTANCE]: failing("not yet") },
+  });
+  const app = await start();
+  assert.equal(app.step, "done", app.note);
+  const rewrite = asked.find((entry) => entry.kind === "rewrite")?.text ?? "";
+  assert.match(rewrite, /kept them as they are: - The first point\.\n/);
+  assert.doesNotMatch(rewrite, /The last point/);
+});
+
+test("a long summary of a locked tests' fix keeps its start in the pull request", async () => {
+  const { git, startInYours } = setup({
+    models: { plans: [plan("Share a trip")], repairs: [LONG_TEXT] },
+    builds: [lockedBuild],
+    checks: { [ACCEPTANCE]: failing("not yet") },
+  });
+  const app = await startInYours();
+  assert.equal(app.step, "done", app.note);
+  const body = git.ran(/^gh pr create/)[1]?.input ?? "";
+  assert.match(body, /the goals they held go on\.\n\n- The first point\.\n/);
+  assert.doesNotMatch(body, /The last point/);
 });
 
 test("an app that runs out of goals asks you before filing more", async () => {

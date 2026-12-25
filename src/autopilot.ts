@@ -484,7 +484,7 @@ function tail(text: string, max: number): string {
 }
 
 /** The start of a text, such as findings listed most important first, cut to `max` characters. */
-function head(text: string, max: number): string {
+export function head(text: string, max: number): string {
   return text.length > max ? `${text.slice(0, max)}…` : text;
 }
 
