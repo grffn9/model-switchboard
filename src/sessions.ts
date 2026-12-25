@@ -282,6 +282,18 @@ export class SessionStore {
     renameSync(temporary, file);
   }
 
+  /**
+   * Saves a session with a run under way. A failed save, such as on a full disk, doesn't cost you
+   * the run: it stays in memory, and is saved with the session's next change.
+   */
+  private saveRun(session: Session): void {
+    try {
+      this.save(session);
+    } catch (error) {
+      console.error(`Could not save session ${session.id}:`, error);
+    }
+  }
+
   private find(id: string): Session {
     const session = this.sessions.get(id);
     if (!session) throw new SessionError(404, "Session not found");
@@ -511,7 +523,7 @@ export class SessionStore {
     // A prompt to an archived session brings it back to the main list.
     session.archived = false;
     session.updatedAt = this.now();
-    this.save(session);
+    this.saveRun(session);
 
     const run: ActiveRun = {
       events: [],
@@ -561,7 +573,7 @@ export class SessionStore {
             const kept = (session.cliSessions ??= []);
             if (!kept.some((entry) => entry.backend === event.backend && entry.id === event.id)) {
               kept.push({ backend: event.backend, id: event.id });
-              this.save(session);
+              this.saveRun(session);
             }
             break;
           }
@@ -630,17 +642,11 @@ export class SessionStore {
     session.status = reply.error ? "failed" : "idle";
     session.unread = true;
     session.updatedAt = this.now();
-    try {
-      this.save(session);
-    } catch (error) {
-      // The run still ends: the result stays in memory, and is saved with the next change.
-      console.error(`Could not save session ${session.id}:`, error);
-    } finally {
-      this.runs.delete(session.id);
-      run.done = true;
-      for (const wake of run.wake) wake();
-      run.wake.clear();
-    }
+    this.saveRun(session);
+    this.runs.delete(session.id);
+    run.done = true;
+    for (const wake of run.wake) wake();
+    run.wake.clear();
   }
 
   /**

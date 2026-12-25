@@ -71,6 +71,14 @@ function gated(): { script: Script; release: () => void } {
   return { script, release: () => release() };
 }
 
+/** Makes every save of the session fail, on any OS, until the function returned is called. */
+function blockSaves(dir: string, id: string): () => void {
+  // A folder where the new file is written before it replaces the old one.
+  const temporary = path.join(dir, `${id}.json.tmp`);
+  mkdirSync(temporary);
+  return () => rmSync(temporary, { recursive: true });
+}
+
 async function collect(events: AsyncIterable<RunEvent>): Promise<RunEvent[]> {
   const list: RunEvent[] = [];
   for await (const event of events) list.push(event);
@@ -276,6 +284,71 @@ test("sessions are saved, and a run cut off by a restart is marked stopped", asy
   assert.equal(cut.status, "failed");
   assert.match(cut.messages.at(-1)?.error ?? "", /restart/);
   assert.ok(cut.messages.every((message) => message.failed));
+});
+
+test("a prompt that can't be saved still runs once, and is saved with the next change", async () => {
+  const dir = tempDir("switchboard-sessions-");
+  const { store, calls } = setup({ api: replies("Hi!") }, dir);
+  const session = store.create(null);
+  const unblock = blockSaves(dir, session.id);
+  store.send(session.id, { text: "Hello" });
+  assert.equal(store.get(session.id).status, "running");
+  assert.throws(() => store.send(session.id, { text: "Hello" }), /already running/);
+  await store.idle();
+  assert.equal(store.get(session.id).status, "idle");
+  assert.equal(store.get(session.id).messages.at(-1)?.content, "Hi!");
+
+  unblock();
+  store.send(session.id, { text: "And again" });
+  await store.idle();
+  assert.deepEqual(
+    calls.map((call) => call.input.messages.map((message) => message.content)),
+    [["Hello"], ["Hello", "Hi!", "And again"]],
+  );
+  const reopened = setup({}, dir).store.get(session.id);
+  assert.equal(reopened.status, "idle");
+  assert.deepEqual(
+    reopened.messages.map((message) => message.content),
+    ["Hello", "Hi!", "And again", "Hi!"],
+  );
+});
+
+test("a run that can't be saved can still be stopped", async () => {
+  const dir = tempDir("switchboard-sessions-");
+  const { store } = setup({ api: gated().script }, dir);
+  const session = store.create(null);
+  blockSaves(dir, session.id);
+  store.send(session.id, { text: "Hello" });
+  store.stop(session.id);
+  await store.idle();
+  assert.equal(store.get(session.id).status, "failed");
+  assert.equal(store.get(session.id).messages.at(-1)?.stopped, true);
+});
+
+test("a rerun that can't be saved still runs, and replaces the answer", async () => {
+  const dir = tempDir("switchboard-sessions-");
+  const { store, calls } = setup({ api: replies("First"), cli: replies("Second") }, dir);
+  const session = store.create(null);
+  store.send(session.id, { text: "Hello" });
+  await store.idle();
+  blockSaves(dir, session.id);
+  store.rerun(session.id, { backend: "cli" });
+  await store.idle();
+
+  const { status, messages } = store.get(session.id);
+  assert.equal(status, "idle");
+  assert.deepEqual(
+    messages.map((message) => [message.content, message.superseded === true]),
+    [
+      ["Hello", false],
+      ["First", true],
+      ["Second", false],
+    ],
+  );
+  assert.deepEqual(
+    calls[1]?.input.messages.map((message) => message.content),
+    ["Hello"],
+  );
 });
 
 test("sessions list newest first, and removing one deletes its file", async () => {
@@ -1193,6 +1266,20 @@ test("a turn that carries on runs on the last turn's backend, carrying on its CL
   );
   // The engine still has the whole conversation, for a turn that has to move.
   assert.equal(calls[1]?.input.messages.length, 3);
+});
+
+test("a turn whose CLI session can't be saved still finishes, and is carried on", async () => {
+  const dir = tempDir("switchboard-sessions-");
+  const { store, calls, folder } = threadSetup(dir);
+  const session = store.create(folder);
+  blockSaves(dir, session.id);
+  store.send(session.id, { text: "Build it", carryOn: true });
+  await store.idle();
+  assert.equal(store.get(session.id).messages.at(-1)?.error, undefined);
+  assert.equal(store.get(session.id).messages.at(-1)?.content, "Done.");
+  store.send(session.id, { text: "Fix the checks", carryOn: true });
+  await store.idle();
+  assert.deepEqual(calls[1]?.input.session, { id: "s1" });
 });
 
 test("a turn that doesn't carry on is routed afresh and keeps no CLI session", async () => {
