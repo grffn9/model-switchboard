@@ -230,6 +230,31 @@ test("the default OpenRouter models state OpenRouter's list prices", () => {
 });
 
 /**
+ * USD per million cached input tokens for Groq's models and the default OpenRouter models, read
+ * 2026-12-25. Both providers report those tokens in usage.prompt_tokens_details.cached_tokens:
+ * https://console.groq.com/docs/prompt-caching
+ * https://openrouter.ai/docs/guides/best-practices/prompt-caching
+ */
+const GROQ_AND_OPENROUTER_CACHED_INPUT_PRICES: Record<string, number> = {
+  // https://console.groq.com/docs/model/openai/gpt-oss-120b and .../gpt-oss-20b
+  "openai/gpt-oss-120b": 0.17,
+  "openai/gpt-oss-20b": 0.09,
+  // input_cache_read on https://openrouter.ai/api/v1/models
+  "meta-llama/llama-4-maverick": 0.17,
+  "qwen/qwen3-coder": 0.1,
+};
+
+test("Groq and the default OpenRouter models state their provider's cached-input rates", () => {
+  const stated = parseConfig(shipped, {})
+    .backends.filter(
+      ({ id, account }) =>
+        account === "groq" || ["openrouter-llama", "openrouter-qwen"].includes(id),
+    )
+    .map(({ model, cachedInputPrice }) => [model, cachedInputPrice]);
+  assert.deepEqual(Object.fromEntries(stated), GROQ_AND_OPENROUTER_CACHED_INPUT_PRICES);
+});
+
+/**
  * USD per million tokens for OpenAI requests above 272,000 input tokens: the Standard long
  * context rates on https://developers.openai.com/api/docs/pricing, read 2026-12-24.
  */
