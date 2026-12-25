@@ -50,6 +50,12 @@ import {
 } from "../src/installed/update.ts";
 import { pathRefresher, userPath } from "../src/installed/user-path.ts";
 
+/**
+ * How long a wait for something that starts processes may take before it counts as hung. A busy
+ * machine has taken over 7 seconds to start one Node, and some waits here cover several.
+ */
+const SLOW_START_MS = 2 * 60_000;
+
 /** Stops the supervisor running in a folder, which has to end before the folder can go. */
 const stops = new Map<string, () => Promise<void>>();
 
@@ -90,7 +96,7 @@ function supervise(root: string, options: RunOptions = {}) {
   const done = run(root, {
     signal: controller.signal,
     retryMs: 20,
-    readyMs: 20_000,
+    readyMs: SLOW_START_MS,
     undoMs: 0,
     tickMs: 20,
     stopMs: 15_000,
@@ -103,7 +109,7 @@ function supervise(root: string, options: RunOptions = {}) {
   return done;
 }
 
-async function until(check: () => boolean, what: string, timeoutMs = 20_000): Promise<void> {
+async function until(check: () => boolean, what: string, timeoutMs = SLOW_START_MS): Promise<void> {
   const limit = Date.now() + timeoutMs;
   while (!check()) {
     if (Date.now() > limit) assert.fail(`timed out waiting until ${what}`);
@@ -203,30 +209,46 @@ ${script}`,
 const READY = `process.on("message", () => process.exit(0));
 process.send({ ready: "http://localhost:5" });`;
 
-for (const [how, script, readyMs, tries] of [
-  ["ends before it's ready", "process.exit(1);", 20_000, 3],
-  // Being stopped at the limit counts twice, since each try takes that long.
-  ["never gets ready", "setInterval(() => {}, 1000);", 1_000, 2],
-  [
-    "keeps ending soon after it's ready",
-    `${READY} setTimeout(() => process.exit(1), 50);`,
-    20_000,
-    3,
-  ],
+for (const [how, script] of [
+  ["ends before it's ready", "process.exit(1);"],
+  ["keeps ending soon after it's ready", `${READY} setTimeout(() => process.exit(1), 50);`],
 ] as const) {
-  test(`an update that ${how} is undone after ${tries} tries, and not tried again`, async (t) => {
+  test(`an update that ${how} is undone after 3 tries, and not tried again`, async (t) => {
     const root = tempRoot(t);
     const { current: file } = installPaths(root);
     addVersion(root, "1.0.0", answers("http://localhost:4"));
     const starts = addCounted(root, "2.0.0", script);
     writeCurrent(file, onTrial);
-    supervise(root, { readyMs });
+    supervise(root);
     await until(() => readCurrent(file)?.version === "1.0.0", "1.0.0 is back");
     assert.equal(await whenReady(root, 20_000), "http://localhost:4");
     assert.deepEqual(readCurrent(file), { ...current("1.0.0"), failed: "2.0.0" });
-    assert.equal(starts(), tries);
+    assert.equal(starts(), 3);
   });
 }
+
+test("an update that never gets ready is undone after 2 tries, and not tried again", async (t) => {
+  const root = tempRoot(t);
+  const { current: file } = installPaths(root);
+  addVersion(root, "1.0.0", answers("http://localhost:4"));
+  const starts = addCounted(root, "2.0.0", "setInterval(() => {}, 1000);");
+  writeCurrent(file, onTrial);
+  // The limit runs on a mock clock, which moves on once a try has noted its start. On a busy
+  // machine a try can otherwise reach any limit short enough for a test before it runs at all.
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  const readyMs = 60_000;
+  supervise(root, { readyMs });
+  await until(() => starts() === 1, "2.0.0 starts");
+  t.mock.timers.tick(readyMs);
+  await until(() => starts() === 2, "2.0.0 is tried again");
+  assert.deepEqual(readCurrent(file), onTrial);
+  // Being stopped at the limit counts twice, since each try takes that long.
+  t.mock.timers.tick(readyMs);
+  await until(() => readCurrent(file)?.version === "1.0.0", "1.0.0 is back");
+  assert.equal(await whenReady(root, SLOW_START_MS), "http://localhost:4");
+  assert.deepEqual(readCurrent(file), { ...current("1.0.0"), failed: "2.0.0" });
+  assert.equal(starts(), 2);
+});
 
 test("an update isn't undone sooner than a while after it first failed", async (t) => {
   const root = tempRoot(t);
@@ -331,7 +353,7 @@ process.exit(0);`,
     return now?.version === "1.0.0" && now.failed === null;
   }, "1.0.0 is back and 2.0.0 isn't marked");
   writeFileSync(mended, "");
-  assert.equal(await whenReady(root, 20_000), "http://localhost:4");
+  assert.equal(await whenReady(root, SLOW_START_MS), "http://localhost:4");
   assert.deepEqual(readCurrent(file), current("1.0.0"));
   assert.equal(starts(), 3);
   // The second time it has all its tries again.
@@ -1159,9 +1181,6 @@ function runs(pid: number): boolean {
   }
 }
 
-/** How long the real dashboard, or an agent it runs, may take to start on a busy machine. */
-const SLOW_START_MS = 2 * 60_000;
-
 for (const how of ["a session", "POST /api/run"]) {
   test(`stopping the dashboard ends an agent started by ${how} before it says it has stopped`, async (t) => {
     const root = tempRoot(t);
@@ -1224,17 +1243,34 @@ backends:
       assert.ok(response.ok, JSON.stringify(answer));
       return answer;
     };
+    /** What the run said, once it has ended. It has to go on until the dashboard is stopped. */
+    let ended: string | null = null;
     if (how === "a session") {
       const { id } = await post("/api/sessions", { folder });
       await post(`/api/sessions/${id}/messages`, { text: "Work on this" });
     } else {
       // It streams for as long as the agent works, so stopping the dashboard cuts it off.
-      post("/api/run", { messages: [{ role: "user", content: "Work on this" }], folder }).catch(
-        () => {},
+      let said = "";
+      const follow = async () => {
+        const response = await fetch(`${url}/api/run`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ messages: [{ role: "user", content: "Work on this" }], folder }),
+        });
+        const decoder = new TextDecoder();
+        for await (const chunk of response.body ?? []) {
+          said = (said + decoder.decode(chunk, { stream: true })).slice(-2_000);
+        }
+      };
+      void follow().then(
+        () => (ended = said || "(nothing)"),
+        (error: Error) => (ended = `${said}\n${error.message}: ${String(error.cause)}`),
       );
     }
     const works = () => existsSync(pidFile) && readFileSync(pidFile, "utf8") !== "";
-    await until(works, "it works", SLOW_START_MS);
+    // A run that fails never starts the agent, so it says why now rather than after the limit.
+    await until(() => works() || ended !== null, "it works");
+    assert.ok(works(), `The run ended before its agent worked. It said:\n${ended}`);
     const pid = Number(readFileSync(pidFile, "utf8"));
     // If it's still there, it goes before its folder does.
     const others = stops.get(root);

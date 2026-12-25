@@ -13,11 +13,12 @@ const PATTERNS: [string, RegExp][] = [
  * A name that ends in a credential word, then `:` or `=`: DB_PASSWORD=, "client_secret": and
  * password: string =. Comparisons and arrows aren't assignments. A value may start on the next
  * line after a colon only, since `NAME=` with nothing after it is an empty .env entry. The value is
- * a bounded lookahead, so a long line of these stays linear and none hides the next.
+ * a bounded lookahead, so a long line of these stays linear and none hides the next. The first group
+ * holds the words that also have everyday meanings, such as "token"; "compass" isn't a "pass".
  */
 const ASSIGNMENT = new RegExp(
   [
-    /(?:password|passwd|pwd|secret|api[_-]?key)/,
+    /(?:password|passwd|pwd|secret|api[_-]?key|(token|(?:(?<![a-z])|(?<=db))pass|(?<=[a-z])(?-i:Pass)|(?:encryption|signing|private|access|master|auth)[_-]?key))/,
     /(?:[_-]?(?:access|key|base|value|prod|staging|dev|test|live)){0,3}(?:[_-]?\d{1,3})?/,
     /\\?["'`]?\]?/,
     /(?:\s*:\s*str(?:ing)?(?=\s*=))?/,
@@ -41,8 +42,25 @@ const CODE = [
   /^(?:[a-z]+(?:Password|Secret|ApiKey)|password|passwd|pwd|secret|apiKey|api_key)$/,
 ];
 
+/** Unquoted values that are code or a setting when the name is an everyday word. */
+const EVERYDAY_VALUE = [
+  /^(?:read|write)$/i,
+  /^\{?[a-z_$]+(?:\??\.[a-z_$]+)+(?:[([}]|$)/i,
+  /^[a-z_$]+[([]/i,
+  /^(?:[a-z]+(?:Token|Pass|Key)|(?:[a-z]+_)*(?:token|pass|key))$/,
+];
+
 /** Whole values that stand in for a credential: ${NAME}, $NAME, <your-key> and ****. */
 const PLACEHOLDER = /^(?:\$\{\{?\s*[\w.]+\s*\}?\}|\$[A-Z_][A-Z0-9_]*|<[^<>]*>|\*+)$/;
+
+/**
+ * The password in scheme://user:password@host. It can't contain a slash, so no two matches scan the
+ * same text and the search stays linear.
+ */
+const URL_PASSWORD = /:\/\/[^\s/?#@:"'`]*:([^\s/?#"'`]+)@/g;
+
+/** URL passwords that stand in for one: the word itself, {password} and ${encode(password)}. */
+const URL_PLACEHOLDER = /^(?:password|passwd|pass|pwd|secret|token|\$?\{[\w.()]+\})$/i;
 
 function isCredential(quote: string | undefined, rest: string): boolean {
   if (quote) {
@@ -57,10 +75,30 @@ function isCredential(quote: string | undefined, rest: string): boolean {
   return !PLAIN_WORD.test(value) && !CODE.some((pattern) => pattern.test(bare));
 }
 
+/** Whether an everyday word, such as "token" or "pass", is being used for something else. */
+function isEverydayUse(text: string, match: RegExpExecArray): boolean {
+  const [assignment, word, quote, rest] = match;
+  if (!word || quote) return false;
+  const value = rest!.split(/\s/, 1)[0]!.replace(/[;,)\]}]{1,200}$/, "");
+  // A count, as in max_token: 4096.
+  if (/^token$/i.test(word) && /^\d+$/.test(value)) return true;
+  // A .env entry, such as TOKEN=, holds a value rather than code or prose.
+  if (/^[A-Z_\d]+=/.test(assignment)) return false;
+  if (EVERYDAY_VALUE.some((pattern) => pattern.test(value))) return true;
+  // On its own the word may be prose, as in "first pass: check it".
+  const named = /[\w-]/.test(text[match.index - 1] ?? "");
+  return !named && !(/\d/.test(value) && /\D/.test(value));
+}
+
 /** In doubt this says yes: a flagged prompt only narrows the choice of models. */
 function hasPassword(text: string): boolean {
-  for (const [, quote, rest] of text.matchAll(ASSIGNMENT)) {
-    if (isCredential(quote, rest!)) return true;
+  for (const match of text.matchAll(ASSIGNMENT)) {
+    if (isCredential(match[2], match[3]!) && !isEverydayUse(text, match)) return true;
+  }
+  for (const [, value] of text.matchAll(URL_PASSWORD)) {
+    if (value!.length >= 4 && !PLACEHOLDER.test(value!) && !URL_PLACEHOLDER.test(value!)) {
+      return true;
+    }
   }
   return false;
 }
