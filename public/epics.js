@@ -642,14 +642,10 @@ export function createEpics({
       // A charter asked for in another tab doesn't replace what you've typed in this one.
       if (!busy && !changed()) {
         const before = charter.value;
-        load()
-          .then(() => {
-            // What you asked for is in the charter now, unless it couldn't be written.
-            if (charter.value !== before) idea.value = "";
-          })
-          .catch((error) => {
-            status.textContent = error.message;
-          });
+        run(load).then(() => {
+          // What you asked for is in the charter now, unless it couldn't be written.
+          if (charter.value !== before) idea.value = "";
+        });
       }
     }
 
@@ -876,7 +872,8 @@ export function createEpics({
 
     form.addEventListener("submit", async (event) => {
       event.preventDefault();
-      save.disabled = true;
+      // Anything typed while it's saved would go when the form closes.
+      save.disabled = box.readOnly = true;
       status.textContent = "";
       try {
         const next = await api(`/api/apps/${app.id}/charter`, { charter: box.value, was: text });
@@ -885,7 +882,7 @@ export function createEpics({
       } catch (error) {
         status.textContent = error.message;
       } finally {
-        save.disabled = false;
+        save.disabled = box.readOnly = false;
       }
     });
 
