@@ -203,6 +203,7 @@ test("a first run reports setup to do, the providers to link and the configured 
       envNames: [],
       source: "config",
       connected: true,
+      connecting: false,
       promptCount: 1,
       error: null,
     },

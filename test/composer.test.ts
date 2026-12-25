@@ -413,3 +413,20 @@ for (const { how, attach } of waysToAttach.filter(({ how }) => how !== "picked")
     assert.deepEqual(chipNames(page), []);
   });
 }
+
+test("the prompt list says which servers are still connecting, so a missing prompt is explained", async (t) => {
+  let reply: object = { prompts: [], connecting: ["notes", "wiki"] };
+  const page = await openToSend(t, { routes: { "GET /api/mcp/prompts": () => reply } });
+  const open = async () => {
+    page.get("#open-prompts").click();
+    await page.settled();
+    return page.get("#prompt-list").textContent;
+  };
+  assert.equal(
+    await open(),
+    "Still connecting to notes, wiki. Open this list again to see their prompts.",
+  );
+  page.get("#close-prompts").click();
+  reply = { prompts: [], connecting: [] };
+  assert.equal(await open(), "No prompts found.");
+});

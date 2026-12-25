@@ -43,7 +43,7 @@ import {
 import { EFFORT_LABELS, addToReply, callEffortText, emptyReply, replyMeta } from "./reply.js";
 import { tokensBlock } from "./tokens.js";
 import { createTabs } from "./tabs.js";
-import { createSetup, isPickable, modelOptionsKey } from "./setup.js";
+import { createSetup, isPickable, modelOptionsKey, serverState } from "./setup.js";
 import {
   deleteManyPrompt,
   filterSessions,
@@ -64,6 +64,8 @@ const $ = (id) => document.getElementById(id);
 const state = {
   files: [],
   prompts: [],
+  /** The MCP servers still connecting when the prompts were read. */
+  promptsPending: [],
   selectedPrompt: null,
   /** The library prompt last put in the composer, so the router can tell it from your words. */
   library: null,
@@ -563,19 +565,15 @@ function usageActions(account) {
 function renderMcp(status) {
   const container = $("mcp");
   container.replaceChildren();
-  const offline = status.mcp.filter((server) => !server.connected).map(({ name }) => name);
+  const offline = status.mcp
+    .filter((server) => !server.connected && !server.connecting)
+    .map(({ name }) => name);
   tabs.flag("tab-system", "mcp", offline.length ? `MCP server offline: ${offline.join(", ")}` : "");
   if (!status.mcp.length) container.append(el("p", "muted", "None configured."));
   for (const server of status.mcp) {
     const row = el("div", "row");
-    row.append(
-      el("span", "", server.name),
-      el(
-        "span",
-        `status ${server.connected ? "good" : "critical"}`,
-        server.connected ? `Connected, ${server.promptCount} prompts` : "Offline",
-      ),
-    );
+    const { tone, text } = serverState({ ...server, error: null });
+    row.append(el("span", "", server.name), el("span", `status ${tone}`, text));
     container.append(row);
     if (!server.connected && server.error) container.append(el("p", "footnote", server.error));
   }
@@ -2197,7 +2195,12 @@ function renderPromptList() {
   const matches = state.prompts.filter((prompt) =>
     `${prompt.name} ${prompt.description ?? ""}`.toLowerCase().includes(query),
   );
-  if (!matches.length) list.append(el("p", "muted", "No prompts found."));
+  const { promptsPending: pending } = state;
+  if (pending.length) {
+    const their = pending.length === 1 ? "its" : "their";
+    const text = `Still connecting to ${pending.join(", ")}. Open this list again to see ${their} prompts.`;
+    list.append(el("p", "muted", text));
+  } else if (!matches.length) list.append(el("p", "muted", "No prompts found."));
   for (const prompt of matches) {
     const item = el("button", "prompt-item", prompt.name);
     item.type = "button";
@@ -2230,8 +2233,9 @@ function selectPrompt(prompt) {
 
 async function openPrompts() {
   try {
-    const { prompts } = await api("/api/mcp/prompts");
+    const { prompts, connecting = [] } = await api("/api/mcp/prompts");
     state.prompts = prompts;
+    state.promptsPending = connecting;
     state.selectedPrompt = null;
     $("prompt-form").hidden = true;
     $("prompt-search").value = "";

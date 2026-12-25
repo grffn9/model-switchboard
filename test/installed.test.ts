@@ -20,8 +20,6 @@ import fs, {
   writeFileSync,
 } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
-import net from "node:net";
-import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
@@ -49,6 +47,7 @@ import {
   updatesOn,
 } from "../src/installed/update.ts";
 import { pathRefresher, userPath } from "../src/installed/user-path.ts";
+import { freePort } from "./helpers.ts";
 
 /**
  * How long a wait for something that starts processes may take before it counts as hung. A busy
@@ -1231,14 +1230,6 @@ test("lookups of the PATH that overlap share one shell, and a later one starts a
   await later;
   assert.equal(env.PATH, "/second");
 });
-
-async function freePort(): Promise<number> {
-  const server = net.createServer();
-  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-  const { port } = server.address() as AddressInfo;
-  await new Promise((resolve) => server.close(resolve));
-  return port;
-}
 
 function runs(pid: number): boolean {
   try {
