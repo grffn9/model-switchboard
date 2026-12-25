@@ -230,6 +230,31 @@ test("the default OpenRouter models state OpenRouter's list prices", () => {
 });
 
 /**
+ * USD per million cached input tokens for Groq's models and the default OpenRouter models, read
+ * 2026-12-25. Both providers report those tokens in usage.prompt_tokens_details.cached_tokens:
+ * https://console.groq.com/docs/prompt-caching
+ * https://openrouter.ai/docs/guides/best-practices/prompt-caching
+ */
+const GROQ_AND_OPENROUTER_CACHED_INPUT_PRICES: Record<string, number> = {
+  // https://console.groq.com/docs/model/openai/gpt-oss-120b and .../gpt-oss-20b
+  "openai/gpt-oss-120b": 0.17,
+  "openai/gpt-oss-20b": 0.09,
+  // input_cache_read on https://openrouter.ai/api/v1/models
+  "meta-llama/llama-4-maverick": 0.17,
+  "qwen/qwen3-coder": 0.1,
+};
+
+test("Groq and the default OpenRouter models state their provider's cached-input rates", () => {
+  const stated = parseConfig(shipped, {})
+    .backends.filter(
+      ({ id, account }) =>
+        account === "groq" || ["openrouter-llama", "openrouter-qwen"].includes(id),
+    )
+    .map(({ model, cachedInputPrice }) => [model, cachedInputPrice]);
+  assert.deepEqual(Object.fromEntries(stated), GROQ_AND_OPENROUTER_CACHED_INPUT_PRICES);
+});
+
+/**
  * USD per million tokens for OpenAI requests above 272,000 input tokens: the Standard long
  * context rates on https://developers.openai.com/api/docs/pricing, read 2026-12-24.
  */
@@ -372,6 +397,27 @@ test("Claude API and paid Gemini API models state their provider's cached-input 
     .backends.filter(({ account }) => ["claude-api", "gemini-api-paid"].includes(account))
     .map(({ model, cachedInputPrice }) => [model, cachedInputPrice]);
   assert.deepEqual(Object.fromEntries(stated), CLAUDE_AND_GEMINI_CACHED_INPUT_PRICES);
+});
+
+/**
+ * USD per million tokens written to the cache, 1.25x the input rate, which Google charges on Gemini 4
+ * models from January 12, 2027 (read 2026-12-25). Gemini 3 and earlier have no such charge.
+ * https://aistudio.google.com/docs/caching#gemini-4-caching-pricing-changes
+ */
+const GEMINI_CACHE_WRITE_PRICES = {
+  "gemini-4-carbon": 5,
+  "gemini-4-neon": 3.75,
+  "gemini-4-argon": 5,
+};
+
+test("only the Gemini 4 models on the paid Gemini API state a cache-write rate", () => {
+  const stated = parseConfig(shipped, {})
+    .backends.filter(
+      ({ account, cacheWritePrice }) =>
+        account === "gemini-api-paid" && cacheWritePrice !== undefined,
+    )
+    .map(({ model, cacheWritePrice }) => [model, cacheWritePrice]);
+  assert.deepEqual(Object.fromEntries(stated), GEMINI_CACHE_WRITE_PRICES);
 });
 
 test("outside OpenAI, only the models with a published long-context rate state one", () => {
