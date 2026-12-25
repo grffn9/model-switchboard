@@ -279,6 +279,19 @@ function allFailedMessage(failures: { label: string; message: string }[]): strin
   return ["All backends failed:", ...lines].join("\n");
 }
 
+/** What rules out a decision model's pick that its choice couldn't come from, as a noun phrase. */
+function whyNotPickable(ranked: Candidate[], id: string, size: Complexity, floor: number): string {
+  const pick = ranked.find((entry) => entry.id === id);
+  if (!pick) return "an ineligible backend";
+  if (wouldWasteCredits(ranked, id)) {
+    return "a backend that would spend credits while others have quota left";
+  }
+  if (pick.headroom < floor) {
+    return `a backend running low on quota${size === 3 ? " for a large task" : ""}`;
+  }
+  return `a backend outside the ${DECISION_SHORTLIST} top-scored`;
+}
+
 const HANDOFF_NOTE =
   "Note from Model Switchboard: another agent started this task in this folder and stopped " +
   "partway through, so some of the work may already be done. Check the folder's current state " +
@@ -1103,34 +1116,26 @@ export class Engine {
           excluded = next.excluded;
           chosen = ranked[0] as Candidate;
           // A large task needs more quota left than a small one, unless nothing has it.
-          const floor = quotaFloor(taskSize(complexity, inFolder), this.deps.config.router.reserve);
-          const pick = ranked.find((entry) => entry.id === verdict.backend);
-          if (verdict.probabilities && verdict.confidence !== undefined) {
-            // The decision model's full view, weighed against the scores by how sure it is.
-            const shortlist = ranked.slice(0, DECISION_SHORTLIST);
-            chosen = blendPick(
-              pickable(shortlist, floor),
-              verdict.probabilities,
-              verdict.confidence,
-            );
-            const sure = `${Math.round(verdict.confidence * 100)}% confident`;
-            if (chosen.id === verdict.backend) {
-              decidedBy = decider.id;
-              reason = `Chosen by ${decider.label}, ${sure}`;
-            } else {
-              const label = pick?.label ?? verdict.backend;
-              reason = `Top score for ${task}; ${decider.label} was only ${sure} in ${label}`;
-            }
-          } else if (pick && pickable(ranked, floor).includes(pick)) {
-            chosen = pick;
+          const size = taskSize(complexity, inFolder);
+          const floor = quotaFloor(size, reserve);
+          const { probabilities, confidence } = verdict;
+          const blended = probabilities && confidence !== undefined;
+          const pool = pickable(blended ? ranked.slice(0, DECISION_SHORTLIST) : ranked, floor);
+          const pick = pool.find((entry) => entry.id === verdict.backend);
+          // The decision model's full view, weighed against the scores by how sure it is.
+          if (blended) chosen = blendPick(pool, probabilities, confidence);
+          else if (pick) chosen = pick;
+          const sure = `${Math.round((confidence ?? 0) * 100)}% confident`;
+          if (!pick) {
+            const why = whyNotPickable(ranked, verdict.backend, size, floor);
+            reason = `Top score for ${task}; ${decider.label} picked ${why}`;
+          } else if (chosen === pick) {
             decidedBy = decider.id;
-            reason = verdict.reason || `Chosen by ${decider.label}`;
-          } else if (pick && wouldWasteCredits(ranked, pick.id)) {
-            reason = `Top score for ${task}; ${decider.label} picked a backend that would spend credits while others have quota left`;
-          } else if (pick) {
-            reason = `Top score for ${task}; ${decider.label} picked a backend running low on quota for a large task`;
+            reason = blended
+              ? `Chosen by ${decider.label}, ${sure}`
+              : verdict.reason || `Chosen by ${decider.label}`;
           } else {
-            reason = `Top score for ${task}; ${decider.label} picked an ineligible backend`;
+            reason = `Top score for ${task}; ${decider.label} was only ${sure} in ${pick.label}`;
           }
         }
       }
