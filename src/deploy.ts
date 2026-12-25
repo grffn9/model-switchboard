@@ -1,6 +1,8 @@
 import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
+import { readActivity, workInProgress } from "./activity.ts";
+import type { Activity } from "./activity.ts";
 import { Alerts, takeAlertChannel } from "./alerts.ts";
 import { ExecError, execText, shellCheck } from "./commands.ts";
 import type { Exec, RunCheck } from "./commands.ts";
@@ -10,8 +12,8 @@ import type { SessionSummary } from "./sessions.ts";
 
 /**
  * Updates a dashboard left running on a server to the latest commit of its branch's upstream,
- * without cutting anything short: it pauses autopilot so no new build starts, waits for builds
- * and sessions in progress to finish, fast-forwards the checkout, and restarts the dashboard.
+ * without cutting anything short: it pauses autopilot so no new build starts, waits for the work
+ * in progress to finish, fast-forwards the checkout, and restarts the dashboard.
  * A version that doesn't come back up is rolled back and skipped until a newer commit lands.
  */
 
@@ -22,16 +24,6 @@ const STARTUP_POLL_MS = 2_000;
 const REQUEST_TIMEOUT_MS = 10_000;
 /** An update that changes one of these needs `npm ci`. */
 const DEPENDENCY_FILES = ["package.json", "package-lock.json", ".npmrc"];
-
-/** What the running dashboard is doing. */
-export interface Activity {
-  /** Whether autopilot is paused. That holds back apps' builds too, which start with polling off. */
-  paused: boolean;
-  /** Autopilot builds in progress. */
-  builds: number;
-  /** Other sessions with a run in progress. */
-  sessions: number;
-}
 
 export interface DashboardApi {
   /** What the dashboard is doing, or null when it isn't answering. */
@@ -246,17 +238,14 @@ export async function deploy(deps: DeployDeps): Promise<DeployResult> {
   /** Waits until nothing runs or the dashboard is down. Returns why it stopped waiting early. */
   const waitForIdle = async (): Promise<string | null> => {
     let activity = await look();
-    while (activity === undefined || (activity && (activity.builds || activity.sessions))) {
+    while (activity === undefined || (activity && workInProgress(activity).length)) {
       if (signal?.aborted) break;
       if (now() - started >= maxWaitMs) {
         return `Still busy after ${minutes(maxWaitMs)}. The next run tries again.`;
       }
       if (activity) {
-        const busy = [
-          activity.builds ? plural(activity.builds, "autopilot build") : "",
-          activity.sessions ? plural(activity.sessions, "session") : "",
-        ].filter(Boolean);
-        const line = `Waiting for ${busy.join(" and ")} to finish.`;
+        const busy = new Intl.ListFormat("en-GB").format(workInProgress(activity));
+        const line = `Waiting for ${busy} to finish.`;
         if (line !== said) log(line);
         said = line;
       }
@@ -409,7 +398,8 @@ export function dashboardApi(
   // Each request gets a new connection. One kept from an earlier request can be reset once the
   // dashboard stops, as on Windows, which says nothing sure; a new one is refused.
   const close = { connection: "close" };
-  const get = async <T>(url: string): Promise<T | null> => {
+  /** The answer, null when the dashboard isn't running, or undefined when it has no such route. */
+  const ask = async <T>(url: string): Promise<T | null | undefined> => {
     let res: Response;
     try {
       res = await fetchFn(`${base}${url}`, {
@@ -421,23 +411,29 @@ export function dashboardApi(
       if (refused(error)) return null;
       throw new Error(`GET ${url} failed: ${reasonOf(error)}`, { cause: error });
     }
+    if (res.status === 404) return undefined;
     if (!res.ok) throw new Error(`GET ${url} answered ${res.status}`);
     return (await res.json()) as T;
   };
+  const get = async <T>(url: string): Promise<T | null> => {
+    const answer = await ask<T>(url);
+    if (answer === undefined) throw new Error(`GET ${url} answered 404`);
+    return answer;
+  };
   return {
     async activity() {
+      const reported = await ask<Activity>("/api/activity");
+      if (reported !== undefined) return reported;
+      // This script comes from the checkout, so it can be newer than the dashboard it updates. One
+      // without the route still lists its builds and sessions, but can't say what else it is doing.
       const autopilot = await get<AutopilotView>("/api/autopilot");
       const listed = autopilot && (await get<{ sessions: SessionSummary[] }>("/api/sessions"));
       if (!autopilot || !listed) return null;
-      // A build's agent runs in a session of its own, which counts as the build.
-      const builds = new Set(autopilot.builds.map((build) => build.sessionId));
-      return {
-        paused: autopilot.paused,
-        builds: autopilot.running,
-        sessions: listed.sessions.filter(
-          (session) => session.status === "running" && !builds.has(session.id),
-        ).length,
-      };
+      const { paused, builds, sessions } = readActivity({
+        autopilot: { view: () => autopilot },
+        sessions: { list: () => listed.sessions },
+      });
+      return { paused, builds, sessions };
     },
     async setPaused(paused) {
       const res = await fetchFn(`${base}/api/autopilot/pause`, {
