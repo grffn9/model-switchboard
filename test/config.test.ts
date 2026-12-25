@@ -355,7 +355,13 @@ test("OpenAI API models state OpenAI's long-context rates, above 272,000 input t
 const OTHER_LONG_CONTEXT_PRICES = {
   "xai-grok-4.7": { above: 199_999, input: 4, output: 12 },
   "gemini-paid-3.1-pro-preview": { above: 200_000, input: 4, cachedInput: 0.4, output: 18 },
-  "claude-api-haiku-5-5": { above: 100_000, input: 0.5, cachedInput: 0.05, output: 2.5 },
+  "claude-api-haiku-5-5": {
+    above: 100_000,
+    input: 0.5,
+    cachedInput: 0.05,
+    cacheWrite: 0.625,
+    output: 2.5,
+  },
 };
 
 /**
@@ -397,6 +403,34 @@ test("Claude API and paid Gemini API models state their provider's cached-input 
     .backends.filter(({ account }) => ["claude-api", "gemini-api-paid"].includes(account))
     .map(({ model, cachedInputPrice }) => [model, cachedInputPrice]);
   assert.deepEqual(Object.fromEntries(stated), CLAUDE_AND_GEMINI_CACHED_INPUT_PRICES);
+});
+
+/**
+ * USD per million tokens written to Claude's 5-minute cache, the default lifetime: the "5m cache
+ * writes" rates, read 2026-12-25. Haiku 5.5's rate for long requests is above.
+ * https://platform.claude.com/docs/en/about-claude/pricing#model-pricing
+ */
+const CLAUDE_CACHE_WRITE_PRICES: Record<string, number> = {
+  "claude-fable-5-2": 10,
+  "claude-fable-5-1": 12.5,
+  "claude-fable-5": 12.5,
+  "claude-opus-5-5": 5,
+  "claude-opus-5": 6.25,
+  "claude-opus-4-8": 6.25,
+  "claude-opus-4-7": 6.25,
+  "claude-opus-4-6": 6.25,
+  "claude-sonnet-5-5": 2.5,
+  "claude-sonnet-5": 2.5,
+  "claude-sonnet-4-6": 3.75,
+  "claude-haiku-5-5": 0.125,
+  "claude-haiku-4-5": 1.25,
+};
+
+test("Claude API models state Anthropic's 5-minute cache-write rates", () => {
+  const stated = parseConfig(shipped, {})
+    .backends.filter(({ account }) => account === "claude-api")
+    .map(({ model, cacheWritePrice }) => [model, cacheWritePrice]);
+  assert.deepEqual(Object.fromEntries(stated), CLAUDE_CACHE_WRITE_PRICES);
 });
 
 /**
