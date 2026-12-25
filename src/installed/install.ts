@@ -128,13 +128,19 @@ export function systemEntries(
   const { node, supervisor } = installPaths(root, platform);
   const runAtLogin = [node, supervisor, "run"];
   // Any version can uninstall, and an update may have removed the one that was installed.
+  // A .partial was cut short while copying, and a .old may have been while being removed.
+  const versions = path.posix.join(root, "versions");
   const uninstaller = {
     file: path.posix.join(root, "uninstall"),
     content: `#!/bin/sh
-cd ${shellArg(path.posix.join(root, "versions"))} || exit 1
+cd ${shellArg(versions)} || exit 1
 for version in */; do
+  case "$version" in *.partial/ | *.old/) continue ;; esac
+  [ -f "$version/src/installed/install.ts" ] || continue
   exec ${shellArg(node)} "$version/src/installed/install.ts" uninstall --root ${shellArg(root)}
 done
+printf '%s\\n' ${shellArg(`No complete version of ${NAME} in ${versions}. Install it again, then uninstall.`)} >&2
+exit 1
 `,
     executable: true,
   };
@@ -244,8 +250,17 @@ export function placeFiles(root: string, source: string = SOURCE): string {
   if (!existsSync(folder) || realpathSync(source) !== realpathSync(folder)) {
     const partial = `${folder}.partial`;
     rmSync(partial, { recursive: true, force: true });
-    cpSync(source, partial, { recursive: true });
-    replaceVersion(partial, folder);
+    try {
+      cpSync(source, partial, { recursive: true });
+      replaceVersion(partial, folder);
+    } catch (error) {
+      try {
+        rmSync(partial, { recursive: true, force: true });
+      } catch {
+        // Locked as well. The next install removes it, and the first error says more.
+      }
+      throw error;
+    }
   }
   replaceProgram(path.join(folder, nodeName()), paths.node);
   copyFileSync(path.join(folder, "src", "installed", "supervisor.ts"), paths.supervisor);
