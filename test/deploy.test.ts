@@ -50,8 +50,9 @@ interface Scenario {
   mergeError?: string;
   /** `git diff --name-only` of the dependency files. */
   dependencies?: string;
-  autopilot?: boolean;
   paused?: boolean;
+  /** Stands in for the scenario's own dashboard. */
+  api?: DashboardApi;
   /** What each look at the dashboard finds, in turn: work in progress, or a failed request. */
   busy?: Look[];
   /** Always busy. */
@@ -146,7 +147,6 @@ async function run(scenario: Scenario = {}, file = stateFile()) {
       const now = scenario.stuck ? { builds: 0, sessions: 1 } : busy.shift();
       if (now === "error") throw new Error("The operation was aborted due to timeout");
       return {
-        autopilot: scenario.autopilot ?? true,
         paused,
         ...(now ?? { builds: 0, sessions: 0 }),
       };
@@ -160,7 +160,7 @@ async function run(scenario: Scenario = {}, file = stateFile()) {
     cwd: "/srv/switchboard",
     exec,
     runCheck,
-    api,
+    api: scenario.api ?? api,
     restart: RESTART,
     stateFile: file,
     log: (line) => {
@@ -232,13 +232,27 @@ test("runs npm ci before the restart only when dependencies changed", async () =
   assert.ok(calls.indexOf("npm ci") > -1);
 });
 
-test("leaves a pause you set, and autopilot that is off, alone", async () => {
-  for (const scenario of [{ paused: true }, { autopilot: false }]) {
-    const { result, calls, paused } = await run(scenario);
-    assert.equal(result.outcome, "deployed");
-    assert.equal(calls.filter((call) => call.startsWith("setPaused")).length, 0);
-    assert.equal(paused, scenario.paused ?? false);
-  }
+test("leaves a pause you set alone", async () => {
+  const { result, calls, paused } = await run({ paused: true });
+  assert.equal(result.outcome, "deployed");
+  assert.equal(calls.filter((call) => call.startsWith("setPaused")).length, 0);
+  assert.equal(paused, true);
+});
+
+test("pauses and resumes with autopilot's polling off, since apps still start builds", async () => {
+  const view = { enabled: false, paused: false, running: 0, builds: [] };
+  const pauses: boolean[] = [];
+  const api = dashboardApi(1, async (input, init) => {
+    if (init?.method === "POST") {
+      view.paused = (JSON.parse(String(init.body)) as { paused: boolean }).paused;
+      pauses.push(view.paused);
+    }
+    return Response.json(String(input).endsWith("/api/sessions") ? { sessions: [] } : view);
+  });
+  const { result, state } = await run({ api });
+  assert.equal(result.outcome, "deployed");
+  assert.deepEqual(pauses, [true, false]);
+  assert.equal(state.resume, false);
 });
 
 test("updates a dashboard that isn't running without waiting for it", async () => {
@@ -582,7 +596,6 @@ test("dashboardApi reads the real server's activity and pauses autopilot through
   const api = dashboardApi((app.address() as AddressInfo).port);
   try {
     assert.deepEqual(await api.activity(), {
-      autopilot: true,
       paused: false,
       builds: 1,
       sessions: 1,
