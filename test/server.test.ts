@@ -934,7 +934,10 @@ test("activity gives counts only, to local requests only", async () => {
     runs: 0,
     charters: 0,
   });
-  const foreign: Record<string, string>[] = [{ host: "evil.test" }, { origin: "https://evil.test" }];
+  const foreign: Record<string, string>[] = [
+    { host: "evil.test" },
+    { origin: "https://evil.test" },
+  ];
   for (const headers of foreign) {
     assert.equal((await request("GET", "/api/activity", { headers })).status, 403);
   }
