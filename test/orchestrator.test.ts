@@ -853,7 +853,7 @@ test("a build that says a locked test is wrong has an agent fix it, and the goal
       repairs: ["Fixed the regex in acceptance/test_keys.py to match only the path."],
     },
     builds: [lockedBuild],
-    git: { headRevs: ["ba5e", "f1x"] },
+    git: { diffs: ["", "acceptance/test_keys.py\n"] },
     checks: { [ACCEPTANCE]: failing("not yet") },
   });
   const app = await start();
@@ -918,7 +918,13 @@ test("a fix of the locked tests that changes anything else goes back to its agen
   const { asked, start } = setup({
     models: { plans: [plan("Add stops")], repairs: ["Fixed it."] },
     builds: [lockedBuild],
-    git: { headRevs: ["ba5e", "f1x"], diffs: ["src/app.ts\0acceptance/test_keys.py\0", ""] },
+    git: {
+      diffs: [
+        "src/app.ts\0acceptance/test_keys.py\0",
+        "acceptance/test_keys.py\0",
+        "acceptance/test_keys.py\n",
+      ],
+    },
     checks: { [ACCEPTANCE]: failing("not yet") },
   });
   const app = await start();
@@ -965,7 +971,7 @@ test("a goal saved waiting for you over a locked test goes to an agent after a r
         handback: "The agent says the goal can't be met as written: fix acceptance/test_keys.py",
       },
     ],
-    git: { headRevs: ["ba5e", "f1x"] },
+    git: { diffs: ["", "acceptance/test_keys.py\n"] },
     checks: { [ACCEPTANCE]: failing("not yet") },
   });
   const waiting = await first.start();
