@@ -1,9 +1,9 @@
 // The setup screens' wiring on the real page, against a stubbed server.
 
 import assert from "node:assert/strict";
-import { mock, test } from "node:test";
+import { mock, test, type TestContext } from "node:test";
 import type { FoundServerView, McpServerView, SetupView } from "../src/setup.ts";
-import { assertFocused, openDashboard, type Status } from "./dashboard.ts";
+import { assertFocused, openDashboard, type Dashboard, type Status } from "./dashboard.ts";
 
 const status = {
   now: 0,
@@ -48,6 +48,52 @@ const view = (patch: Partial<SetupView>): SetupView => ({
   foundServers: [],
   ...patch,
 });
+
+type ProviderView = SetupView["providers"][number];
+const provider = (patch: Partial<ProviderView>): ProviderView => ({
+  account: "a",
+  label: "A",
+  kind: "subscription",
+  linked: false,
+  reason: null,
+  models: 1,
+  ready: 0,
+  keys: [],
+  folders: [],
+  cli: null,
+  signIn: null,
+  catalog: null,
+  connect: [],
+  ...patch,
+});
+const copilot: NonNullable<ProviderView["cli"]> = {
+  command: "copilot",
+  installed: true,
+  install: "npm install -g @github/copilot",
+  signIn: "copilot, then type /login",
+  url: "https://example.com/copilot",
+};
+
+/** Setup, opened on one account. */
+async function openAccount(t: TestContext, patch: Partial<ProviderView>): Promise<Dashboard> {
+  const page = await openDashboard(t, {
+    status,
+    routes: { "GET /api/setup": () => view({ providers: [provider(patch)] }) },
+  });
+  page.get("#open-setup").click();
+  await page.settled();
+  return page;
+}
+
+/** Each step a CLI shows: its name, its whole text, and the part of it shown as code. */
+const cliSteps = (page: Dashboard) =>
+  page
+    .all("#setup-providers .cli-steps dt")
+    .map((name) => [
+      name.textContent,
+      name.nextElementSibling?.textContent,
+      name.nextElementSibling?.querySelector("code")?.textContent ?? null,
+    ]);
 
 test("a server found in another app is added by its id, and one that can't be says why", async (t) => {
   const page = await openDashboard(t, {
@@ -173,21 +219,11 @@ test("saving, or removing, a value the shell also sets says the shell's returns 
     view({
       shellWins: { OPENAI_API_KEY: wins, CLAUDE_PRO_CONFIG_DIR: wins },
       providers: [
-        {
-          account: "a",
-          label: "A",
+        provider({
           kind: "api",
-          linked: false,
-          reason: null,
-          models: 1,
-          ready: 0,
           keys: [{ name: "OPENAI_API_KEY", set: source !== null, source, url: null }],
           folders: [{ name: "CLAUDE_PRO_CONFIG_DIR", value: folder, signIn: "claude" }],
-          cli: null,
-          signIn: null,
-          catalog: null,
-          connect: [],
-        },
+        }),
       ],
     });
   const page = await openDashboard(t, {
@@ -218,4 +254,89 @@ test("saving, or removing, a value the shell also sets says the shell's returns 
   remove()?.click();
   await page.settled();
   for (const note of notes()) assert.match(note, /^Not set, but.*returns after a restart$/);
+});
+
+test("a CLI that is missing shows how to install it and sign in, with only commands as code", async (t) => {
+  const page = await openAccount(t, { cli: { ...copilot, installed: false } });
+  const light = page.get(".provider-cli .status");
+  assert.equal(light.textContent, "copilot CLI not found");
+  assert.equal(light.className, "status off");
+  assert.deepEqual(cliSteps(page), [
+    ["Install", "npm install -g @github/copilot", "npm install -g @github/copilot"],
+    ["Sign in", "copilot, then type /login", "copilot"],
+  ]);
+  assert.equal(page.all(".provider-cli details").length, 0, "the steps aren't folded away");
+  const link = page.get<HTMLAnchorElement>(".provider-cli a");
+  assert.equal(link.textContent, "About the copilot CLI");
+  assert.equal(link.href, copilot.url);
+});
+
+test("a CLI step that is a sentence shows as text, with nothing as code", async (t) => {
+  const install = "Install Google Antigravity, which adds the agy command";
+  const signIn = "agy, then sign in with Google when it asks";
+  const page = await openAccount(t, {
+    cli: { command: "agy", installed: false, install, signIn, url: null },
+  });
+  assert.deepEqual(cliSteps(page), [
+    ["Install", install, null],
+    ["Sign in", signIn, "agy"],
+  ]);
+  assert.equal(page.all(".provider-cli a").length, 0, "no link without an address");
+});
+
+test("a CLI that is installed but not linked shows only how to sign in", async (t) => {
+  const page = await openAccount(t, { cli: copilot });
+  const light = page.get(".provider-cli .status");
+  assert.equal(light.textContent, "copilot CLI found");
+  assert.equal(light.className, "status good");
+  assert.deepEqual(cliSteps(page), [["Sign in", "copilot, then type /login", "copilot"]]);
+  assert.equal(page.all(".provider-cli details").length, 0, "the steps aren't folded away");
+});
+
+test("a linked CLI keeps its sign-in steps folded away", async (t) => {
+  const page = await openAccount(t, { linked: true, ready: 1, cli: copilot });
+  assert.equal(page.get(".provider-cli .status").textContent, "copilot CLI found");
+  const help = page.get<HTMLDetailsElement>(".provider-cli details");
+  assert.equal(help.open, false);
+  assert.equal(page.get("summary", help).textContent, "Sign-in steps");
+  assert.deepEqual(cliSteps(page), [["Sign in", "copilot, then type /login", "copilot"]]);
+  assert.equal(page.all(".cli-steps", help).length, 1, "the steps are in the folded part");
+  assert.equal(page.all("a", help).length, 1, "and so is the link");
+});
+
+test("saving an empty key sends nothing and says to paste one", async (t) => {
+  const page = await openAccount(t, {
+    kind: "api",
+    keys: [{ name: "OPENAI_API_KEY", set: false, source: null, url: null }],
+  });
+  const note = page.get("#setup-providers [role=status]");
+  const save = page.get("#setup-providers button[type=submit]");
+  for (const typed of ["", "   "]) {
+    note.textContent = "";
+    page.get<HTMLInputElement>("#setup-key-OPENAI_API_KEY").value = typed;
+    save.click();
+    await page.settled();
+    assert.equal(note.textContent, "Paste a key first");
+  }
+  assert.deepEqual(page.posted("/api/setup/env"), []);
+});
+
+test("when Setup can't be loaded, the accounts and the found servers both say why", async (t) => {
+  const page = await openDashboard(t, {
+    status,
+    routes: {
+      "GET /api/setup": () => Response.json({ error: "The config is broken" }, { status: 500 }),
+    },
+  });
+  page.get("#open-setup").click();
+  await page.settled();
+  assert.equal(page.get("#setup").hidden, false);
+  assert.equal(
+    page.get("#setup-providers").textContent,
+    "Could not load setup: The config is broken",
+  );
+  assert.equal(
+    page.get("#setup-found").textContent,
+    "Could not look for servers: The config is broken",
+  );
 });
