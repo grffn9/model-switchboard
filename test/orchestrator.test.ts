@@ -245,6 +245,8 @@ function fakeGit(options: GitOptions = {}) {
       if (first === "status") return dirty ? "?? CHARTER.md\n" : "";
       if (first === "commit") dirty = false;
       if (first === "for-each-ref") return options.heads ?? "main ba5e\n";
+      // The app's checkout is up to date with GitHub.
+      if (first === "rev-list" && args.at(-1)?.startsWith("HEAD..")) return "0\n";
       if (first === "rev-list") return `${options.ahead ?? 3}\n`;
       if (first === "rev-parse" && args.length === 2 && options.headRevs?.length) {
         return `${options.headRevs.shift()}\n`;
