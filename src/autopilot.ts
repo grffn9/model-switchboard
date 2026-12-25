@@ -2971,7 +2971,7 @@ export class Autopilot {
     // A merge call can fail after GitHub merged, such as when its reply is lost. And a repo with a
     // merge queue, or one that merges when its own checks pass, takes the merge without doing it
     // yet. So only GitHub saying it's merged counts, whatever came of the call.
-    const { state, error: unread } = await this.stateAfterMerge(prUrl, worktree);
+    const { state, error: unread } = await this.stateAfterMerge(info, prUrl, worktree);
     if (state === null) {
       const asked = refused === null ? "" : ` The merge call failed: ${refused}.`;
       return this.giveUp(
@@ -3256,6 +3256,7 @@ export class Autopilot {
    * lookup failed, with the last `error`.
    */
   private async stateAfterMerge(
+    info: RepoInfo,
     prUrl: string,
     cwd: string,
   ): Promise<{ state: string | null; error: string }> {
@@ -3264,7 +3265,7 @@ export class Autopilot {
     for (const wait of [0, ...MERGE_LOOK_WAITS_MS]) {
       if (wait) await this.sleep(wait);
       try {
-        state = await this.prState(prUrl, cwd);
+        state = await this.prState(prNumber(prUrl), cwd, ["--repo", info.name]);
       } catch (failure) {
         this.live();
         error = message(failure);
@@ -3274,9 +3275,12 @@ export class Autopilot {
     return { state, error };
   }
 
-  /** A pull request's state on GitHub, by its URL: "OPEN", "MERGED" or "CLOSED". */
-  private async prState(prUrl: string, cwd: string): Promise<string> {
-    const data = JSON.parse(await this.gh(["pr", "view", prUrl, "--json", "state"], cwd)) as {
+  /**
+   * A pull request's state on GitHub, by its URL, or its number with `repo` flags: "OPEN",
+   * "MERGED" or "CLOSED".
+   */
+  private async prState(pr: string, cwd: string, repo: string[] = []): Promise<string> {
+    const data = JSON.parse(await this.gh(["pr", "view", pr, ...repo, "--json", "state"], cwd)) as {
       state?: string;
     };
     return data.state?.toUpperCase() ?? "";
