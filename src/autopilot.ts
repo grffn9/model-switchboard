@@ -957,7 +957,7 @@ export function copilotFixPrompt(
       "",
       `Comment ${index + 1}, on \`${comment.path}\`${comment.line === null ? "" : ` line ${comment.line}`}:`,
       "",
-      tail(comment.body.trim(), MAX_COPILOT_COMMENT) || "(No text.)",
+      head(comment.body.trim(), MAX_COPILOT_COMMENT) || "(No text.)",
     ]),
   ].join("\n");
 }
@@ -1340,7 +1340,7 @@ export function prBody(input: {
     "",
     "### Goal",
     "",
-    tail(goal.trim(), 10_000)
+    head(goal.trim(), 10_000)
       .split("\n")
       .map((line) => `> ${line}`.trimEnd())
       .join("\n"),
@@ -1370,7 +1370,7 @@ export function prBody(input: {
   else if (review.verdict === "none") lines.push(`Not checked: ${review.findings}`);
   else {
     lines.push(`**${VERDICT_LABELS[review.verdict]}**, judged by ${review.reviewer}.`);
-    if (review.findings) lines.push("", tail(review.findings, 10_000));
+    if (review.findings) lines.push("", head(review.findings, 10_000));
   }
   lines.push("", "### Existing tests changed", "");
   if (!testChanges.length) lines.push("None.");
@@ -2622,7 +2622,7 @@ export class Autopilot {
       const failed = outcome.checks.find((check) => check.status === "failed");
       const details = [
         review?.reviewer && review.findings
-          ? `${review.reviewer}'s findings:\n\n${tail(review.findings, 10_000)}`
+          ? `${review.reviewer}'s findings:\n\n${head(review.findings, 10_000)}`
           : "",
         failed
           ? `The end of \`${failed.command}\`'s output:\n\n${fenced(tail(failed.output, MAX_OUTPUT_IN_PR) || "(no output)")}`
@@ -2632,7 +2632,7 @@ export class Autopilot {
       const handback = [
         outcome.refine,
         review?.reviewer && review.findings
-          ? `${review.reviewer}'s findings:\n${tail(review.findings, 2_000)}`
+          ? `${review.reviewer}'s findings:\n${head(review.findings, 2_000)}`
           : "",
         failed ? `The end of \`${failed.command}\`'s output:\n${tail(failed.output, 1_500)}` : "",
       ]

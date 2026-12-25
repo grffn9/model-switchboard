@@ -25,8 +25,7 @@ const DEPENDENCY_FILES = ["package.json", "package-lock.json", ".npmrc"];
 
 /** What the running dashboard is doing. */
 export interface Activity {
-  /** Whether autopilot is on in the config. When it's off there is nothing to pause. */
-  autopilot: boolean;
+  /** Whether autopilot is paused. That holds back apps' builds too, which start with polling off. */
   paused: boolean;
   /** Autopilot builds in progress. */
   builds: number;
@@ -384,7 +383,7 @@ export async function deploy(deps: DeployDeps): Promise<DeployResult> {
   }
   // A pause an earlier run couldn't lift is this run's to lift.
   let pausedHere = state.resume;
-  if (first?.autopilot && !first.paused) {
+  if (first && !first.paused) {
     // Saved first, so a run that is killed partway still gets autopilot going again.
     state.resume = true;
     save();
@@ -433,7 +432,6 @@ export function dashboardApi(
       // A build's agent runs in a session of its own, which counts as the build.
       const builds = new Set(autopilot.builds.map((build) => build.sessionId));
       return {
-        autopilot: autopilot.enabled,
         paused: autopilot.paused,
         builds: autopilot.running,
         sessions: listed.sessions.filter(

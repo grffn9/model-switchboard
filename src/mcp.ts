@@ -63,6 +63,12 @@ function errorText(error: unknown, config: McpServerConfig, fallback: string): s
   return error instanceof Error ? scrubbed(error.message, config) : fallback;
 }
 
+/** The server's prompts, or none without asking if it doesn't offer any, as with only tools. */
+async function promptsOf(client: Client) {
+  if (!client.getServerCapabilities()?.prompts) return [];
+  return (await client.listPrompts()).prompts;
+}
+
 /** Connects to MCP servers over stdio and exposes their prompts for injection. */
 export class McpHub {
   private connections: Connection[];
@@ -163,7 +169,7 @@ export class McpHub {
     };
     try {
       await client.connect(transport);
-      const { prompts } = await client.listPrompts();
+      const prompts = await promptsOf(client);
       if (connection.removed) {
         await client.close().catch(() => {});
         return;
@@ -205,7 +211,7 @@ export class McpHub {
       this.connections.map(async (connection) => {
         if (!connection.client) return [];
         try {
-          const { prompts } = await connection.client.listPrompts();
+          const prompts = await promptsOf(connection.client);
           connection.promptCount = prompts.length;
           return prompts.map((prompt) => ({
             server: connection.config.name,

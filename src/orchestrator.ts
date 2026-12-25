@@ -2247,7 +2247,10 @@ export class Orchestrator {
     await this.git(["merge", "--ff-only", `origin/${app.base}`], app.folder);
     const again = app.revise && app.acceptance !== null;
     const repair = !again && this.repairing(app);
-    const from = repair ? (await this.git(["rev-parse", "HEAD"], app.folder)).trim() : "";
+    // A fix is measured from what's on GitHub: an earlier try that failed may have left commits here.
+    const from = repair
+      ? (await this.git(["rev-parse", `origin/${app.base}`], app.folder)).trim()
+      : "";
     const setup = await this.runSetup(
       app,
       app.folder,
@@ -2262,6 +2265,8 @@ export class Orchestrator {
     const asks = "question" in setup;
     await this.onBase(app);
     await this.commitLeftovers(app.folder, asks ? "Save the setup so far" : "Finish the setup");
+    // A question ends the turn before the fix is checked, so anything else it changed is put back.
+    if (repair && asks) await this.putBackUnlocked(app.folder, from);
     await this.git(["push", "origin", `HEAD:refs/heads/${app.base}`], app.folder);
     if (asks) return this.ask(app, setup.question, { kind: "charter", blocking: true });
     this.update(app, {
@@ -2271,8 +2276,8 @@ export class Orchestrator {
       ...SET_UP,
     });
     if (repair) {
-      const fixed = (await this.git(["rev-parse", "HEAD"], app.folder)).trim() !== from;
-      this.repaired(app, fixed, setup.reply);
+      const changed = await this.git(["diff", "--name-only", from, "HEAD"], app.folder);
+      this.repaired(app, Boolean(changed.trim()), setup.reply);
     }
   }
 
@@ -2305,6 +2310,16 @@ export class Orchestrator {
         detail: `Only the locked tests may change here. Put each back as it was (\`git checkout ${from} -- <path>\`, or delete a file you added).`,
       };
     };
+  }
+
+  /** Puts every file but the locked tests back as it was at commit `from`, and commits that. */
+  private async putBackUnlocked(tree: string, from: string): Promise<void> {
+    const others = [".", `:(exclude)${LOCKED}`, `:(exclude)${LOCKED_SETUP}`];
+    await this.git(
+      ["restore", `--source=${from}`, "--staged", "--worktree", "--", ...others],
+      tree,
+    );
+    await this.commitLeftovers(tree, "Put back what isn't a locked test");
   }
 
   /**

@@ -78,6 +78,7 @@ import type {
 const RATE_LIMIT_COOLDOWN_MS = 15 * 60_000;
 const CLI_RATE_LIMIT_COOLDOWN_MS = 60 * 60_000;
 const AUTH_COOLDOWN_MS = 60 * 60_000;
+const AUTH_REASON = "Sign-in or API key rejected";
 const MODEL_BLOCK_MS = 6 * 60 * 60_000;
 /** Includes Codex's "model is not supported when using Codex with a ChatGPT account". */
 const MODEL_MISSING =
@@ -325,6 +326,30 @@ export class Engine {
   setConfig(config: Config): void {
     this.deps.config = config;
     this.mergeModelLists();
+  }
+
+  /**
+   * Lets the accounts that use these keys or sign-in folders be tried again, now that setup has
+   * saved them: a pause for a rejected sign-in ends, and so do the skips of models the provider
+   * said the account doesn't have. Limit pauses and your own pauses stay.
+   */
+  signInsChanged(names: ReadonlySet<string>): void {
+    const accounts = new Set(
+      this.deps.config.backends
+        .filter((backend) =>
+          [backend.apiKeyEnv, ...backend.requiresEnv].some((name) => name && names.has(name)),
+        )
+        .map((backend) => backend.account),
+    );
+    for (const id of accounts) {
+      const account = this.deps.config.accounts.get(id) as Account;
+      if (this.deps.ledger.headroom(account, this.now()).cooldownReason === AUTH_REASON) {
+        this.deps.ledger.clearCooldown(id);
+      }
+    }
+    for (const backend of this.all) {
+      if (accounts.has(backend.account)) this.modelBlocks.delete(backend.id);
+    }
   }
 
   /** Merges the providers' latest model lists into the config's backends. */
@@ -1329,11 +1354,7 @@ export class Engine {
         this.extendCooldown(this.account(backend), until, "Provider limit reached");
       }
     } else if (failure.kind === "auth") {
-      this.extendCooldown(
-        this.account(backend),
-        this.now() + AUTH_COOLDOWN_MS,
-        "Sign-in or API key rejected",
-      );
+      this.extendCooldown(this.account(backend), this.now() + AUTH_COOLDOWN_MS, AUTH_REASON);
     } else if (failure.kind === "unavailable" && MODEL_MISSING.test(failure.message)) {
       // Only this model is affected, so the rest of the account stays routable. A local server
       // has the model as soon as it's pulled, so it's tried again within a minute.

@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
 import { realpathSync } from "node:fs";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
+import { setTimeout as sleep } from "node:timers/promises";
 import { McpHub, parseSlashArgs } from "../src/mcp.ts";
 
 const fixture = path.join(import.meta.dirname, "fixtures", "prompt-server.mjs");
@@ -148,6 +151,38 @@ test("a missing server reports offline instead of crashing", async () => {
     assert.deepEqual(await hub.listPrompts(), []);
   } finally {
     await hub.close();
+  }
+});
+
+test("a server that only has tools is connected, started once and never asked for prompts", async () => {
+  const tools = path.join(import.meta.dirname, "fixtures", "tools-server.mjs");
+  const dir = await mkdtemp(path.join(os.tmpdir(), "switchboard-mcp-"));
+  const log = path.join(dir, "log.txt");
+  const hub = new McpHub(
+    [
+      { name: "tools", command: "node", args: [tools, log] },
+      { name: "library", command: "node", args: [fixture] },
+    ],
+    root,
+  );
+  const connected = [
+    { name: "tools", connected: true, promptCount: 0, error: null },
+    { name: "library", connected: true, promptCount: 1, error: null },
+  ];
+  try {
+    await hub.connectAll();
+    assert.deepEqual(hub.status(), connected);
+    assert.deepEqual(
+      (await hub.listPrompts()).map((prompt) => prompt.server),
+      ["library"],
+    );
+    // Past the 2 seconds after which a failed connection is tried again.
+    await sleep(2500);
+    assert.deepEqual(hub.status(), connected);
+    assert.equal(await readFile(log, "utf8"), "started\n");
+  } finally {
+    await hub.close();
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
 

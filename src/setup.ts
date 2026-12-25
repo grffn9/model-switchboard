@@ -214,6 +214,8 @@ export class SetupService {
   private config: Config;
   /** Counts config reloads, so one that finishes after a newer one isn't applied over it. */
   private reloads = 0;
+  /** Keys and sign-in folders saved since a config was last applied. */
+  private readonly savedEnv = new Set<string>();
   /** Other apps' servers, as last read. They hold tokens, so only view() describes them. */
   private found: FoundServer[] = [];
   private readonly deps: SetupDeps;
@@ -310,12 +312,16 @@ export class SetupService {
     } catch (error) {
       throw new RequestError(error instanceof Error ? error.message : "Could not save");
     }
+    this.savedEnv.add(name);
     // Values such as a sign-in folder expand into the config, so it is read again.
     const reload = ++this.reloads;
     const config = await this.deps.loadConfig();
     if (reload !== this.reloads) return this.view();
     this.config = config;
     this.deps.engine.setConfig(this.config);
+    // Only now, so no prompt meets the old sign-in and pauses the account again.
+    this.deps.engine.signInsChanged(this.savedEnv);
+    this.savedEnv.clear();
     await this.deps.mcp.setServers(this.servers());
     return this.view();
   }
