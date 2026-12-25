@@ -1655,10 +1655,18 @@ async function send() {
   const input = $("prompt");
   const text = input.value.trim();
   if ((!text && !state.files.length) || state.sending || state.activeStatus === "running") return;
-  // What's sent is what was here when you pressed Send. You can go on typing and attaching.
+  // What's sent is what was here when you pressed Send. You can go on typing, attaching and
+  // picking options, and opening a folder session can reset the model.
   const files = [...state.files];
   // Named only while the library prompt is still in the composer unchanged.
   const library = state.library?.text && text.includes(state.library.text) ? state.library : null;
+  const hints = {
+    priority: $("priority").value,
+    backend: $("backend").value,
+    effort: $("effort").value,
+    private: $("private").checked,
+    ...(library && { library }),
+  };
   // The session it goes to, null until a new chat has been made one.
   let id = state.activeId;
   const chat = newChats;
@@ -1681,17 +1689,7 @@ async function send() {
         if (!epics.shown()) setAddress(id);
       }
     }
-    await api(`/api/sessions/${id}/messages`, {
-      text,
-      attachments: files,
-      hints: {
-        priority: $("priority").value,
-        backend: $("backend").value,
-        effort: $("effort").value,
-        private: $("private").checked,
-        ...(library && { library }),
-      },
-    });
+    await api(`/api/sessions/${id}/messages`, { text, attachments: files, hints });
     // Text changed since then stays whole, as there's no telling which part of it is new.
     if (input.value.trim() === text) {
       input.value = "";
@@ -1715,6 +1713,8 @@ async function send() {
 async function rerun(backend, effort) {
   const id = state.activeId;
   if (!id || state.activeStatus === "running") return;
+  // You may have opened something else by the time the answer comes, and then you stay there.
+  const left = () => state.activeId !== id;
   $("composer-status").textContent = "";
   try {
     await api(`/api/sessions/${id}/rerun`, {
@@ -1726,9 +1726,11 @@ async function rerun(backend, effort) {
       },
     });
     refreshSessions();
-    await openSession(id);
+    if (!left()) await openSession(id);
   } catch (error) {
-    showStatusError(error);
+    showStatusError(
+      left() ? new Error(`Your rerun in another session didn't start: ${error.message}`) : error,
+    );
   }
 }
 
