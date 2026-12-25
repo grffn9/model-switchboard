@@ -69,7 +69,7 @@ The first time it opens, the dashboard shows setup:
 
 **Setup** in the top bar opens the same screens whenever you want to add a key, an account or an MCP server. You can still edit `.env` by hand instead; a backend with a missing key or CLI shows as unavailable and is never routed to.
 
-Gemini models with no free tier, image generation included, use their own `GEMINI_PAID_API_KEY` from a Google Cloud project with billing on, so a free-tier key never hits a paid-only model.
+Gemini models with no free tier, image generation included, use their own `GEMINI_PAID_API_KEY` from a Google Cloud project with billing on, so a free-tier key never hits a paid-only model. Gemini Helium is on both keys, since only the paid tier takes private prompts.
 
 CLI backends use the login you already have for `copilot`, `agy`, `claude` and `codex`.
 

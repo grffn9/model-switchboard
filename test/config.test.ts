@@ -115,9 +115,11 @@ const PROVIDER_MODELS: Record<string, string[]> = {
   ],
   "claude-max": CLAUDE_MODELS,
   "claude-pro": CLAUDE_MODELS,
-  "claude-api": CLAUDE_MODELS,
-  // The free tier; paid-only models live on gemini-api-paid.
+  // https://platform.claude.com/docs/en/about-claude/pricing#model-pricing, read 2026-12-25.
+  "claude-api": ["claude-opus-5-6", "claude-sonnet-5-6", ...CLAUDE_MODELS],
+  // The free tier; paid-only models live on gemini-api-paid, and Helium is on both.
   "gemini-api": [
+    "gemini-helium",
     "gemini-4-hydrogen",
     "gemini-3.8-flash",
     "gemini-3.6-flash",
@@ -128,7 +130,7 @@ const PROVIDER_MODELS: Record<string, string[]> = {
   "gemini-api-paid": [
     "gemini-4-carbon",
     "gemini-4-neon",
-    "gemini-4-argon",
+    "gemini-helium",
     "gemini-3.1-pro-preview",
     "gemini-nano-banana-2.1",
     "gemini-3.1-flash-image",
@@ -365,24 +367,43 @@ const OTHER_LONG_CONTEXT_PRICES = {
 };
 
 /**
- * USD per million cached input tokens on the Claude API and the paid Gemini API, read 2026-12-24;
+ * USD per million input and output tokens for the models added on 2026-12-25, read that day at
+ * https://platform.claude.com/docs/en/about-claude/pricing#model-pricing
+ * https://aistudio.google.com/docs/pricing (Standard, Paid Tier)
+ */
+const ADDED_CLAUDE_AND_GEMINI_PRICES: Record<string, { input: number; output: number }> = {
+  "claude-api-opus-5-6": { input: 4, output: 20 },
+  "claude-api-sonnet-5-6": { input: 2, output: 10 },
+  "gemini-paid-helium": { input: 1.5, output: 7.5 },
+};
+
+test("Opus 5.6, Sonnet 5.6 and paid Gemini Helium state their provider's prices", () => {
+  const { backends } = parseConfig(shipped, {});
+  for (const [id, price] of Object.entries(ADDED_CLAUDE_AND_GEMINI_PRICES)) {
+    assert.deepEqual(backends.find((backend) => backend.id === id)?.price, price, id);
+  }
+});
+
+/**
+ * USD per million cached input tokens on the Claude API and the paid Gemini API, read 2026-12-25;
  * the rates for long requests are above. Claude's are "Cache hits and refreshes", Google's the
  * Standard "Context caching price".
  * https://platform.claude.com/docs/en/about-claude/pricing#model-pricing
  * https://aistudio.google.com/docs/pricing
- * Google bills 4 Argon at 4 Carbon's rates, and its image models don't support caching:
- * https://aistudio.google.com/docs/models/gemini-4-argon
+ * Google's image models don't support caching:
  * https://aistudio.google.com/docs/models/gemini-nano-banana-2.1 (and each other image model's page)
  */
 const CLAUDE_AND_GEMINI_CACHED_INPUT_PRICES: Record<string, number | undefined> = {
   "claude-fable-5-2": 0.2,
   "claude-fable-5-1": 0.25,
   "claude-fable-5": 1,
+  "claude-opus-5-6": 0.2,
   "claude-opus-5-5": 0.2,
   "claude-opus-5": 0.5,
   "claude-opus-4-8": 0.5,
   "claude-opus-4-7": 0.5,
   "claude-opus-4-6": 0.5,
+  "claude-sonnet-5-6": 0.1,
   "claude-sonnet-5-5": 0.1,
   "claude-sonnet-5": 0.2,
   "claude-sonnet-4-6": 0.3,
@@ -390,7 +411,7 @@ const CLAUDE_AND_GEMINI_CACHED_INPUT_PRICES: Record<string, number | undefined> 
   "claude-haiku-4-5": 0.1,
   "gemini-4-carbon": 0.2,
   "gemini-4-neon": 0.15,
-  "gemini-4-argon": 0.2,
+  "gemini-helium": 0.075,
   "gemini-3.1-pro-preview": 0.2,
   "gemini-nano-banana-2.1": undefined,
   "gemini-3-pro-image": undefined,
@@ -414,11 +435,13 @@ const CLAUDE_CACHE_WRITE_PRICES: Record<string, number> = {
   "claude-fable-5-2": 10,
   "claude-fable-5-1": 12.5,
   "claude-fable-5": 12.5,
+  "claude-opus-5-6": 5,
   "claude-opus-5-5": 5,
   "claude-opus-5": 6.25,
   "claude-opus-4-8": 6.25,
   "claude-opus-4-7": 6.25,
   "claude-opus-4-6": 6.25,
+  "claude-sonnet-5-6": 2.5,
   "claude-sonnet-5-5": 2.5,
   "claude-sonnet-5": 2.5,
   "claude-sonnet-4-6": 3.75,
@@ -441,7 +464,7 @@ test("Claude API models state Anthropic's 5-minute cache-write rates", () => {
 const GEMINI_CACHE_WRITE_PRICES = {
   "gemini-4-carbon": 5,
   "gemini-4-neon": 3.75,
-  "gemini-4-argon": 5,
+  "gemini-helium": 1.875,
 };
 
 test("only the Gemini 4 models on the paid Gemini API state a cache-write rate", () => {
@@ -561,6 +584,23 @@ test("Claude backends offer the effort levels each Claude model accepts", () => 
   for (const backend of config.backends) {
     if (backend.adapter !== "anthropic" && backend.adapter !== "claude-cli") continue;
     assert.deepEqual(backend.efforts, efforts(backend.model), backend.id);
+  }
+});
+
+test("Gemini Helium runs at every thinking level the Gemini API gives it, on both tiers", () => {
+  // https://aistudio.google.com/docs/thinking#thinking-levels, read 2026-12-25.
+  const helium = parseConfig(shipped, {}).backends.filter(
+    (backend) => backend.adapter === "gemini" && backend.model === "gemini-helium",
+  );
+  assert.deepEqual(
+    helium.map(({ id, trust }) => [id, trust]),
+    [
+      ["gemini-api-helium", "low"],
+      ["gemini-paid-helium", "high"],
+    ],
+  );
+  for (const { id, efforts } of helium) {
+    assert.deepEqual(efforts, ["minimal", "low", "medium", "high", "xhigh"], id);
   }
 });
 
