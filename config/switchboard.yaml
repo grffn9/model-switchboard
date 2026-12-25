@@ -926,23 +926,32 @@ backends:
   # cachedInputPrice is the "Context caching price" there. That page doesn't list 4 Argon: Google
   # sends its requests to 4 Carbon at 4 Carbon's rates
   # (https://aistudio.google.com/docs/models/gemini-4-argon, read 2026-12-24).
+  # cacheWritePrice starts January 12, 2027: from then Google charges 1.25x the input rate for tokens
+  # written to the cache on Gemini 4 models, and nothing extra before
+  # (https://aistudio.google.com/docs/caching#gemini-4-caching-pricing-changes, read 2026-12-25).
+  # It has no effect yet, since Google's API reports no count of written tokens. Those tokens cost
+  # the plain input rate here, so recorded costs will be too low from that date. If a model-backends
+  # release starts reporting a count, don't install it here before then.
   - <<: [*gemini-paid, *gemini-4-carbon]
     id: gemini-paid-4-carbon
     label: Gemini API paid · 4 Carbon
     price: { input: 4, output: 20 }
     cachedInputPrice: 0.2
+    cacheWritePrice: 5
     skills: { <<: *gemini-4-carbon-skills, vision: 9, document: 9, audio: 9 }
   - <<: [*gemini-paid, *gemini-4-neon]
     id: gemini-paid-4-neon
     label: Gemini API paid · 4 Neon
     price: { input: 3, output: 15 }
     cachedInputPrice: 0.15
+    cacheWritePrice: 3.75
     skills: { <<: *gemini-4-neon-skills, vision: 9, document: 9, audio: 9 }
   - <<: [*gemini-paid, *gemini-4-argon]
     id: gemini-paid-4-argon
     label: Gemini API paid · 4 Argon
     price: { input: 4, output: 20 }
     cachedInputPrice: 0.2
+    cacheWritePrice: 5
     skills: { <<: *gemini-4-argon-skills, vision: 8, document: 8, audio: 8 }
   - <<: [*gemini-paid, *gemini-3-1-pro-preview]
     id: gemini-paid-3.1-pro-preview
@@ -1003,13 +1012,16 @@ backends:
     skills: { chat: 8, code: 9, reasoning: 9, writing: 7, summarize: 8 }
 
   # OpenRouter hosts hundreds of open models. Add any by id with another entry like these.
-  # Prices are the default models' on https://openrouter.ai/api/v1/models, read 2026-12-24.
+  # Prices are the default models' on https://openrouter.ai/api/v1/models, read 2026-12-24, and
+  # cachedInputPrice is input_cache_read there, read 2026-12-25. They stay the same when .env sets
+  # another model, so change both to that model's, and remove cachedInputPrice if it lists none.
   - <<: *openrouter
     id: openrouter-llama
     label: OpenRouter · Llama
     model: "${OPENROUTER_LLAMA_MODEL:-meta-llama/llama-4-maverick}"
     speed: 7
     price: { input: 0.35, output: 1 }
+    cachedInputPrice: 0.17
     skills: { chat: 6, code: 6, reasoning: 6, writing: 6, summarize: 7 }
   - <<: *openrouter
     id: openrouter-qwen
@@ -1017,6 +1029,7 @@ backends:
     model: "${OPENROUTER_QWEN_MODEL:-qwen/qwen3-coder}"
     speed: 7
     price: { input: 0.3, output: 1 }
+    cachedInputPrice: 0.1
     skills: { chat: 6, code: 8, reasoning: 7, writing: 5, summarize: 6 }
 
   # A model on this computer. A loopback baseUrl (localhost, 127.0.0.1 or [::1]) needs no
@@ -1168,7 +1181,8 @@ backends:
     skills: { code: 7 }
 
   # Groq: its production models with a published price. Groq runs them very fast.
-  # Prices from https://console.groq.com/docs/models, read 2026-12-24.
+  # Prices from https://console.groq.com/docs/models, read 2026-12-24. cachedInputPrice is the
+  # "Cached Input" price on each model's own page there, read 2026-12-25.
   - <<: *groq
     id: groq-gpt-oss-120b
     label: Groq · GPT-OSS 120B
@@ -1176,6 +1190,7 @@ backends:
     efforts: *gpt-oss-efforts
     speed: 9
     price: { input: 0.33, output: 0.71 }
+    cachedInputPrice: 0.17
     skills: *gpt-oss-120b-skills
   - <<: *groq
     id: groq-gpt-oss-20b
@@ -1184,6 +1199,7 @@ backends:
     efforts: *gpt-oss-efforts
     speed: 10
     price: { input: 0.17, output: 0.36 }
+    cachedInputPrice: 0.09
     skills: { chat: 5, code: 5, reasoning: 5, writing: 4, summarize: 5 }
 
   # Decision models answer typed questions with probabilities instead of writing text, so they
