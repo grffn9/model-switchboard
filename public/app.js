@@ -1467,8 +1467,8 @@ function renderFolder() {
   $("folder-name").textContent = folder ? folderLabel(folder) : "No folder";
   button.title = folder ?? "Chat only: models get no tools";
   button.setAttribute("aria-label", folder ? `Folder: ${folder}` : "Folder: none, chat only");
-  // A session's folder is fixed once it starts.
-  button.disabled = Boolean(state.activeId);
+  // A session's folder is fixed from the send that creates it.
+  button.disabled = state.sending || Boolean(state.activeId);
   $("agent-note").hidden = !folder;
   // Only CLIs work in folders, and of those only Codex reads any attachment, so none are offered.
   $("attach").disabled = Boolean(folder);
@@ -1577,12 +1577,15 @@ async function send() {
   if ((!text && !state.files.length) || state.sending || state.activeStatus === "running") return;
   state.sending = true;
   $("composer-status").textContent = "";
+  renderFolder();
   try {
     if (!state.activeId) {
       const session = await api("/api/sessions", { folder: state.activeFolder });
       state.activeId = session.id;
       // Open from here on, so it stays open if loading it after the prompt is sent fails.
       state.session = session;
+      state.activeFolder = session.folder;
+      renderFolder();
       setAddress(session.id);
     }
     // Sent only while the library prompt is still in the composer unchanged.
@@ -1608,6 +1611,7 @@ async function send() {
     showStatusError(error);
   } finally {
     state.sending = false;
+    renderFolder();
   }
 }
 
@@ -2129,6 +2133,8 @@ async function openFolders() {
     showStatusError(error);
     return;
   }
+  // A prompt sent while the list loaded has fixed the folder.
+  if ($("folder").disabled) return;
   $("folder-search").value = "";
   $("folder-path").value = state.activeFolder ?? "";
   // The picker opens on the machine running the server, so it is offered only where it can show.
