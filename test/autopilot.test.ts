@@ -1985,7 +1985,7 @@ test("an issue that lost its ready label since the list was read isn't started",
   const { deps, github, sessions, run } = setup();
   deps.exec = async (file, args, options) => {
     // Someone moved it on between the list and the launch, as a finished draft would.
-    if (file === "gh" && args[0] === "issue" && args[1] === "view") github.labels.get(12)?.clear();
+    if (file === "gh" && args[1] === "graphql") github.labels.get(12)?.clear();
     return github.exec(file, args, options);
   };
   const build = await run();
@@ -1997,9 +1997,8 @@ test("an issue that lost its ready label since the list was read isn't started",
 test("a goal you add while autopilot drafts one wins, and the draft is dropped", async () => {
   const issues = [{ number: 12, title: "Add dark mode", body: "Dark.", url: "https://x/12" }];
   const { deps, github, run } = setup({ github: { issues } });
-  let views = 0;
   deps.exec = async (file, args, options) => {
-    if (file === "gh" && args[0] === "issue" && args[1] === "view" && ++views === 2) {
+    if (file === "gh" && args[0] === "issue" && args[1] === "view") {
       issues[0]!.body = "Dark.\n\n## Goal\n\nMine.";
     }
     return github.exec(file, args, options);
