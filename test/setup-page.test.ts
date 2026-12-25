@@ -1,9 +1,9 @@
 // The setup screens' wiring on the real page, against a stubbed server.
 
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import { mock, test } from "node:test";
 import type { FoundServerView, McpServerView, SetupView } from "../src/setup.ts";
-import { openDashboard, type Status } from "./dashboard.ts";
+import { assertFocused, openDashboard, type Status } from "./dashboard.ts";
 
 const status = {
   now: 0,
@@ -34,6 +34,7 @@ const connected = (name: string): McpServerView => ({
   envNames: ["GITHUB_TOKEN"],
   source: "setup",
   connected: true,
+  connecting: false,
   promptCount: 2,
   error: null,
 });
@@ -131,6 +132,36 @@ test("the add form sends its variables, and clears them once the server is added
     env: [{ name: "API_TOKEN", value: "abc" }],
   });
   assert.equal(page.get("#mcp-env-rows").children.length, 0);
+});
+
+test("a server that is connecting shows its result in Setup by itself, and nothing else moves", async (t) => {
+  const pending = { ...connected("slow"), connected: false, connecting: true, promptCount: 0 };
+  const live = { ...status, mcp: [pending] };
+  const page = await openDashboard(t, {
+    status,
+    routes: {
+      "GET /api/setup": () => view({ mcpServers: [pending, connected("gh")] }),
+      "GET /api/status": () => live,
+    },
+  });
+  page.get("#open-setup").click();
+  await page.settled();
+  const light = page.all("#setup-mcp .status")[0] as HTMLElement;
+  assert.equal(light.textContent, "Connecting…");
+  assert.equal(light.getAttribute("role"), "status", "a screen reader hears the result");
+  const remove = page.all("#setup-mcp button")[0] as HTMLElement;
+  remove.focus();
+  const later = async () => {
+    mock.timers.tick(3_000);
+    await page.settled();
+  };
+  await later();
+  assert.equal(light.textContent, "Connecting…");
+  live.mcp = [{ ...connected("slow"), promptCount: 1 }];
+  await later();
+  assert.equal(light.textContent, "Connected, 1 prompt");
+  assert.equal(light.className, "status good");
+  assertFocused(page, remove, "you keep your place");
 });
 
 test("saving, or removing, a value the shell also sets says the shell's returns after a restart", async (t) => {

@@ -1381,6 +1381,7 @@ test("Check again, and adding or removing an MCP server, keep what you typed in 
     envNames: [],
     source: "setup" as const,
     connected: true,
+    connecting: false,
     promptCount: 2,
     error: null,
   };

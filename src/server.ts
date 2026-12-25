@@ -508,7 +508,12 @@ export function createServer(
       return sendJson(res, 200, engine.status());
     }
     if (key === "GET /api/mcp/prompts") {
-      return sendJson(res, 200, { prompts: (await mcp?.listPrompts()) ?? [] });
+      // Before the prompts are read, so a server that connects meanwhile is named, not missed.
+      const connecting = (mcp?.status() ?? []).filter((entry) => entry.connecting);
+      return sendJson(res, 200, {
+        prompts: (await mcp?.listPrompts()) ?? [],
+        connecting: connecting.map((entry) => entry.name),
+      });
     }
     if (key === "POST /api/mcp/render") {
       if (!mcp) throw new HttpError(503, "MCP is not configured");

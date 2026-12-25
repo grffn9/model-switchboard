@@ -35,11 +35,26 @@ test("arrow keys, Home and End move between the rail's tabs", async (t) => {
 });
 
 test("a tab says why it needs you only while something in it does", async (t) => {
-  const server = { name: "notes", connected: false, promptCount: 0, error: "Not found" };
+  const server = {
+    name: "notes",
+    connected: false,
+    connecting: false,
+    promptCount: 0,
+    error: "Not found",
+  };
   const live: Status = { ...status, mcp: [server] };
   const page = await openDashboard(t, { status: live });
   assert.match(page.get("#tab-system").textContent ?? "", /MCP server offline: notes/);
   assert.equal(page.all("#tab-usage .tab-flag").length, 0);
+});
+
+test("a server still connecting says so in words, and marks no tab", async (t) => {
+  const server = { name: "notes", connected: false, connecting: true, promptCount: 0, error: null };
+  const page = await openDashboard(t, { status: { ...status, mcp: [server] } });
+  const light = page.get("#mcp .status");
+  assert.equal(light.textContent, "Connecting…");
+  assert.ok(light.classList.contains("running"));
+  assert.equal(page.all("#tab-system .tab-flag").length, 0);
 });
 
 test("the top bar names the open session, and nothing for a new one", async (t) => {

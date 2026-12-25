@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
-import { realpathSync } from "node:fs";
+import { fork } from "node:child_process";
+import { existsSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
-import { McpHub, parseSlashArgs } from "../src/mcp.ts";
+import { McpHub, mcpLine, parseSlashArgs, type McpServerStatus } from "../src/mcp.ts";
+import { freePort } from "./helpers.ts";
 
 const fixture = path.join(import.meta.dirname, "fixtures", "prompt-server.mjs");
 const root = path.resolve(import.meta.dirname, "..");
@@ -15,7 +17,7 @@ test("connects over stdio, lists prompts and renders them", async () => {
   try {
     await hub.connectAll();
     assert.deepEqual(hub.status(), [
-      { name: "library", connected: true, promptCount: 1, error: null },
+      { name: "library", connected: true, connecting: false, promptCount: 1, error: null },
     ]);
     const prompts = await hub.listPrompts();
     assert.equal(prompts[0]?.name, "code-review");
@@ -166,8 +168,8 @@ test("a server that only has tools is connected, started once and never asked fo
     root,
   );
   const connected = [
-    { name: "tools", connected: true, promptCount: 0, error: null },
-    { name: "library", connected: true, promptCount: 1, error: null },
+    { name: "tools", connected: true, connecting: false, promptCount: 0, error: null },
+    { name: "library", connected: true, connecting: false, promptCount: 1, error: null },
   ];
   try {
     await hub.connectAll();
@@ -246,7 +248,7 @@ test("a server whose command changes is reconnected with the new one", async () 
     assert.equal(hub.status()[0]?.connected, false);
     await hub.setServers([{ name: "library", command: "node", args: [fixture] }]);
     assert.deepEqual(hub.status(), [
-      { name: "library", connected: true, promptCount: 1, error: null },
+      { name: "library", connected: true, connecting: false, promptCount: 1, error: null },
     ]);
   } finally {
     await hub.close();
@@ -323,4 +325,238 @@ test("an agent in another folder gets each server by full path, as it is set up 
   } finally {
     await hub.close();
   }
+});
+
+const library = { name: "library", command: "node", args: [fixture] };
+const silentFixture = path.join(import.meta.dirname, "fixtures", "silent-server.mjs");
+
+/** A server that says nothing until answer() is called, and every process of it so far. */
+async function silentServer(t: TestContext, name = "silent") {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "switchboard-mcp-"));
+  t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
+  const log = path.join(dir, "started.txt");
+  const go = path.join(dir, "go");
+  const starts = () =>
+    existsSync(log) ? readFileSync(log, "utf8").split("\n").filter(Boolean).map(Number) : [];
+  return {
+    config: { name, command: "node", args: [silentFixture, log, go] },
+    answer: () => writeFileSync(go, ""),
+    starts,
+    /** The ones still there. */
+    running: () => starts().filter(isRunning),
+  };
+}
+
+function isRunning(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function until(met: () => boolean, what: string): Promise<void> {
+  const end = Date.now() + 20_000;
+  while (!met()) {
+    assert.ok(Date.now() < end, `Timed out waiting until ${what}`);
+    await sleep(20);
+  }
+}
+
+const CONNECTING = { connected: false, connecting: true, promptCount: 0, error: null };
+
+/** A hub connecting to these servers, with each result as it comes. Closed after the test. */
+function connecting(
+  t: TestContext,
+  servers: ConstructorParameters<typeof McpHub>[0],
+  wait?: number,
+) {
+  const hub = new McpHub(servers, root, wait);
+  t.after(() => hub.close());
+  const results: McpServerStatus[] = [];
+  const all = hub.connectAll((status) => results.push(status));
+  return { hub, results, all };
+}
+
+test("a silent server is connecting, not offline, and holds up no other server's result", async (t) => {
+  const silent = await silentServer(t);
+  const missing = { name: "gone", command: "no-such-command", args: [] };
+  const { hub, results, all } = connecting(t, [silent.config, library, missing]);
+  assert.deepEqual(hub.status(), [
+    { name: "silent", ...CONNECTING },
+    { name: "library", ...CONNECTING },
+    { name: "gone", ...CONNECTING },
+  ]);
+  await until(() => results.length === 2, "the other two have a result");
+  assert.deepEqual(hub.status()[0], { name: "silent", ...CONNECTING });
+  const lines = results.map(mcpLine).sort();
+  assert.match(lines[0] ?? "", /^MCP gone: offline \(.+\)$/);
+  assert.equal(lines[1], "MCP library: 1 prompts");
+  assert.equal(mcpLine(hub.status()[0] as McpServerStatus), "MCP silent: connecting");
+  await assert.rejects(hub.renderPrompt("silent", "code-review"), /still connecting/);
+
+  silent.answer();
+  await all;
+  assert.deepEqual(results.slice(2).map(mcpLine), ["MCP silent: 1 prompts"]);
+});
+
+test("a prompt sent while its server connects waits for it, and no longer than it must", async (t) => {
+  const silent = await silentServer(t);
+  const { hub } = connecting(t, [silent.config, library]);
+  // The working server's prompt doesn't wait for the silent one.
+  assert.equal((await hub.expand("/code-review go"))?.request, "go");
+  assert.equal((await hub.expand("Load the code review prompt. Go"))?.request, "Go");
+  // Nor does a message that names none.
+  assert.equal(await hub.expand("Fix the login page"), null);
+
+  const slash = hub.expand("/silent:code-review go");
+  const loose = hub.expand("Load the reviewing code prompt. Go");
+  assert.equal(await Promise.race([slash, loose, sleep(300, "waiting")]), "waiting");
+  silent.answer();
+  assert.equal((await slash)?.request, "go");
+  // Two servers have a prompt that fits loosely, so neither is loaded, as when both were ready.
+  assert.equal(await loose, null);
+});
+
+test("waiting for a silent server's prompt ends at the limit, on Stop and on its removal", async (t) => {
+  const silent = await silentServer(t);
+  const brief = connecting(t, [silent.config], 50).hub;
+  assert.equal(await brief.expand("/code-review go"), null);
+
+  const other = await silentServer(t);
+  const { hub } = connecting(t, [other.config]);
+  const stop = new AbortController();
+  const stopped = hub.expand("/code-review go", stop.signal);
+  stop.abort();
+  assert.equal(await stopped, null);
+  const removed = hub.expand("/code-review go");
+  await hub.setServers([]);
+  assert.equal(await removed, null);
+});
+
+test("changing the servers while one connects never starts it twice or waits for it", async (t) => {
+  const silent = await silentServer(t);
+  const { hub, all } = connecting(t, [silent.config]);
+  void hub.connectAll();
+  await hub.setServers([silent.config, library]);
+  assert.deepEqual(
+    hub.status().map((entry) => [entry.name, entry.connected, entry.connecting]),
+    [
+      ["silent", false, true],
+      ["library", true, false],
+    ],
+  );
+  silent.answer();
+  await all;
+  assert.equal(hub.status()[0]?.connected, true);
+  assert.equal(silent.starts().length, 1);
+});
+
+test("a server removed while it connects is ended, and one added back starts only after that", async (t) => {
+  const silent = await silentServer(t);
+  const { hub, results, all } = connecting(t, [silent.config]);
+  await until(() => silent.starts().length === 1, "it has started");
+  const removed = hub.setServers([]);
+  assert.deepEqual(hub.status(), []);
+  const added = hub.setServers([silent.config]);
+  assert.deepEqual(hub.status(), [{ name: "silent", ...CONNECTING }]);
+  await removed;
+  assert.deepEqual(silent.running(), [], "the first one has ended before the second starts");
+  await all;
+  assert.deepEqual(results, [], "a server you removed has no result to log");
+  await until(() => silent.starts().length === 2, "it has started again");
+  silent.answer();
+  await added;
+  assert.equal(hub.status()[0]?.connected, true);
+  assert.equal(silent.running().length, 1);
+});
+
+test("closing the hub ends a server that is still connecting", async (t) => {
+  const silent = await silentServer(t);
+  const { hub, results, all } = connecting(t, [silent.config]);
+  await until(() => silent.starts().length === 1, "it has started");
+  await hub.close();
+  assert.deepEqual(silent.running(), []);
+  await all;
+  assert.deepEqual(results, []);
+});
+
+test("the dashboard is served, and its supervisor told, while a server is still connecting", async (t) => {
+  const silent = await silentServer(t);
+  const dir = await mkdtemp(path.join(os.tmpdir(), "switchboard-main-"));
+  t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
+  const config = path.join(dir, "test.yaml");
+  // JSON is YAML too. The one backend's key isn't set, so nothing can be called.
+  writeFileSync(
+    config,
+    JSON.stringify({
+      workspaces: { roots: [dir] },
+      accounts: { oa: { label: "OpenAI", kind: "api" } },
+      backends: [
+        {
+          id: "gpt",
+          account: "oa",
+          adapter: "openai",
+          baseUrl: "http://127.0.0.1:9/v1",
+          model: "m",
+          apiKeyEnv: "SWITCHBOARD_TEST_NO_KEY",
+          trust: "high",
+          skills: { chat: 8 },
+        },
+      ],
+      mcpServers: [silent.config, library],
+    }),
+  );
+  const app = fork(path.join(root, "src", "main.ts"), [], {
+    env: {
+      ...process.env,
+      // Its own data and home folders, so it reads none of yours.
+      SWITCHBOARD_INSTALL: dir,
+      HOME: dir,
+      USERPROFILE: dir,
+      SWITCHBOARD_CONFIG: config,
+      SWITCHBOARD_PORT: String(await freePort()),
+      SWITCHBOARD_UPDATES: "false",
+      SWITCHBOARD_ALERT_URL: "",
+    },
+    silent: true,
+  });
+  let log = "";
+  app.stdout?.on("data", (chunk) => (log += String(chunk)));
+  app.stderr?.on("data", (chunk) => (log += String(chunk)));
+  const ended = new Promise((resolve) => app.once("exit", resolve));
+  t.after(async () => {
+    app.kill("SIGKILL");
+    await ended;
+  });
+  const ready = await Promise.race([
+    new Promise<{ ready: string }>((resolve) => app.once("message", resolve as () => void)),
+    ended.then(() => assert.fail(`It ended:\n${log}`)),
+    sleep(20_000, null, { ref: false }).then(() => assert.fail(`It wasn't ready:\n${log}`)),
+  ]);
+  const page = await fetch(ready.ready);
+  assert.equal(page.status, 200);
+  await page.text();
+  await until(
+    () => log.includes("MCP library: 1 prompts"),
+    "the working server's result is logged",
+  );
+  assert.match(log, /^MCP silent: connecting$/m);
+  const response = await fetch(`${ready.ready}/api/mcp/prompts`);
+  const { prompts, connecting } = (await response.json()) as {
+    prompts: { server: string }[];
+    connecting: string[];
+  };
+  assert.deepEqual(
+    prompts.map(({ server }) => server),
+    ["library"],
+  );
+  assert.deepEqual(connecting, ["silent"]);
+  silent.answer();
+  await until(() => log.includes("MCP silent: 1 prompts"), "the slow server's result is logged");
+  assert.equal(log.match(/^MCP library: 1 prompts$/gm)?.length, 1, "each result is logged once");
+  app.send("stop");
+  await ended;
+  assert.deepEqual(silent.running(), []);
 });

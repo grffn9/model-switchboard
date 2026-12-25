@@ -110,13 +110,14 @@ export function commandLine(server) {
 }
 
 /**
- * @param {{ connected: boolean, promptCount: number, error: string | null }} server
+ * @param {{ connected: boolean, connecting: boolean, promptCount: number, error: string | null }} server
  * @returns {{ tone: string, text: string }}
  */
 export function serverState(server) {
   if (server.connected) {
     return { tone: "good", text: `Connected, ${plural(server.promptCount, "prompt")}` };
   }
+  if (server.connecting) return { tone: "running", text: "Connecting…" };
   return { tone: "critical", text: server.error ? `Offline: ${server.error}` : "Offline" };
 }
 
@@ -159,6 +160,9 @@ export function createSetup({ api, el, onChange }) {
   const $ = (id) => document.getElementById(id);
   let view = null;
   let busy = false;
+  /** The state shown for each server that is still connecting, by name. */
+  const pendingStates = new Map();
+  let pendingTimer = null;
 
   /** Puts what the server has saved in a field. Its default keeps that, to tell an edit by. */
   function fill(field, text) {
@@ -394,6 +398,7 @@ export function createSetup({ api, el, onChange }) {
   function renderServers() {
     const container = $("setup-mcp");
     container.replaceChildren();
+    pendingStates.clear();
     if (!view.mcpServers.length) {
       container.append(el("p", "muted", "No MCP servers yet. Add one below, or skip this."));
     }
@@ -401,10 +406,13 @@ export function createSetup({ api, el, onChange }) {
       const row = el("div", "mcp-server");
       const head = el("div", "provider-head");
       const state = serverState(server);
-      head.append(
-        el("h4", "provider-name", server.name),
-        el("span", `status ${state.tone}`, state.text),
-      );
+      const light = el("span", `status ${state.tone}`, state.text);
+      if (server.connecting) {
+        // Its result comes later by itself, so a screen reader is told of it.
+        light.setAttribute("role", "status");
+        pendingStates.set(server.name, light);
+      }
+      head.append(el("h4", "provider-name", server.name), light);
       row.append(head, el("code", "mcp-command", commandLine(server)));
       const variables = envNote(server);
       if (variables) row.append(el("p", "field-note", variables));
@@ -424,6 +432,32 @@ export function createSetup({ api, el, onChange }) {
       }
       container.append(row);
     }
+    watchPending();
+  }
+
+  /** Looks again shortly while a server is connecting, for as long as Setup is open. */
+  function watchPending() {
+    clearTimeout(pendingTimer);
+    if (pendingStates.size) pendingTimer = setTimeout(updatePending, 3_000);
+  }
+
+  /** Changes only the states that were pending, so your place on the page stays. */
+  async function updatePending() {
+    if ($("setup").hidden) return;
+    try {
+      const { mcp } = await api("/api/status");
+      for (const server of mcp) {
+        const light = pendingStates.get(server.name);
+        if (!light || server.connecting) continue;
+        const { tone, text } = serverState(server);
+        light.className = `status ${tone}`;
+        light.textContent = text;
+        pendingStates.delete(server.name);
+      }
+    } catch {
+      // The dashboard may be restarting. The next look finds out.
+    }
+    watchPending();
   }
 
   /** Servers other apps have set up. Only their ids go back: the server reads the rest again. */
