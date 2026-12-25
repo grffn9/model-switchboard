@@ -26,7 +26,7 @@ interface SentRequest {
   headers: Headers;
 }
 
-const IDLE_AUTOPILOT: AutopilotView = {
+export const IDLE_AUTOPILOT: AutopilotView = {
   enabled: false,
   paused: false,
   checking: false,
@@ -37,9 +37,11 @@ const IDLE_AUTOPILOT: AutopilotView = {
   maxRunning: 1,
   startedToday: 0,
   maxPerDay: 5,
+  pausedByDamage: false,
+  damage: null,
   builds: [],
 };
-const NO_APPS: AppsView = { folder: "", apps: [] };
+const NO_APPS: AppsView = { folder: "", apps: [], damage: null };
 const SETUP_DONE: SetupView = {
   complete: true,
   instructions: "",

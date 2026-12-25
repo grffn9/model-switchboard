@@ -3,7 +3,7 @@
 
 import assert from "node:assert/strict";
 import { mock, test, type TestContext } from "node:test";
-import type { AppEntry } from "../src/orchestrator.ts";
+import type { AppEntry, AppsView } from "../src/orchestrator.ts";
 import {
   assertFocused,
   type Dashboard,
@@ -59,7 +59,7 @@ interface Saved {
   charter: string;
 }
 
-const view = (...apps: AppEntry[]) => ({ folder: "/apps", apps });
+const view = (...apps: AppEntry[]) => ({ folder: "/apps", apps, damage: null });
 const refuse = (error: string) => Response.json({ error }, { status: 409 });
 
 /** A dashboard with the epic `id` open, or with none open yet. */
@@ -531,4 +531,23 @@ test("a charter that changes elsewhere leaves an edit under way alone", async (t
     [{ charter: "Plans long trips.", was: CHARTER }],
     "the server is told which charter was edited, so it can refuse",
   );
+});
+
+test("the Apps panel says when saved apps were left out, with apps listed or none", async (t) => {
+  let damage: AppsView["damage"] = { lost: 1, unkept: true, kept: null };
+  const saved: Saved = { apps: [], charter: CHARTER };
+  const page = await openEpics(t, saved, {
+    "GET /api/apps": () => ({ ...view(...saved.apps), damage }),
+  });
+  const panel = () => page.get("#apps").textContent ?? "";
+  assert.match(panel(), /^1 saved app was damaged and left out\..*No epics yet/);
+
+  damage = { ...damage, unkept: false, kept: "/data/apps.json.damaged-1" };
+  saved.apps = [makeApp()];
+  await poll(page);
+  assert.match(panel(), /kept as \/data\/apps\.json\.damaged-1\..*Trips/);
+
+  damage = null;
+  await poll(page);
+  assert.doesNotMatch(panel(), /damaged/);
 });

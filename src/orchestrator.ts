@@ -43,7 +43,7 @@ import type { Engine } from "./engine.ts";
 import { firstExistingFolder, listFolders } from "./folders.ts";
 import type { FolderEntry } from "./folders.ts";
 import type { SessionStore } from "./sessions.ts";
-import { hasAll, isListOf, isRecord, StateFile } from "./state-file.ts";
+import { hasAll, isListOf, isRecord, type StateDamage, StateFile } from "./state-file.ts";
 import { appJob, appTokens } from "./token-usage.ts";
 import type { TokenSummary } from "./token-usage.ts";
 import { APP_FILE } from "./trim-checks.ts";
@@ -275,6 +275,8 @@ export interface AppEntry extends Omit<App, "charter"> {
 export interface AppsView {
   folder: string;
   apps: AppEntry[];
+  /** What was wrong with the saved apps when the dashboard started, or null. */
+  damage: StateDamage | null;
 }
 
 /** What you type for an app: as it comes from the dashboard, so nothing is sure of its type. */
@@ -1225,7 +1227,7 @@ export class Orchestrator {
     const data = this.state?.read() ?? null;
     if (!this.state || data === null || data === "damaged") return [];
     if (!Array.isArray(data.apps)) {
-      this.state.damaged("has a damaged list of apps");
+      this.state.damaged("has a damaged list of apps", "all");
       return [];
     }
     return this.state.entries(data.apps, "app", isApp).map(restored);
@@ -1280,7 +1282,11 @@ export class Orchestrator {
       charterWaiting: !["draft", "create"].includes(app.step) && typeof charter === "string",
       tokens: appTokens(rows, app),
     }));
-    return { folder: this.deps.config.folder, apps: structuredClone(apps) };
+    return {
+      folder: this.deps.config.folder,
+      apps: structuredClone(apps),
+      damage: this.state?.damage ?? null,
+    };
   }
 
   private find(id: string): App {

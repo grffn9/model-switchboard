@@ -15,6 +15,7 @@ import {
   assertFocused,
   assertSameElement,
   type Dashboard,
+  IDLE_AUTOPILOT,
   openDashboard,
   type Route,
   RunStream,
@@ -1563,6 +1564,8 @@ test("a build's folds stay as you left them when the Autopilot panel redraws, an
     maxRunning: 1,
     startedToday: 0,
     maxPerDay: 5,
+    pausedByDamage: false,
+    damage: null,
     builds: [makeBuild(1, 100), makeBuild(2, 200)],
   };
   const page = await openDashboard(t, {
@@ -1625,6 +1628,8 @@ async function openHandback(t: TestContext, ready: (view: AutopilotView) => unkn
     maxRunning: 1,
     startedToday: 0,
     maxPerDay: 5,
+    pausedByDamage: false,
+    damage: null,
     builds: [build],
   };
   const page = await openDashboard(t, {
@@ -1991,4 +1996,33 @@ test("a session you picked that never loaded falls back to a new chat, with the 
   assert.equal(page.window.location.hash, "");
   assert.deepEqual(page.all("#thread .message"), []);
   assert.deepEqual(page.all("#session-list .session-row.active"), []);
+});
+
+test("the Autopilot panel and its tab say when damage paused it, and stop once you resume", async (t) => {
+  const kept = "/data/autopilot.json.damaged-1";
+  let view: AutopilotView = {
+    ...IDLE_AUTOPILOT,
+    enabled: true,
+    paused: true,
+    pausedByDamage: true,
+    damage: { lost: "all", unkept: false, kept },
+  };
+  const page = await openDashboard(t, {
+    status,
+    routes: {
+      "GET /api/autopilot": () => view,
+      "POST /api/autopilot/pause": () => (view = { ...view, paused: false, pausedByDamage: false }),
+    },
+  });
+  const tab = () => page.get("#tab-automation").textContent ?? "";
+  const panel = () => page.get("#autopilot").textContent ?? "";
+  assert.match(panel(), /Paused because its saved state was damaged/);
+  assert.ok(panel().includes(`The original file is kept as ${kept}.`));
+  assert.match(tab(), /Autopilot is paused because its saved state was damaged/);
+
+  page.get<HTMLButtonElement>('#autopilot [data-focus="pause"]').click();
+  await page.settled();
+  assert.doesNotMatch(panel(), /Paused/);
+  assert.ok(panel().includes(kept), "where the original is stays shown");
+  assert.doesNotMatch(tab(), /damaged/);
 });

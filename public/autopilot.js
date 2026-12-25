@@ -143,7 +143,34 @@ export function removePrompt(build) {
  * @property {number} maxRunning
  * @property {number} startedToday
  * @property {number} maxPerDay
+ * @property {boolean} [pausedByDamage] whether it's paused only because its saved state was damaged
+ * @property {StateDamage | null} [damage]
  */
+
+/**
+ * What was wrong with a panel's saved state when the dashboard started.
+ * @typedef {object} StateDamage
+ * @property {number | "all"} lost how many entries were left out, or all of them
+ * @property {boolean} unkept whether the original is still in place
+ * @property {string | null} kept where the original was kept
+ */
+
+/**
+ * What a damaged state file left out and where the original is, or nothing when it was whole.
+ * @param {StateDamage | null | undefined} damage
+ * @param {"app" | "build"} what
+ * @returns {string}
+ */
+export function damageNote(damage, what) {
+  if (!damage) return "";
+  const { lost, unkept, kept } = damage;
+  let note = `${lost} saved ${what}${lost === 1 ? " was" : "s were"} damaged and left out.`;
+  if (lost === "all") note = `The saved list of ${what}s was damaged and left out.`;
+  if (lost === 0) note = "Some saved settings were damaged and left out.";
+  if (kept) return `${note} The original file is kept as ${kept}.`;
+  if (!unkept) return note;
+  return `${note} The original file is still in place, and is copied before anything is saved over it.`;
+}
 
 /**
  * The panel's status word.
@@ -156,18 +183,27 @@ export function autopilotStatus(view) {
 }
 
 /**
- * The sentence under the status: what autopilot does now.
+ * The text under the status: what autopilot does now, and what a damaged state file left out.
  * @param {AutopilotView} view
  * @returns {string}
  */
 export function autopilotSummary(view) {
+  return `${doingNow(view)} ${damageNote(view.damage, "build")}`.trim();
+}
+
+/** @param {AutopilotView} view */
+function doingNow(view) {
+  const paused = view.pausedByDamage ? "Paused because its saved state was damaged" : "Paused";
   if (!view.enabled && view.paused) {
-    return "Paused: builds asked for from elsewhere wait until you resume. Looking for ready issues is off; turn it on under autopilot in config/switchboard.yaml.";
+    return `${paused}: builds asked for from elsewhere wait until you resume. Looking for ready issues is off; turn it on under autopilot in config/switchboard.yaml.`;
   }
   if (!view.enabled) {
     return "Builds issues labelled “autopilot: ready” into pull requests that meet a goal you agree. Turn it on under autopilot in config/switchboard.yaml.";
   }
-  if (view.paused) return "Paused: no new builds start. Builds in progress finish.";
+  if (view.paused) {
+    const until = view.pausedByDamage ? " until you resume" : "";
+    return `${paused}: no new builds start${until}. Builds in progress finish.`;
+  }
   const repos = view.repos.length ? view.repos.join(", ") : "no repos yet";
   return `Watching ${repos} for issues labelled “autopilot: ready”.`;
 }

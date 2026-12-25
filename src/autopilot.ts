@@ -23,7 +23,7 @@ import { raiseEffort, sizeEffort } from "./effort.ts";
 import type { Engine } from "./engine.ts";
 import { folderName } from "./folders.ts";
 import type { SessionStore } from "./sessions.ts";
-import { hasAll, isListOf, isRecord, StateFile } from "./state-file.ts";
+import { hasAll, isListOf, isRecord, type StateDamage, StateFile } from "./state-file.ts";
 import { buildJob, summarize } from "./token-usage.ts";
 import type { TokenSummary } from "./token-usage.ts";
 import type {
@@ -297,6 +297,8 @@ function isBuild(value: unknown): value is SavedBuild {
 
 interface Saved {
   paused: boolean;
+  /** Whether it's paused only because its saved state was damaged. Older files lack this. */
+  pausedByDamage?: boolean;
   /** Your cap on builds a day as set in the dashboard, or null for the config's. */
   maxPerDay: number | null;
   /** When each build started, for the daily cap. */
@@ -319,6 +321,10 @@ export interface AutopilotView {
   maxRunning: number;
   startedToday: number;
   maxPerDay: number;
+  /** Whether it's paused only because its saved state was damaged. */
+  pausedByDamage: boolean;
+  /** What was wrong with its saved state when the dashboard started, or null. */
+  damage: StateDamage | null;
   builds: BuildEntry[];
 }
 
@@ -1586,7 +1592,7 @@ export class Autopilot {
     const data = this.state?.read() ?? null;
     if (!this.state || data === null) return empty;
     // Your pause and cap may have been in what's lost, so nothing starts until you resume it.
-    if (data === "damaged") return { ...empty, paused: true };
+    if (data === "damaged") return { ...empty, paused: true, pausedByDamage: true };
     const { paused, started, builds } = data;
     const maxPerDay = data.maxPerDay ?? null;
     const damaged = [
@@ -1595,7 +1601,10 @@ export class Autopilot {
       !isListOf(started, Number.isFinite) && "started",
       !Array.isArray(builds) && "builds",
     ].filter((field) => field !== false);
-    if (damaged.length) this.state.damaged(`has a damaged ${damaged.join(", ")}`);
+    if (damaged.length) {
+      const lost = Array.isArray(builds) ? 0 : "all";
+      this.state.damaged(`has a damaged ${damaged.join(", ")}`, lost);
+    }
     // Worked out once, as the file is first read: a model that starts later says nothing about
     // the ones before it, so builders that can't be known now stay unknown. Files from before
     // builders were recorded have their models' labels, and makers or nothing.
@@ -1607,6 +1616,7 @@ export class Autopilot {
     };
     return {
       paused: paused === true || damaged.length > 0,
+      pausedByDamage: paused === true ? data.pausedByDamage === true : damaged.length > 0,
       maxPerDay: validCap(maxPerDay) ? maxPerDay : null,
       started: Array.isArray(started) ? started.filter(Number.isFinite) : [],
       // Builds saved before handoffs were retried, goals or builders lack those fields.
@@ -1732,6 +1742,8 @@ export class Autopilot {
       maxRunning: this.config.maxRunning,
       startedToday: this.startedToday(),
       maxPerDay: this.maxPerDay,
+      pausedByDamage: this.saved.pausedByDamage ?? false,
+      damage: this.state?.damage ?? null,
       builds: this.withTokens(structuredClone(this.saved.builds)),
     };
   }
@@ -1750,6 +1762,7 @@ export class Autopilot {
   /** Pausing stops new builds from starting; those in progress finish. */
   setPaused(paused: boolean): AutopilotView {
     this.saved.paused = paused;
+    if (!paused) this.saved.pausedByDamage = false;
     this.save();
     return this.view();
   }

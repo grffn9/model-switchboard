@@ -222,6 +222,8 @@ a:hover {
   color: var(--ink-muted);
   font-size: var(--text-meta);
   line-height: 1.45;
+  /* A file path has nowhere else to break. */
+  overflow-wrap: break-word;
 }
 
 /* Controls */

@@ -272,7 +272,7 @@ export function adviceAnswer(advice, choice, note) {
 
 /**
  * What the panel would draw, so it redraws only when this changes and leaves what you type alone.
- * @param {{ apps: App[] }} view
+ * @param {{ apps: App[], damage?: import("./autopilot.js").StateDamage | null }} view
  * @returns {string}
  */
 export function renderKey(view) {

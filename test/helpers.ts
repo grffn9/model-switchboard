@@ -150,6 +150,13 @@ export function damagedState(t: TestContext, file: string) {
       for (const name of others) assert.ok(name.startsWith(`${base}.damaged-`), name);
       return others.map((name) => readFileSync(path.join(dir, name), "utf8"));
     },
+    /** The full path of each kept original. */
+    paths(): string[] {
+      const { dir, base } = path.parse(file);
+      return readdirSync(dir)
+        .filter((name) => name.startsWith(`${base}.damaged-`))
+        .map((name) => path.join(dir, name));
+    },
     log: () => logged.mock.calls.flatMap((call) => call.arguments.map(String)).join("\n"),
   };
 }
