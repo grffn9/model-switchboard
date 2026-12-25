@@ -1980,7 +1980,11 @@ test("a model's options for a question are read strictly", () => {
   assert.equal(parseAdvice(JSON.stringify({ ...ADVICE, recommended: "0" })), null);
   assert.equal(parseAdvice(JSON.stringify({ ...ADVICE, decision: " " })), null);
   assert.equal(parseAdvice(JSON.stringify({ ...ADVICE, why: "" })), null);
-  const blank = { ...ADVICE, options: [{ label: "", detail: "x" }, ...ADVICE.options] };
+  const blank = {
+    ...ADVICE,
+    options: [{ label: "", detail: "x" }, ...ADVICE.options],
+    recommended: 1,
+  };
   assert.equal(parseAdvice(JSON.stringify(blank))?.options.length, 2, "a blank label is dropped");
   assert.equal(parseAdvice("no json"), null);
   const long = { ...ADVICE, decision: "d".repeat(500) };

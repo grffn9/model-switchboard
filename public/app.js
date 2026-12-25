@@ -1507,12 +1507,12 @@ function renderFolder() {
   $("agent-note").hidden = !folder;
   // Only CLIs work in folders, and of those only Codex reads any attachment, so none are offered.
   $("attach").disabled = Boolean(folder);
-  $("attach-label").classList.toggle("disabled", Boolean(folder));
+  $("attach-button").disabled = Boolean(folder);
   // The empty conversation's shortcuts are off when the controls they press are.
   for (const start of $("thread").querySelectorAll("[data-opens]")) {
     start.disabled = $(start.dataset.opens).disabled;
   }
-  $("attach-label").title = folder
+  $("attach-button").title = folder
     ? "Agents in a folder cannot read attachments"
     : "Attach files, or paste or drop them into the message";
   if (folder && state.files.length) {
@@ -2308,6 +2308,7 @@ $("prompt").addEventListener("keydown", (event) => {
     send();
   }
 });
+$("attach-button").addEventListener("click", () => $("attach").click());
 $("attach").addEventListener("change", async (event) => {
   try {
     const added = await Promise.all([...event.target.files].map(readFile));
