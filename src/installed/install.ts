@@ -79,15 +79,14 @@ interface Entry {
 }
 
 /**
- * Copies a program over another one, by renaming. macOS remembers the signature of a program that
- * has run, and can end the new one at its start when it was written into the same file.
+ * Copies a file beside another one, then puts it in its place by renaming, so the old one stays
+ * when the copy or the rename fails.
  */
-function replaceProgram(from: string, to: string): void {
+function replaceFile(from: string, to: string, place = renameOnceFree): void {
   const temp = `${to}.new`;
-  copyFileSync(from, temp);
-  chmodSync(temp, 0o755);
   try {
-    renameOver(temp, to);
+    copyFileSync(from, temp);
+    place(temp, to);
   } catch (error) {
     try {
       rmSync(temp, { force: true });
@@ -96,6 +95,17 @@ function replaceProgram(from: string, to: string): void {
     }
     throw error;
   }
+}
+
+/**
+ * The same for a program, which may be running. macOS remembers the signature of a program that
+ * has run, and can end the new one at its start when it was written into the same file.
+ */
+function replaceProgram(from: string, to: string): void {
+  replaceFile(from, to, (temp) => {
+    chmodSync(temp, 0o755);
+    renameOver(temp, to);
+  });
 }
 
 function renameOver(from: string, to: string): void {
@@ -263,7 +273,7 @@ export function placeFiles(root: string, source: string = SOURCE): string {
     }
   }
   replaceProgram(path.join(folder, nodeName()), paths.node);
-  copyFileSync(path.join(folder, "src", "installed", "supervisor.ts"), paths.supervisor);
+  replaceFile(path.join(folder, "src", "installed", "supervisor.ts"), paths.supervisor);
   writeCurrent(paths.current, { version, previous: null, pending: false, failed: null });
   return version;
 }
