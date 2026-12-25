@@ -96,18 +96,31 @@ test("an MCP server shows the command it runs and whether it is connected", () =
     commandLine({ command: "node", args: ["C:\\My Servers\\notes.js", "--fast"] }),
     'node "C:\\My Servers\\notes.js" --fast',
   );
-  assert.deepEqual(serverState({ connected: true, promptCount: 19, error: null }), {
-    tone: "good",
-    text: "Connected, 19 prompts",
-  });
-  assert.deepEqual(serverState({ connected: true, promptCount: 1, error: null }), {
-    tone: "good",
-    text: "Connected, 1 prompt",
-  });
-  assert.deepEqual(serverState({ connected: false, promptCount: 0, error: "spawn ENOENT" }), {
-    tone: "critical",
-    text: "Offline: spawn ENOENT",
-  });
+  assert.deepEqual(
+    serverState({ connected: true, connecting: false, promptCount: 19, error: null }),
+    {
+      tone: "good",
+      text: "Connected, 19 prompts",
+    },
+  );
+  assert.deepEqual(
+    serverState({ connected: true, connecting: false, promptCount: 1, error: null }),
+    {
+      tone: "good",
+      text: "Connected, 1 prompt",
+    },
+  );
+  assert.deepEqual(
+    serverState({ connected: false, connecting: false, promptCount: 0, error: "spawn ENOENT" }),
+    {
+      tone: "critical",
+      text: "Offline: spawn ENOENT",
+    },
+  );
+  assert.deepEqual(
+    serverState({ connected: false, connecting: true, promptCount: 0, error: null }),
+    { tone: "running", text: "Connecting…" },
+  );
 });
 
 test("the Model menu is rebuilt only when the set of pickable models changes", () => {

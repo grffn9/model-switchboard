@@ -761,7 +761,7 @@ export class Engine {
     return gaps;
   }
 
-  private async prepare(request: RunRequest): Promise<Prepared> {
+  private async prepare(request: RunRequest, signal: AbortSignal): Promise<Prepared> {
     if (!Array.isArray(request.messages) || !request.messages.length) {
       throw new RequestError("messages must be a non-empty list");
     }
@@ -844,7 +844,7 @@ export class Engine {
     };
     let injected = false;
     // A prompt named at the start, as a slash command or in words ("Load the … prompt").
-    const expanded = (await this.deps.mcp?.expand(last.content)) ?? null;
+    const expanded = (await this.deps.mcp?.expand(last.content, signal)) ?? null;
     if (expanded !== null) {
       last.content = expanded.text;
       injected = true;
@@ -1185,7 +1185,7 @@ export class Engine {
   }
 
   async route(request: RunRequest, signal: AbortSignal = new AbortController().signal) {
-    return this.decide(await this.prepare(request), signal);
+    return this.decide(await this.prepare(request, signal), signal);
   }
 
   /**
@@ -1401,7 +1401,7 @@ export class Engine {
     let prepared: Prepared;
     let decision: Decision;
     try {
-      prepared = await this.prepare(request);
+      prepared = await this.prepare(request, signal);
       if (prepared.injected) yield { type: "injected", text: prepared.lastText };
       decision = await this.decide(prepared, signal);
     } catch (error) {

@@ -173,6 +173,8 @@ export interface McpServerView extends ShownServer {
   /** config: from config/switchboard.yaml, edited there. setup: added here, and removable. */
   source: "config" | "setup";
   connected: boolean;
+  /** Its first connection has no result yet. */
+  connecting: boolean;
   promptCount: number;
   error: string | null;
 }
@@ -267,6 +269,7 @@ export class SetupService {
         ...shown(server),
         source,
         connected: live?.connected ?? false,
+        connecting: live?.connecting ?? false,
         promptCount: live?.promptCount ?? 0,
         error: live?.error ?? null,
       };

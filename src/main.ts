@@ -35,7 +35,7 @@ import { Orchestrator } from "./orchestrator.ts";
 import { INSTALL_ROOT } from "./installed/root.ts";
 import { updatesOn, Updater } from "./installed/update.ts";
 import { pathRefresher } from "./installed/user-path.ts";
-import { McpHub } from "./mcp.ts";
+import { McpHub, mcpLine } from "./mcp.ts";
 import { ProviderModelLists } from "./model-lists.ts";
 import { shouldOpenBrowser } from "./open-browser.ts";
 import { openUnlessTabReturns } from "./reuse-tab.ts";
@@ -75,7 +75,8 @@ async function main(): Promise<void> {
   const saved = settings.get();
   // Relative MCP script paths resolve from the main checkout, also when run from a worktree.
   const mcp = new McpHub([...config.mcpServers, ...saved.mcpServers], checkoutRoot());
-  await mcp.connectAll();
+  // Not waited for: one that never answers would keep you from the page where you can remove it.
+  void mcp.connectAll((entry) => console.log(mcpLine(entry)));
   const liveUsage = new LiveUsage(defaultReaders());
   const prices = new PriceList();
   // Reads ARTIFICIAL_ANALYSIS_API_KEY on each refresh, so a key added later needs no restart.
@@ -201,9 +202,8 @@ async function main(): Promise<void> {
     if (credential) console.log(credential);
     if (!saved.setupComplete) console.log("First run: the dashboard opens on account setup.");
     for (const entry of status.mcp) {
-      console.log(
-        `MCP ${entry.name}: ${entry.connected ? `${entry.promptCount} prompts` : `offline (${entry.error})`}`,
-      );
+      // The others have logged their result.
+      if (entry.connecting) console.log(mcpLine(entry));
     }
     if (config.autopilot.enabled) {
       const repos = config.autopilot.repos.length;

@@ -10,6 +10,12 @@ import type { McpServerConfig } from "./types.ts";
 
 const MAX_RETRY_MS = 60_000;
 
+/**
+ * The longest a message that names a library prompt waits for servers still connecting: enough for
+ * a slow start, short enough that a server that never answers doesn't hold every message.
+ */
+const PROMPT_WAIT_MS = 15_000;
+
 export interface McpPrompt {
   server: string;
   name: string;
@@ -31,13 +37,30 @@ export interface SlashExpansion {
 export interface McpServerStatus {
   name: string;
   connected: boolean;
+  /** Its first connection has no result yet. A later retry leaves it offline, with the reason. */
+  connecting: boolean;
   promptCount: number;
   error: string | null;
+}
+
+/** A server's state as the log shows it. */
+export function mcpLine({ name, connected, connecting, promptCount, error }: McpServerStatus) {
+  if (connecting) return `MCP ${name}: connecting`;
+  return `MCP ${name}: ${connected ? `${promptCount} prompts` : `offline (${error})`}`;
 }
 
 interface Connection {
   config: McpServerConfig;
   client: Client | null;
+  /** Until its first connection succeeds or fails, or it is removed. */
+  connecting: boolean;
+  /** Settles when `connecting` ends. */
+  settled: Promise<void>;
+  settle: () => void;
+  /** The connection being made, which ends once its process has if it fails. One at a time. */
+  attempt: Promise<void> | null;
+  /** Ends that attempt and its process. */
+  cancel: (() => Promise<void>) | null;
   error: string | null;
   promptCount: number;
   retryMs: number;
@@ -47,14 +70,34 @@ interface Connection {
 }
 
 function newConnection(config: McpServerConfig): Connection {
-  return {
+  const { promise, resolve } = Promise.withResolvers<void>();
+  const connection: Connection = {
     config,
     client: null,
+    connecting: true,
+    settled: promise,
+    settle: () => {
+      connection.connecting = false;
+      resolve();
+    },
+    attempt: null,
+    cancel: null,
     error: null,
     promptCount: 0,
     retryMs: 2000,
     timer: null,
     removed: false,
+  };
+  return connection;
+}
+
+function statusOf(connection: Connection): McpServerStatus {
+  return {
+    name: connection.config.name,
+    connected: connection.client !== null,
+    connecting: connection.connecting,
+    promptCount: connection.promptCount,
+    error: connection.error,
   };
 }
 
@@ -64,9 +107,9 @@ function errorText(error: unknown, config: McpServerConfig, fallback: string): s
 }
 
 /** The server's prompts, or none without asking if it doesn't offer any, as with only tools. */
-async function promptsOf(client: Client) {
+async function promptsOf(client: Client, signal?: AbortSignal) {
   if (!client.getServerCapabilities()?.prompts) return [];
-  return (await client.listPrompts()).prompts;
+  return (await client.listPrompts(undefined, { signal })).prompts;
 }
 
 /** Connects to MCP servers over stdio and exposes their prompts for injection. */
@@ -75,21 +118,37 @@ export class McpHub {
   /** Of every server since start: an agent may still quote one that has been removed. */
   private readonly secrets = new Set<string>();
   private readonly cwd: string;
+  /** Removed servers whose processes haven't ended yet. */
+  private readonly ending = new Set<Promise<void>>();
+  private readonly promptWaitMs: number;
   private closing = false;
 
-  constructor(servers: McpServerConfig[], cwd: string) {
+  constructor(servers: McpServerConfig[], cwd: string, promptWaitMs = PROMPT_WAIT_MS) {
     this.cwd = cwd;
+    this.promptWaitMs = promptWaitMs;
     this.connections = servers.map(newConnection);
     this.remember(servers);
   }
 
-  async connectAll(): Promise<void> {
-    await Promise.all(this.connections.map((connection) => this.connect(connection)));
+  /**
+   * Connects to every server, and passes on each one's result as soon as it's known. A server
+   * that never answers takes until the client's time limit, so don't hold anything up for this.
+   */
+  async connectAll(onResult?: (status: McpServerStatus) => void): Promise<void> {
+    await Promise.all(
+      this.connections.map(async (connection) => {
+        const attempt = this.connect(connection);
+        await connection.settled;
+        if (!connection.removed) onResult?.(statusOf(connection));
+        await attempt;
+      }),
+    );
   }
 
   /**
    * Makes the hub serve exactly these servers: new or changed ones connect, and ones no longer
-   * listed are closed. Unchanged servers keep their connection.
+   * listed are closed. Unchanged servers keep their connection, or go on connecting. It returns
+   * once the new ones have a result.
    */
   async setServers(servers: McpServerConfig[]): Promise<void> {
     this.remember(servers);
@@ -101,7 +160,9 @@ export class McpHub {
     const removed = this.connections.filter((connection) => !next.includes(connection));
     const added = next.filter((connection) => !this.connections.includes(connection));
     this.connections = next;
-    await Promise.all(removed.map((connection) => this.disconnect(connection)));
+    for (const connection of removed) this.disconnect(connection);
+    // A server you remove and add straight back starts only once its first process has ended.
+    await Promise.all(this.ending);
     await Promise.all(added.map((connection) => this.connect(connection)));
   }
 
@@ -141,17 +202,33 @@ export class McpHub {
     };
   }
 
-  private async disconnect(connection: Connection): Promise<void> {
+  /** Ends a server for good, also one that is still connecting. `ending` holds it until it has. */
+  private disconnect(connection: Connection): void {
     connection.removed = true;
+    connection.settle();
     if (connection.timer) clearTimeout(connection.timer);
     connection.timer = null;
-    const client = connection.client;
+    const { client, attempt, cancel } = connection;
     connection.client = null;
-    await client?.close().catch(() => {});
+    const end = async () => {
+      await Promise.allSettled([client?.close(), cancel?.()]);
+      await attempt;
+    };
+    const ended = end().finally(() => this.ending.delete(ended));
+    this.ending.add(ended);
   }
 
-  private async connect(connection: Connection): Promise<void> {
-    if (this.closing || connection.removed) return;
+  /** Connects to a server, or joins the attempt under way, so no server is started twice. */
+  private connect(connection: Connection): Promise<void> {
+    if (this.closing || connection.removed || connection.client) return Promise.resolve();
+    connection.attempt ??= this.start(connection).finally(() => {
+      connection.attempt = null;
+      connection.cancel = null;
+    });
+    return connection.attempt;
+  }
+
+  private async start(connection: Connection): Promise<void> {
     const { config } = connection;
     const client = new Client({ name: "model-switchboard", version: "0.1.0" });
     const transport = new StdioClientTransport({
@@ -161,6 +238,17 @@ export class McpHub {
       env: { ...getDefaultEnvironment(), ...config.env },
       stderr: "ignore",
     });
+    // The transport's own close waits for the process only the first time it's called, and a failed
+    // connect makes that call without waiting. Shared, every caller waits until it has ended.
+    const close = transport.close.bind(transport);
+    let closed: Promise<void> | undefined;
+    transport.close = () => (closed ??= close());
+    const cancelled = new AbortController();
+    connection.cancel = async () => {
+      await transport.close();
+      // Something the server started can keep its output open, and then the client hears nothing.
+      cancelled.abort();
+    };
     client.onclose = () => {
       if (connection.client !== client) return;
       connection.client = null;
@@ -168,20 +256,22 @@ export class McpHub {
       this.scheduleRetry(connection);
     };
     try {
-      await client.connect(transport);
-      const prompts = await promptsOf(client);
+      await client.connect(transport, { signal: cancelled.signal });
+      const prompts = await promptsOf(client, cancelled.signal);
       if (connection.removed) {
-        await client.close().catch(() => {});
+        await transport.close().catch(() => {});
         return;
       }
       connection.client = client;
       connection.error = null;
       connection.promptCount = prompts.length;
       connection.retryMs = 2000;
+      connection.settle();
     } catch (error) {
       connection.client = null;
       connection.error = errorText(error, config, "Connection failed");
-      await client.close().catch(() => {});
+      connection.settle();
+      await transport.close().catch(() => {});
       this.scheduleRetry(connection);
     }
   }
@@ -197,12 +287,7 @@ export class McpHub {
   }
 
   status(): McpServerStatus[] {
-    return this.connections.map((connection) => ({
-      name: connection.config.name,
-      connected: connection.client !== null,
-      promptCount: connection.promptCount,
-      error: connection.error,
-    }));
+    return this.connections.map(statusOf);
   }
 
   /** Prompts are re-read on each call, so edits in the library show up without a restart. */
@@ -239,7 +324,10 @@ export class McpHub {
   ): Promise<string> {
     const connection = this.connections.find((entry) => entry.config.name === server);
     if (!connection) throw new Error(`Unknown MCP server: ${server}`);
-    if (!connection.client) throw new Error(`MCP server ${server} is not connected`);
+    if (!connection.client) {
+      const state = connection.connecting ? "still connecting" : "not connected";
+      throw new Error(`MCP server ${server} is ${state}`);
+    }
     const result = await connection.client
       .getPrompt({ name, arguments: args })
       .catch((error: unknown) => {
@@ -254,10 +342,49 @@ export class McpHub {
   /**
    * Expands a library prompt named at the start of a message, either as `/prompt-name key=value
    * more text` or in words, as in "Load the implement feature prompt. Implement …". Returns null
-   * if the message names no prompt in the library.
+   * if the message names no prompt in the library. A server still connecting may have the prompt,
+   * so a message that seems to name one waits for it (see findSoon), or until `signal` aborts.
    */
-  async expand(input: string): Promise<SlashExpansion | null> {
-    return input.startsWith("/") ? this.expandSlash(input) : this.expandWords(input);
+  async expand(input: string, signal?: AbortSignal): Promise<SlashExpansion | null> {
+    return input.startsWith("/")
+      ? this.expandSlash(input, signal)
+      : this.expandWords(input, signal);
+  }
+
+  /**
+   * What `search` finds in the library. While servers are still connecting, only a prompt with
+   * the exact name counts, since a loose name could fit one of theirs better. Otherwise it looks
+   * again as each one connects or fails, and settles for what is there after `promptWaitMs`.
+   */
+  private async findSoon<T>(
+    search: (prompts: McpPrompt[], exactOnly: boolean) => T | null,
+    server?: string,
+    signal?: AbortSignal,
+  ): Promise<T | null> {
+    const { promise: over, resolve } = Promise.withResolvers<void>();
+    let waited = false;
+    const stop = () => {
+      waited = true;
+      resolve();
+    };
+    const timer = setTimeout(stop, this.promptWaitMs);
+    if (signal?.aborted) stop();
+    else signal?.addEventListener("abort", stop, { once: true });
+    try {
+      for (;;) {
+        // Before the prompts are read, so a server that connects meanwhile is looked at again.
+        const pending = this.connections.filter(
+          ({ config, connecting }) => connecting && (!server || config.name === server),
+        );
+        const last = waited || !pending.length;
+        const found = search(await this.listPrompts(), !last);
+        if (found || last) return found;
+        await Promise.race([over, ...pending.map(({ settled }) => settled)]);
+      }
+    } finally {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", stop);
+    }
   }
 
   /**
@@ -265,11 +392,15 @@ export class McpHub {
    * the whole expansion; `template` and `request` are its two parts, the library prompt and the
    * words you typed after it, so the router can weigh them separately.
    */
-  async expandSlash(input: string): Promise<SlashExpansion | null> {
+  async expandSlash(input: string, signal?: AbortSignal): Promise<SlashExpansion | null> {
     const match = input.match(/^\/(?:([\w-]+):)?([\w-]+)(?:\s+([\s\S]*))?$/);
     if (!match) return null;
     const [, serverName, name = "", rest = ""] = match;
-    const prompt = findPrompt(await this.listPrompts(), name, serverName);
+    const prompt = await this.findSoon(
+      (prompts, exactOnly) => findPrompt(prompts, name, serverName, exactOnly) ?? null,
+      serverName,
+      signal,
+    );
     if (!prompt) return null;
     const { args, remainder } = parseSlashArgs(rest);
     return this.build(prompt, args, remainder);
@@ -279,24 +410,33 @@ export class McpHub {
    * Expands "Load the <name> prompt …" (or use, run, apply), where the name may be spelled with
    * spaces, hyphens or underscores. What follows the phrase is your request.
    */
-  private async expandWords(input: string): Promise<SlashExpansion | null> {
+  private async expandWords(input: string, signal?: AbortSignal): Promise<SlashExpansion | null> {
     const lead = input.match(LOAD_PHRASE);
     if (!lead) return null;
     const after = input.slice(lead[0].length);
     // A name can itself end in "prompt" (create-prompt), so try each "prompt" as the phrase's end.
     const ends = [...after.matchAll(/\s+prompt\b/gi)];
     if (!ends.length) return null;
-    const prompts = await this.listPrompts();
-    for (const end of ends) {
+    const names = ends.flatMap((end) => {
       const named = after.slice(0, end.index).match(/^(?:([\w-]+):)?([\w\s-]+)$/);
-      if (!named) continue;
-      const [, serverName, name = ""] = named;
-      const prompt = findPrompt(prompts, name, serverName);
-      if (!prompt) continue;
-      const rest = after.slice(end.index + end[0].length).replace(PHRASE_TAIL, "");
-      return this.build(prompt, {}, rest.trim());
-    }
-    return null;
+      if (!named) return [];
+      const [, server, name = ""] = named;
+      return [{ server, name, rest: after.slice(end.index + end[0].length) }];
+    });
+    if (!names.length) return null;
+    const found = await this.findSoon(
+      (prompts, exactOnly) => {
+        for (const { server, name, rest } of names) {
+          const prompt = findPrompt(prompts, name, server, exactOnly);
+          if (prompt) return { prompt, rest };
+        }
+        return null;
+      },
+      undefined,
+      signal,
+    );
+    if (!found) return null;
+    return this.build(found.prompt, {}, found.rest.replace(PHRASE_TAIL, "").trim());
   }
 
   private async build(
@@ -315,14 +455,8 @@ export class McpHub {
 
   async close(): Promise<void> {
     this.closing = true;
-    await Promise.all(
-      this.connections.map(async (connection) => {
-        if (connection.timer) clearTimeout(connection.timer);
-        const client = connection.client;
-        connection.client = null;
-        await client?.close().catch(() => {});
-      }),
-    );
+    for (const connection of this.connections) this.disconnect(connection);
+    await Promise.all(this.ending);
   }
 }
 
@@ -352,14 +486,19 @@ const looseKey = (name: string) =>
 /**
  * The prompt with this name: exactly, else ignoring case and spaces, hyphens or underscores, else
  * by its words in any order and form ("feature implementation" for implement-feature) when only
- * one prompt fits.
+ * one prompt fits. `exactOnly` leaves that last way out.
  */
-function findPrompt(prompts: McpPrompt[], name: string, server?: string): McpPrompt | undefined {
+function findPrompt(
+  prompts: McpPrompt[],
+  name: string,
+  server?: string,
+  exactOnly = false,
+): McpPrompt | undefined {
   const candidates = prompts.filter((entry) => !server || entry.server === server);
   const exact =
     candidates.find((entry) => entry.name === name) ??
     candidates.find((entry) => nameKey(entry.name) === nameKey(name));
-  if (exact) return exact;
+  if (exact || exactOnly) return exact;
   const loose = candidates.filter((entry) => looseKey(entry.name) === looseKey(name));
   return loose.length === 1 ? loose[0] : undefined;
 }

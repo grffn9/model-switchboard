@@ -289,6 +289,42 @@ test("a charter written in another tab doesn't replace what you typed", async (t
   assert.equal(locked(page), false);
 });
 
+test("a charter asked for in another tab leaves an idea you haven't sent", async (t) => {
+  const saved = { apps: [makeApp()], charter: "" };
+  const page = await openDraft(t, {}, saved);
+  type(page, ideaBox(page), "Add maps");
+  saved.apps = [makeApp({ writing: true })];
+  await poll(page);
+  saved.apps = [makeApp({ note: "Haiku wrote the charter." })];
+  saved.charter = CHARTER;
+  await poll(page);
+  assert.equal(charterBox(page).value, CHARTER, "the other tab's charter loads");
+  assert.equal(ideaBox(page).value, "Add maps");
+});
+
+test("an idea that couldn't be written stays when another tab's charter loads", async (t) => {
+  const saved = { apps: [makeApp()], charter: "" };
+  const page = await openDraft(
+    t,
+    {
+      "POST /api/apps/trips/save": () => ({ ...view(makeApp()), id: "trips" }),
+      "POST /api/apps/trips/write": () => view(makeApp({ writing: true })),
+    },
+    saved,
+  );
+  type(page, ideaBox(page), "Add maps");
+  await press(page, "Write the charter");
+  saved.apps = [makeApp({ note: "The charter wasn't written: no model could" })];
+  await poll(page);
+  saved.apps = [makeApp({ writing: true })];
+  await poll(page);
+  saved.apps = [makeApp({ note: "Haiku wrote the charter." })];
+  saved.charter = CHARTER;
+  await poll(page);
+  assert.equal(charterBox(page).value, CHARTER, "the other tab's charter loads");
+  assert.equal(ideaBox(page).value, "Add maps", "this charter wasn't written from it");
+});
+
 test("the form stays locked until a finished charter has loaded", async (t) => {
   const reply = Promise.withResolvers<unknown>();
   const saved = { apps: [makeApp({ writing: true })], charter: "" };
