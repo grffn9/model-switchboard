@@ -23,6 +23,7 @@ import type {
   Config,
   Effort,
   LimitUsage,
+  Priority,
   RunEvent,
   RunRequest,
 } from "../src/types.ts";
@@ -226,10 +227,19 @@ test("a decision model's probabilities count by how confident it is", async () =
   assert.match(sure.reason, /Chosen by jev, 90% confident/);
 });
 
-/** Routes a prompt with a typed decision model that is 95% sure of `choice`. */
+/** Routes a prompt with a typed decision model that is 95% sure of `choice`, unless told less. */
 async function routeSurePick(
   choice: string,
-  { used = 0, size = 1, extra = [] as RoutedBackend[], credits = false } = {},
+  {
+    used = 0,
+    size = 1,
+    extra = [] as RoutedBackend[],
+    credits = false,
+    steady = 8,
+    priority = "balanced" as Priority,
+    confidence = 0.95,
+    probabilities = { [choice]: 1 } as Record<string, number>,
+  } = {},
 ) {
   const reading = (window: LimitUsage["window"], percent: number): LimitUsage => ({
     window,
@@ -250,7 +260,7 @@ async function routeSurePick(
   const accounts = [makeAccount("codex", { liveUsage: { source: "codex" } }), makeAccount("main")];
   const backends = [
     makeBackend({ id: "strong", account: "codex", adapter: "codex", skills: { code: 10 } }),
-    makeBackend({ id: "steady", skills: { code: 8 } }),
+    makeBackend({ id: "steady", skills: { code: steady } }),
     ...extra,
     makeBackend({ id: "jev", adapter: "decisions", trust: "low", skills: {} }),
   ];
@@ -262,15 +272,15 @@ async function routeSurePick(
     backend: {
       type: "choice",
       choice,
-      confidence: 0.95,
-      probabilities: { [choice]: 1 },
+      confidence,
+      probabilities,
     },
     task: { type: "choice", choice: "code" },
     complexity: { type: "score", score: size - 1 },
   };
   const scripts = { jev: replies(JSON.stringify(answers)) };
   const { engine } = setup(config, scripts, undefined, liveUsage);
-  return engine.route(ask("Fix this bug"));
+  return engine.route(ask("Fix this bug", { priority }));
 }
 
 test("a typed decision model's sure pick that is running low is overruled for its quota", async () => {
@@ -314,6 +324,51 @@ test("a typed decision model's sure pick below the shortlist is overruled for it
   assert.equal(
     decision.reason,
     "Top score for code; jev picked a backend outside the 15 top-scored",
+  );
+});
+
+test("a blended choice that is neither the pick nor the top score isn't called the top score", async () => {
+  const talker = makeBackend({ id: "talker", skills: { chat: 9 } });
+  const overruled = await routeSurePick("talker", {
+    extra: [talker],
+    probabilities: { talker: 0.97, steady: 0.03 },
+  });
+  assert.equal(overruled.candidates[0]?.id, "strong");
+  assert.equal(overruled.backend, "steady");
+  assert.equal(overruled.decidedBy, "heuristic");
+  assert.equal(
+    overruled.reason,
+    "Chosen on jev's probabilities and the scores together; jev picked an ineligible backend",
+  );
+
+  // A pick that could have been used can lose to a close second with a better score.
+  const weak = makeBackend({ id: "weak", skills: { code: 1 } });
+  const outscored = await routeSurePick("weak", {
+    extra: [weak],
+    confidence: 0.6,
+    probabilities: { weak: 0.51, steady: 0.49 },
+  });
+  assert.equal(outscored.candidates[0]?.id, "strong");
+  assert.equal(outscored.backend, "steady");
+  assert.equal(
+    outscored.reason,
+    "Chosen on jev's probabilities and the scores together; jev was only 60% confident in weak",
+  );
+});
+
+test("a choice made on scores alone isn't called the top score when that one is low on quota", async () => {
+  const decision = await routeSurePick("strong", {
+    used: 81,
+    size: 3,
+    steady: 1,
+    priority: "quality",
+  });
+  assert.equal(decision.candidates[0]?.id, "strong");
+  assert.equal(decision.backend, "steady");
+  assert.equal(
+    decision.reason,
+    "Best score for code among backends with enough quota for a large task; " +
+      "jev picked a backend running low on quota for a large task",
   );
 });
 

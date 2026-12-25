@@ -292,6 +292,28 @@ function whyNotPickable(ranked: Candidate[], id: string, size: Complexity, floor
   return `a backend outside the ${DECISION_SHORTLIST} top-scored`;
 }
 
+/**
+ * Why a backend other than the decision model's own pick was chosen, when the model's
+ * probabilities were blended with the scores. Only the backend that ranks first is called the top
+ * score.
+ */
+function whyBlended(
+  chosen: Candidate,
+  ranked: Candidate[],
+  pool: Candidate[],
+  probabilities: Record<string, number>,
+  task: Task,
+  decider: string,
+): string {
+  if (chosen.id === ranked[0]?.id) return `Top score for ${task}`;
+  if (pool.some((entry) => (probabilities[entry.id] ?? 0) > 0)) {
+    return `Chosen on ${decider}'s probabilities and the scores together`;
+  }
+  // No say from the model, so the scores chose alone. The top score can only be missing from the
+  // pool for its quota: a large task needs more left than ranking does.
+  return `Best score for ${task} among backends with enough quota for a large task`;
+}
+
 const HANDOFF_NOTE =
   "Note from Model Switchboard: another agent started this task in this folder and stopped " +
   "partway through, so some of the work may already be done. Check the folder's current state " +
@@ -1126,16 +1148,19 @@ export class Engine {
           if (blended) chosen = blendPick(pool, probabilities, confidence);
           else if (pick) chosen = pick;
           const sure = `${Math.round((confidence ?? 0) * 100)}% confident`;
+          const basis = blended
+            ? whyBlended(chosen, ranked, pool, probabilities, task, decider.label)
+            : `Top score for ${task}`;
           if (!pick) {
             const why = whyNotPickable(ranked, verdict.backend, size, floor);
-            reason = `Top score for ${task}; ${decider.label} picked ${why}`;
+            reason = `${basis}; ${decider.label} picked ${why}`;
           } else if (chosen === pick) {
             decidedBy = decider.id;
             reason = blended
               ? `Chosen by ${decider.label}, ${sure}`
               : verdict.reason || `Chosen by ${decider.label}`;
           } else {
-            reason = `Top score for ${task}; ${decider.label} was only ${sure} in ${pick.label}`;
+            reason = `${basis}; ${decider.label} was only ${sure} in ${pick.label}`;
           }
         }
       }
