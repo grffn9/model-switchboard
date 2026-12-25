@@ -876,37 +876,37 @@ function isLocked(file: string, entry: string): boolean {
   return file === locked || file.startsWith(`${locked}/`);
 }
 
-/**
- * The paths in `git diff --name-status` output: NUL-separated with `-z`, which keeps names as
- * they are, or one change per line with tabs. Renames and copies give both their paths.
- */
-function changedPaths(nameStatus: string): string[] {
-  if (!nameStatus.includes("\0")) {
-    return nameStatus
-      .split(/\r?\n/)
-      .filter((line) => line.trim())
-      .flatMap((line) => line.split("\t").slice(1));
-  }
-  const fields = nameStatus.split("\0");
-  const paths: string[] = [];
-  for (let index = 0; index < fields.length;) {
-    const status = fields[index] ?? "";
-    if (!status) {
-      index += 1;
-      continue;
-    }
-    const count = /^[RC]/.test(status) ? 2 : 1;
-    paths.push(...fields.slice(index + 1, index + 1 + count));
-    index += 1 + count;
-  }
-  return paths;
+/** One change in a diff: git's status, such as M or R087, and the path, or both for a rename. */
+interface FileChange {
+  status: string;
+  from: string;
+  /** The new path of a rename or copy. */
+  to?: string;
 }
 
-/** The locked paths a diff adds, changes, renames or deletes, from `git diff --name-status`. */
+/**
+ * The changes in `git diff -z --name-status` output. Without `-z`, git quotes and escapes names
+ * with non-ASCII characters, so they no longer match the files they name.
+ */
+function fileChanges(nameStatus: string): FileChange[] {
+  const fields = nameStatus.split("\0");
+  const changes: FileChange[] = [];
+  // Each change is its status and path, then the new path for a rename or copy. A NUL ends each.
+  for (let index = 0; index + 1 < fields.length;) {
+    const [status, from, to] = fields.slice(index, index + 3) as [string, string, string?];
+    const moved = /^[RC]/.test(status);
+    changes.push(moved ? { status, from, to } : { status, from });
+    index += moved ? 3 : 2;
+  }
+  return changes;
+}
+
+/** The locked paths a diff adds, changes, renames or deletes, from `git diff -z --name-status`. */
 export function lockedChanges(nameStatus: string, locked: string[]): string[] {
   if (!locked.length) return [];
   const touched = new Set<string>();
-  for (const file of changedPaths(nameStatus).map((entry) => entry.replaceAll("\\", "/"))) {
+  const paths = fileChanges(nameStatus).flatMap(({ from, to }) => (to ? [from, to] : [from]));
+  for (const file of paths.map((entry) => entry.replaceAll("\\", "/"))) {
     if (locked.some((entry) => isLocked(file, entry))) touched.add(file);
   }
   return [...touched];
@@ -1250,16 +1250,24 @@ export function parseVerdict(
   };
 }
 
-/** Existing test files a diff changed, renamed or deleted, from `git diff --name-status`. */
+/** Existing test files a diff changed, renamed or deleted, from `git diff -z --name-status`. */
 export function testFileChanges(nameStatus: string): string[] {
   const changes: string[] = [];
-  for (const line of nameStatus.split(/\r?\n/)) {
-    const [status = "", from = "", to] = line.split("\t");
+  for (const { status, from, to } of fileChanges(nameStatus)) {
     const kind = status.charAt(0);
-    if (!"MDR".includes(kind) || !kind || !TEST_FILE.test(from.replaceAll("\\", "/"))) continue;
+    if (!"MDR".includes(kind) || !TEST_FILE.test(from.replaceAll("\\", "/"))) continue;
     changes.push(to ? `${kind} ${from} → ${to}` : `${kind} ${from}`);
   }
   return changes;
+}
+
+/** Text as one line of Markdown code, whatever it holds: file names may have backticks or breaks. */
+function codeSpan(text: string): string {
+  const line = text.replace(/\p{Cc}/gu, (char) => encodeURIComponent(char));
+  const longest = Math.max(0, ...(line.match(/`+/g) ?? []).map((run) => run.length));
+  const fence = "`".repeat(longest + 1);
+  const pad = longest ? " " : "";
+  return `${fence}${pad}${line}${pad}${fence}`;
 }
 
 /** Characters that end a path written in text or a Markdown link. */
@@ -1417,7 +1425,7 @@ export function prBody(input: {
   }
   lines.push("", "### Existing tests changed", "");
   if (!testChanges.length) lines.push("None.");
-  for (const change of testChanges) lines.push(`- \`${change}\``);
+  for (const change of testChanges) lines.push(`- ${codeSpan(change)}`);
   return lines.join("\n").slice(0, MAX_BODY);
 }
 
@@ -2922,7 +2930,7 @@ export class Autopilot {
       prUrl = earlierPr;
     } else {
       const testChanges = testFileChanges(
-        await this.git(["diff", "--name-status", `origin/${info.base}...${sha}`], worktree),
+        await this.git(["diff", "-z", "--name-status", `origin/${info.base}...${sha}`], worktree),
       );
       this.update(build, {
         state: "opening",
