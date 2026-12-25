@@ -1,6 +1,7 @@
 // An MCP server that only offers tools. It adds a line to the file it is given when it starts and
 // for each request it has no answer to, such as prompts/list.
 import { appendFileSync } from "node:fs";
+import process from "node:process";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { ErrorCode, ListToolsRequestSchema, McpError } from "@modelcontextprotocol/sdk/types.js";
