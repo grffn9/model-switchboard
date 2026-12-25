@@ -648,3 +648,108 @@ for (const { what, typed, left } of [
     assert.equal(page.window.location.hash, "#s2", "the session you opened stays open");
   });
 }
+
+const threadText = (page: Dashboard) => page.get("#thread").textContent ?? "";
+
+/** Opens a new chat or session s2 while a prompt is being sent. */
+const waysToLeave = [
+  { where: "a new chat", opener: "#new-session", hash: "", shows: "What are you working on?" },
+  { where: "another session", opener: '[data-id="s2"] .session-row', hash: "#s2", shows: "Hello" },
+];
+const other = () =>
+  makeSession({ id: "s2", title: "Other", messages: [{ role: "user", content: "Hello" }] });
+
+for (const { where, opener, hash, shows } of waysToLeave) {
+  const assertStayed = (page: Dashboard) => {
+    assert.equal(page.window.location.hash, hash);
+    assert.ok(threadText(page).includes(shows), `${where} is still shown`);
+  };
+
+  test(`a send that ends after you open ${where} leaves you there`, async (t) => {
+    const { page, finish } = await openToWait(t, {
+      sessions: [makeSession(), other()],
+      hash: "s1",
+    });
+    await send(page, "Fix the header");
+    page.get(opener).click();
+    await page.settled();
+    await finish();
+
+    assertStayed(page);
+    assert.equal(composerStatus(page), "");
+    assert.equal(sentMessage(page).text, "Fix the header");
+  });
+
+  test(`a session made after you open ${where} gets its prompt and leaves you there`, async (t) => {
+    const created = Promise.withResolvers<unknown>();
+    const sessions = [other()];
+    const page = await openToSend(t, {
+      sessions,
+      routes: { "POST /api/sessions": () => created.promise },
+    });
+    await send(page, "Fix the header");
+    page.get(opener).click();
+    await page.settled();
+    sessions.push(makeSession());
+    created.resolve(sessions[1]);
+    await page.settled();
+
+    assertStayed(page);
+    assert.equal(composerStatus(page), "");
+    assert.equal(sentMessage(page).text, "Fix the header");
+    assert.equal(page.all('[data-id="s1"]').length, 1, "the session it made is in the sidebar");
+  });
+
+  test(`a send that fails after you open ${where} says it was for another session`, async (t) => {
+    const { page, finish } = await openToWait(t, {
+      sessions: [makeSession(), other()],
+      hash: "s1",
+    });
+    await send(page, "Fix the header");
+    page.get(opener).click();
+    await page.settled();
+    await finish(Response.json({ error: "Attachment too large" }, { status: 413 }));
+
+    assertStayed(page);
+    assert.equal(
+      composerStatus(page),
+      "Your prompt in another session wasn't sent: Attachment too large",
+    );
+    assert.equal(promptBox(page).value, "Fix the header", "you can send it again");
+  });
+}
+
+test("a send that ends after you leave its session and come back shows the prompt", async (t) => {
+  const session = makeSession();
+  const { page, finish } = await openToWait(t, { sessions: [session, other()], hash: "s1" });
+  await send(page, "Fix the header");
+  page.get("#new-session").click();
+  page.get('[data-id="s1"] .session-row').click();
+  await page.settled();
+  session.messages.push({ role: "user", content: "Fix the header" });
+  await finish();
+
+  assert.equal(page.window.location.hash, "#s1");
+  assert.match(threadText(page), /Fix the header/);
+});
+
+test("a session made after you open the epic page leaves the epic in the address", async (t) => {
+  const created = Promise.withResolvers<unknown>();
+  const session = makeSession();
+  const page = await openToSend(t, {
+    routes: {
+      "GET /api/apps/repos": () => ({ repos: [] }),
+      "POST /api/sessions": () => created.promise,
+      "GET /api/sessions/s1": () => session,
+    },
+  });
+  await send(page, "Fix the header");
+  page.get("#new-epic").click();
+  await page.settled();
+  created.resolve(session);
+  await page.settled();
+
+  assert.equal(page.get("#epic").hidden, false);
+  assert.equal(page.window.location.hash, "", "a draft epic has no address");
+  assert.equal(sentMessage(page).text, "Fix the header");
+});

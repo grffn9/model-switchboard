@@ -1630,8 +1630,12 @@ async function openSession(id, { keepPlace = false } = {}) {
   }
 }
 
+/** How many new chats have been opened, as they have no id to tell them apart by. */
+let newChats = 0;
+
 /** A blank session, saved on its first prompt. `folder` picks where it works; null is a chat. */
 function newSession(folder = null) {
+  newChats++;
   stopFollowing();
   state.activeId = null;
   state.activeStatus = "idle";
@@ -1655,20 +1659,29 @@ async function send() {
   const files = [...state.files];
   // Named only while the library prompt is still in the composer unchanged.
   const library = state.library?.text && text.includes(state.library.text) ? state.library : null;
+  // The session it goes to, null until a new chat has been made one.
+  let id = state.activeId;
+  const chat = newChats;
+  // You may have opened something else by the time an answer comes, and then you stay there.
+  const left = () => state.activeId !== id || (!id && newChats !== chat);
   state.sending = true;
   $("composer-status").textContent = "";
   renderFolder();
   try {
-    if (!state.activeId) {
+    if (!id) {
       const session = await api("/api/sessions", { folder: state.activeFolder });
-      state.activeId = session.id;
-      // Open from here on, so it stays open if loading it after the prompt is sent fails.
-      state.session = session;
-      state.activeFolder = session.folder;
-      renderFolder();
-      setAddress(session.id);
+      const open = !left();
+      id = session.id;
+      if (open) {
+        state.activeId = id;
+        // Open from here on, so it stays open if loading it after the prompt is sent fails.
+        state.session = session;
+        state.activeFolder = session.folder;
+        renderFolder();
+        if (!epics.shown()) setAddress(id);
+      }
     }
-    await api(`/api/sessions/${state.activeId}/messages`, {
+    await api(`/api/sessions/${id}/messages`, {
       text,
       attachments: files,
       hints: {
@@ -1687,9 +1700,11 @@ async function send() {
     state.files = state.files.filter((file) => !files.includes(file));
     renderFiles();
     refreshSessions();
-    await openSession(state.activeId);
+    if (!left()) await openSession(id);
   } catch (error) {
-    showStatusError(error);
+    showStatusError(
+      left() ? new Error(`Your prompt in another session wasn't sent: ${error.message}`) : error,
+    );
   } finally {
     state.sending = false;
     renderFolder();

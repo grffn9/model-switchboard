@@ -245,7 +245,7 @@ Builds go through autopilot, so its pause and caps apply, the one on builds a da
 
 ## Configure
 
-Setup saves your instructions, the MCP servers you added and whether setup is done to `data/settings.json` (`SWITCHBOARD_SETTINGS` moves it). API keys never go there, only to `.env`. Environment variables you give an MCP server are saved with it in that file, which on macOS and Linux only you can read; the dashboard shows their names, never their values, and hides arguments that may be a password or token.
+Setup saves your instructions, the MCP servers you added and whether setup is done to `data/settings.json` (`SWITCHBOARD_SETTINGS` moves it). API keys never go there, only to `.env`. Environment variables you give an MCP server are saved with it in that file, which on macOS and Linux only you can read; the dashboard shows their names, never their values, and hides arguments that may be a password or token. If you edit the file by hand and a server entry can't be used, the log says which one and why, and the entry stays in the file for you to fix.
 
 Everything else personal is in [`config/switchboard.yaml`](config/switchboard.yaml):
 
