@@ -3377,6 +3377,42 @@ test("a goal that merges while the app is checked has it checked again", async (
   assert.equal(checked.filter((command) => command === ACCEPTANCE).length, 3);
 });
 
+for (const [what, maxGoals] of [
+  ["asks for more goals", 2],
+  ["plans new ones", 10],
+] as const) {
+  test(`an app whose last goal merged during a check that fails is checked again before it ${what}`, async () => {
+    const { orchestrator, deps, asked, checked, settle } = setup({
+      atOnce: 2,
+      models: { plans: [plans("Add stops", "Add costs")] },
+      checks: { [ACCEPTANCE]: [...failing("a"), ...failing("b")] },
+      config: { maxGoals },
+    });
+    const { started, going, end } = heldBuilds(deps);
+    const runCheck = deps.runCheck;
+    deps.runCheck = async (...args) => {
+      // The last goal merges partway through the check the first one's merge started.
+      if (args[0] === ACCEPTANCE && going().length === 1) {
+        end(2);
+        await until(
+          () => orchestrator.view().apps[0]?.goals[1]?.state === "merged",
+          "the last goal merges",
+        );
+      }
+      return runCheck(...args);
+    };
+    await orchestrator.create({ name: "Trip planner", charter: CHARTER });
+    await until(() => going().length === 2, "both goals are built");
+    end(1);
+    const app = await settle();
+    assert.equal(app.step, "done");
+    assert.deepEqual(app.questions, []);
+    assert.deepEqual(started, [1, 2]);
+    assert.equal(asked.filter((entry) => entry.kind === "plan").length, 1);
+    assert.equal(checked.filter((command) => command === ACCEPTANCE).length, 3);
+  });
+}
+
 test("an edit of the charter waits for every goal being built, and no new one starts first", async () => {
   const { orchestrator, deps, git, asked, settle } = setup({
     atOnce: 2,
