@@ -6,6 +6,7 @@
  */
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
+import os from "node:os";
 import path from "node:path";
 
 export type HookInput = {
@@ -15,8 +16,15 @@ export type HookInput = {
 };
 
 type GitDirs = { gitDir: string; commonDir: string };
+type Shell = "Bash" | "PowerShell";
+/** One shell word without its quotes. It's dynamic if a variable or command fills part of it in. */
+type Word = { text: string; dynamic: boolean };
 
 const FILE_TOOLS = new Set(["Edit", "MultiEdit", "Write", "NotebookEdit"]);
+const SHELL_TOOLS = new Set<string>(["Bash", "PowerShell"] satisfies Shell[]);
+/** Every tool the hook checks. The matcher in .claude/settings.json must list the same ones. */
+export const HOOKED_TOOLS = [...FILE_TOOLS, ...SHELL_TOOLS];
+const CD_COMMANDS = new Set(["cd", "chdir", "sl", "set-location"]);
 /** git's global options that take their value as the next word. */
 const VALUE_OPTIONS = new Set([
   "-C",
@@ -56,29 +64,149 @@ function existingDir(target: string): string {
   return dir;
 }
 
-function unquote(word: string): string {
-  return word.replace(/^(['"])(.*)\1$/, "$2");
+/** A folder as the shell names it, or undefined when the hook can't work it out. */
+function resolveDir(from: string | undefined, word: Word, shell: Shell): string | undefined {
+  if (word.dynamic || !word.text || word.text === "-") return undefined;
+  let target = word.text.replace(/^~(?=$|[\\/])/, () => os.homedir());
+  // Git Bash writes C:\dev as /c/dev.
+  if (shell === "Bash" && process.platform === "win32") {
+    target = target.replace(/^\/([a-z])(?=$|\/)/i, "$1:/");
+  }
+  if (path.isAbsolute(target)) return path.resolve(target);
+  return from === undefined ? undefined : path.resolve(from, target);
 }
 
-/** The folder a `git commit` in this shell command runs in, or undefined if it has none. */
-export function gitCommitDir(command: string, cwd: string): string | undefined {
-  for (const segment of command.split(/&&|\|\||[;|&\n()]/)) {
-    const words = segment.trim().match(/"[^"]*"|'[^']*'|\S+/g) ?? [];
-    if (!/(^|[\\/])git(\.exe)?$/i.test(words[0] ?? "")) continue;
-    let dir = cwd;
-    for (let i = 1; i < words.length; i++) {
-      const word = unquote(words[i] ?? "");
-      if (!word.startsWith("-")) {
-        if (word === "commit") return dir;
-        break;
-      }
-      if (VALUE_OPTIONS.has(word)) {
-        const value = unquote(words[++i] ?? "");
-        if (word === "-C") dir = path.resolve(dir, value);
-      }
+/** Where `cd` or `Set-Location` with these arguments goes. */
+function cdDir(from: string | undefined, args: Word[], shell: Shell): string | undefined {
+  const named = args.findIndex((arg) => /^-(literal)?path$/i.test(arg.text));
+  const target =
+    named >= 0 ? args[named + 1] : args.find((arg) => arg.text === "-" || !/^-/.test(arg.text));
+  return target && resolveDir(from, target, shell);
+}
+
+/** The folder `git` with these arguments commits in, or undefined if it isn't a known commit. */
+function commitDir(from: string | undefined, args: Word[], shell: Shell): string | undefined {
+  let dir = from;
+  for (let i = 0; i < args.length; i++) {
+    const text = args[i]?.text ?? "";
+    if (!text.startsWith("-")) return text === "commit" ? dir : undefined;
+    if (VALUE_OPTIONS.has(text)) {
+      const value = args[++i];
+      if (text === "-C" && value) dir = resolveDir(dir, value, shell);
     }
   }
   return undefined;
+}
+
+/** Drops heredoc bodies and PowerShell here-strings: they are text, not commands. */
+function dropInlineText(command: string, shell: Shell): string {
+  return shell === "Bash"
+    ? command.replace(
+        /(?<!<)<<-?[ \t]*\\?(['"]?)([\w-]+)\1([^\n]*)\n(?:[^\n]*\n)*?[ \t]*\2[ \t\r]*(?=\n|$)/g,
+        "$3",
+      )
+    : command.replace(/@(['"])[ \t]*\r?\n(?:[^\n]*\n)*?\1@/g, "''");
+}
+
+/**
+ * The folders the `git commit`s in this shell command run in, following each `cd` before them.
+ * This reads just enough shell to find commands: quotes, escapes, comments and subshells.
+ * Commits in a folder it can't work out, such as after `cd $DIR`, are left out.
+ */
+export function gitCommitDirs(command: string, cwd: string, shell: Shell = "Bash"): string[] {
+  const isBash = shell === "Bash";
+  const source = dropInlineText(command, shell);
+  const escape = isBash ? "\\" : "`";
+  const separators = isBash ? ";|&\n" : ";|&\n{}";
+  const found: string[] = [];
+  let at = 0;
+
+  /** Reads commands up to the closing parenthesis or the end, and returns the folder it ends in. */
+  function walk(start: string | undefined): string | undefined {
+    let dir = start;
+    let words: Word[] = [];
+    let word: Word | undefined;
+
+    const endWord = () => {
+      if (word) words.push(word);
+      word = undefined;
+    };
+    const endCommand = () => {
+      endWord();
+      const first = words.findIndex((w) => !/^[A-Za-z_]\w*\+?=/.test(w.text));
+      const name = words[first]?.text ?? "";
+      const args = words.slice(first + 1);
+      words = [];
+      if (/(^|[\\/])git(\.exe)?$/i.test(name)) {
+        const target = commitDir(dir, args, shell);
+        if (target !== undefined) found.push(target);
+      } else if (CD_COMMANDS.has(isBash ? name : name.toLowerCase())) {
+        dir = cdDir(dir, args, shell);
+      }
+    };
+    const nested = () => {
+      const end = walk(dir);
+      // Parentheses are a subshell in Bash, but only grouping in PowerShell.
+      if (!isBash) dir = end;
+    };
+
+    while (at < source.length) {
+      const char = source[at++] ?? "";
+      if (char === ")") break;
+      if (char === "(") {
+        // `$(` is part of the word it sits in; a bare `(` starts a new command.
+        if (!word?.text.endsWith("$")) endCommand();
+        nested();
+      } else if (separators.includes(char)) {
+        endCommand();
+      } else if (/\s/.test(char)) {
+        endWord();
+      } else if (char === "#" && !word) {
+        while (at < source.length && source[at] !== "\n") at++;
+      } else if (char === escape) {
+        const next = source[at++] ?? "";
+        if (next === "\r" && source[at] === "\n") at++;
+        else if (next !== "\n") {
+          word ??= { text: "", dynamic: false };
+          // Keep the backslash of an unquoted Windows path, as in C:\dev.
+          word.text += isBash && /\w/.test(next) ? char + next : next;
+        }
+      } else {
+        word ??= { text: "", dynamic: false };
+        if (char === "'") {
+          const close = source.indexOf("'", at);
+          const end = close < 0 ? source.length : close;
+          word.text += source.slice(at, end);
+          at = end + 1;
+        } else if (char === '"') {
+          while (at < source.length && source[at] !== '"') {
+            const inner = source[at++] ?? "";
+            if (inner === escape && /["$`\\]/.test(source[at] ?? "")) {
+              word.text += source[at++];
+            } else if (inner === "$" && source[at] === "(") {
+              at++;
+              word.dynamic = true;
+              nested();
+            } else {
+              word.text += inner;
+              if (inner === "$" || (isBash && inner === "`")) word.dynamic = true;
+            }
+          }
+          at++;
+        } else {
+          word.text += char;
+          if (char === "$" || (isBash && char === "`")) word.dynamic = true;
+        }
+      }
+    }
+    endCommand();
+    return dir;
+  }
+
+  // A stray `)`, as in a Bash `case`, ends a walk early: carry on from there.
+  let dir: string | undefined = cwd;
+  while (at < source.length) dir = walk(dir);
+  return found;
 }
 
 /** Why this tool call must not run, or undefined to let it through. */
@@ -87,25 +215,32 @@ export function blockReason(input: HookInput): string | undefined {
   const cwd = input.cwd;
   const toolInput = (input.tool_input ?? {}) as Record<string, unknown>;
 
-  let dir: string | undefined;
+  let dirs: string[];
   let action: string;
   if (FILE_TOOLS.has(input.tool_name)) {
     const target = toolInput.file_path ?? toolInput.notebook_path;
     if (typeof target !== "string" || !target) return undefined;
-    dir = existingDir(path.resolve(cwd, target));
+    dirs = [existingDir(path.resolve(cwd, target))];
     action = `${input.tool_name} on ${target}`;
-  } else if (input.tool_name === "Bash" && typeof toolInput.command === "string") {
-    dir = gitCommitDir(toolInput.command, cwd);
+  } else if (SHELL_TOOLS.has(input.tool_name) && typeof toolInput.command === "string") {
+    dirs = gitCommitDirs(toolInput.command, cwd, input.tool_name as Shell);
     action = "git commit";
   } else {
     return undefined;
   }
-  if (!dir) return undefined;
+  if (!dirs.length) return undefined;
 
   const project = gitDirs(cwd);
-  const target = gitDirs(dir);
-  if (!project || !target || !samePath(project.commonDir, target.commonDir)) return undefined;
-  if (!samePath(target.gitDir, target.commonDir)) return undefined;
+  if (!project) return undefined;
+  const inMainCheckout = [...new Set(dirs)].some((dir) => {
+    const target = gitDirs(dir);
+    return (
+      target &&
+      samePath(project.commonDir, target.commonDir) &&
+      samePath(target.gitDir, target.commonDir)
+    );
+  });
+  if (!inMainCheckout) return undefined;
 
   return (
     `Blocked: ${action} would change the main checkout of this repo. ` +

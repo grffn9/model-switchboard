@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { after, before, test } from "node:test";
-import { blockReason, gitCommitDir } from "../.claude/hooks/require-worktree.ts";
+import { blockReason, gitCommitDirs, HOOKED_TOOLS } from "../.claude/hooks/require-worktree.ts";
 
 const HOOK = path.resolve(import.meta.dirname, "../.claude/hooks/require-worktree.ts");
+const SETTINGS = path.resolve(import.meta.dirname, "../.claude/settings.json");
 
 let root: string;
 let main: string;
@@ -53,6 +54,13 @@ const bash = (cwd: string, command: string) => ({
   tool_name: "Bash",
   tool_input: { command },
 });
+const powershell = (cwd: string, command: string) => ({
+  ...bash(cwd, command),
+  tool_name: "PowerShell",
+});
+/** How Git Bash writes a Windows path (`/c/dev`). Paths without a drive only get `/` separators. */
+const bashPath = (p: string) =>
+  p.replaceAll("\\", "/").replace(/^([A-Za-z]):/, (_, drive: string) => `/${drive.toLowerCase()}`);
 
 test("file edits in the main checkout are blocked", () => {
   const reason = blockReason(write(main, path.join(main, "README.md")));
@@ -111,17 +119,91 @@ test("other tools and malformed input are allowed", () => {
   assert.equal(blockReason({}), undefined);
 });
 
-test("gitCommitDir finds the commit subcommand past git's global options", () => {
+test("git commit in the main checkout is blocked from PowerShell", () => {
+  assert.match(blockReason(powershell(main, "git commit -m x")) ?? "", /main checkout/);
+  assert.ok(blockReason(powershell(main, "git add .; if ($?) { git commit -m x }")));
+  assert.ok(blockReason(powershell(main, "echo @'\nDon't stop\n'@; git commit -m 'x'")));
+  assert.equal(blockReason(powershell(main, "git status")), undefined);
+  assert.equal(blockReason(powershell(worktree, "git commit -m x")), undefined);
+});
+
+test("a folder change before the commit is followed", () => {
+  assert.ok(blockReason(bash(worktree, `cd "${bashPath(main)}" && git commit -m x`)));
+  assert.ok(blockReason(bash(worktree, `git -C "${bashPath(main)}" commit -m x`)));
+  assert.ok(blockReason(bash(worktree, "cd ../../..\ngit commit -m x")));
+  assert.ok(blockReason(powershell(worktree, `cd "${main}"; git commit -m x`)));
+  assert.ok(blockReason(powershell(worktree, `Set-Location -Path '${main}'; git commit -m x`)));
+  assert.equal(blockReason(bash(main, `cd "${bashPath(worktree)}" && git commit -m x`)), undefined);
+  assert.equal(blockReason(powershell(main, `sl "${worktree}"; git commit -m x`)), undefined);
+});
+
+test("every commit in a command is checked", () => {
+  const command = `git commit -m x && cd "${bashPath(main)}" && git commit -m y`;
+  assert.ok(blockReason(bash(worktree, command)));
+});
+
+test("leading NAME=value words don't hide the commit", () => {
+  assert.ok(blockReason(bash(main, "GIT_EDITOR=true git commit")));
+  assert.ok(blockReason(bash(main, 'A=1 B="two words" git commit -m x')));
+  assert.equal(blockReason(bash(worktree, "GIT_EDITOR=true git commit")), undefined);
+});
+
+test("a folder the hook can't work out is allowed", () => {
+  assert.equal(blockReason(bash(main, "cd $DIR && git commit -m x")), undefined);
+  assert.equal(blockReason(bash(main, 'cd "$DIR/sub" && git commit -m x')), undefined);
+  assert.equal(blockReason(bash(main, "cd - && git commit -m x")), undefined);
+  assert.equal(blockReason(powershell(main, "cd $dir; git commit -m x")), undefined);
+  assert.ok(blockReason(bash(worktree, `cd $DIR; cd "${bashPath(main)}"; git commit -m x`)));
+});
+
+test("the settings matcher lists every tool the hook handles", () => {
+  const settings = JSON.parse(readFileSync(SETTINGS, "utf8")) as {
+    hooks: { PreToolUse: { matcher: string; hooks: { command: string }[] }[] };
+  };
+  const entry = settings.hooks.PreToolUse.find((e) =>
+    e.hooks.some((h) => h.command.includes("require-worktree.ts")),
+  );
+  assert.deepEqual(entry?.matcher.split("|").sort(), [...HOOKED_TOOLS].sort());
+});
+
+test("gitCommitDirs finds the commit subcommand past git's global options", () => {
   const cwd = path.resolve("/work");
-  assert.equal(gitCommitDir("git commit -m x", cwd), cwd);
-  assert.equal(gitCommitDir("git -c core.editor=true commit", cwd), cwd);
-  assert.equal(gitCommitDir("git -C sub commit --amend", cwd), path.resolve(cwd, "sub"));
-  assert.equal(gitCommitDir("git --no-pager -C=x log; echo done", cwd), undefined);
-  assert.equal(gitCommitDir("/usr/bin/git commit", cwd), cwd);
-  assert.equal(gitCommitDir("git.exe commit", cwd), cwd);
-  assert.equal(gitCommitDir("git log --grep commit", cwd), undefined);
-  assert.equal(gitCommitDir("echo git commit", cwd), undefined);
-  assert.equal(gitCommitDir("npm test", cwd), undefined);
+  assert.deepEqual(gitCommitDirs("git commit -m x", cwd), [cwd]);
+  assert.deepEqual(gitCommitDirs("git -c core.editor=true commit", cwd), [cwd]);
+  assert.deepEqual(gitCommitDirs("git -C sub commit --amend", cwd), [path.resolve(cwd, "sub")]);
+  assert.deepEqual(gitCommitDirs("git --no-pager -C=x log; echo done", cwd), []);
+  assert.deepEqual(gitCommitDirs("/usr/bin/git commit", cwd), [cwd]);
+  assert.deepEqual(gitCommitDirs("git.exe commit", cwd), [cwd]);
+  assert.deepEqual(gitCommitDirs("git log --grep commit", cwd), []);
+  assert.deepEqual(gitCommitDirs("echo git commit", cwd), []);
+  assert.deepEqual(gitCommitDirs("npm test", cwd), []);
+});
+
+test("a cd in a subshell ends with it", () => {
+  const cwd = path.resolve("/work");
+  const sub = path.resolve(cwd, "sub");
+  assert.deepEqual(gitCommitDirs("(cd sub && npm test); git commit", cwd), [cwd]);
+  assert.deepEqual(gitCommitDirs("(cd sub && git commit)", cwd), [sub]);
+  assert.deepEqual(gitCommitDirs('out="$(cd sub && git commit -m "x")"; git commit', cwd), [
+    sub,
+    cwd,
+  ]);
+  assert.deepEqual(gitCommitDirs("(cd sub); git commit", cwd, "PowerShell"), [sub]);
+});
+
+test("quoted text, comments and heredocs are not read as commands", () => {
+  const cwd = path.resolve("/work");
+  const heredoc = "cat > msg <<'EOF'\ndon't\ncd sub\nEOF\ngit commit -m 'x'";
+  assert.deepEqual(gitCommitDirs('echo "then; cd sub" && git commit', cwd), [cwd]);
+  assert.deepEqual(gitCommitDirs('git commit -m "one\n\ncd sub && git commit"', cwd), [cwd]);
+  assert.deepEqual(gitCommitDirs("# don't cd sub\ngit commit -m 'x'", cwd), [cwd]);
+  assert.deepEqual(gitCommitDirs(heredoc, cwd), [cwd]);
+  assert.deepEqual(gitCommitDirs('cd "a (b) & c" && git commit', cwd), [
+    path.resolve(cwd, "a (b) & c"),
+  ]);
+  assert.deepEqual(gitCommitDirs("cd my\\ dir && git \\\n commit", cwd), [
+    path.resolve(cwd, "my dir"),
+  ]);
 });
 
 function runHook(input: string) {
