@@ -3,6 +3,7 @@ import { readFile } from "node:fs/promises";
 import http from "node:http";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import path from "node:path";
+import { readActivity } from "./activity.ts";
 import { checkFolder, Engine, RequestError } from "./engine.ts";
 import { canPickFolder, FolderPickerError, pickFolder } from "./folder-picker.ts";
 import { firstExistingFolder, folderName, listFolders } from "./folders.ts";
@@ -489,6 +490,10 @@ export function createServer(
       return autopilotRoutes(req, res, url);
     }
     if (url === "/api/apps" || url.startsWith("/api/apps/")) return appRoutes(req, res, url);
+    // What a deploy waits for before it restarts the dashboard.
+    if (key === "GET /api/activity") {
+      return sendJson(res, 200, readActivity({ autopilot, sessions, runs, apps }));
+    }
     if (key === "GET /api/folders") {
       return sendJson(res, 200, {
         roots: workspaceRoots,

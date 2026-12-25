@@ -9,6 +9,7 @@ import {
   ModelLists,
   UsageLedger,
 } from "model-backends";
+import { readActivity, workInProgress } from "./activity.ts";
 import { appAdapters } from "./adapters/index.ts";
 import { ALERT_URL, Alerts, AlertWatch, takeAlertChannel } from "./alerts.ts";
 import { Autopilot } from "./autopilot.ts";
@@ -169,10 +170,7 @@ async function main(): Promise<void> {
       ? new Updater({
           root: INSTALL_ROOT,
           idle: () =>
-            runs.size === 0 &&
-            autopilot.view().running === 0 &&
-            !apps.view().apps.some((app) => app.writing) &&
-            !sessions.list().some((session) => session.status === "running"),
+            workInProgress(readActivity({ autopilot, sessions, runs, apps })).length === 0,
           restart: () => shutdown(),
         })
       : null;

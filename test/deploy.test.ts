@@ -8,6 +8,7 @@ import { after, test } from "node:test";
 import { UsageLedger } from "model-backends";
 import { ExecError } from "../src/commands.ts";
 import type { Exec, RunCheck } from "../src/commands.ts";
+import type { Activity } from "../src/activity.ts";
 import { alertChannel, Alerts } from "../src/alerts.ts";
 import type { Alert } from "../src/alerts.ts";
 import { alertDeploy, dashboardApi, deploy, main, readState } from "../src/deploy.ts";
@@ -15,7 +16,7 @@ import type { DashboardApi, DeployResult, DeployState } from "../src/deploy.ts";
 import { Engine } from "../src/engine.ts";
 import { createServer } from "../src/server.ts";
 import type { ServerExtras } from "../src/server.ts";
-import { makeBackend, makeConfig, replies, scriptedAdapters } from "./helpers.ts";
+import { makeBackend, makeConfig, scriptedAdapters } from "./helpers.ts";
 
 const temp: string[] = [];
 after(() => {
@@ -38,7 +39,7 @@ const NEW = "bbbbbbb2222222";
 const NEWER = "ccccccc3333333";
 const RESTART = ["systemctl", "--user", "restart", "model-switchboard.service"];
 
-type Look = { builds: number; sessions: number } | "error";
+type Look = Omit<Activity, "paused"> | "error";
 
 interface Scenario {
   /** Where HEAD starts: OLD unless set. */
@@ -225,6 +226,26 @@ test("pauses autopilot, waits for builds and sessions, fast-forwards, restarts a
   );
 });
 
+test("waits for API runs and charters being written, and says so", async () => {
+  const { result, timeline } = await run({
+    busy: [
+      { builds: 0, sessions: 0, runs: 0, charters: 0 },
+      { builds: 1, sessions: 0, runs: 2, charters: 1 },
+      { builds: 0, sessions: 0, runs: 1, charters: 0 },
+      { builds: 0, sessions: 0, runs: 0, charters: 1 },
+    ],
+  });
+  assert.equal(result.outcome, "deployed");
+  const waits = timeline.filter((line) => line.startsWith("Waiting"));
+  assert.deepEqual(waits, [
+    "Waiting for 1 autopilot build, 2 API runs and 1 app charter to finish.",
+    "Waiting for 1 API run to finish.",
+    "Waiting for 1 app charter to finish.",
+  ]);
+  const last = timeline.indexOf("Waiting for 1 app charter to finish.");
+  assert.ok(last < timeline.indexOf(`git merge --ff-only --quiet ${NEW}`));
+});
+
 test("runs npm ci before the restart only when dependencies changed", async () => {
   const { result, calls } = await run({ dependencies: "package-lock.json\n" });
   assert.equal(result.outcome, "deployed");
@@ -247,6 +268,7 @@ test("pauses and resumes with autopilot's polling off, since apps still start bu
       view.paused = (JSON.parse(String(init.body)) as { paused: boolean }).paused;
       pauses.push(view.paused);
     }
+    if (String(input).endsWith("/api/activity")) return new Response(null, { status: 404 });
     return Response.json(String(input).endsWith("/api/sessions") ? { sessions: [] } : view);
   });
   const { result, state } = await run({ api });
@@ -578,8 +600,29 @@ test("dashboardApi reads the real server's activity and pauses autopilot through
       { id: "done", status: "idle" },
     ],
   } as unknown as NonNullable<ServerExtras["sessions"]>;
+  const apps = {
+    view: () => ({
+      folder: "/srv",
+      apps: [
+        { name: "Private app", note: "secret idea", writing: true },
+        { name: "Written app", writing: false },
+        { name: "Older app" },
+      ],
+    }),
+  } as unknown as NonNullable<ServerExtras["apps"]>;
   const ledger = new UsageLedger(":memory:");
-  const { adapters } = scriptedAdapters({ only: replies("hi") });
+  // An API run that goes on until the test lets it finish.
+  let finish = () => {};
+  const finished = new Promise<void>((resolve) => (finish = resolve));
+  let begin = () => {};
+  const begun = new Promise<void>((resolve) => (begin = resolve));
+  const { adapters } = scriptedAdapters({
+    only: async function* () {
+      begin();
+      await finished;
+      yield { type: "text", text: "done" };
+    },
+  });
   const engine = new Engine({
     config: makeConfig([makeBackend({ id: "only", skills: { chat: 8 } })]),
     ledger,
@@ -589,27 +632,73 @@ test("dashboardApi reads the real server's activity and pauses autopilot through
   const app = createServer(engine, undefined, path.resolve(import.meta.dirname, "..", "public"), {
     autopilot,
     sessions,
+    apps,
   });
   const connections: (string | undefined)[] = [];
   app.on("request", (req: http.IncomingMessage) => connections.push(req.headers.connection));
   await new Promise<void>((resolve) => app.listen(0, "127.0.0.1", resolve));
-  const api = dashboardApi((app.address() as AddressInfo).port);
+  const { port } = app.address() as AddressInfo;
+  const api = dashboardApi(port);
   try {
-    assert.deepEqual(await api.activity(), {
-      paused: false,
-      builds: 1,
-      sessions: 1,
-    });
+    const work = { paused: false, builds: 1, sessions: 1, charters: 1 };
+    const run = fetch(`http://127.0.0.1:${port}/api/run`, {
+      method: "POST",
+      headers: { "content-type": "application/json", connection: "close" },
+      body: JSON.stringify({ messages: [{ role: "user", content: "private prompt" }] }),
+    }).then((res) => res.text());
+    await begun;
+    assert.deepEqual(await api.activity(), { ...work, runs: 1 });
+    finish();
+    await run;
+    assert.deepEqual(await api.activity(), { ...work, runs: 0 });
     await api.setPaused(true);
     assert.equal(view.paused, true);
+    // A session of a build that is over is work of its own, as the installed updater counts it.
+    view.running = 0;
+    assert.deepEqual(await api.activity(), {
+      paused: true,
+      builds: 0,
+      sessions: 2,
+      runs: 0,
+      charters: 1,
+    });
   } finally {
+    finish();
     await new Promise((resolve) => app.close(resolve));
     ledger.close();
   }
   // No request keeps its connection, so the one after the close is refused, not reset as a kept
   // connection is on Windows.
-  assert.deepEqual(connections, ["close", "close", "close"]);
+  assert.deepEqual(connections, ["close", "close", "close", "close", "close"]);
   assert.equal(await api.activity(), null);
+});
+
+test("dashboardApi reads builds and sessions from a dashboard too old to report its activity", async () => {
+  const asked: string[] = [];
+  const api = dashboardApi(1, async (input) => {
+    const { pathname } = new URL(String(input));
+    asked.push(pathname);
+    if (pathname === "/api/autopilot") {
+      return Response.json({ paused: true, running: 1, builds: [{ sessionId: "build-session" }] });
+    }
+    if (pathname === "/api/sessions") {
+      const running = ["build-session", "chat"].map((id) => ({ id, status: "running" }));
+      return Response.json({ sessions: running });
+    }
+    return Response.json({ error: "Not found" }, { status: 404 });
+  });
+  const activity = await api.activity();
+  assert.deepEqual(activity, { paused: true, builds: 1, sessions: 1 });
+  assert.deepEqual(asked, ["/api/activity", "/api/autopilot", "/api/sessions"]);
+});
+
+test("dashboardApi takes a failing activity route as unknown, not as an older dashboard", async () => {
+  const api = dashboardApi(1, async (input) =>
+    String(input).endsWith("/api/activity")
+      ? new Response(null, { status: 500 })
+      : Response.json({ paused: false, running: 0, builds: [], sessions: [] }),
+  );
+  await assert.rejects(api.activity(), /GET \/api\/activity answered 500/);
 });
 
 test("dashboardApi treats a dashboard that doesn't answer as unknown, not stopped", async () => {
@@ -617,7 +706,7 @@ test("dashboardApi treats a dashboard that doesn't answer as unknown, not stoppe
   await new Promise<void>((resolve) => silent.listen(0, "127.0.0.1", resolve));
   const api = dashboardApi((silent.address() as AddressInfo).port, fetch, 100);
   try {
-    await assert.rejects(api.activity(), /GET \/api\/autopilot failed/);
+    await assert.rejects(api.activity(), /GET \/api\/activity failed/);
   } finally {
     silent.closeAllConnections();
     await new Promise((resolve) => silent.close(resolve));

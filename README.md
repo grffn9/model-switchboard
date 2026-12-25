@@ -338,7 +338,7 @@ The dashboard can run around the clock on a Linux server, such as a VPS, so auto
 
 The deploy timer checks 15 minutes after each check ends whether the branch the server runs has new commits upstream, such as an autopilot PR you merged. When it has, [`src/deploy.ts`](src/deploy.ts):
 
-1. Pauses autopilot, so no new build starts, and waits up to 12 hours for every build and running session to finish, since a restart would cut them short. If it can't tell what the dashboard is doing, such as when a request times out, it keeps waiting rather than assume it is idle.
+1. Pauses autopilot, so no new build starts, and waits up to 12 hours for every build, running session, `POST /api/run` call and app charter being written to finish, since a restart would cut them short. The log says what it waits for. A dashboard from before it reported API runs and charters is waited on for builds and sessions only. If it can't tell what the dashboard is doing, such as when a request times out, it keeps waiting rather than assume it is idle.
 2. Fast-forwards the checkout, runs `npm ci` if `package.json`, `package-lock.json` or `.npmrc` changed, waits again for anything started meanwhile, and restarts the dashboard.
 3. Resumes autopilot once the dashboard answers. A pause you set yourself stays.
 
