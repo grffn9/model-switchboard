@@ -2967,7 +2967,7 @@ export class Orchestrator {
     return `Waiting for you on ${named(app.goals.filter(isBuilding))}`;
   }
 
-  /** Leaves an app to its goals, or has it checked again if one merged while it was planning. */
+  /** Leaves an app to its goals, or has it checked again if one merged since its last check began. */
   private planned(app: App): void {
     this.update(app, {
       step: app.again ? "check" : "build",
@@ -2986,7 +2986,9 @@ export class Orchestrator {
     const left = app.maxGoals - app.goals.length;
     const building = app.goals.filter(isBuilding).length;
     const room = Math.min((this.deps.atOnce ?? 1) - building, left);
-    if (room <= 0 && building) return this.planned(app);
+    // What the last check found is out of date once a goal has merged since it began. With none
+    // still being built, the app is checked again first. Each goal ends once, so this can't loop.
+    if (building ? room <= 0 : app.again) return this.planned(app);
     if (left <= 0) {
       this.ask(
         app,
