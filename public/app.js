@@ -140,9 +140,16 @@ async function api(url, body, method, signal) {
   return data;
 }
 
-/** Renders a model's reply as Markdown, built with createElement so it is never parsed as HTML. */
+/**
+ * Renders a model's reply as Markdown, built with createElement so it is never parsed as HTML.
+ * A reply that can't be drawn that way shows as plain text, so it can't keep its session shut.
+ */
 function renderMarkdown(container, text) {
-  container.replaceChildren(...parseMarkdown(text).map(blockNode));
+  try {
+    container.replaceChildren(...parseMarkdown(text).map(blockNode));
+  } catch {
+    renderText(container, text);
+  }
 }
 
 const INLINE_TAGS = { strong: "strong", em: "em", del: "del" };
