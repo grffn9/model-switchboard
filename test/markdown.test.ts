@@ -254,3 +254,94 @@ test("an agent's restyle plan parses into its paragraphs, lists, headings and ta
   assert.deepEqual(table.align, [null, null, null]);
   assert.equal(table.rows.length, 1);
 });
+
+/** How many quotes and lists the most deeply nested block sits in. */
+function nesting(blocks: ReturnType<typeof parseMarkdown>): number {
+  const depths = blocks.map((block) => {
+    if (block.type === "quote") return 1 + nesting(block.children);
+    if (block.type === "list") return 1 + Math.max(...block.items.map(nesting));
+    return 0;
+  });
+  return Math.max(0, ...depths);
+}
+
+test("quotes and lists nest up to 32 deep, and the markers past that are text", () => {
+  const cases: [marker: string, rest: string][] = [
+    [">", ">".repeat(3968)],
+    ["+ ", "+ ".repeat(1968).trim()],
+    ["1. ", "1. ".repeat(1968).trim()],
+    ["> - ", "> - ".repeat(1984).trim()],
+  ];
+  for (const [marker, rest] of cases) {
+    const depth = marker === "> - " ? 16 : 32;
+    let blocks = parseMarkdown(marker.repeat(depth) + rest);
+    assert.equal(nesting(blocks), 32, marker);
+    for (let level = 0; level < 32; level++) {
+      const [block] = blocks;
+      assert.ok(block?.type === "quote" || block?.type === "list", marker);
+      blocks = block.type === "quote" ? block.children : (block.items[0] ?? []);
+    }
+    assert.deepEqual(blocks, [p(t(rest))], marker);
+  }
+  assert.equal(nesting(parseMarkdown(`${"> ".repeat(32)}deep`)), 32);
+});
+
+test("lines nested too deep keep their breaks, and the text after them its formatting", () => {
+  const deep = "> ".repeat(32);
+  let blocks = parseMarkdown(`${deep}- one\n${deep}- two\n\n**after**`);
+  assert.deepEqual(blocks[1], p(strong(t("after"))));
+  while (blocks[0]?.type === "quote") blocks = blocks[0].children;
+  assert.deepEqual(blocks, [p(t("- one"), br, t("- two"))]);
+});
+
+/** Unclosed backtick runs, each longer than the last, so none closes another. */
+function growingRuns(size: number): string {
+  let text = "[a";
+  for (let run = 1; text.length < size; run++) text += ` ${"`".repeat(run)}`;
+  return text;
+}
+
+const repeated = (unit: string) => (size: number) => unit.repeat(size / unit.length);
+
+const SLOW_INPUTS: Record<string, (size: number) => string> = {
+  "unclosed backtick runs": growingRuns,
+  "one long backtick run in a bracket": (size) => `[${"`".repeat(size)}`,
+  "unclosed emphasis": repeated("*a "),
+  "unclosed emphasis of every kind": repeated("*a **b _c ~~d "),
+  "unclosed brackets": repeated("[a "),
+  "unclosed links": repeated("[a]("),
+  "unclosed links before spaces": (size) => "[a](".repeat(size / 8) + " ".repeat(size / 2),
+  "closing brackets after a link": (size) => `https://a${")".repeat(size)}`,
+};
+
+for (const [name, input] of Object.entries(SLOW_INPUTS)) {
+  test(`parsing time grows in line with the length of ${name}`, () => {
+    const time = (text: string) => {
+      const start = performance.now();
+      parseMarkdown(text);
+      return performance.now() - start;
+    };
+    // Eight times the text takes about 8 times as long, or 64 times when each opener searches
+    // the rest again. The best of a few tries leaves out pauses on a busy machine.
+    const small = input(2_000);
+    const large = input(16_000);
+    const base = Math.max(5, Math.min(...Array.from({ length: 5 }, () => time(small))));
+    let best = Infinity;
+    for (let tries = 0; tries < 5 && best >= base * 24; tries++) best = Math.min(best, time(large));
+    assert.ok(best < base * 24, `${best} ms for 8 times the text, against ${base} ms`);
+  });
+}
+
+test("an unclosed opener leaves the emphasis, code and links after it as they were", () => {
+  assert.deepEqual(inline("*a **b** [c [d](https://d.dev) ``e `f` https://g.dev/(h)))"), [
+    t("*a "),
+    strong(t("b")),
+    t(" [c "),
+    link("https://d.dev", t("d")),
+    t(" ``e "),
+    code("f"),
+    t(" "),
+    link("https://g.dev/(h)", t("https://g.dev/(h)")),
+    t("))"),
+  ]);
+});
