@@ -15,9 +15,10 @@ import { createServer } from "../src/server.ts";
 import { SettingsStore } from "../src/settings.ts";
 import { mcpServerFromLocation, SetupService } from "../src/setup.ts";
 import type { SetupView } from "../src/setup.ts";
-import type { Config } from "../src/types.ts";
-import { LocalServers, UsageLedger } from "model-backends";
+import type { Config, RunRequest } from "../src/types.ts";
+import { BackendError, LocalServers, UsageLedger } from "model-backends";
 import { replies, scriptedAdapters } from "./helpers.ts";
+import type { Script } from "./helpers.ts";
 
 const fixture = path.join(import.meta.dirname, "fixtures", "prompt-server.mjs");
 const envFixture = path.join(import.meta.dirname, "fixtures", "token-server.mjs");
@@ -512,4 +513,123 @@ test("a config read again for a key saved earlier never replaces one read for a 
   await hub.close();
   assert.deepEqual(applied, [newer]);
   assert.equal(applied[0], newer);
+});
+
+const TWO_ACCOUNTS = `
+accounts:
+  oa: { label: OpenAI API, kind: api }
+  pro: { label: Claude Pro, kind: subscription }
+backends:
+  - { id: keyed, account: oa, adapter: openai, model: m, baseUrl: https://example.test, apiKeyEnv: TEST_KEY, skills: { chat: 8 } }
+  - { id: folder, account: pro, adapter: claude-cli, command: claude, model: n, requiresEnv: [TEST_FOLDER], skills: { chat: 8 } }
+`;
+
+/** Setup over two accounts, one linked by a key and one by a sign-in folder, both set wrong. */
+function signIns(
+  failure: BackendError,
+  loadConfig: (config: Config) => Config | Promise<Config> = (config) => config,
+) {
+  const place = tempFolder();
+  const vars: Record<string, string | undefined> = { TEST_KEY: "wrong", TEST_FOLDER: "wrong" };
+  const config = parseConfig(TWO_ACCOUNTS, vars);
+  const usage = new UsageLedger(":memory:");
+  const answer = (name: string): Script =>
+    async function* () {
+      if (vars[name] !== "right") throw failure;
+      yield { type: "text", text: `${name} works` };
+    };
+  const { adapters } = scriptedAdapters({
+    keyed: answer("TEST_KEY"),
+    folder: answer("TEST_FOLDER"),
+  });
+  const hasCommand = () => true;
+  const engine = new Engine({ config, ledger: usage, adapters, env: vars, hasCommand });
+  const service = new SetupService(config, {
+    engine,
+    mcp: new McpHub([], root),
+    settings: new SettingsStore(path.join(place, "settings.json")),
+    envFile: new EnvFile(path.join(place, ".env"), vars),
+    loadConfig: () => loadConfig(parseConfig(TWO_ACCOUNTS, vars)),
+    env: vars,
+    hasCommand,
+    platform: "linux",
+  });
+  const ask = async (backend: string) => {
+    const messages = [{ role: "user" as const, content: "Hello" }];
+    let text = "";
+    const request: RunRequest = { messages, hints: { backend }, alone: true };
+    for await (const event of engine.run(request, new AbortController().signal)) {
+      if (event.type === "text") text += event.text;
+    }
+    return text;
+  };
+  const reason = (id: string) => engine.status().backends.find((entry) => entry.id === id)?.reason;
+  return { engine, service, usage, ask, reason };
+}
+
+const REJECTED = "Sign-in or API key rejected";
+const MISSING = "Model not available on this account";
+
+test("a corrected key or sign-in folder lifts its own account's rejected sign-in", async () => {
+  const { service, ask, reason } = signIns(new BackendError("auth", "HTTP 401"));
+  await ask("keyed");
+  await ask("folder");
+  assert.equal(reason("keyed"), REJECTED);
+  assert.equal(reason("folder"), REJECTED);
+
+  await service.setEnv("TEST_KEY", "right");
+  assert.equal(await ask("keyed"), "TEST_KEY works");
+  assert.equal(reason("folder"), REJECTED, "an account that doesn't use the key stays paused");
+
+  await service.setEnv("TEST_FOLDER", "right");
+  assert.equal(await ask("folder"), "TEST_FOLDER works");
+});
+
+test("a new key brings back models its account didn't have", async () => {
+  const { service, ask, reason } = signIns(
+    new BackendError("unavailable", "HTTP 404: model not found"),
+  );
+  await ask("keyed");
+  await ask("folder");
+  assert.equal(reason("keyed"), MISSING);
+
+  await service.setEnv("TEST_KEY", "right");
+  assert.equal(await ask("keyed"), "TEST_KEY works");
+  assert.equal(reason("folder"), MISSING, "an account that doesn't use the key keeps its block");
+});
+
+test("a new key leaves limit pauses and your own pause as they are", async () => {
+  const { engine, service, usage, ask, reason } = signIns(new BackendError("rate_limit", "slow"));
+  await ask("keyed");
+  assert.equal(reason("keyed"), "Provider limit reached");
+  await service.setEnv("TEST_KEY", "right");
+  assert.equal(reason("keyed"), "Provider limit reached");
+
+  engine.setCooldown("oa", 60);
+  await service.setEnv("TEST_KEY", "right");
+  assert.equal(reason("keyed"), "Paused by you");
+
+  engine.setCooldown("oa", null);
+  usage.setModelCooldown("keyed", Date.now() + 60_000, "Usage limit for m reached");
+  await service.setEnv("TEST_KEY", "right");
+  assert.equal(reason("keyed"), "Usage limit for m reached");
+});
+
+test("two sign-ins saved close together both lift their pauses", async () => {
+  const reads: Array<() => void> = [];
+  const { service, ask } = signIns(
+    new BackendError("auth", "HTTP 401"),
+    (config) => new Promise((resolve) => reads.push(() => resolve(config))),
+  );
+  await ask("keyed");
+  await ask("folder");
+  const first = service.setEnv("TEST_KEY", "right");
+  const second = service.setEnv("TEST_FOLDER", "right");
+  // The first save's config is never applied, because the second's is newer.
+  reads[0]?.();
+  await first;
+  reads[1]?.();
+  await second;
+  assert.equal(await ask("keyed"), "TEST_KEY works");
+  assert.equal(await ask("folder"), "TEST_FOLDER works");
 });
