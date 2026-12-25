@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
 import os from "node:os";
@@ -48,7 +50,7 @@ import type { App, OrchestratorDeps, PlanGoal } from "../src/orchestrator.ts";
 import { SessionStore } from "../src/sessions.ts";
 import type { AppsConfig, AutopilotRepo, Effort, GoalSize, RoutedInput } from "../src/types.ts";
 import { unattendedSettings } from "../src/trim-checks.ts";
-import { makeBackend, makeConfig, scriptedAdapters } from "./helpers.ts";
+import { damagedState, makeBackend, makeConfig, scriptedAdapters } from "./helpers.ts";
 import type { Script } from "./helpers.ts";
 
 const temp: string[] = [];
@@ -3780,4 +3782,86 @@ test("a plan's queue is read with what each goal needs", () => {
     queue: [{ title: "T", text: "G" }],
     questions: [],
   });
+});
+
+/** Two apps saved to a file: a draft, whose charter is nowhere else, and a paused one. */
+async function savedApps() {
+  const file = path.join(tempDir("apps-state-"), "apps.json");
+  const { deps, orchestrator } = setup({ file });
+  await orchestrator.create({ name: "First", charter: "# First\n\nOnly kept here.", draft: true });
+  await orchestrator.create({
+    name: "Second",
+    charter: "# Second\n\nAlso only here.",
+    draft: true,
+  });
+  return { file, deps, saved: JSON.parse(readFileSync(file, "utf8")) as { apps: App[] } };
+}
+
+test("a truncated apps file is kept beside the one saved over it, and logged without its text", async (t) => {
+  const { file, deps, saved } = await savedApps();
+  const truncated = JSON.stringify(saved).slice(0, -20);
+  writeFileSync(file, truncated);
+  chmodSync(file, 0o640);
+  const { mode } = statSync(file);
+  const found = damagedState(t, file);
+
+  const restarted = new Orchestrator(deps);
+  assert.deepEqual(restarted.view().apps, []);
+  assert.deepEqual(found.kept(), [], "reading moves nothing");
+  assert.equal(readFileSync(file, "utf8"), truncated);
+  assert.match(found.log(), /apps\.json isn't valid saved state/);
+
+  await restarted.create({ name: "Third", charter: "# Third", draft: true });
+  await restarted.create({ name: "Fourth", charter: "# Fourth", draft: true });
+  assert.deepEqual(found.kept(), [truncated], "kept once");
+  const copy = readdirSync(path.dirname(file)).find((name) => name.includes(".damaged-")) ?? "";
+  assert.equal(statSync(path.join(path.dirname(file), copy)).mode, mode);
+  assert.equal(new Orchestrator(deps).view().apps.length, 2);
+  assert.doesNotMatch(found.log(), /Only kept here|only here/);
+});
+
+test("a damaged app is left out without dropping the others, and its file is kept", async (t) => {
+  const { file, deps, saved } = await savedApps();
+  const [first, second] = saved.apps as [App, App];
+  const found = damagedState(t, file);
+  const damaged = [
+    null,
+    "Only kept here",
+    { ...second, goals: undefined },
+    { ...second, goals: [null] },
+    { ...second, step: "Only kept here" },
+    { ...second, questions: [{ id: "q" }] },
+  ];
+  for (const entry of damaged) {
+    writeFileSync(file, JSON.stringify({ apps: [entry, first] }));
+    const { apps } = new Orchestrator(deps).view();
+    assert.deepEqual(
+      apps.map((app) => app.id),
+      [first.id],
+    );
+  }
+  assert.match(found.log(), /damaged entry, app 1 of 2/);
+
+  const text = JSON.stringify({ apps: [{ ...second, goals: undefined }, first] });
+  writeFileSync(file, text);
+  const restarted = new Orchestrator(deps);
+  restarted.setPaused(first.id, true);
+  assert.deepEqual(found.kept(), [text]);
+  assert.doesNotMatch(found.log(), /Only kept here|only here/);
+});
+
+test("an apps file that can't be read is logged and never replaced, and a missing one is just empty", async (t) => {
+  const file = path.join(tempDir("apps-state-"), "apps.json");
+  const found = damagedState(t, file);
+  const { deps } = setup({ file });
+  assert.equal(found.log(), "", "a missing file is nothing to report");
+
+  // A folder in its place can't be read as a file on any OS.
+  mkdirSync(file);
+  const orchestrator = new Orchestrator(deps);
+  assert.match(found.log(), /apps\.json can't be read/);
+  await orchestrator.create({ name: "Third", charter: "# Third", draft: true });
+  assert.match(found.log(), /Could not save apps/);
+  assert.ok(statSync(file).isDirectory());
+  assert.deepEqual(found.kept(), []);
 });
