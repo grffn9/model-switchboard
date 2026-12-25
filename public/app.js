@@ -1580,6 +1580,10 @@ async function send() {
   const input = $("prompt");
   const text = input.value.trim();
   if ((!text && !state.files.length) || state.sending || state.activeStatus === "running") return;
+  // What's sent is what was here when you pressed Send. You can go on typing and attaching.
+  const files = [...state.files];
+  // Named only while the library prompt is still in the composer unchanged.
+  const library = state.library?.text && text.includes(state.library.text) ? state.library : null;
   state.sending = true;
   $("composer-status").textContent = "";
   renderFolder();
@@ -1593,11 +1597,9 @@ async function send() {
       renderFolder();
       setAddress(session.id);
     }
-    // Sent only while the library prompt is still in the composer unchanged.
-    const library = state.library?.text && text.includes(state.library.text) ? state.library : null;
     await api(`/api/sessions/${state.activeId}/messages`, {
       text,
-      attachments: state.files,
+      attachments: files,
       hints: {
         priority: $("priority").value,
         backend: $("backend").value,
@@ -1606,9 +1608,12 @@ async function send() {
         ...(library && { library }),
       },
     });
-    input.value = "";
-    state.library = null;
-    state.files = [];
+    // Text changed since then stays whole, as there's no telling which part of it is new.
+    if (input.value.trim() === text) {
+      input.value = "";
+      state.library = null;
+    }
+    state.files = state.files.filter((file) => !files.includes(file));
     renderFiles();
     refreshSessions();
     await openSession(state.activeId);
@@ -2271,12 +2276,15 @@ $("attach").addEventListener("change", async (event) => {
 });
 /** Attaches pasted or dropped files the same as Attach, or says why a folder session cannot. */
 async function attachFiles(files) {
-  if ($("attach").disabled) {
-    $("composer-status").textContent = "Agents in a folder cannot read attachments";
-    return;
-  }
   try {
-    state.files.push(...(await Promise.all(files.map(readFile))));
+    // Read first: by the time that's done, a send may have replaced state.files, or you may have
+    // opened a folder session.
+    const added = await Promise.all(files.map(readFile));
+    if ($("attach").disabled) {
+      $("composer-status").textContent = "Agents in a folder cannot read attachments";
+      return;
+    }
+    state.files.push(...added);
     renderFiles();
   } catch (error) {
     showStatusError(error);

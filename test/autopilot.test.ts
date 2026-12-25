@@ -2229,7 +2229,7 @@ test("a repo set to auto-merge merges a met goal's PR itself", async () => {
 test("a merge that fails leaves the PR open and the issue with you", async () => {
   const { deps, github, run } = setup({
     repo: { autoMerge: true },
-    github: { failures: [{ pattern: /^gh pr merge/, times: 1 }] },
+    github: { prState: "OPEN", failures: [{ pattern: /^gh pr merge/, times: 1 }] },
   });
   const raised = recordAlerts(deps);
   const build = await run();
@@ -2245,6 +2245,81 @@ test("a merge that fails leaves the PR open and the issue with you", async () =>
     /^The goal is met and https:\/\/github\.com\/me\/app\/pull\/99 is open, but autopilot couldn't merge it/,
   );
   assert.match(github.comments[0]?.body ?? "", /label again to start over\.$/);
+});
+
+test("a merge whose reply is lost after GitHub merged is recorded as merged", async () => {
+  const { deps, github, run } = setup({
+    repo: { autoMerge: true },
+    github: { openUntilMerged: true },
+  });
+  const raised = recordAlerts(deps);
+  deps.exec = async (file, args, options) => {
+    const out = await github.exec(file, args, options);
+    if (file === "gh" && args[1] === "merge") throw new ExecError("gh pr timed out", "");
+    return out;
+  };
+  const build = await run();
+  assert.equal(build.state, "merged");
+  assert.deepEqual([...(github.labels.get(12) ?? [])], [LABELS.prOpen.name]);
+  assert.equal(github.ran(/^gh pr merge/).length, 1, "it never asks for the merge twice");
+  assert.equal(github.comments.length, 0);
+  assert.equal(raised.length, 0);
+});
+
+test("a failed look at whether the PR merged is tried again", async () => {
+  const { github, slept, run } = setup({
+    repo: { autoMerge: true },
+    github: { failures: [{ pattern: /^gh pr view/, times: 2 }] },
+  });
+  const build = await run();
+  assert.equal(build.state, "merged");
+  assert.equal(github.ran(/^gh pr view/).length, 3);
+  assert.deepEqual(slept, [2_000, 5_000]);
+  assert.equal(github.comments.length, 0);
+});
+
+test("a PR GitHub shows merged only a moment later is recorded as merged", async () => {
+  const { deps, github, slept, run } = setup({ repo: { autoMerge: true } });
+  deps.exec = async (file, args, options) => {
+    const out = await github.exec(file, args, options);
+    const early = file === "gh" && args[1] === "view" && args[0] === "pr" && !slept.length;
+    return early ? out.replace("MERGED", "OPEN") : out;
+  };
+  const build = await run();
+  assert.equal(build.state, "merged");
+  assert.deepEqual(slept, [2_000]);
+});
+
+for (const mergeFails of [false, true]) {
+  const how = mergeFails ? "failed" : "went through";
+  test(`when GitHub can't be asked after a merge that ${how}, the issue says it may have merged`, async () => {
+    const pattern = mergeFails ? /^gh pr (view|merge)/ : /^gh pr view/;
+    const { github, run } = setup({
+      repo: { autoMerge: true },
+      github: { failures: [{ pattern, times: 100 }] },
+    });
+    const build = await run();
+    assert.equal(build.state, "needs-you");
+    assert.equal(github.ran(/^gh pr view/).length, 4);
+    assert.match(build.note, /couldn't tell whether https:\/\/\S+\/pull\/99 merged/);
+    assert.match(github.comments[0]?.body ?? "", /Check the pull request before/);
+  });
+}
+
+test("shutting down between looks at whether the PR merged leaves the build for the next start", async () => {
+  const { autopilot, deps, github, run } = setup({
+    repo: { autoMerge: true },
+    github: { prState: "OPEN" },
+  });
+  deps.sleep = async (_ms, signal) => {
+    autopilot.stop();
+    if (signal.aborted) throw new Error("aborted");
+  };
+  const build = await run();
+  assert.notEqual(build.state, "needs-you");
+  assert.notEqual(build.state, "merged");
+  assert.equal(github.ran(/^gh pr view/).length, 1);
+  assert.equal(github.comments.length, 0);
 });
 
 test("autopilot never merges in Model Switchboard's own repo, whatever the repo says", async () => {

@@ -430,3 +430,193 @@ test("the prompt list says which servers are still connecting, so a missing prom
   reply = { prompts: [], connecting: [] };
   assert.equal(await open(), "No prompts found.");
 });
+
+/** A page whose first prompt is held until `finish` is called with the server's answer. */
+async function openToWait(t: TestContext, options: Partial<DashboardOptions> = {}) {
+  const answer = Promise.withResolvers<unknown>();
+  let sends = 0;
+  const page = await openToSend(t, {
+    ...options,
+    routes: {
+      "POST /api/sessions/s1/messages": () => (++sends === 1 ? answer.promise : { ok: true }),
+      ...options.routes,
+    },
+  });
+  const finish = async (reply: unknown = { ok: true }) => {
+    answer.resolve(reply);
+    await page.settled();
+  };
+  return { page, finish };
+}
+
+test("text left alone while it is sent is cleared", async (t) => {
+  const { page, finish } = await openToWait(t);
+  await send(page, "  Fix the header\n");
+  assert.equal(promptBox(page).value, "  Fix the header\n", "it stays until the send works");
+
+  await finish();
+  assert.equal(promptBox(page).value, "");
+});
+
+test("text changed while a prompt is sent stays, and goes with the next one", async (t) => {
+  const { page, finish } = await openToWait(t);
+  await send(page, "Fix the header");
+  promptBox(page).value = "Now fix the footer";
+  await finish();
+  assert.equal(promptBox(page).value, "Now fix the footer");
+
+  await send(page);
+  assert.deepEqual(
+    page.posted("/api/sessions/s1/messages").map((message) => (message as SentMessage).text),
+    ["Fix the header", "Now fix the footer"],
+  );
+  assert.equal(promptBox(page).value, "");
+});
+
+test("files added while a prompt is sent stay, and only those go with the next one", async (t) => {
+  const { page, finish } = await openToWait(t);
+  pickFiles(page, [png("before.png", "old")]);
+  await page.settled();
+  await send(page, "What is this?");
+  pickFiles(page, [png("after.png", "new")]);
+  await page.settled();
+  await finish();
+  assert.deepEqual(chipNames(page), ["after.png"]);
+  assert.equal(promptBox(page).value, "");
+
+  await send(page, "And this?");
+  assert.deepEqual(
+    page
+      .posted("/api/sessions/s1/messages")
+      .map((message) => (message as SentMessage).attachments.map(({ name }) => name)),
+    [["before.png"], ["after.png"]],
+  );
+  assert.deepEqual(chipNames(page), []);
+});
+
+test("a file removed while a prompt is sent stays gone, and one added stays", async (t) => {
+  const { page, finish } = await openToWait(t);
+  pickFiles(page, [png("one.png", "1"), png("two.png", "2")]);
+  await page.settled();
+  await send(page, "What are these?");
+  pickFiles(page, [png("three.png", "3")]);
+  await page.settled();
+  page.get('#files [aria-label="Remove one.png"]').click();
+  await finish();
+  assert.deepEqual(chipNames(page), ["three.png"]);
+});
+
+/** Holds the next file read until the function it returns is called. */
+function holdReading(page: Dashboard): () => void {
+  const reader = page.window.FileReader.prototype;
+  const read = reader.readAsDataURL;
+  let start = () => {};
+  reader.readAsDataURL = function (blob) {
+    start = () => read.call(this, blob);
+  };
+  return () => start();
+}
+
+for (const { how, attach } of waysToAttach) {
+  test(`a file ${how} during a send is kept when it is read only after the send ends`, async (t) => {
+    const { page, finish } = await openToWait(t);
+    await send(page, "What is this?");
+    const startReading = holdReading(page);
+    attach(page, [png("after.png", "new")]);
+    await finish();
+    assert.deepEqual(chipNames(page), [], "it hasn't been read yet");
+
+    startReading();
+    await page.settled();
+    assert.deepEqual(chipNames(page), ["after.png"]);
+  });
+}
+
+test("a pasted file read only after you open a folder session isn't attached there", async (t) => {
+  const sessions = [makeSession(), makeSession({ id: "s2", title: "Site", folder: SITE })];
+  const page = await openToSend(t, { sessions, hash: "s1" });
+  const startReading = holdReading(page);
+  pasteFiles(page, [png("after.png", "new")]);
+  page.get('[data-id="s2"] .session-row').click();
+  await page.settled();
+  startReading();
+  await page.settled();
+
+  assert.equal(composerStatus(page), "Agents in a folder cannot read attachments");
+  assert.deepEqual(chipNames(page), []);
+});
+
+test("a prompt goes as it was when you sent it, whatever changes while its session is made", async (t) => {
+  const created = Promise.withResolvers<unknown>();
+  const session = makeSession();
+  const page = await openToSend(t, {
+    routes: {
+      "POST /api/sessions": () => created.promise,
+      "GET /api/sessions/s1": () => session,
+    },
+  });
+  await insertReview(page);
+  pickFiles(page, [png("one.png", "1"), png("two.png", "2")]);
+  await page.settled();
+  await send(page);
+  page.get('#files [aria-label="Remove one.png"]').click();
+  pickFiles(page, [png("three.png", "3")]);
+  await insertReview(page);
+  created.resolve(session);
+  await page.settled();
+
+  const { text, attachments, hints } = sentMessage(page);
+  assert.equal(text, REVIEW_TEXT);
+  assert.deepEqual(
+    attachments.map(({ name }) => name),
+    ["one.png", "two.png"],
+  );
+  assert.deepEqual(hints.library, { name: "review", text: REVIEW_TEXT });
+  assert.deepEqual(chipNames(page), ["three.png"]);
+});
+
+test("a library prompt added to while it is sent keeps its name for the next send", async (t) => {
+  const { page, finish } = await openToWait(t);
+  await insertReview(page);
+  await send(page);
+  promptBox(page).value = `${REVIEW_TEXT} Check the tests too.`;
+  await finish();
+
+  await send(page);
+  const next = page.posted("/api/sessions/s1/messages")[1] as SentMessage;
+  assert.equal(next.text, `${REVIEW_TEXT} Check the tests too.`);
+  assert.deepEqual(next.hints.library, { name: "review", text: REVIEW_TEXT });
+});
+
+test("a send that fails keeps what it sent and what was added since", async (t) => {
+  const { page, finish } = await openToWait(t);
+  pickFiles(page, [png("before.png", "old")]);
+  await page.settled();
+  await send(page, "Fix the header");
+  promptBox(page).value = "Fix the header and footer";
+  pickFiles(page, [png("after.png", "new")]);
+  await page.settled();
+  await finish(Response.json({ error: "Attachment too large" }, { status: 413 }));
+
+  assert.equal(composerStatus(page), "Attachment too large");
+  assert.equal(promptBox(page).value, "Fix the header and footer");
+  assert.deepEqual(chipNames(page), ["before.png", "after.png"]);
+});
+
+for (const { what, typed, left } of [
+  { what: "clears the text it sent", typed: "Fix the header", left: "" },
+  { what: "keeps text typed there", typed: "Something else", left: "Something else" },
+]) {
+  test(`a send that ends after you open another session ${what}`, async (t) => {
+    const sessions = [makeSession(), makeSession({ id: "s2", title: "Other" })];
+    const { page, finish } = await openToWait(t, { sessions, hash: "s1" });
+    await send(page, "Fix the header");
+    page.get('[data-id="s2"] .session-row').click();
+    await page.settled();
+    promptBox(page).value = typed;
+    await finish();
+
+    assert.equal(promptBox(page).value, left);
+    assert.equal(page.window.location.hash, "#s2", "the session you opened stays open");
+  });
+}

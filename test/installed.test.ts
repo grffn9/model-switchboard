@@ -718,6 +718,24 @@ test("installing again replaces the app and leaves your files alone", (t) => {
   assert.deepEqual(readCurrent(paths.current), current("1.2.3"));
 });
 
+test("a copy that fails leaves no part of the new version behind", (t) => {
+  const { root, source, versions, kept } = installedBefore(t);
+  const copy = fs.cpSync;
+  t.mock.method(fs, "cpSync", (...args: Parameters<typeof copy>) => {
+    copy(...args);
+    throw Object.assign(new Error("ENOSPC: no space left on device"), { code: "ENOSPC" });
+  });
+  syncBuiltinESMExports();
+  try {
+    assert.throws(() => placeFiles(root, source), { code: "ENOSPC" });
+  } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  }
+  assert.deepEqual(readdirSync(versions), ["1.2.3"]);
+  assert.equal(kept(), true);
+});
+
 test("installing again works while something still runs the Node it replaces", async (t) => {
   const root = tempRoot(t);
   const source = unpacked(tempRoot(t));
@@ -1149,6 +1167,51 @@ test("each system installs for one user and starts it at login", () => {
   const uninstall = linux.find((entry) => entry.file.endsWith("/uninstall"));
   assert.match(text(uninstall), /it'\\''s \$1/);
 });
+
+test(
+  "the uninstall script runs a whole version, and says so when there is none",
+  { skip: process.platform === "win32" && "Windows uninstalls from Settings" },
+  (t) => {
+    const root = path.join(tempRoot(t), "it's $1 100%");
+    const { node, versions } = installPaths(root);
+    // Each says where it is and what it was asked, and removes nothing.
+    for (const name of ["0.9.0.old", "1.0.0.partial", "1.0.0"]) {
+      const folder = path.join(versions, name, "src", "installed");
+      mkdirSync(folder, { recursive: true });
+      writeFileSync(
+        path.join(folder, "install.ts"),
+        "console.log(JSON.stringify(process.argv.slice(1)));",
+      );
+    }
+    symlinkSync(process.execPath, node);
+    const script = systemEntries(root).find((entry) => entry.file === path.join(root, "uninstall"));
+    assert.ok(script);
+    writeFileSync(script.file, text(script), { mode: 0o755 });
+    const uninstall = () => spawnSync(script.file, { encoding: "utf8", timeout: SLOW_START_MS });
+
+    const whole = uninstall();
+    assert.equal(whole.status, 0, whole.stderr);
+    assert.deepEqual(JSON.parse(whole.stdout), [
+      path.join(versions, "1.0.0", "src", "installed", "install.ts"),
+      "uninstall",
+      "--root",
+      root,
+    ]);
+
+    const refused = () => {
+      const { status, stdout, stderr } = uninstall();
+      assert.equal(status, 1);
+      assert.equal(stdout, "");
+      assert.match(stderr, /^No complete version of Model Switchboard/);
+      assert.ok(stderr.includes(versions), stderr);
+    };
+    rmSync(path.join(versions, "1.0.0"), { recursive: true });
+    refused();
+    for (const name of readdirSync(versions))
+      rmSync(path.join(versions, name), { recursive: true });
+    refused();
+  },
+);
 
 test("an installed copy uses the PATH a new terminal gets, then its own Node last", async () => {
   const posix = await userPath({
