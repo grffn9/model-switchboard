@@ -1869,6 +1869,75 @@ test("a refresh that fails keeps the open session and your draft, and a later on
   assert.equal(page.posted("/api/sessions/s1/messages").length, 1);
 });
 
+/** A page whose two background refreshes, the session list and the usage panel, can each fail. */
+async function openUnsteadyPage(t: TestContext, session: Session) {
+  const failing: { sessions?: string; status?: string; send?: string } = {};
+  const answer = (error: string | undefined, body: unknown) => {
+    if (error) throw new TypeError(error);
+    return body;
+  };
+  const page = await openDashboard(t, {
+    status,
+    sessions: [session],
+    hash: "s1",
+    routes: {
+      "GET /api/sessions": () => answer(failing.sessions, { sessions: [session] }),
+      "GET /api/status": () => answer(failing.status, status),
+      "POST /api/sessions/s1/messages": () => answer(failing.send, { ok: true }),
+    },
+  });
+  const after = async (ms: number) => {
+    mock.timers.tick(ms);
+    await page.settled();
+    return page.get("#composer-status").textContent;
+  };
+  return { page, failing, after };
+}
+
+test("a failed background refresh's error goes away once that refresh works", async (t) => {
+  const { failing, after } = await openUnsteadyPage(t, makeSession());
+  failing.sessions = "Failed to fetch";
+  assert.equal(await after(3_000), "Failed to fetch");
+  delete failing.sessions;
+  assert.equal(await after(1_000), "");
+
+  // The session list's refreshes work meanwhile, which says nothing about the usage panel's.
+  failing.status = "Usage is unreadable";
+  assert.equal(await after(6_000), "Usage is unreadable");
+  assert.equal(await after(3_000), "Usage is unreadable");
+  delete failing.status;
+  assert.equal(await after(7_000), "");
+});
+
+test("a refresh that works again leaves a failed prompt's error, even one in the same words", async (t) => {
+  const { page, failing, after } = await openUnsteadyPage(t, makeSession());
+  failing.sessions = "Failed to fetch";
+  failing.send = "Failed to fetch";
+  assert.equal(await after(3_000), "Failed to fetch");
+  promptBox(page).value = "Now reverse it";
+  page.get("#send").click();
+  await page.settled();
+  assert.equal(await after(1_000), "Failed to fetch", "the refresh fails again after the prompt");
+  delete failing.sessions;
+  assert.equal(await after(1_000), "Failed to fetch");
+
+  failing.send = "Disk is full";
+  page.get("#send").click();
+  await page.settled();
+  assert.equal(await after(3_000), "Disk is full");
+});
+
+test("a read-only session says why again once a failed refresh's error goes away", async (t) => {
+  const held = "Autopilot is building this.";
+  const session = Object.assign(makeSession(), { held });
+  const { failing, after } = await openUnsteadyPage(t, session);
+  assert.equal(await after(0), held);
+  failing.sessions = "Failed to fetch";
+  assert.equal(await after(3_000), "Failed to fetch");
+  delete failing.sessions;
+  assert.equal(await after(1_000), held);
+});
+
 test("a session you just started stays open when its first load fails, and recovers", async (t) => {
   const session = makeSession();
   const sessions: Session[] = [];
