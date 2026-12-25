@@ -153,6 +153,18 @@ test("an added model doesn't take on another model's long-context or cache price
   assert.equal(added.cacheWritePrice, undefined);
 });
 
+test("an added model doesn't take on another model's benchmark", () => {
+  const { backends } = applyModelLists(
+    [makeBackend({ id: "s", account: "sub", adapter: "agy", benchmarkModel: "other-model" })],
+    new Map([["sub", makeAccount("sub")]]),
+    () => [{ id: "new", label: "New", efforts: [], chat: true }],
+    canList,
+  );
+  const added = backends.find((backend) => backend.id === "sub/new");
+  assert.ok(added);
+  assert.equal(added.benchmarkModel, undefined);
+});
+
 async function engineWithList(models: ListedModel[]) {
   const config = makeConfig(agyBackends(), [makeAccount("agy")]);
   const { adapters, calls } = scriptedAdapters({
