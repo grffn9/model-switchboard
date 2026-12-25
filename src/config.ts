@@ -134,9 +134,9 @@ function routed(backend: Backend, extras: Raw): RoutedBackend {
     ...backend,
     trust,
     skills: parseSkills(extras.skills, `${where}.skills`),
-    speed: Number(extras.speed ?? 5),
-    bias: Number(extras.bias ?? 0),
-    requestWeight: Number(extras.requestWeight ?? 1),
+    speed: amount(extras.speed, `${where}.speed`, 5, 0, 10),
+    bias: amount(extras.bias, `${where}.bias`, 0),
+    requestWeight: amount(extras.requestWeight, `${where}.requestWeight`, 1, 0),
     ...(extras.cachedInputPrice !== undefined && {
       cachedInputPrice: parseRate(extras.cachedInputPrice, `${where}.cachedInputPrice`),
     }),
@@ -256,9 +256,15 @@ function parseWithoutGit(source: string, env: Env, base: string): Config {
   return {
     router: {
       decisionBackends,
-      decisionTimeoutMs: Number(router.decisionTimeoutMs ?? 30_000),
-      reserve: Number(router.reserve ?? 0.05),
-      maxFallbacks: Number(router.maxFallbacks ?? 3),
+      decisionTimeoutMs: count(
+        numeric(router.decisionTimeoutMs),
+        "router.decisionTimeoutMs",
+        30_000,
+        1,
+        MAX_TIMER_MS,
+      ),
+      reserve: amount(router.reserve, "router.reserve", 0.05, 0, 1),
+      maxFallbacks: count(numeric(router.maxFallbacks), "router.maxFallbacks", 3, 0),
     },
     accounts,
     creditAccounts: parseCreditAccounts(root, accounts),
@@ -284,12 +290,52 @@ function parseWorkspaces(value: unknown, base: string): WorkspacesConfig {
   return { roots: roots.map((root) => resolveRoot(text(root, "workspaces.roots[]"), base)) };
 }
 
+/** The longest a timer can wait. Node fires one set for longer after 1 ms. */
+const MAX_TIMER_MS = 2 ** 31 - 1;
+
+/**
+ * A number, quoted or not, or undefined when the config leaves it out or blank. Anything else is
+ * NaN, since Number() alone reads true as 1 and "" as 0.
+ */
+function numeric(value: unknown): number | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value === "string" && value.trim()) return Number(value);
+  return typeof value === "number" ? value : NaN;
+}
+
+/** The range an error message asks for. */
+function range(min: number, max: number): string {
+  if (max !== Infinity) return ` from ${min} to ${max}`;
+  return min === -Infinity ? "" : ` of ${min} or more`;
+}
+
+/** A finite number from `min` to `max`, or `fallback` when the config leaves it out or blank. */
+function amount(
+  value: unknown,
+  where: string,
+  fallback: number,
+  min = -Infinity,
+  max = Infinity,
+): number {
+  const number = numeric(value) ?? fallback;
+  if (!Number.isFinite(number) || number < min || number > max) {
+    throw new ConfigError(`${where} must be a number${range(min, max)}`);
+  }
+  return number;
+}
+
 /** A whole number from `min` to `max`, or `fallback` when the config leaves it out. */
-function count(value: unknown, where: string, fallback: number, min: number, max: number): number {
+function count(
+  value: unknown,
+  where: string,
+  fallback: number,
+  min: number,
+  max = Infinity,
+): number {
   if (value === undefined) return fallback;
   const number = Number(value);
   if (!Number.isInteger(number) || number < min || number > max) {
-    throw new ConfigError(`${where} must be a whole number from ${min} to ${max}`);
+    throw new ConfigError(`${where} must be a whole number${range(min, max)}`);
   }
   return number;
 }
