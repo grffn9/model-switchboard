@@ -5,6 +5,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  renameSync,
   rmSync,
   statSync,
   writeFileSync,
@@ -94,7 +95,7 @@ interface GitHubOptions {
   /** What `git diff --numstat` returns: the changed files with their lines. */
   numstat?: string;
   nameStatus?: string;
-  /** What each `git diff --name-status` returns in turn, before falling back to nameStatus. */
+  /** What each `git diff -z --name-status` returns in turn, before falling back to nameStatus. */
   nameStatuses?: string[];
   /** What each `git status --porcelain` returns in turn; clean once they run out. */
   statuses?: string[];
@@ -1168,7 +1169,7 @@ test("changes the agent left uncommitted are committed before the checks", async
 
 test("the PR lists existing tests the build changed or deleted", async () => {
   const { github, run } = setup({
-    github: { nameStatus: "M\ttest/theme.test.ts\nA\ttest/new.test.ts\nD\tsrc/old.ts\n" },
+    github: { nameStatus: "M\0test/theme.test.ts\0A\0test/new.test.ts\0D\0src/old.ts\0" },
   });
   await run();
   assert.match(
@@ -1485,14 +1486,35 @@ test("only existing test files count as changed tests", () => {
   assert.deepEqual(
     testFileChanges(
       [
-        "M\ttest/a.test.ts",
-        "A\ttest/new.test.ts",
-        "D\tsrc/__tests__/b.js",
-        "R087\ttests/old_test.py\ttests/new_test.py",
-        "M\tsrc/latest.ts",
-      ].join("\n"),
+        "M\0test/a.test.ts",
+        "A\0test/new.test.ts",
+        "D\0src/__tests__/b.js",
+        "R087\0tests/old_test.py\0tests/new_test.py",
+        "M\0src/latest.ts",
+      ]
+        .map((change) => `${change}\0`)
+        .join(""),
     ),
     ["M test/a.test.ts", "D src/__tests__/b.js", "R tests/old_test.py → tests/new_test.py"],
+  );
+});
+
+test("a changed test's name can't break out of its line in the PR body", () => {
+  const body = prBody({
+    issue: 12,
+    description: "Closes #12",
+    goal: GOAL,
+    checks: [],
+    review: null,
+    testChanges: testFileChanges("M\0test/`a`.test.ts\0D\0test/b\n# c.test.ts\0"),
+    models: [],
+    rounds: 1,
+    fixRounds: 2,
+    failure: null,
+  });
+  assert.ok(
+    body.endsWith("- `` M test/`a`.test.ts ``\n- `D test/b%0A# c.test.ts`"),
+    body.slice(-120),
   );
 });
 
@@ -2189,7 +2211,7 @@ test("a build that changes a locked path is sent back to restore it, then opens 
   const { github, agentCalls, checked, run } = setup({
     repo: { locked: ["acceptance/"] },
     builder: inTurn(["First try.", "Closes #12\n\nRestored the acceptance test."]),
-    github: { nameStatuses: ["M\tacceptance/theme.test.ts\nM\tsrc/theme.ts\n", ""] },
+    github: { nameStatuses: ["M\0acceptance/theme.test.ts\0M\0src/theme.ts\0", ""] },
   });
   const build = await run();
   assert.equal(build.state, "pr-open");
@@ -2203,7 +2225,7 @@ test("a build that changes a locked path is sent back to restore it, then opens 
 });
 
 test("a build still changing a locked path when the rounds run out hands the goal back", async () => {
-  const touched = "A\tacceptance/new.test.ts\n";
+  const touched = "A\0acceptance/new.test.ts\0";
   const { github, checked, run } = setup({
     repo: { locked: ["acceptance/"] },
     github: { nameStatuses: [touched, touched, touched] },
@@ -3042,12 +3064,14 @@ test("with polling off, a restart still hands back builds it cut short", async (
 
 test("locked paths match files and folders, renames on either side", () => {
   const diff = [
-    "M\tacceptance/a.test.ts",
-    "R090\tsrc/x.ts\tacceptance/x.ts",
-    "D\tLOCK.md",
-    "M\tacceptance-notes.md",
-    "M\tsrc/y.ts",
-  ].join("\n");
+    "M\0acceptance/a.test.ts",
+    "R090\0src/x.ts\0acceptance/x.ts",
+    "D\0LOCK.md",
+    "M\0acceptance-notes.md",
+    "M\0src/y.ts",
+  ]
+    .map((change) => `${change}\0`)
+    .join("");
   assert.deepEqual(lockedChanges(diff, ["acceptance/", "./LOCK.md"]), [
     "acceptance/a.test.ts",
     "acceptance/x.ts",
@@ -3421,6 +3445,42 @@ test("commits added to a carried-on pull request that conflict go to the agent, 
   assert.doesNotMatch(prompt, /behind main/);
   assert.equal(pushed("theme.txt"), "both\n");
   keptYours(yours);
+});
+
+test("the PR lists existing tests with non-ASCII names that the build changed, deleted or renamed", async () => {
+  const { github, git, repo, run } = onRealGit({}, (_turn, worktree) => {
+    writes(worktree, "test/café.test.ts", "changed\n");
+    rmSync(path.join(worktree, "test/日本語.test.ts"));
+    renameSync(
+      path.join(worktree, "test/naïve.test.ts"),
+      path.join(worktree, "test/señal 🎉.test.ts"),
+    );
+    writes(worktree, "test/größe.test.ts", "added\n");
+  });
+  // Git's defaults, whatever your own settings are.
+  git(repo, "config", "core.quotePath", "true");
+  git(repo, "config", "diff.renames", "true");
+  mkdirSync(path.join(repo, "test"));
+  writes(repo, "test/café.test.ts", "one\n");
+  writes(repo, "test/日本語.test.ts", "two\n");
+  writes(repo, "test/naïve.test.ts", "a longer test,\nkept as it is\nunder a new name\n");
+  git(repo, "add", "--all");
+  git(repo, "commit", "--quiet", "-m", "Add tests");
+  git(repo, "push", "--quiet", "origin", "main");
+  const build = await run();
+  assert.equal(build.state, "merged", build.note);
+  // macOS may give an accented letter back as a letter and a mark, so both sides use one form.
+  const listed = (github.prs[0]?.body ?? "")
+    .normalize("NFC")
+    .split("### Existing tests changed")[1];
+  assert.deepEqual(
+    listed?.split("\n").filter(Boolean).sort(),
+    [
+      "- `D test/日本語.test.ts`",
+      "- `M test/café.test.ts`",
+      "- `R test/naïve.test.ts → test/señal 🎉.test.ts`",
+    ].map((line) => line.normalize("NFC")),
+  );
 });
 
 /** Has `act` happen once, the first time autopilot waits, as it does for Copilot's review. */
