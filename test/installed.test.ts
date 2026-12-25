@@ -27,7 +27,7 @@ import path from "node:path";
 import { test } from "node:test";
 import type { TestContext } from "node:test";
 import { pathToFileURL } from "node:url";
-import { defaultRoot, placeFiles, systemEntries } from "../src/installed/install.ts";
+import { defaultRoot, install, placeFiles, systemEntries } from "../src/installed/install.ts";
 import { takeInstallRoot } from "../src/installed/root.ts";
 import {
   installPaths,
@@ -1041,6 +1041,74 @@ test("an update waiting for a lock ends when the dashboard stops", windowsLocks,
   assert.equal(lock.tries(), 2);
   assert.equal(it.restarts(), 0);
   assert.deepEqual(it.log, []);
+});
+
+/** Version 1.0.0 in `root`, and a 2.0.0 to install that has no Node, so placing it fails. */
+function failingReinstall(t: TestContext) {
+  const root = tempRoot(t);
+  addVersion(root, "1.0.0", answers("http://localhost:6"));
+  writeCurrent(installPaths(root).current, current("1.0.0"));
+  const source = tempRoot(t);
+  writeFileSync(path.join(source, "package.json"), JSON.stringify({ version: "2.0.0" }));
+  const starts: string[] = [];
+  const start = (at: string) => {
+    starts.push(at);
+    supervise(at);
+  };
+  // No entries, which would be this computer's real ones on macOS and Linux.
+  return { root, starts, options: { source, entries: [], start } };
+}
+
+test("a reinstall that fails starts the version that was running again", async (t) => {
+  const { root, starts, options } = failingReinstall(t);
+  const before = supervise(root);
+  assert.equal(await whenReady(root, SLOW_START_MS), "http://localhost:6");
+  await assert.rejects(install(root, options), { code: "ENOENT", syscall: "copyfile" });
+  await before;
+  assert.deepEqual(starts, [root]);
+  assert.equal(await whenReady(root, SLOW_START_MS), "http://localhost:6");
+  assert.equal(readCurrent(installPaths(root).current)?.version, "1.0.0");
+});
+
+test("a reinstall that fails reports why, also when the old version can't be started", async (t) => {
+  const { root, options } = failingReinstall(t);
+  supervise(root);
+  assert.equal(await whenReady(root, SLOW_START_MS), "http://localhost:6");
+  let tried = false;
+  const start = () => {
+    tried = true;
+    throw new Error("can't start");
+  };
+  await assert.rejects(install(root, { ...options, start }), { code: "ENOENT" });
+  assert.equal(tried, true);
+});
+
+test("a reinstall that fails after its files are placed starts what is there again", async (t) => {
+  const { root, starts, options } = failingReinstall(t);
+  const done = supervise(root);
+  assert.equal(await whenReady(root, SLOW_START_MS), "http://localhost:6");
+  const source = unpacked(tempRoot(t));
+  // A folder can't be made inside a file.
+  const entries = [{ file: path.join(source, "package.json", "entry"), content: "" }];
+  const start = (at: string) => void starts.push(at);
+  await assert.rejects(install(root, { ...options, source, entries, start }), { syscall: "mkdir" });
+  await done;
+  assert.deepEqual(starts, [root]);
+  assert.equal(readCurrent(installPaths(root).current)?.version, "1.2.3");
+});
+
+test("a reinstall that fails with --no-open leaves the start to Windows Setup", async (t) => {
+  const { root, starts, options } = failingReinstall(t);
+  supervise(root);
+  assert.equal(await whenReady(root, SLOW_START_MS), "http://localhost:6");
+  await assert.rejects(install(root, { ...options, open: false }), { code: "ENOENT" });
+  assert.deepEqual(starts, []);
+});
+
+test("a reinstall that fails doesn't start a version that wasn't running", async (t) => {
+  const { root, starts, options } = failingReinstall(t);
+  await assert.rejects(install(root, options), { code: "ENOENT" });
+  assert.deepEqual(starts, []);
 });
 
 test("what Setup unpacked in place stays there, also through a link to another drive", (t) => {
