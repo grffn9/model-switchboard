@@ -58,6 +58,8 @@ export class EnvFile {
   readonly file: string;
   private readonly env: Env;
   private readonly example?: string;
+  /** The last read problem logged, so one that lasts isn't logged on every look. */
+  private logged = "";
 
   constructor(file: string, env: Env = process.env, example?: string) {
     this.file = file;
@@ -65,18 +67,32 @@ export class EnvFile {
     this.example = example;
   }
 
+  /** The file's text, or null when there is no file. Any other problem is thrown. */
   private read(): string | null {
     try {
       return readFileSync(this.file, "utf8");
-    } catch {
-      return null;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+      const reason = error instanceof Error ? error.message : String(error);
+      throw new Error(`Couldn't read ${this.file}: ${reason}`);
     }
   }
 
-  /** Values in the file itself, as Node parses it. */
+  /**
+   * Values in the file itself, as Node parses it. A file that can't be read is logged and gives
+   * none, so setup still opens.
+   */
   values(): Env {
-    const source = this.read();
-    return source === null ? {} : { ...parseEnv(source) };
+    try {
+      const source = this.read();
+      this.logged = "";
+      return source === null ? {} : { ...parseEnv(source) };
+    } catch (error) {
+      const problem = error instanceof Error ? error.message : String(error);
+      if (problem !== this.logged) console.error(problem);
+      this.logged = problem;
+      return {};
+    }
   }
 
   /**
@@ -88,7 +104,10 @@ export class EnvFile {
     return this.env[name]?.trim() ? "environment" : null;
   }
 
-  /** Saves a value, or clears it when empty. Leading and trailing spaces are dropped. */
+  /**
+   * Saves a value, or clears it when empty. Leading and trailing spaces are dropped. Throws, with
+   * nothing changed, when the file is there but can't be read.
+   */
   set(name: string, rawValue: string): void {
     const value = rawValue.trim();
     let source = this.read();
