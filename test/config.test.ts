@@ -1120,6 +1120,80 @@ backends:
   }
 });
 
+/** A config with one router field or one backend field set, or neither. */
+function routerNumbers(field = "", value = ""): string {
+  const inRouter = ["decisionTimeoutMs", "reserve", "maxFallbacks"].includes(field);
+  const entry = `${field}: ${value}`;
+  return `
+router: { ${inRouter ? entry : ""} }
+accounts: { a: { label: A } }
+backends:
+  - { id: b, account: a, adapter: agy, model: m, skills: { chat: 5 }${field && !inRouter ? `, ${entry}` : ""} }
+`;
+}
+
+/** The six numbers the router reads from a config. */
+function readRouterNumbers(source: string): Record<string, number | undefined> {
+  const { router, backends } = parseConfig(source, {});
+  const { decisionTimeoutMs, reserve, maxFallbacks } = router;
+  const { speed, bias, requestWeight } = backends[0] ?? {};
+  return { speed, bias, requestWeight, decisionTimeoutMs, reserve, maxFallbacks };
+}
+
+const ROUTER_DEFAULTS = {
+  speed: 5,
+  bias: 0,
+  requestWeight: 1,
+  decisionTimeoutMs: 30_000,
+  reserve: 0.05,
+  maxFallbacks: 3,
+};
+
+test("router numbers that aren't numbers or are out of range are rejected", () => {
+  for (const [field, message, outOfRange] of [
+    ["speed", "backend b.speed must be a number from 0 to 10", ["-1", "10.5"]],
+    ["bias", "backend b.bias must be a number", ["-.inf"]],
+    ["requestWeight", "backend b.requestWeight must be a number of 0 or more", ["-1"]],
+    [
+      "decisionTimeoutMs",
+      "router.decisionTimeoutMs must be a whole number from 1 to 2147483647",
+      ["30s", "0", "1.5", "2147483648"],
+    ],
+    ["reserve", "router.reserve must be a number from 0 to 1", ["5%", "-0.1", "5"]],
+    ["maxFallbacks", "router.maxFallbacks must be a whole number of 0 or more", ["-1", "1.5"]],
+  ] as const) {
+    for (const bad of ["three", ".nan", ".inf", "true", '""', "[]", ...outOfRange]) {
+      assert.throws(
+        () => parseConfig(routerNumbers(field, bad), {}),
+        (error) => error instanceof ConfigError && error.message === `Invalid config: ${message}`,
+        `${field}: ${bad}`,
+      );
+    }
+  }
+});
+
+test("router numbers may be quoted, at the edge of their range, or left out", () => {
+  assert.deepEqual(readRouterNumbers(routerNumbers()), ROUTER_DEFAULTS);
+  for (const [field, good] of [
+    ["speed", ["0", "10", '"7.5"']],
+    ["bias", ["-0.04", "12", '"-0.04"']],
+    ["requestWeight", ["0", "7.5", '"0.33"']],
+    ["decisionTimeoutMs", ["1", "2147483647", '"30000"']],
+    ["reserve", ["0", "1", '"0.05"']],
+    ["maxFallbacks", ["0", "50", '"2"']],
+  ] as const) {
+    for (const value of good) {
+      assert.deepEqual(
+        readRouterNumbers(routerNumbers(field, value)),
+        { ...ROUTER_DEFAULTS, [field]: Number(value.replaceAll('"', "")) },
+        `${field}: ${value}`,
+      );
+    }
+    // A field with nothing after the colon has always meant its default.
+    assert.deepEqual(readRouterNumbers(routerNumbers(field, "null")), ROUTER_DEFAULTS, field);
+  }
+});
+
 test("autoMerge is refused for a worktree of Model Switchboard's own repo too", async () => {
   const base = realpathSync(mkdtempSync(path.join(os.tmpdir(), "own-repo-")));
   const main = path.join(base, "model-switchboard");
