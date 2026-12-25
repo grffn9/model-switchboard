@@ -15,11 +15,13 @@ import os from "node:os";
 import path from "node:path";
 import { isLocked, renameOnceFree } from "./rename.ts";
 import {
+  connect,
   installPaths,
   LAUNCH_AGENT,
   launchAgentFile,
   nodeName,
   open,
+  startInBackground,
   stop,
   writeCurrent,
 } from "./supervisor.ts";
@@ -251,19 +253,45 @@ export function placeFiles(root: string, source: string = SOURCE): string {
   return version;
 }
 
-export async function install(root: string, options: { open?: boolean } = {}): Promise<boolean> {
+interface InstallOptions {
+  /** Whether to open the dashboard afterwards. False leaves every start to the caller. */
+  open?: boolean;
+  /** The copy to install, the files to add outside `root`, and how to start it, for the tests. */
+  source?: string;
+  entries?: Entry[];
+  start?: (root: string) => void;
+}
+
+export async function install(root: string, options: InstallOptions = {}): Promise<boolean> {
+  const { source = SOURCE, entries = systemEntries(root), start = startInBackground } = options;
+  const wasRunning = await connect(installPaths(root));
   if (!(await stop(root))) {
     console.error(`${NAME} is still running. Restart your computer and install again.`);
     return false;
   }
-  const version = placeFiles(root);
-  for (const { file, content, executable } of systemEntries(root)) {
-    mkdirSync(path.dirname(file), { recursive: true });
-    if (typeof content === "string") {
-      writeFileSync(file, content, { mode: executable ? 0o755 : 0o644 });
-    } else {
-      replaceProgram(content.program, file);
+  let version: string;
+  try {
+    version = placeFiles(root, source);
+    for (const { file, content, executable } of entries) {
+      mkdirSync(path.dirname(file), { recursive: true });
+      if (typeof content === "string") {
+        writeFileSync(file, content, { mode: executable ? 0o755 : 0o644 });
+      } else {
+        replaceProgram(content.program, file);
+      }
     }
+  } catch (error) {
+    // It was stopped above, and would otherwise stay so until the next login. Windows Setup passes
+    // --no-open and starts it itself.
+    if (wasRunning && options.open !== false) {
+      console.error(`${NAME} couldn't be installed. Starting the version that is there again.`);
+      try {
+        start(root);
+      } catch {
+        // The first error says more.
+      }
+    }
+    throw error;
   }
   console.log(`Installed ${NAME} ${version} in ${root}`);
   if (options.open === false) return true;

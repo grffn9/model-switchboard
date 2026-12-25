@@ -415,7 +415,8 @@ function inode(file: string): number | null {
     : (statSync(file, { throwIfNoEntry: false })?.ino ?? null);
 }
 
-async function connect(paths: Paths): Promise<boolean> {
+/** Whether a supervisor is running and answers. */
+export async function connect(paths: Paths): Promise<boolean> {
   return new Promise((resolve) => {
     const socket = net.connect(paths.control);
     socket.once("connect", () => {
