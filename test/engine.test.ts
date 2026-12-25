@@ -488,6 +488,97 @@ test("on a per-model account, a limit pauses only the model that hit it, until i
   assert.equal((await engine.route(ask("Fix this bug"))).backend, "flash");
 });
 
+/** One backend whose calls fail in turn. Each call waits until its `release` is called. */
+function overlappingFailures(failures: BackendError[], limitScope: "account" | "model") {
+  const account = makeAccount("a", { limitScope });
+  const release: (() => void)[] = [];
+  const gates = failures.map(() => new Promise<void>((resolve) => release.push(resolve)));
+  let call = 0;
+  const made = setup(makeConfig([makeBackend({ id: "best", account: "a" })], [account]), {
+    // eslint-disable-next-line require-yield
+    best: async function* () {
+      const index = call++;
+      await gates[index];
+      throw failures[index]!;
+    },
+  });
+  const runs = failures.map(() => collect(made.engine, ask("Fix this bug")));
+  const fail = async (index: number) => {
+    release[index]!();
+    await runs[index];
+  };
+  return { ...made, account, fail };
+}
+
+const HOUR = 3_600_000;
+
+test("a failure leaves your own longer pause as it is", async () => {
+  for (const failure of [
+    new BackendError("rate_limit", "slow down"),
+    new BackendError("auth", "key rejected"),
+  ]) {
+    const { engine, ledger, account, fail } = overlappingFailures([failure], "account");
+    // Let the run reach the backend before the account is paused.
+    await new Promise((resolve) => setImmediate(resolve));
+    engine.setCooldown("a", 24 * 60);
+    await fail(0);
+    const paused = ledger.headroom(account, NOW);
+    assert.equal(paused.cooldownUntil, NOW + 24 * HOUR, failure.kind);
+    assert.equal(paused.cooldownReason, "Paused by you", failure.kind);
+  }
+});
+
+test("overlapping failures keep the pause that ends last, and your own replaces it", async () => {
+  const { engine, ledger, account, fail } = overlappingFailures(
+    [
+      new BackendError("auth", "key rejected"),
+      new BackendError("rate_limit", "used up", 5 * HOUR),
+      new BackendError("rate_limit", "slow down"),
+    ],
+    "account",
+  );
+  await new Promise((resolve) => setImmediate(resolve));
+  await fail(0);
+  assert.equal(ledger.headroom(account, NOW).cooldownUntil, NOW + HOUR);
+  await fail(1);
+  assert.equal(ledger.headroom(account, NOW).cooldownUntil, NOW + 5 * HOUR);
+  assert.equal(ledger.headroom(account, NOW).cooldownReason, "Provider limit reached");
+  await fail(2);
+  assert.equal(ledger.headroom(account, NOW).cooldownUntil, NOW + 5 * HOUR);
+
+  engine.setCooldown("a", 5);
+  const paused = ledger.headroom(account, NOW);
+  assert.equal(paused.cooldownUntil, NOW + 5 * 60_000);
+  assert.equal(paused.cooldownReason, "Paused by you");
+});
+
+test("on a per-model account, a later failure doesn't shorten the model's pause", async () => {
+  for (const message of [
+    "slow down",
+    "You've hit your usage limit for best. Switch to another model now.",
+  ]) {
+    const { ledger, account, fail } = overlappingFailures(
+      [
+        new BackendError("rate_limit", "used up", 5 * HOUR),
+        new BackendError("rate_limit", message),
+        new BackendError("rate_limit", "used up", 6 * HOUR),
+      ],
+      "model",
+    );
+    await new Promise((resolve) => setImmediate(resolve));
+    await fail(0);
+    await fail(1);
+    assert.deepEqual(
+      ledger.modelCooldown("best", NOW),
+      { until: NOW + 5 * HOUR, reason: "Provider limit reached" },
+      message,
+    );
+    await fail(2);
+    assert.equal(ledger.modelCooldown("best", NOW)?.until, NOW + 6 * HOUR, message);
+    assert.equal(ledger.headroom(account, NOW).cooldownUntil, null, message);
+  }
+});
+
 test("resuming one paused model leaves the account's other pauses alone", async () => {
   const accounts = [makeAccount("agy", { limitScope: "model" })];
   const backends = [
