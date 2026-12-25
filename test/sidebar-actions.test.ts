@@ -352,10 +352,15 @@ test("a running session can't be ticked or deleted", async (t) => {
 /** Opens the title field on session s2 with F2, and types a new title into it. */
 async function renameSecond(t: Parameters<typeof openDashboard>[0]) {
   const sessions = threeSessions();
+  const list = { down: false };
   const page = await openDashboard(t, {
     status,
     sessions,
     routes: {
+      "GET /api/sessions": () => {
+        if (list.down) throw new TypeError("Failed to fetch");
+        return { sessions };
+      },
       "POST /api/sessions/s2/rename": (body) => {
         const [, second] = sessions;
         assert.ok(second);
@@ -371,7 +376,7 @@ async function renameSecond(t: Parameters<typeof openDashboard>[0]) {
   assert.equal(input.value, "Plan a trip");
   assertFocused(page, input, "focus is in the field");
   input.value = "  Plan   a  holiday ";
-  return { page, input };
+  return { page, input, list };
 }
 
 test("renaming saves the new title on Enter", async (t) => {
@@ -403,6 +408,25 @@ test("Escape cancels a rename, and leaves the title as it was", async (t) => {
   assert.equal(page.all("#session-list input.session-rename").length, 0);
   assertFocused(page, row(page, "s2"), "focus is back on the row");
 });
+
+for (const key of ["Enter", "Escape"]) {
+  test(`the row comes back after ${key} in a rename, even when the list can't be refreshed`, async (t) => {
+    const { page, input, list } = await renameSecond(t);
+    list.down = true;
+    page.press(input, key);
+    await page.settled();
+    assert.equal(page.all("#session-list input.session-rename").length, 0);
+    assert.equal(row(page, "s2").hidden, false);
+    assertFocused(page, row(page, "s2"), "focus is back on the row");
+    assert.equal(page.get("#composer-status").textContent, "Failed to fetch");
+
+    list.down = false;
+    mock.timers.tick(3_000);
+    await page.settled();
+    const title = key === "Enter" ? "Plan a holiday" : "Plan a trip";
+    assert.deepEqual(titles(page), ["Sort a list", title, "Fix the build"]);
+  });
+}
 
 test("Archive and Restore in the right-click menu post to the session it was opened on", async (t) => {
   const sessions = threeSessions();

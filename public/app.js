@@ -930,10 +930,36 @@ function renderOverride() {
   container.append(form);
 }
 
+/** The background refresh whose error the status line shows, and that error, or null. */
+let refreshError = null;
+
 function showStatusError(error) {
+  refreshError = null;
   const status = $("composer-status");
   // A poll that keeps failing the same way isn't read out again each time.
   if (status.textContent !== error.message) status.textContent = error.message;
+}
+
+/**
+ * Shows why a background refresh failed, until `clearRefreshError` hears that it works again.
+ * @param {"status" | "sessions"} source
+ */
+function showRefreshError(source, error) {
+  // The same words from something you did, such as a prompt that wasn't sent, stay when it works.
+  if (!refreshError && $("composer-status").textContent === error.message) return;
+  showStatusError(error);
+  refreshError = { source, message: error.message };
+}
+
+/** Takes back the error of a refresh that works again, unless the line says something else now. */
+function clearRefreshError(source) {
+  if (refreshError?.source !== source) return;
+  const shown = $("composer-status").textContent === refreshError.message;
+  refreshError = null;
+  if (!shown) return;
+  $("composer-status").textContent = "";
+  // The error may have covered why the open session is read-only.
+  renderHold();
 }
 
 function autopilotButton(text, label, focus, onClick) {
@@ -1199,8 +1225,9 @@ async function refresh() {
     renderMcp(status);
     renderBackends(status);
     renderRecent(status);
+    clearRefreshError("status");
   } catch (error) {
-    showStatusError(error);
+    showRefreshError("status", error);
   }
 }
 
@@ -1923,7 +1950,8 @@ function startRename(session) {
       }
     }
     renamingId = null;
-    await refreshSessions();
+    // Without a new list, redraw the one there is, to put the row back in place of the field.
+    if (!(await refreshSessions())) renderSessions();
     if (refocus) sessionElement(session.id)?.querySelector(".session-row")?.focus();
   };
   input.addEventListener("keydown", (event) => {
@@ -2143,9 +2171,10 @@ async function refreshSessions({ onlyIfChanged = false } = {}) {
         reloading = null;
       });
     }
+    clearRefreshError("sessions");
     return true;
   } catch (error) {
-    showStatusError(error);
+    showRefreshError("sessions", error);
     return false;
   }
 }

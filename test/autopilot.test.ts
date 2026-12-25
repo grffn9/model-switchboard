@@ -97,6 +97,8 @@ interface GitHubOptions {
   prState?: string;
   /** Whether GitHub shows the pull request open until autopilot merges it, rather than merged. */
   openUntilMerged?: boolean;
+  /** The open pull requests GitHub lists for the build's branch and base; none unless given. */
+  openPrs?: { url: string; isCrossRepository: boolean }[];
   /** Whether the issues are closed on GitHub. */
   closed?: boolean;
   /** What each `git rev-parse HEAD` returns in turn; SHA once they run out. */
@@ -299,6 +301,7 @@ function fakeGitHub(options: GitHubOptions = {}) {
         comments.push({ issue: Number(args[2]), body: input ?? "" });
         return "";
       }
+      if (first === "pr" && second === "list") return JSON.stringify(options.openPrs ?? []);
       if (first === "pr" && second === "view") {
         const open = options.openUntilMerged && !merged;
         return JSON.stringify({ state: open ? "OPEN" : (options.prState ?? "MERGED") });
@@ -2225,6 +2228,98 @@ test("a repo set to auto-merge merges a met goal's PR itself", async () => {
   // Only after checking the judged commit has the base as it is now.
   assert.equal(github.ran(/^git merge-base --is-ancestor origin\/main c0ffee$/).length, 1);
   assert.deepEqual([...(github.labels.get(12) ?? [])], [LABELS.prOpen.name]);
+});
+
+/** GitHub makes the pull request, but the reply to the call that made it is lost. */
+function losePrReply(
+  deps: AutopilotDeps,
+  github: ReturnType<typeof fakeGitHub>,
+  options: GitHubOptions,
+) {
+  deps.exec = async (file, args, call) => {
+    const out = await github.exec(file, args, call);
+    if (file === "gh" && args[0] === "pr" && args[1] === "create") {
+      options.openPrs = [{ url: out.trim(), isCrossRepository: false }];
+      throw new ExecError("gh pr timed out", "");
+    }
+    return out;
+  };
+}
+
+test("a pull request GitHub made though its reply was lost is found, and the build goes on", async () => {
+  const options: GitHubOptions = {};
+  const { deps, github, agentCalls, run } = setup({ github: options });
+  losePrReply(deps, github, options);
+  const build = await run();
+  assert.equal(build.state, "pr-open");
+  assert.equal(build.prUrl, "https://github.com/me/app/pull/99");
+  assert.equal(agentCalls().length, 1);
+  assert.equal(github.ran(/^gh pr create/).length, 1);
+});
+
+test("a pull request that couldn't be looked for after a lost reply is updated by the next build", async () => {
+  const options: GitHubOptions = {};
+  const { deps, github, run } = setup({ github: options });
+  losePrReply(deps, github, options);
+  const lossy = deps.exec;
+  let created = false;
+  deps.exec = async (file, args, call) => {
+    if (created && file === "gh" && args[1] === "list" && args[0] === "pr") {
+      throw new ExecError("gh pr failed: offline", "");
+    }
+    if (file === "gh" && args[0] === "pr" && args[1] === "create") created = true;
+    return lossy(file, args, call);
+  };
+  const first = await run();
+  assert.equal(first.state, "needs-you");
+  // It says what went wrong first, not that the lookup after it failed too.
+  assert.match(first.note, /gh pr timed out/);
+  assert.equal(first.prUrl, null);
+
+  created = false;
+  options.refs = [`refs/heads/${first.branch}`];
+  github.labels.get(12)?.add(READY);
+  const second = await run();
+  assert.equal(second.state, "pr-open");
+  assert.equal(second.prUrl, "https://github.com/me/app/pull/99");
+  assert.equal(second.branch, first.branch);
+  assert.equal(github.ran(/^gh pr create/).length, 1, "it isn't made twice");
+  const [edit] = github.ran(/^gh pr edit 99 .*--base main/);
+  assert.match(edit?.input ?? "", /Closes #12/);
+  assert.equal(github.ran(/^gh pr ready 99 --repo me\/app$/).length, 1);
+  const [look] = github.ran(/^gh pr list/);
+  const asked = look?.args.join(" ") ?? "";
+  assert.match(asked, /--head switchboard\/12-add-dark-mode /);
+  assert.match(asked, /--base main --state open /);
+});
+
+test("a fork's pull request from a branch of the same name isn't taken for the build's own", async () => {
+  const { github, run } = setup({
+    github: { openPrs: [{ url: "https://github.com/me/app/pull/5", isCrossRepository: true }] },
+  });
+  const build = await run();
+  assert.equal(build.prUrl, "https://github.com/me/app/pull/99");
+  assert.equal(github.ran(/^gh pr create/).length, 1);
+  assert.equal(github.ran(/^gh pr edit/).length, 0);
+});
+
+test("a pull request's address is saved as soon as GitHub gives it", async () => {
+  const file = path.join(tempDir("autopilot-state-"), "autopilot.json");
+  const { deps, github, run } = setup({ file });
+  let saved: Build | undefined;
+  let created = false;
+  deps.exec = async (name, args, call) => {
+    if (created && !saved) {
+      saved = (JSON.parse(readFileSync(file, "utf8")) as { builds: Build[] }).builds[0];
+    }
+    if (name === "gh" && args[0] === "pr" && args[1] === "create") created = true;
+    return github.exec(name, args, call);
+  };
+  const build = await run();
+  assert.equal(saved?.prUrl, "https://github.com/me/app/pull/99");
+  // A restart just then carries on with it rather than starting over.
+  assert.equal(saved?.reuse, "judge");
+  assert.equal(build.reuse, null);
 });
 
 test("a merge that fails leaves the PR open and the issue with you", async () => {

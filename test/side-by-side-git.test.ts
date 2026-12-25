@@ -101,6 +101,19 @@ test("three goals built at once all merge, the two that conflict included", asyn
       prs.push({ branch, issue: Number(branch.match(/\/(\d+)-/)?.[1]), merged: false });
       return `https://github.com/me/trip-planner/pull/${prs.length}\n`;
     }
+    if (first === "pr" && second === "list") {
+      const open = prs.flatMap((pr, index) =>
+        pr.branch === value("--head") && !pr.merged
+          ? [
+              {
+                url: `https://github.com/me/trip-planner/pull/${index + 1}`,
+                isCrossRepository: false,
+              },
+            ]
+          : [],
+      );
+      return JSON.stringify(open);
+    }
     const pr = prs[Number(third) - 1];
     if (first === "pr" && second === "view") {
       return JSON.stringify({ state: pr?.merged ? "MERGED" : "OPEN" });
