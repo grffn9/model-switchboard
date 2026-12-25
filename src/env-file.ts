@@ -74,7 +74,7 @@ export class EnvFile {
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
       const reason = error instanceof Error ? error.message : String(error);
-      throw new Error(`Couldn't read ${this.file}: ${reason}`);
+      throw new Error(`Couldn't read ${this.file}: ${reason}`, { cause: error });
     }
   }
 
