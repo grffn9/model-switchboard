@@ -71,3 +71,32 @@ test("only an option marked exactly ready keeps its action; anything else has no
     assert.deepEqual(second, { label: "Close it", detail: "" });
   }
 });
+
+/** The label a reply with these options ends up recommending, or null when it's rejected. */
+function recommendedLabel(labels: string[], recommended: number): string | null {
+  const advice = parseAdvice(
+    JSON.stringify({
+      decision: "What to do with the old logs",
+      options: labels.map((label) => ({ label, detail: "What follows." })),
+      recommended,
+      why: "They may be needed.",
+    }),
+  );
+  return advice && (advice.options[advice.recommended]?.label ?? "(no such option)");
+}
+
+test("the recommendation stays on the option the model chose when a blank one is dropped", () => {
+  assert.equal(recommendedLabel(["", "Keep", "Delete"], 1), "Keep");
+  assert.equal(recommendedLabel(["", "Keep", "Delete"], 2), "Delete");
+  assert.equal(recommendedLabel(["Keep", " ", "Delete"], 0), "Keep");
+  assert.equal(recommendedLabel(["Keep", " ", "Delete"], 2), "Delete");
+  assert.equal(recommendedLabel(["", "A", "B", "C", "D"], 4), "D", "the last one shown");
+});
+
+test("advice that recommends a blank option, or one that isn't shown, is rejected", () => {
+  assert.equal(recommendedLabel(["", "Keep", "Delete"], 0), null);
+  assert.equal(recommendedLabel(["Keep", " ", "Delete"], 1), null);
+  assert.equal(recommendedLabel(["Keep", "Delete"], 2), null);
+  assert.equal(recommendedLabel(["Keep", "Delete"], -1), null);
+  assert.equal(recommendedLabel(["A", "B", "C", "D", "E"], 4), null, "past the options shown");
+});
