@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -3187,6 +3188,270 @@ test("a carried-on branch takes the base in first, or the agent is told to", asy
   assert.match(conflicted.prompt, /This branch is behind main, and merging it in conflicts\./);
 });
 
+/**
+ * A build on real git, with a bare repo standing in for GitHub, where you push commits to the
+ * build's branch. `agent` does each turn's work in the worktree.
+ */
+function onRealGit(options: Setup, agent: (turn: number, worktree: string) => void) {
+  const branch = "switchboard/12-add-dark-mode";
+  const git = (cwd: string, ...args: string[]) =>
+    execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+  const reply = options.builder ?? inTurn(["Closes #12\n\nAdds a dark theme."]);
+  let turns = 0;
+  const all = setup({
+    repo: { autoMerge: true },
+    ...options,
+    github: { openUntilMerged: true, ...options.github },
+    builder: async function* (...given) {
+      turns += 1;
+      agent(turns, all.autopilot.view().builds[0]?.worktree ?? "");
+      yield* reply(...given);
+    },
+  });
+  const { deps, github, repo } = all;
+  const remote = tempDir("autopilot-remote-");
+  const yours = tempDir("autopilot-yours-");
+  const identify = (cwd: string) => {
+    git(cwd, "config", "user.name", "test");
+    git(cwd, "config", "user.email", "test@example.com");
+    git(cwd, "config", "commit.gpgsign", "false");
+    git(cwd, "config", "core.autocrlf", "false");
+  };
+  git(remote, "init", "--quiet", "--bare", "-b", "main");
+  git(repo, "init", "--quiet", "-b", "main");
+  identify(repo);
+  git(repo, "commit", "--quiet", "--allow-empty", "-m", "Start");
+  git(repo, "remote", "add", "origin", remote);
+  git(repo, "push", "--quiet", "origin", "main");
+  git(yours, "clone", "--quiet", remote, ".");
+  identify(yours);
+  deps.exec = async (file, args, given) => {
+    if (file !== "git") return github.exec(file, args, given);
+    let out: string;
+    try {
+      out = git(given.cwd, ...args);
+    } catch (error) {
+      throw new ExecError(`git ${args[0]} failed: ${String(error)}`, String(error));
+    }
+    // The pretend GitHub is told of a push, since Copilot reviews the last commit pushed.
+    if (args[0] === "push") await github.exec(file, args, given);
+    return out;
+  };
+  /** The files each check ran with. */
+  const checkedWith: string[][] = [];
+  const { runCheck } = deps;
+  deps.runCheck = (command, cwd, signal) => {
+    checkedWith.push(git(cwd, "ls-files").trim().split("\n"));
+    return runCheck(command, cwd, signal);
+  };
+  /** Pushes a commit of yours to the build's branch, as "Update branch" or a fix of yours does. */
+  const youPush = (file: string, text: string) => {
+    git(yours, "fetch", "--quiet", "origin");
+    git(yours, "checkout", "--quiet", "-B", branch, `origin/${branch}`);
+    writeFileSync(path.join(yours, file), text);
+    git(yours, "add", "--all");
+    git(yours, "commit", "--quiet", "-m", `Your ${file}`);
+    git(yours, "push", "--quiet", "origin", branch);
+    return git(yours, "rev-parse", "HEAD").trim();
+  };
+  const again = () => {
+    github.labels.get(12)?.add(READY);
+    clock.now += 60_000;
+    return all.run();
+  };
+  /** Checks your commit is in what was pushed, and that every push was a plain one. */
+  const keptYours = (commit: string) => {
+    git(remote, "merge-base", "--is-ancestor", commit, branch);
+    for (const { args } of github.ran(/^git push/)) {
+      assert.ok(!args.some((arg) => /^(-f|--force.*|\+.*)$/.test(arg)), args.join(" "));
+    }
+  };
+  /** What is on the build's branch on GitHub in a file. */
+  const pushed = (file: string) => git(remote, "show", `${branch}:${file}`);
+  return { ...all, branch, git, checkedWith, youPush, again, keptYours, pushed };
+}
+
+const writes = (worktree: string, file: string, text: string) =>
+  writeFileSync(path.join(worktree, file), text);
+
+test("a carried-on build takes in commits added to its pull request before it's checked and judged", async () => {
+  const { github, run, again, youPush, keptYours, agentCalls, checkedWith } = onRealGit(
+    { reviews: ["I can't tell.", "VERDICT: MET"] },
+    (_turn, worktree) => writes(worktree, "theme.txt", "dark\n"),
+  );
+  assert.equal((await run()).state, "needs-you");
+  const yours = youPush("fix.txt", "yours\n");
+  const build = await again();
+  assert.equal(build.state, "merged", build.note);
+  assert.equal(agentCalls().length, 1, "it only lacked a verdict, so no agent is needed");
+  assert.deepEqual(checkedWith, [["theme.txt"], ["fix.txt", "theme.txt"]]);
+  assert.equal(github.ran(/^gh pr create/).length, 1);
+  keptYours(yours);
+});
+
+test("commits added to a carried-on pull request that conflict go to the agent, which is told the branch", async () => {
+  const all = onRealGit({ reviews: ["I can't tell.", "VERDICT: MET"] }, (turn, worktree) => {
+    if (turn === 1) return writes(worktree, "theme.txt", "dark\n");
+    assert.equal(all.git(worktree, "status", "--porcelain"), "", "the failed merge was undone");
+    assert.throws(() => all.git(worktree, "merge", `origin/${all.branch}`));
+    writes(worktree, "theme.txt", "both\n");
+    all.git(worktree, "commit", "--quiet", "-am", "Merge");
+  });
+  const { branch, run, again, youPush, keptYours, pushed, agentCalls } = all;
+  await run();
+  // The build's local branch has work the pull request lacks, on the line you changed there.
+  const yours = youPush("theme.txt", "yours\n");
+  all.git(all.repo, "checkout", "--quiet", branch);
+  writes(all.repo, "theme.txt", "darker\n");
+  all.git(all.repo, "commit", "--quiet", "-am", "Darker");
+  all.git(all.repo, "checkout", "--quiet", "main");
+  const build = await again();
+  assert.equal(build.state, "merged", build.note);
+  assert.equal(agentCalls().length, 2);
+  const prompt = lastPrompt(agentCalls()[1]!.input);
+  assert.ok(
+    prompt.includes(
+      `Commits were added to ${branch} on GitHub, and merging them in conflicts. Start by merging origin/${branch} and`,
+    ),
+  );
+  assert.doesNotMatch(prompt, /behind main/);
+  assert.equal(pushed("theme.txt"), "both\n");
+  keptYours(yours);
+});
+
+/** Has `act` happen once, the first time autopilot waits, as it does for Copilot's review. */
+function whileItWaits(deps: AutopilotDeps, act: () => void) {
+  const { sleep } = deps;
+  let done = false;
+  deps.sleep = async (...given) => {
+    if (!done) act();
+    done = true;
+    await sleep?.(...given);
+  };
+}
+
+test("commits added while Copilot's review is waited for that conflict go to the agent with its comments", async () => {
+  const comments = [{ path: "theme.txt", line: 1, body: "Too dark." }];
+  const all = onRealGit(withCopilot({ reviewAfter: 2, comments }), (turn, worktree) => {
+    if (turn === 1) return writes(worktree, "theme.txt", "dark\n");
+    assert.throws(() => all.git(worktree, "merge", `origin/${all.branch}`));
+    writes(worktree, "theme.txt", "both\n");
+    all.git(worktree, "commit", "--quiet", "-am", "Merge");
+  });
+  const { deps, git, branch, run, youPush, keptYours, pushed, agentCalls } = all;
+  let yours = "";
+  whileItWaits(deps, () => {
+    yours = youPush("theme.txt", "yours\n");
+    // Work kept on the local branch only, as files left after the checks are.
+    const { worktree } = all.autopilot.view().builds[0] as Build;
+    writes(worktree, "theme.txt", "darker\n");
+    git(worktree, "commit", "--quiet", "-am", "Darker");
+  });
+  const build = await run();
+  assert.equal(build.state, "merged", build.note);
+  const prompt = lastPrompt(agentCalls()[1]!.input);
+  assert.ok(prompt.startsWith(`Commits were added to ${branch} on GitHub while you worked,`));
+  assert.ok(prompt.includes(`Merge origin/${branch}, resolve the conflicts`));
+  assert.match(prompt, /Too dark\./);
+  assert.equal(pushed("theme.txt"), "both\n");
+  keptYours(yours);
+});
+
+/** A pretend GitHub that refuses a push lacking commits you added to the build's branch. */
+function yourCommits(options: Setup) {
+  const branch = "switchboard/12-add-dark-mode";
+  const all = setup({
+    repo: { autoMerge: true },
+    ...options,
+    github: { openUntilMerged: true, ...options.github },
+  });
+  const { deps, github } = all;
+  /** Whether the branch is on GitHub, has commits of yours the build lacks, and they conflict. */
+  const remote = { exists: false, ahead: false, conflicts: false };
+  deps.exec = async (file, args, given) => {
+    const line = `${file} ${args.join(" ")}`;
+    if (line.startsWith("git show-ref") && remote.exists && line.endsWith(`/${branch}`)) return "";
+    if (line.startsWith("git merge-base") && line.includes(`origin/${branch} `) && remote.ahead) {
+      throw new ExecError("git merge-base failed", "");
+    }
+    if (line.startsWith("git push")) {
+      if (remote.ahead) throw new ExecError("git push failed: rejected", "rejected");
+      remote.exists = true;
+    }
+    if (line === `git merge --no-edit origin/${branch}`) {
+      if (remote.conflicts) throw new ExecError("git merge failed: CONFLICT", "CONFLICT");
+      remote.ahead = false;
+    }
+    return github.exec(file, args, given);
+  };
+  const again = () => {
+    github.labels.get(12)?.add(READY);
+    clock.now += 60_000;
+    return all.run();
+  };
+  return { ...all, branch, remote, again };
+}
+
+test("commits added while Copilot finds nothing to fix are checked before the merge", async () => {
+  const { deps, github, remote, branch, run, agentCalls, checked } = yourCommits(
+    withCopilot({ reviewAfter: 2 }),
+  );
+  whileItWaits(deps, () => (remote.ahead = true));
+  const build = await run();
+  assert.equal(build.state, "merged", build.note);
+  assert.equal(github.ran(new RegExp(`^git merge --no-edit origin/${branch}$`)).length, 1);
+  assert.deepEqual(checked, ["npm test", "npm test"]);
+  assert.equal(agentCalls().length, 1);
+  assert.equal(github.ran(/^git push/).length, 2);
+});
+
+test("commits that keep being added hand the build back, naming the branch, with no push", async () => {
+  const { deps, github, remote, branch, run, again, checked } = yourCommits({
+    reviews: ["I can't tell.", "VERDICT: MET"],
+  });
+  await run();
+  const { runCheck } = deps;
+  deps.runCheck = (...given) => {
+    remote.ahead = true;
+    return runCheck(...given);
+  };
+  const build = await again();
+  assert.equal(build.state, "needs-you");
+  assert.equal(build.reuse, "judge");
+  assert.equal(checked.length, 7, "once at first, then six times before it gives up");
+  assert.ok(build.note.startsWith(`Commits kept being added to ${branch} on GitHub`), build.note);
+  assert.equal(github.ran(/^git push/).length, 1, "only the first build pushed");
+});
+
+for (const conflicts of [false, true]) {
+  const what = conflicts
+    ? "names the branch when commits added to it conflict"
+    : "still updates its draft when commits were added to it";
+  test(`a failed run of a carried-on build ${what}`, async () => {
+    const reply = inTurn(["Closes #12"]);
+    let turns = 0;
+    const { github, remote, branch, run, again } = yourCommits({
+      reviews: ["I can't tell.", "VERDICT: UNMET\n- No toggle."],
+      builder: async function* (...given) {
+        if ((turns += 1) === 1) return yield* reply(...given);
+        Object.assign(remote, { ahead: true, conflicts });
+        throw new BackendError("bad_request", "The model refused");
+      },
+    });
+    await run();
+    const build = await again();
+    assert.equal(build.state, "needs-you");
+    assert.match(build.note, /The agent's run failed: .*The model refused/);
+    assert.equal(github.ran(/^git push/).length, conflicts ? 1 : 2);
+    if (conflicts) {
+      assert.ok(build.note.includes(`merging the commits added to ${branch} on GitHub conflicts`));
+      assert.equal(build.reuse, "build", "the next build carries on from the branch");
+    } else {
+      assert.match(build.note, /The draft pull request .* has the details/);
+    }
+  });
+}
+
 test("buildIssue on a closed issue returns its merged build, or says it's closed", async () => {
   const merged = setup({ repo: { autoMerge: true } });
   const repo = merged.deps.config.repos[0] as AutopilotRepo;
@@ -4037,7 +4302,7 @@ test("the agent is told to name files by their path in the repo", () => {
       checks: [],
       locked: [],
       resumed: null,
-      behind: false,
+      conflicts: [],
     }),
     /Refer to files by their path in the repo, such as src\/app\.ts, never by a path on this machine or a file:\/\/ link\./,
   );
