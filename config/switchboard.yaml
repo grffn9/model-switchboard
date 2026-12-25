@@ -926,23 +926,32 @@ backends:
   # cachedInputPrice is the "Context caching price" there. That page doesn't list 4 Argon: Google
   # sends its requests to 4 Carbon at 4 Carbon's rates
   # (https://aistudio.google.com/docs/models/gemini-4-argon, read 2026-12-24).
+  # cacheWritePrice starts January 12, 2027: from then Google charges 1.25x the input rate for tokens
+  # written to the cache on Gemini 4 models, and nothing extra before
+  # (https://aistudio.google.com/docs/caching#gemini-4-caching-pricing-changes, read 2026-12-25).
+  # It has no effect yet, since Google's API reports no count of written tokens. Those tokens cost
+  # the plain input rate here, so recorded costs will be too low from that date. If a model-backends
+  # release starts reporting a count, don't install it here before then.
   - <<: [*gemini-paid, *gemini-4-carbon]
     id: gemini-paid-4-carbon
     label: Gemini API paid · 4 Carbon
     price: { input: 4, output: 20 }
     cachedInputPrice: 0.2
+    cacheWritePrice: 5
     skills: { <<: *gemini-4-carbon-skills, vision: 9, document: 9, audio: 9 }
   - <<: [*gemini-paid, *gemini-4-neon]
     id: gemini-paid-4-neon
     label: Gemini API paid · 4 Neon
     price: { input: 3, output: 15 }
     cachedInputPrice: 0.15
+    cacheWritePrice: 3.75
     skills: { <<: *gemini-4-neon-skills, vision: 9, document: 9, audio: 9 }
   - <<: [*gemini-paid, *gemini-4-argon]
     id: gemini-paid-4-argon
     label: Gemini API paid · 4 Argon
     price: { input: 4, output: 20 }
     cachedInputPrice: 0.2
+    cacheWritePrice: 5
     skills: { <<: *gemini-4-argon-skills, vision: 8, document: 8, audio: 8 }
   - <<: [*gemini-paid, *gemini-3-1-pro-preview]
     id: gemini-paid-3.1-pro-preview
