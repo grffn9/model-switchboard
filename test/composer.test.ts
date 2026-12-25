@@ -128,6 +128,7 @@ function openToSend(t: TestContext, options: Partial<DashboardOptions> = {}): Pr
 
 const promptBox = (page: Dashboard) => page.get<HTMLTextAreaElement>("#prompt");
 const attachInput = (page: Dashboard) => page.get<HTMLInputElement>("#attach");
+const attachButton = (page: Dashboard) => page.get<HTMLButtonElement>("button#attach-button");
 const composerStatus = (page: Dashboard) => page.get("#composer-status").textContent;
 
 /** The one button in a dialog that starts with `label`. */
@@ -268,6 +269,33 @@ test("the folder is fixed while a session is being made, and free again if that 
   await page.settled();
   assert.equal(composerStatus(page), "Restarting");
   assert.equal(button.disabled, false);
+});
+
+test("Attach is a button that takes focus and opens the file picker", async (t) => {
+  const page = await openToSend(t);
+  const button = attachButton(page);
+  let opened = 0;
+  attachInput(page).addEventListener("click", () => opened++);
+
+  button.focus();
+  assertFocused(page, button, "Tab can reach Attach");
+  assert.equal(button.type, "button", "Enter on it doesn't send the message");
+  // Browsers turn Enter and Space on a focused button into this click. happy-dom doesn't.
+  button.click();
+  assert.equal(opened, 1);
+});
+
+test("Attach is disabled in a folder session, and says why", async (t) => {
+  const page = await openToSend(t);
+  const button = attachButton(page);
+  assert.equal(button.disabled, false);
+  assert.match(button.title, /^Attach files/);
+
+  await openDialog(page, "#folder");
+  dialogButton(page, "#folder-dialog", "site").click();
+
+  assert.equal(button.disabled, true);
+  assert.equal(button.title, "Agents in a folder cannot read attachments");
 });
 
 test("choosing a folder turns Attach off and offers only models that work in folders", async (t) => {
