@@ -212,6 +212,9 @@ templates:
   gemini-efforts: &gemini-efforts [low, medium, high]
   gemini-xhigh-efforts: &gemini-xhigh-efforts [low, medium, high, xhigh]
   gemini-lite-efforts: &gemini-lite-efforts [minimal, low, medium, high]
+  # Gemini Helium on the Gemini API (https://aistudio.google.com/docs/thinking#thinking-levels, read
+  # 2026-12-25). Antigravity offers it without minimal.
+  gemini-helium-api-efforts: &gemini-helium-api-efforts [minimal, low, medium, high, xhigh]
   deepseek-efforts: &deepseek-efforts [low, high, max]
   grok-efforts: &grok-efforts [low, medium, high, xhigh]
   gpt-oss-efforts: &gpt-oss-efforts [low, medium, high]
@@ -317,6 +320,18 @@ templates:
     efforts: *claude-efforts
     speed: 3
     skills: &fable-5-skills { chat: 9, code: 9, reasoning: 10, writing: 9, summarize: 9 }
+  # Opus 5.5's and Sonnet 5.5's successors, estimated from their numbers. Sonnet's reasoning is one
+  # step up: at max, Artificial Analysis (2026-12-25) gives it an Intelligence Index of 59 to Sonnet
+  # 5.5's 52, level with Gemini 4 Neon. Its code stays level: their Coding Agent Index is 57 to 56,
+  # and Opus 5.5's is 58. Opus 5.6's index is 65 to Opus 5.5's 55, but Opus 5.5 already has the top
+  # rating for code and reasoning. No published score found compares chat, writing or summarizing.
+  # Speeds stay level: at xhigh they measure 124 tokens a second to Opus 5.5's 115, and 163 to
+  # Sonnet 5.5's 143.
+  opus-5-6: &opus-5-6
+    model: claude-opus-5-6
+    efforts: *claude-efforts
+    speed: 4
+    skills: &opus-5-6-skills { chat: 9, code: 10, reasoning: 10, writing: 10, summarize: 9 }
   opus-5-5: &opus-5-5
     model: claude-opus-5-5
     efforts: *claude-efforts
@@ -342,6 +357,11 @@ templates:
     efforts: *claude-4-6-efforts
     speed: 4
     skills: &opus-4-6-skills { chat: 8, code: 8, reasoning: 8, writing: 8, summarize: 8 }
+  sonnet-5-6: &sonnet-5-6
+    model: claude-sonnet-5-6
+    efforts: *claude-efforts
+    speed: 6
+    skills: &sonnet-5-6-skills { chat: 8, code: 9, reasoning: 9, writing: 9, summarize: 8 }
   sonnet-5-5: &sonnet-5-5
     model: claude-sonnet-5-5
     efforts: *claude-efforts
@@ -456,7 +476,7 @@ templates:
     model: gemini-4-argon
     efforts: *gemini-efforts
     speed: 6
-    skills: &gemini-4-argon-skills { chat: 8, code: 9, reasoning: 9, writing: 8, summarize: 8 }
+    skills: { chat: 8, code: 9, reasoning: 9, writing: 8, summarize: 8 }
   gemini-4-hydrogen: &gemini-4-hydrogen
     model: gemini-4-hydrogen
     efforts: *gemini-xhigh-efforts
@@ -472,7 +492,7 @@ templates:
     model: gemini-helium
     efforts: *gemini-xhigh-efforts
     speed: 7
-    skills: { chat: 8, code: 9, reasoning: 9, writing: 8, summarize: 8 }
+    skills: &gemini-helium-skills { chat: 8, code: 9, reasoning: 9, writing: 8, summarize: 8 }
   gemini-3-8-flash: &gemini-3-8-flash
     model: gemini-3.8-flash
     efforts: *gemini-efforts
@@ -807,11 +827,12 @@ backends:
     id: claude-pro-haiku-4-5
     label: Claude (second sign-in) · Haiku 4.5
 
-  # Claude API: every Claude model. Mythos models need a verified organization.
+  # Claude API: every Claude model. Mythos models need a verified organization. Opus 5.6 needs
+  # Anthropic's standard 30-day data retention, so it fails for one set to keep no data.
   # Haiku 5.5 is the only one here that costs more for long prompts: over 100,000 input tokens,
   # cached ones included
-  # (https://platform.claude.com/docs/en/about-claude/pricing#long-context-pricing, read 2026-12-24).
-  # cachedInputPrice is the "Cache hits and refreshes" rate on the same page, read 2026-12-24.
+  # (https://platform.claude.com/docs/en/about-claude/pricing#long-context-pricing, read 2026-12-25).
+  # cachedInputPrice is the "Cache hits and refreshes" rate on the same page, read 2026-12-25.
   # cacheWritePrice is the "5m cache writes" rate there, read 2026-12-25. The claude-api adapter
   # doesn't turn caching on, so Claude shouldn't report any cache writes yet. 5 minutes is Anthropic's
   # default lifetime (https://platform.claude.com/docs/en/build-with-claude/prompt-caching). Whoever
@@ -837,6 +858,13 @@ backends:
     cachedInputPrice: 1
     cacheWritePrice: 12.5
     skills: { <<: *fable-5-skills, vision: 9, document: 10 }
+  - <<: [*claude-api, *opus-5-6]
+    id: claude-api-opus-5-6
+    label: Claude API · Opus 5.6
+    price: { input: 4, output: 20 }
+    cachedInputPrice: 0.2
+    cacheWritePrice: 5
+    skills: { <<: *opus-5-6-skills, vision: 9, document: 10 }
   - <<: [*claude-api, *opus-5-5]
     id: claude-api-opus-5-5
     label: Claude API · Opus 5.5
@@ -872,6 +900,13 @@ backends:
     cachedInputPrice: 0.5
     cacheWritePrice: 6.25
     skills: { <<: *opus-4-6-skills, vision: 9, document: 10 }
+  - <<: [*claude-api, *sonnet-5-6]
+    id: claude-api-sonnet-5-6
+    label: Claude API · Sonnet 5.6
+    price: { input: 2, output: 10 }
+    cachedInputPrice: 0.1
+    cacheWritePrice: 2.5
+    skills: { <<: *sonnet-5-6-skills, vision: 9, document: 10 }
   - <<: [*claude-api, *sonnet-5-5]
     id: claude-api-sonnet-5-5
     label: Claude API · Sonnet 5.5
@@ -911,6 +946,14 @@ backends:
     skills: { <<: *haiku-4-5-skills, vision: 6, document: 6 }
 
   # Gemini API free tier: every text model it serves for free.
+  # Helium's vision, document and audio are estimated at Hydrogen's: Google's model card
+  # (https://deepmind.google/models/model-cards/gemini-helium/, 2026-12-25) has the two level on image
+  # and video (53.8% to 53.4% on MKA Climb, 64.6% to 64.1% on Video-MME-v2), and none on the others.
+  - <<: [*gemini-api, *gemini-helium]
+    id: gemini-api-helium
+    label: Gemini API · Helium
+    efforts: *gemini-helium-api-efforts
+    skills: { <<: *gemini-helium-skills, vision: 8, document: 8, audio: 8 }
   - <<: [*gemini-api, *gemini-4-hydrogen]
     id: gemini-api-4-hydrogen
     label: Gemini API · 4 Hydrogen
@@ -936,14 +979,16 @@ backends:
     label: Gemini API · 2.5 Flash-Lite
     skills: { <<: *gemini-2-5-flash-lite-skills, vision: 6, document: 6, audio: 6 }
 
-  # Gemini API paid tier: models with no free tier. Off until GEMINI_PAID_API_KEY is set.
+  # Gemini API paid tier: models with no free tier, and Helium, which is on both: the free tier's
+  # prompts may be used to improve Google's products, so only this one takes private prompts. Off
+  # until GEMINI_PAID_API_KEY is set.
   # 3.1 Pro Preview is the only one here that costs more for long prompts, over 200K tokens
-  # (https://aistudio.google.com/docs/pricing, read 2026-12-24: Standard rates).
-  # cachedInputPrice is the "Context caching price" there. That page doesn't list 4 Argon: Google
-  # sends its requests to 4 Carbon at 4 Carbon's rates
-  # (https://aistudio.google.com/docs/models/gemini-4-argon, read 2026-12-24).
+  # (https://aistudio.google.com/docs/pricing, read 2026-12-25: Standard rates).
+  # cachedInputPrice is the "Context caching price" there. 4 Argon isn't here: it is deprecated, and
+  # Google sends its requests to 4 Carbon at 4 Carbon's rates
+  # (https://aistudio.google.com/docs/models/gemini-4-argon, read 2026-12-25).
   # cacheWritePrice starts January 12, 2027: from then Google charges 1.25x the input rate for tokens
-  # written to the cache on Gemini 4 models, and nothing extra before
+  # written to the cache on Gemini 4 models, which Helium is one of, and nothing extra before
   # (https://aistudio.google.com/docs/caching#gemini-4-caching-pricing-changes, read 2026-12-25).
   # It has no effect yet, since Google's API reports no count of written tokens. Those tokens cost
   # the plain input rate here, so recorded costs will be too low from that date. If a model-backends
@@ -962,13 +1007,14 @@ backends:
     cachedInputPrice: 0.15
     cacheWritePrice: 3.75
     skills: { <<: *gemini-4-neon-skills, vision: 9, document: 9, audio: 9 }
-  - <<: [*gemini-paid, *gemini-4-argon]
-    id: gemini-paid-4-argon
-    label: Gemini API paid · 4 Argon
-    price: { input: 4, output: 20 }
-    cachedInputPrice: 0.2
-    cacheWritePrice: 5
-    skills: { <<: *gemini-4-argon-skills, vision: 8, document: 8, audio: 8 }
+  - <<: [*gemini-paid, *gemini-helium]
+    id: gemini-paid-helium
+    label: Gemini API paid · Helium
+    efforts: *gemini-helium-api-efforts
+    price: { input: 1.5, output: 7.5 }
+    cachedInputPrice: 0.075
+    cacheWritePrice: 1.875
+    skills: { <<: *gemini-helium-skills, vision: 8, document: 8, audio: 8 }
   - <<: [*gemini-paid, *gemini-3-1-pro-preview]
     id: gemini-paid-3.1-pro-preview
     label: Gemini API paid · 3.1 Pro Preview
