@@ -560,3 +560,35 @@ test("the dashboard is served, and its supervisor told, while a server is still 
   await ended;
   assert.deepEqual(silent.running(), []);
 });
+
+const pagedFixture = path.join(import.meta.dirname, "fixtures", "paged-server.mjs");
+
+test("prompts on every page of a server's list can be used", async () => {
+  const hub = new McpHub([{ name: "paged", command: "node", args: [pagedFixture] }], root);
+  try {
+    await hub.connectAll();
+    assert.equal(hub.status()[0]?.promptCount, 2);
+    assert.equal((await hub.expand("/second-page hi"))?.text, "This is second-page.\n\nhi");
+  } finally {
+    await hub.close();
+  }
+});
+
+test("a connected server that stops answering holds a prompt only to the limit, or Stop", async () => {
+  const stuck = { name: "stuck", command: "node", args: [pagedFixture, "hang"] };
+  const brief = new McpHub([stuck], root, 200);
+  const patient = new McpHub([stuck], root);
+  try {
+    await Promise.all([brief.connectAll(), patient.connectAll()]);
+    const end = AbortSignal.timeout(10_000);
+    const late = new Promise((resolve) => end.addEventListener("abort", () => resolve("late")));
+    assert.equal(await Promise.race([brief.expand("/first-page hi"), late]), null);
+    const stop = new AbortController();
+    const stopped = patient.expand("/first-page hi", stop.signal);
+    stop.abort();
+    assert.equal(await Promise.race([stopped, late]), null);
+    assert.equal(patient.status()[0]?.error, null);
+  } finally {
+    await Promise.all([brief.close(), patient.close()]);
+  }
+});
