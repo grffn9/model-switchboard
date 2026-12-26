@@ -788,6 +788,34 @@ test("a private prompt stays private when it is rerun", async () => {
   assert.ok(calls.every((call) => call.backend !== "open"));
 });
 
+test("what follows a private prompt stays private, as its history has that prompt", async () => {
+  const { store, calls } = overrideSetup();
+  const session = store.create(null);
+  store.send(session.id, { text: "hello", hints: { private: true } });
+  await store.idle();
+  store.send(session.id, { text: "next", hints: { private: false, backend: "open" } });
+  await store.idle();
+  assert.match(store.get(session.id).messages.at(-1)?.error ?? "", /Not trusted with private data/);
+
+  store.rerun(session.id, { backend: "open" });
+  await store.idle();
+  assert.match(store.get(session.id).messages.at(-1)?.error ?? "", /Not trusted with private data/);
+  assert.ok(calls.every((call) => call.backend !== "open"));
+});
+
+test("a private prompt that failed isn't sent again, so what follows is routed freely", async () => {
+  const { store, calls } = overrideSetup(fails(new BackendError("bad_request", "No")));
+  const session = store.create(null);
+  store.send(session.id, { text: "hello", hints: { private: true, backend: "api" } });
+  await store.idle();
+  assert.equal(store.get(session.id).messages[0]?.failed, true);
+
+  store.send(session.id, { text: "next", hints: { backend: "open" } });
+  await store.idle();
+  assert.equal(calls.at(-1)?.backend, "open");
+  assert.deepEqual(calls.at(-1)?.input.messages, [{ role: "user", content: "next" }]);
+});
+
 test("rerun is refused with nothing to rerun, while running or without a model", async () => {
   const { script, release } = gated();
   const { store } = overrideSetup(script);

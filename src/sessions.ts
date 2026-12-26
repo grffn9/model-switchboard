@@ -202,6 +202,11 @@ function history(messages: StoredMessage[]): ChatMessage[] {
     .map((message) => ({ role: message.role, content: message.content }));
 }
 
+/** Whether what the model sees has a prompt sent as Private, which its own box no longer says. */
+function hasPrivate(messages: StoredMessage[]): boolean {
+  return messages.some(({ failed, superseded, private: own }) => own && !failed && !superseded);
+}
+
 /**
  * Sessions and the runs inside them. The server owns each run, so it keeps going when the page
  * that started it closes, and any page can follow it. Each session is saved as one JSON file.
@@ -466,7 +471,7 @@ export class SessionStore {
     this.start(session, user, {
       messages: history(session.messages),
       attachments,
-      hints: input.hints,
+      hints: hasPrivate(session.messages) ? { ...input.hints, private: true } : input.hints,
       folder: session.folder ?? undefined,
       ...(input.tag && { tag: input.tag }),
       // A held session is an autopilot build or orchestrator run, which no one is reading.
@@ -501,13 +506,14 @@ export class SessionStore {
       );
     }
     this.keepAttachments(id, attachments);
+    const earlier = session.messages.slice(0, index);
     this.start(session, user, {
-      messages: [
-        ...history(session.messages.slice(0, index)),
-        { role: "user", content: user.content },
-      ],
+      messages: [...history(earlier), { role: "user", content: user.content }],
       attachments,
-      hints: { ...hints, private: Boolean(hints.private) || Boolean(user.private) },
+      hints: {
+        ...hints,
+        private: Boolean(hints.private) || Boolean(user.private) || hasPrivate(earlier),
+      },
       folder: session.folder ?? undefined,
       // You asked for this model's answer to compare, so no other model stands in for it.
       alone: true,
