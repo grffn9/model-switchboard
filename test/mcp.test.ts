@@ -592,3 +592,14 @@ test("a connected server that stops answering holds a prompt only to the limit, 
     await Promise.all([brief.close(), patient.close()]);
   }
 });
+
+test("a stuck server doesn't hide the prompts of one that answers", async () => {
+  const stuck = { name: "stuck", command: "node", args: [pagedFixture, "hang"] };
+  const hub = new McpHub([stuck, library], root, 1000);
+  try {
+    await hub.connectAll();
+    assert.equal((await hub.expand("/code-review go"))?.request, "go");
+  } finally {
+    await hub.close();
+  }
+});
