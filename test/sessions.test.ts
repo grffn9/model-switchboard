@@ -803,6 +803,19 @@ test("what follows a private prompt stays private, as its history has that promp
   assert.ok(calls.every((call) => call.backend !== "open"));
 });
 
+test("a private prompt that failed isn't sent again, so what follows is routed freely", async () => {
+  const { store, calls } = overrideSetup(fails(new BackendError("bad_request", "No")));
+  const session = store.create(null);
+  store.send(session.id, { text: "hello", hints: { private: true, backend: "api" } });
+  await store.idle();
+  assert.equal(store.get(session.id).messages[0]?.failed, true);
+
+  store.send(session.id, { text: "next", hints: { backend: "open" } });
+  await store.idle();
+  assert.equal(calls.at(-1)?.backend, "open");
+  assert.deepEqual(calls.at(-1)?.input.messages, [{ role: "user", content: "next" }]);
+});
+
 test("rerun is refused with nothing to rerun, while running or without a model", async () => {
   const { script, release } = gated();
   const { store } = overrideSetup(script);
