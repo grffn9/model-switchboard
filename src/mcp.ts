@@ -4,6 +4,7 @@ import {
   getDefaultEnvironment,
   StdioClientTransport,
 } from "@modelcontextprotocol/sdk/client/stdio.js";
+import type { Prompt } from "@modelcontextprotocol/sdk/types.js";
 import { mcpSecrets, redactKeys } from "model-backends";
 import { scrubbed } from "./mcp-secrets.ts";
 import type { McpServerConfig } from "./types.ts";
@@ -107,9 +108,22 @@ function errorText(error: unknown, config: McpServerConfig, fallback: string): s
 }
 
 /** The server's prompts, or none without asking if it doesn't offer any, as with only tools. */
-async function promptsOf(client: Client, signal?: AbortSignal) {
+async function promptsOf(client: Client, signal?: AbortSignal): Promise<Prompt[]> {
   if (!client.getServerCapabilities()?.prompts) return [];
-  return (await client.listPrompts(undefined, { signal })).prompts;
+  const prompts: Prompt[] = [];
+  const asked = new Set<string>();
+  let cursor: string | undefined;
+  do {
+    const page = await client.listPrompts(cursor === undefined ? undefined : { cursor }, {
+      signal,
+    });
+    prompts.push(...page.prompts);
+    cursor = page.nextCursor;
+    // A server that repeats a cursor would otherwise be asked forever.
+    if (cursor !== undefined && asked.has(cursor)) break;
+    if (cursor !== undefined) asked.add(cursor);
+  } while (cursor !== undefined);
+  return prompts;
 }
 
 /** Connects to MCP servers over stdio and exposes their prompts for injection. */
@@ -290,13 +304,16 @@ export class McpHub {
     return this.connections.map(statusOf);
   }
 
-  /** Prompts are re-read on each call, so edits in the library show up without a restart. */
-  async listPrompts(): Promise<McpPrompt[]> {
+  /**
+   * Prompts are re-read on each call, so edits in the library show up without a restart. Servers
+   * that haven't answered when `signal` aborts are left out.
+   */
+  async listPrompts(signal?: AbortSignal): Promise<McpPrompt[]> {
     const results = await Promise.all(
       this.connections.map(async (connection) => {
         if (!connection.client) return [];
         try {
-          const prompts = await promptsOf(connection.client);
+          const prompts = await promptsOf(connection.client, signal);
           connection.promptCount = prompts.length;
           return prompts.map((prompt) => ({
             server: connection.config.name,
@@ -309,7 +326,9 @@ export class McpHub {
             })),
           }));
         } catch (error) {
-          connection.error = errorText(error, connection.config, "Could not list prompts");
+          if (!signal?.aborted) {
+            connection.error = errorText(error, connection.config, "Could not list prompts");
+          }
           return [];
         }
       }),
@@ -354,7 +373,8 @@ export class McpHub {
   /**
    * What `search` finds in the library. While servers are still connecting, only a prompt with
    * the exact name counts, since a loose name could fit one of theirs better. Otherwise it looks
-   * again as each one connects or fails, and settles for what is there after `promptWaitMs`.
+   * again as each one connects or fails, and settles for what is there after `promptWaitMs`. That
+   * limit, and `signal`, also end the wait for a connected server that has stopped answering.
    */
   private async findSoon<T>(
     search: (prompts: McpPrompt[], exactOnly: boolean) => T | null,
@@ -362,11 +382,12 @@ export class McpHub {
     signal?: AbortSignal,
   ): Promise<T | null> {
     const { promise: over, resolve } = Promise.withResolvers<void>();
-    let waited = false;
+    const waited = new AbortController();
     const stop = () => {
-      waited = true;
+      waited.abort();
       resolve();
     };
+    let prompts: McpPrompt[] = [];
     const timer = setTimeout(stop, this.promptWaitMs);
     if (signal?.aborted) stop();
     else signal?.addEventListener("abort", stop, { once: true });
@@ -376,8 +397,10 @@ export class McpHub {
         const pending = this.connections.filter(
           ({ config, connecting }) => connecting && (!server || config.name === server),
         );
-        const last = waited || !pending.length;
-        const found = search(await this.listPrompts(), !last);
+        // Once the wait is over, nothing more is asked: what was read before is what is there.
+        if (!waited.signal.aborted) prompts = await this.listPrompts(waited.signal);
+        const last = waited.signal.aborted || !pending.length;
+        const found = search(prompts, !last);
         if (found || last) return found;
         await Promise.race([over, ...pending.map(({ settled }) => settled)]);
       }
