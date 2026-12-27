@@ -1281,6 +1281,13 @@ h1 {
   display: none;
 }
 
+/* Which files the next prompt goes without, such as those left in another chat. */
+.files-note {
+  margin: 0 0 var(--space-2);
+  font-size: var(--text-meta);
+  overflow-wrap: anywhere;
+}
+
 .file-chip {
   gap: var(--space-1);
   max-width: 100%;

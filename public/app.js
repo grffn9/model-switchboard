@@ -62,7 +62,10 @@ import {
 const $ = (id) => document.getElementById(id);
 
 const state = {
-  files: [],
+  /** What is attached in the new chat, until its first prompt makes it a session. */
+  newChat: newBasket(),
+  /** What is attached in each session that has had files here, by session id. */
+  baskets: new Map(),
   prompts: [],
   /** The MCP servers still connecting when the prompts were read. */
   promptsPending: [],
@@ -1275,11 +1278,65 @@ function readFile(file) {
   });
 }
 
+/** A chat's attached files, not sent yet. `sending` is on while its prompt is on its way. */
+function newBasket() {
+  return { files: [], sending: false };
+}
+
+/** The open chat's basket. A file goes only with a prompt sent from the chat it was attached in. */
+function openBasket() {
+  const { activeId, baskets, newChat } = state;
+  if (!activeId) return newChat;
+  if (!baskets.has(activeId)) baskets.set(activeId, newBasket());
+  return baskets.get(activeId);
+}
+
+/** The files the next prompt takes. None in a folder, where the chat's files wait unsent. */
+function openFiles() {
+  return state.activeFolder ? [] : openBasket().files;
+}
+
+/** The files waiting in chats that aren't open, by the chat's name. */
+function filesElsewhere() {
+  const chats = state.sessions.map(({ id, title }) => [title, state.baskets.get(id)]);
+  return [["New session", state.newChat], ...chats].filter(
+    ([, basket]) => basket?.files.length && !basket.sending && basket !== openBasket(),
+  );
+}
+
+const fileNames = (files) => files.map((file) => file.name).join(", ");
+
+/** Says which files the next prompt goes without, so none is left behind unnoticed. */
+function renderFilesNote() {
+  const held = state.activeFolder ? openBasket().files : [];
+  const notes = filesElsewhere().map(
+    ([title, { files }]) => `Still attached in ${title}, not here: ${fileNames(files)}.`,
+  );
+  if (held.length) {
+    notes.unshift(`Not sent, as agents in a folder cannot read attachments: ${fileNames(held)}.`);
+  }
+  const text = notes.join(" ");
+  const note = $("files-note");
+  note.hidden = !text;
+  // Written only when it changes, so a refresh isn't read out again.
+  if (note.textContent !== text) note.textContent = text;
+}
+
+/** The files whose chips are on the page, so an unchanged row keeps its focus. */
+let shownFiles = [];
+
 function renderFiles() {
+  renderFilesNote();
+  const basket = openBasket();
+  const files = openFiles();
+  if (files.length === shownFiles.length && files.every((file, i) => file === shownFiles[i])) {
+    return;
+  }
+  shownFiles = [...files];
   const container = $("files");
-  container.hidden = state.files.length === 0;
+  container.hidden = files.length === 0;
   container.replaceChildren();
-  state.files.forEach((file, index) => {
+  for (const file of files) {
     const chip = el("button", "quiet file-chip");
     chip.type = "button";
     chip.setAttribute("aria-label", `Remove ${file.name}`);
@@ -1293,11 +1350,11 @@ function renderFiles() {
     }
     chip.append(el("span", "file-name", file.name), el("span", "", "×"));
     chip.addEventListener("click", () => {
-      state.files.splice(index, 1);
+      basket.files = basket.files.filter((other) => other !== file);
       renderFiles();
     });
     container.append(chip);
-  });
+  }
 }
 
 function statsText(stats) {
@@ -1544,10 +1601,7 @@ function renderFolder() {
   $("attach-button").title = folder
     ? "Agents in a folder cannot read attachments"
     : "Attach files, or paste or drop them into the message";
-  if (folder && state.files.length) {
-    state.files = [];
-    renderFiles();
-  }
+  renderFiles();
   applyModelFilter();
 }
 
@@ -1619,6 +1673,10 @@ async function openSession(id, { keepPlace = false } = {}) {
   // Done before loading, so a refresh that overtakes this load ends up at the bottom too.
   if (!keepPlace && state.session?.id === id) scrollThread();
   state.activeId = id;
+  // Its folder is known before it loads, so files it can't take are neither offered nor sent.
+  const summary = state.sessions.find((session) => session.id === id);
+  if (summary) state.activeFolder = summary.folder;
+  renderFolder();
   // A session reloading by itself stays behind an open epic.
   if (!epics.shown()) setAddress(id);
   renderSessions();
@@ -1639,6 +1697,8 @@ let newChats = 0;
 function newSession(folder = null) {
   newChats++;
   stopFollowing();
+  // Until its prompt is sent, the new chat you come back to is the one you left, files and all.
+  if (state.newChat.sending) state.newChat = newBasket();
   state.activeId = null;
   state.activeStatus = "idle";
   state.session = null;
@@ -1656,10 +1716,11 @@ function newSession(folder = null) {
 async function send() {
   const input = $("prompt");
   const text = input.value.trim();
-  if ((!text && !state.files.length) || state.sending || state.activeStatus === "running") return;
+  if ((!text && !openFiles().length) || state.sending || state.activeStatus === "running") return;
   // What's sent is what was here when you pressed Send. You can go on typing, attaching and
   // picking options, and opening a folder session can reset the model.
-  const files = [...state.files];
+  const basket = openBasket();
+  const files = [...openFiles()];
   // Named only while the library prompt is still in the composer unchanged.
   const library = state.library?.text && text.includes(state.library.text) ? state.library : null;
   const hints = {
@@ -1675,6 +1736,7 @@ async function send() {
   // You may have opened something else by the time an answer comes, and then you stay there.
   const left = () => state.activeId !== id || (!id && newChats !== chat);
   state.sending = true;
+  basket.sending = true;
   $("composer-status").textContent = "";
   renderFolder();
   try {
@@ -1682,6 +1744,10 @@ async function send() {
       const session = await api("/api/sessions", { folder: state.activeFolder });
       const open = !left();
       id = session.id;
+      // The new chat's files are now this session's. In a folder they were said not to be sent.
+      if (session.folder) basket.files = [];
+      state.baskets.set(id, basket);
+      if (state.newChat === basket) state.newChat = newBasket();
       if (open) {
         state.activeId = id;
         // Open from here on, so it stays open if loading it after the prompt is sent fails.
@@ -1697,16 +1763,23 @@ async function send() {
       input.value = "";
       state.library = null;
     }
-    state.files = state.files.filter((file) => !files.includes(file));
-    renderFiles();
+    basket.files = basket.files.filter((file) => !files.includes(file));
     refreshSessions();
     if (!left()) await openSession(id);
   } catch (error) {
+    // No session was made, and a second new chat has taken this one's place.
+    const lost = !id && state.newChat !== basket ? fileNames(basket.files) : "";
     showStatusError(
-      left() ? new Error(`Your prompt in another session wasn't sent: ${error.message}`) : error,
+      left()
+        ? new Error(
+            `Your prompt in another session wasn't sent: ${error.message}` +
+              (lost && `. Attach its files again: ${lost}`),
+          )
+        : error,
     );
   } finally {
     state.sending = false;
+    basket.sending = false;
     renderFolder();
   }
 }
@@ -1817,11 +1890,20 @@ function sessionItem(session) {
   return item;
 }
 
+/** Forgets what was attached in deleted sessions. Returns a sentence naming it, or "". */
+function dropFiles(sessions) {
+  const dropped = sessions.flatMap(({ id }) => state.baskets.get(id)?.files ?? []);
+  for (const { id } of sessions) state.baskets.delete(id);
+  return dropped.length ? `Unsent files were removed too: ${fileNames(dropped)}` : "";
+}
+
 async function deleteSession(session) {
   if (!confirm(`Delete "${session.title}"? Its saved transcript is removed.`)) return;
   try {
     await api(`/api/sessions/${session.id}`, null, "DELETE");
+    const dropped = dropFiles([session]);
     if (state.activeId === session.id) newSession();
+    if (dropped) $("composer-status").textContent = dropped;
     refreshSessions();
   } catch (error) {
     showStatusError(error);
@@ -1882,9 +1964,11 @@ function selectedSessions() {
 async function changeSelected(action, chosen) {
   try {
     await api(`/api/sessions/${action}`, { ids: chosen.map((session) => session.id) });
+    const dropped = action === "delete" ? dropFiles(chosen) : "";
     if (action !== "restore" && chosen.some((session) => session.id === state.activeId)) {
       newSession();
     }
+    if (dropped) $("composer-status").textContent = dropped;
     state.selecting = false;
     state.selected = [];
     await refreshSessions();
@@ -2067,6 +2151,8 @@ function emptySessionsText(query, archivedView) {
 }
 
 function renderSessions() {
+  // It names sessions, which can be renamed or deleted, here or in another tab.
+  renderFilesNote();
   // Redrawing would remove the title field mid-rename; finishing it redraws the list.
   if (renamingId) return;
   const archivedView = state.showArchived;
@@ -2158,7 +2244,8 @@ function renderUpdate(served) {
 
 /** Only ever called by a click, and asks first when the reload would lose something. */
 function reloadPage() {
-  const unsent = $("prompt").value.trim() || state.files.length || epics.dirty() || setup.dirty();
+  const attached = openBasket().files.length || filesElsewhere().length;
+  const unsent = $("prompt").value.trim() || attached || epics.dirty() || setup.dirty();
   if (unsent && !confirm("Reload and lose what you typed or attached here?")) return;
   location.reload();
 }
@@ -2358,26 +2445,22 @@ $("prompt").addEventListener("keydown", (event) => {
 });
 $("attach-button").addEventListener("click", () => $("attach").click());
 $("attach").addEventListener("change", async (event) => {
-  try {
-    const added = await Promise.all([...event.target.files].map(readFile));
-    state.files.push(...added);
-    renderFiles();
-  } catch (error) {
-    showStatusError(error);
-  }
+  await attachFiles([...event.target.files]);
   event.target.value = "";
 });
-/** Attaches pasted or dropped files the same as Attach, or says why a folder session cannot. */
+/** Attaches picked, pasted or dropped files to the open chat, or says why a folder can't. */
 async function attachFiles(files) {
+  const refuse = () => {
+    $("composer-status").textContent = "Agents in a folder cannot read attachments";
+  };
+  if ($("attach").disabled) return refuse();
+  // They belong to the chat open now, though you may open another before they are read.
+  const basket = openBasket();
   try {
-    // Read first: by the time that's done, a send may have replaced state.files, or you may have
-    // opened a folder session.
     const added = await Promise.all(files.map(readFile));
-    if ($("attach").disabled) {
-      $("composer-status").textContent = "Agents in a folder cannot read attachments";
-      return;
-    }
-    state.files.push(...added);
+    // Its prompt was sent meanwhile, to a folder picked since.
+    if (state.activeId && state.activeFolder && basket === openBasket()) return refuse();
+    basket.files.push(...added);
     renderFiles();
   } catch (error) {
     showStatusError(error);
@@ -2387,7 +2470,7 @@ async function attachFiles(files) {
 $("composer").addEventListener("paste", (event) => {
   const images = pastedImages(
     event.clipboardData,
-    state.files.map((file) => file.name),
+    openFiles().map((file) => file.name),
   );
   if (!images.length) return;
   event.preventDefault();
