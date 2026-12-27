@@ -16,9 +16,18 @@ import { freePort } from "./helpers.ts";
 const root = path.resolve(import.meta.dirname, "..");
 const lockModule = pathToFileURL(path.join(root, "src", "data-lock.ts")).href;
 
+/** Ends each process the test under way has started. */
+const stops = new Set<() => Promise<void>>();
+
+/** A folder for one test. Its processes end first, since Windows won't delete a file in use. */
 async function tempDir(t: TestContext): Promise<string> {
   const dir = await mkdtemp(path.join(os.tmpdir(), "switchboard-lock-"));
-  t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }));
+  t.after(async () => {
+    const ending = [...stops].map((stop) => stop());
+    stops.clear();
+    await Promise.all(ending);
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  });
   return dir;
 }
 
@@ -46,7 +55,7 @@ async function inTime<T>(wait: Promise<T>, what: string, log: () => string = () 
 }
 
 /** Another process that tries to take the folder. `said` is "held", or why it couldn't. */
-async function otherProcess(t: TestContext, folder: string, port: number, waitMs = 0) {
+async function otherProcess(folder: string, port: number, waitMs = 0) {
   const script = `
     import { holdDataFolder } from ${JSON.stringify(lockModule)};
     try {
@@ -62,35 +71,30 @@ async function otherProcess(t: TestContext, folder: string, port: number, waitMs
   let errors = "";
   child.stderr.on("data", (chunk) => (errors += String(chunk)));
   const ended = once(child, "exit");
-  t.after(async () => {
+  const crash = async () => {
     child.kill("SIGKILL");
     await inTime(ended, "the other process ends");
-  });
+  };
+  stops.add(crash);
   const [line] = (await inTime(
     once(child.stdout, "data"),
     "the other process says how it went",
     () => errors,
   )) as [Buffer];
-  return {
-    said: String(line).trim(),
-    async crash() {
-      child.kill("SIGKILL");
-      await inTime(ended, "the other process ends");
-    },
-  };
+  return { said: String(line).trim(), crash };
 }
 
 test("a data folder in use is refused, saying where the dashboard that has it is", async (t) => {
   const folder = path.join(await tempDir(t), "data");
   const release = await holdDataFolder(folder, 4321, 0);
-  const second = await otherProcess(t, folder, 4322);
+  const second = await otherProcess(folder, 4322);
   assert.equal(
     second.said,
     `Model Switchboard is already running at http://localhost:4321 with the data in ${folder}. ` +
       "Use that one, or stop it before starting another.",
   );
   // Being refused neither lets the first one's lock go nor changes what it says.
-  assert.match((await otherProcess(t, folder, 4323)).said, /already running at .*:4321 /);
+  assert.match((await otherProcess(folder, 4323)).said, /already running at .*:4321 /);
   // Nor does it matter to another folder, such as a worktree's.
   const other = await holdDataFolder(path.join(path.dirname(folder), "other"), 4324, 0);
   other();
@@ -98,19 +102,19 @@ test("a data folder in use is refused, saying where the dashboard that has it is
   release();
   release();
   assert.deepEqual(readdirSync(folder), ["dashboard.lock"]);
-  assert.equal((await otherProcess(t, folder, 4322)).said, "held");
+  assert.equal((await otherProcess(folder, 4322)).said, "held");
 });
 
 test("a dashboard that crashed doesn't block the next start", async (t) => {
   const folder = await tempDir(t);
-  const first = await otherProcess(t, folder, 4321);
+  const first = await otherProcess(folder, 4321);
   assert.equal(first.said, "held");
   await assert.rejects(holdDataFolder(folder, 4322, 0), /already running at .*:4321 /);
   await first.crash();
   // It never got to clean up.
   assert.ok(existsSync(path.join(folder, "dashboard.json")));
   const release = await holdDataFolder(folder, 4322);
-  assert.match((await otherProcess(t, folder, 4323)).said, /already running at .*:4322 /);
+  assert.match((await otherProcess(folder, 4323)).said, /already running at .*:4322 /);
   release();
 });
 
@@ -121,7 +125,7 @@ test("what an earlier run left behind never counts as a running dashboard", asyn
     writeFileSync(path.join(folder, "dashboard.lock"), left);
     writeFileSync(path.join(folder, "dashboard.json"), left);
     const release = await holdDataFolder(folder, 4322);
-    assert.match((await otherProcess(t, folder, 4323)).said, /already running at .*:4322 /);
+    assert.match((await otherProcess(folder, 4323)).said, /already running at .*:4322 /);
     release();
   }
 });
@@ -145,7 +149,7 @@ test("of several starts at once, exactly one gets the folder", async (t) => {
   // A damaged lock file is the harder case: every one of them clears it.
   writeFileSync(path.join(folder, "dashboard.lock"), "damaged");
   const starts = await Promise.all(
-    [4321, 4322, 4323, 4324].map((port) => otherProcess(t, folder, port, 1000)),
+    [4321, 4322, 4323, 4324].map((port) => otherProcess(folder, port, 1000)),
   );
   const said = starts.map((start) => start.said);
   assert.equal(said.filter((line) => line === "held").length, 1, said.join("\n"));
@@ -154,7 +158,7 @@ test("of several starts at once, exactly one gets the folder", async (t) => {
 
 test("a start waits for a dashboard that is still ending", async (t) => {
   const folder = await tempDir(t);
-  const first = await otherProcess(t, folder, 4321);
+  const first = await otherProcess(folder, 4321);
   const second = holdDataFolder(folder, 4322, 10_000);
   await sleep(300);
   await first.crash();
@@ -172,7 +176,7 @@ test("a folder whose lock can't be used is warned about, not refused", async (t)
 });
 
 /** Starts src/main.ts on `dir`, as an installed copy does, so it uses none of your own data. */
-function startDashboard(t: TestContext, dir: string, port: number) {
+function startDashboard(dir: string, port: number) {
   const app = fork(path.join(root, "src", "main.ts"), [], {
     env: {
       ...process.env,
@@ -200,7 +204,7 @@ function startDashboard(t: TestContext, dir: string, port: number) {
   const ready = once(app, "message").then(([message]) => (message as { ready: string }).ready);
   // Not "close", which also waits for whatever the dashboard started that has its output open.
   const exited = once(app, "exit").then(([code]) => code as number | null);
-  t.after(async () => {
+  stops.add(async () => {
     app.kill("SIGKILL");
     await inTime(exited, "a dashboard ends", said);
     app.stdout?.destroy();
@@ -264,7 +268,7 @@ test("a second dashboard stops before it touches the first one's live work", asy
     }),
   );
   const port = await freePort();
-  const first = startDashboard(t, dir, port);
+  const first = startDashboard(dir, port);
   const url = await first.ready();
 
   const post = async (route: string, body: object) => {
@@ -324,7 +328,7 @@ test("a second dashboard stops before it touches the first one's live work", asy
 
   // Started the same way again, and on another port as the old message advised.
   for (const other of [port, await freePort()]) {
-    const { code, log } = await startDashboard(t, dir, other).refused();
+    const { code, log } = await startDashboard(dir, other).refused();
     assert.equal(code, 1);
     assert.ok(log.includes(`already running at http://localhost:${port} `), log);
     assert.doesNotMatch(log, /SWITCHBOARD_PORT/);
@@ -347,7 +351,7 @@ test("a second dashboard stops before it touches the first one's live work", asy
   writeFileSync(autopilotFile, JSON.stringify({ builds: [] }));
   first.app.kill("SIGKILL");
   await first.ended();
-  const next = startDashboard(t, dir, port);
+  const next = startDashboard(dir, port);
   await next.ready();
   assert.equal(status(), "failed");
   next.app.send("stop");
