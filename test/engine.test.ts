@@ -2697,6 +2697,66 @@ function buildSetup(scripts: Record<string, Script>) {
 
 const backendsCalled = (calls: { backend: string }[]) => calls.map((call) => call.backend);
 
+const painter = () => makeBackend({ id: "paint", adapter: "gemini", skills: { "image-gen": 9 } });
+
+test("a guessed image request with no image backend is routed as text instead of failing", async () => {
+  const { engine } = setup(makeConfig(twoBackends()), {});
+  const chat = await engine.route(ask("Draw a logo for a bakery"));
+  assert.equal(chat.task, "chat");
+  assert.equal(chat.backend, "best");
+  assert.match(chat.reason, /^Top score for chat .*no backend is available for image-gen$/);
+  const code = await engine.route(ask("Draw a logo for my SQL course"));
+  assert.equal(code.task, "code");
+});
+
+test("a guessed task no backend does goes to one that does chat or code", async () => {
+  const route = (skills: RoutedBackend["skills"], prompt: string) =>
+    setup(makeConfig([makeBackend({ id: "only", skills })]), {}).engine.route(ask(prompt));
+  assert.equal((await route({ chat: 7 }, "Summarize this article")).task, "chat");
+  assert.equal((await route({ code: 7 }, "Draw a logo for a bakery")).task, "code");
+  await assert.rejects(route({ writing: 7 }, "hello"), /No backend is available for chat/);
+});
+
+test("a task set by a hint is never swapped for another", async () => {
+  const { engine } = setup(makeConfig(twoBackends()), {});
+  await assert.rejects(
+    engine.route(ask("Draw a logo for a bakery", { task: "image-gen" })),
+    /No backend is available for image-gen/,
+  );
+});
+
+test("a guessed image request with only image backends lets the decision model say otherwise", async () => {
+  const router = makeBackend({ id: "router", skills: {} });
+  const config = makeConfig([painter(), ...twoBackends(), router], undefined, ["router"]);
+  const routeAs = async (task: string, backend: string, hints: RunRequest["hints"] = {}) => {
+    const verdict = { task, complexity: 1, backend, reason: "fits" };
+    const { engine, calls } = setup(config, { router: replies(JSON.stringify(verdict)) });
+    const decision = await engine.route(ask("Draw a logo for a bakery", hints));
+    return { decision, asked: calls[0]?.input.messages[0]?.content ?? "" };
+  };
+
+  const text = await routeAs("code", "next");
+  assert.match(text.asked, /^- paint \|[^]*^- best \|[^]*^- next \|/m);
+  assert.equal(text.decision.task, "code");
+  assert.equal(text.decision.backend, "next");
+  assert.equal(text.decision.decidedBy, "router");
+
+  const image = await routeAs("image-gen", "paint");
+  assert.equal(image.decision.task, "image-gen");
+  assert.equal(image.decision.backend, "paint");
+
+  // With nothing to correct the guess, or a task you set, it stays an image request.
+  for (const hints of [{ useDecisionModel: false }, { task: "image-gen" as const }]) {
+    const { decision, asked } = await routeAs("code", "next", hints);
+    assert.equal(asked, "");
+    assert.equal(decision.backend, "paint");
+    assert.deepEqual(
+      decision.candidates.map((candidate) => candidate.id),
+      ["paint"],
+    );
+  }
+});
+
 test("a build's first turn is routed as usual and keeps the CLI's session", async () => {
   const { engine, calls, folder } = buildSetup({
     claude: async function* () {
