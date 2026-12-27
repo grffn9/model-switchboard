@@ -1107,7 +1107,17 @@ export class Engine {
 
     // A task you didn't set is only a guess, so it alone never stops the prompt.
     const rankText = (guess: Task) =>
-      this.rank(guess, modes, priority, complexity, isPrivate, inFolder, has, hints.effort);
+      this.rank(
+        guess,
+        modes,
+        priority,
+        complexity,
+        isPrivate,
+        inFolder,
+        has,
+        hints.effort,
+        guessed,
+      );
     const asText =
       !fixedTask && this.onlyMakesImages(ranked)
         ? firstRanked(classifyAsText(sizedText, modes), rankText)
