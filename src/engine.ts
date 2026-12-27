@@ -33,6 +33,8 @@ import {
   canHandle,
   canWorkInFolder,
   classify,
+  classifyAsText,
+  classifyFor,
   DECISION_SHORTLIST,
   estimateComplexity,
   fallbackOrder,
@@ -312,6 +314,18 @@ function whyBlended(
   // No say from the model, so the scores chose alone. The top score can only be missing from the
   // pool for its quota: a large task needs more left than ranking does.
   return `Best score for ${task} among backends with enough quota for a large task`;
+}
+
+/** The first of a prompt's own wording, chat and code that has backends, with their ranking. */
+function firstRanked(
+  wording: Task,
+  rank: (task: Task) => Pick<Decision, "excluded"> & { ranked: Candidate[] },
+) {
+  for (const task of new Set<Task>([wording, "chat", "code"])) {
+    const result = rank(task);
+    if (result.ranked.length) return { task, ...result };
+  }
+  return null;
 }
 
 const HANDOFF_NOTE =
@@ -898,6 +912,8 @@ export class Engine {
     inFolder: boolean,
     has: Lookup,
     effort: Prepared["hints"]["effort"],
+    /** The task wasn't asked for, so it can't rule out the model in `picked`. */
+    guessed: boolean,
     picked: string | null = null,
   ): { ranked: Candidate[]; excluded: Decision["excluded"] } {
     const now = this.now();
@@ -919,9 +935,20 @@ export class Engine {
       if (!reason && unscored && modes.length) {
         reason = "Not known to read attachments: add it to the config with scores for them";
       }
-      if (!reason && !unscored && !canHandle(backend, task, modes)) reason = `Cannot do ${task}`;
-      if (reason) excluded.push({ id: backend.id, label: backend.label, reason });
-      else {
+      let offTask = false;
+      if (!reason && !unscored) {
+        const unread = modes.find((mode) => !canHandle(backend, mode, []));
+        if (unread) reason = `Cannot do ${unread}`;
+        else if (!canHandle(backend, task, [])) {
+          // One with no scores at all only makes routing decisions, so it can't be picked either.
+          offTask = guessed && Object.values(backend.skills).some((skill) => skill > 0);
+          if (!offTask || backend.id !== picked) reason = `Cannot do ${task}`;
+        }
+      }
+      if (reason) {
+        const entry = { id: backend.id, label: backend.label, reason };
+        excluded.push(offTask ? { ...entry, offTask } : entry);
+      } else {
         const quotaKnown = this.quotaKnown(backend, usage);
         inputs.push({
           backend,
@@ -944,6 +971,14 @@ export class Engine {
       effort,
     );
     return { ranked, excluded };
+  }
+
+  /** Whether a ranking has nothing to take a prompt as chat or code. True of an empty one. */
+  private onlyMakesImages(ranked: Candidate[]): boolean {
+    return ranked.every(({ id }) => {
+      const skills = this.byId.get(id)?.skills ?? {};
+      return Boolean(skills["image-gen"]) && !skills.chat && !skills.code;
+    });
   }
 
   private async askDecisionModel(
@@ -1024,6 +1059,10 @@ export class Engine {
     const forced = hints.backend && hints.backend !== "auto" ? hints.backend : null;
     // A later turn of one agent's work stays where the work is, when nothing else was asked for.
     const carried = (!forced && inFolder && prepared.thread?.backend) || null;
+    // You chose the model, so the guess at the task fits it, not the other way round.
+    const yours = forced ? this.byId.get(forced) : undefined;
+    if (yours && !fixedTask) task = classifyFor(yours, sizedText, modes);
+    const guessed = hints.task === undefined;
     let { ranked, excluded } = this.rank(
       task,
       modes,
@@ -1033,6 +1072,7 @@ export class Engine {
       inFolder,
       has,
       hints.effort,
+      guessed,
       forced ?? carried,
     );
 
@@ -1065,6 +1105,29 @@ export class Engine {
       };
     }
 
+    // A task you didn't set is only a guess, so it alone never stops the prompt.
+    const rankText = (guess: Task) =>
+      this.rank(
+        guess,
+        modes,
+        priority,
+        complexity,
+        isPrivate,
+        inFolder,
+        has,
+        hints.effort,
+        guessed,
+      );
+    const asText =
+      !fixedTask && this.onlyMakesImages(ranked)
+        ? firstRanked(classifyAsText(sizedText, modes), rankText)
+        : null;
+    let guessedAgain = "";
+    if (asText && !ranked.length) {
+      guessedAgain = `, since no backend is available for ${task}`;
+      ({ task, ranked, excluded } = asText);
+    }
+
     if (!ranked.length) {
       throw new RequestError(
         inFolder
@@ -1078,7 +1141,7 @@ export class Engine {
     const { maxFallbacks, reserve } = this.deps.config.router;
     let chosen = ranked[0] as Candidate;
     let decidedBy = "heuristic";
-    let reason = `Top score for ${task} at current quota`;
+    let reason = `Top score for ${task} at current quota${guessedAgain}`;
 
     if (carried) {
       const backend = this.byId.get(carried);
@@ -1107,10 +1170,12 @@ export class Engine {
       reason = `${backend?.label ?? carried} can't carry on (${why}); top score for ${task}`;
     }
 
-    if (ranked.length > 1 && hints.useDecisionModel !== false && !carried) {
+    // Offered only image backends, the decision model couldn't say the prompt isn't for one.
+    const offered = asText && task === "image-gen" ? [...ranked, ...asText.ranked] : ranked;
+    if (offered.length > 1 && hints.useDecisionModel !== false && !carried) {
       const answer = await this.askDecisionModel(
         prepared.decisionInput,
-        ranked,
+        offered,
         priority,
         isPrivate,
         inFolder,
@@ -1130,6 +1195,7 @@ export class Engine {
           inFolder,
           has,
           hints.effort,
+          guessed,
         );
         if (next.ranked.length) {
           task = nextTask;
