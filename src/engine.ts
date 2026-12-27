@@ -33,6 +33,7 @@ import {
   canHandle,
   canWorkInFolder,
   classify,
+  classifyFor,
   DECISION_SHORTLIST,
   estimateComplexity,
   fallbackOrder,
@@ -898,6 +899,8 @@ export class Engine {
     inFolder: boolean,
     has: Lookup,
     effort: Prepared["hints"]["effort"],
+    /** The task wasn't asked for, so it can't rule out the model in `picked`. */
+    guessed: boolean,
     picked: string | null = null,
   ): { ranked: Candidate[]; excluded: Decision["excluded"] } {
     const now = this.now();
@@ -919,9 +922,20 @@ export class Engine {
       if (!reason && unscored && modes.length) {
         reason = "Not known to read attachments: add it to the config with scores for them";
       }
-      if (!reason && !unscored && !canHandle(backend, task, modes)) reason = `Cannot do ${task}`;
-      if (reason) excluded.push({ id: backend.id, label: backend.label, reason });
-      else {
+      let offTask = false;
+      if (!reason && !unscored) {
+        const unread = modes.find((mode) => !canHandle(backend, mode, []));
+        if (unread) reason = `Cannot do ${unread}`;
+        else if (!canHandle(backend, task, [])) {
+          // One with no scores at all only makes routing decisions, so it can't be picked either.
+          offTask = guessed && Object.values(backend.skills).some((skill) => skill > 0);
+          if (!offTask || backend.id !== picked) reason = `Cannot do ${task}`;
+        }
+      }
+      if (reason) {
+        const entry = { id: backend.id, label: backend.label, reason };
+        excluded.push(offTask ? { ...entry, offTask } : entry);
+      } else {
         const quotaKnown = this.quotaKnown(backend, usage);
         inputs.push({
           backend,
@@ -1024,6 +1038,10 @@ export class Engine {
     const forced = hints.backend && hints.backend !== "auto" ? hints.backend : null;
     // A later turn of one agent's work stays where the work is, when nothing else was asked for.
     const carried = (!forced && inFolder && prepared.thread?.backend) || null;
+    // You chose the model, so the guess at the task fits it, not the other way round.
+    const yours = forced ? this.byId.get(forced) : undefined;
+    if (yours && !fixedTask) task = classifyFor(yours, sizedText, modes);
+    const guessed = hints.task === undefined;
     let { ranked, excluded } = this.rank(
       task,
       modes,
@@ -1033,6 +1051,7 @@ export class Engine {
       inFolder,
       has,
       hints.effort,
+      guessed,
       forced ?? carried,
     );
 
@@ -1130,6 +1149,7 @@ export class Engine {
           inFolder,
           has,
           hints.effort,
+          guessed,
         );
         if (next.ranked.length) {
           task = nextTask;

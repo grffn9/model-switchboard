@@ -65,6 +65,27 @@ export function classify(text: string, modes: InputMode[] = []): Task {
   return modes[0] ?? "chat";
 }
 
+/**
+ * The task to go by for a model you picked, since the wording is only a guess at one: the guess
+ * when the model can do it, or else the likeliest task it can. A model that only makes images is
+ * asked for an image. One its provider lists has no scores, but it's a chat model, so a guess
+ * never asks it for an image.
+ */
+export function classifyFor(backend: RoutedBackend, text: string, modes: InputMode[] = []): Task {
+  const can = (task: Task) =>
+    backend.fromProvider ? task !== "image-gen" : (backend.skills[task] ?? 0) > 0;
+  const guess = classify(text, modes);
+  if (can(guess)) return guess;
+  for (const [task, pattern] of TASK_RULES) {
+    if (task !== "image-gen" && can(task) && pattern.test(text)) return task;
+  }
+  const likely = [...modes, "chat" as const].find(can);
+  if (likely) return likely;
+  const skill = (task: Task) => backend.skills[task] ?? 0;
+  const best = TASKS.reduce((top, task) => (skill(task) > skill(top) ? task : top));
+  return can(best) ? best : guess;
+}
+
 export function estimateComplexity(text: string): Complexity {
   const words = text.trim().split(/\s+/).filter(Boolean).length;
   const hard = HARD_WORK.test(text);

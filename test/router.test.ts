@@ -7,6 +7,7 @@ import {
   canHandle,
   canWorkInFolder,
   classify,
+  classifyFor,
   DECISION_SHORTLIST,
   earlierDigest,
   estimateComplexity,
@@ -31,6 +32,23 @@ test("classify recognizes common task types", () => {
   assert.equal(classify("Generate an image of a red fox"), "image-gen");
   assert.equal(classify("hello there"), "chat");
   assert.equal(classify("what is this?", ["vision"]), "vision");
+});
+
+test("classifyFor keeps the guess a picked model can do, or takes the likeliest task it can", () => {
+  const writer = makeBackend({ id: "writer" });
+  const painter = makeBackend({ id: "painter", skills: { "image-gen": 9 } });
+  const both = makeBackend({ id: "both", skills: { chat: 7, "image-gen": 5 } });
+  const listed = makeBackend({ id: "listed", skills: {}, fromProvider: true });
+  const draw = "Write a Python function to create an image";
+  assert.equal(classifyFor(writer, "Fix this bug"), "code");
+  assert.equal(classifyFor(writer, "Generate an image of a red fox"), "chat");
+  assert.equal(classifyFor(writer, draw), "code");
+  assert.equal(classifyFor(listed, draw), "code");
+  assert.equal(classifyFor(both, draw), "image-gen");
+  assert.equal(classifyFor(painter, "Fix this bug"), "image-gen");
+  assert.equal(classifyFor(painter, "hello there"), "image-gen");
+  // With no scores at all there is nothing it can do, so the guess stands.
+  assert.equal(classifyFor(makeBackend({ id: "decider", skills: {} }), "hello there"), "chat");
 });
 
 test("inputModes maps attachments to required capabilities", () => {

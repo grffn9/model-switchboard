@@ -2668,6 +2668,127 @@ test("an image-gen prompt asks the backend for images, and a chat prompt does no
   );
 });
 
+const DOCKER = "How do I make a Docker image smaller?";
+const FOX = "Draw a red fox in watercolor";
+const screenshot = { name: "shot.png", mime: "image/png", data: "AAAA" };
+
+/** A chat model, two that only make images, and one that only makes routing decisions. */
+function pickSetup(scripts: Record<string, Script> = {}) {
+  const accounts = ["main", "google", "spare"].map((id) => makeAccount(id));
+  const backends = [
+    makeBackend({ id: "opus", skills: { chat: 9, code: 9, document: 9 } }),
+    makeBackend({ id: "paint", account: "google", skills: { "image-gen": 9 } }),
+    makeBackend({ id: "sketch", account: "spare", trust: "low", skills: { "image-gen": 8 } }),
+    makeBackend({ id: "chat", account: "spare", trust: "low", skills: { chat: 6 } }),
+    makeBackend({ id: "decider", skills: {} }),
+  ];
+  return setup(makeConfig(backends, accounts), {
+    opus: replies("from opus"),
+    paint: replies("from paint"),
+    sketch: replies("from sketch"),
+    chat: replies("from chat"),
+    ...scripts,
+  });
+}
+
+test("a model you pick isn't refused over the guessed task, in a prompt or a rerun", async () => {
+  for (const alone of [false, true]) {
+    const { engine, calls } = pickSetup();
+    const docker = await collect(engine, { ...ask(DOCKER, { backend: "opus" }), alone });
+    assert.equal(outputOf(docker), "from opus");
+    assert.equal(eventOf(docker, "decision")?.decision.task, "chat");
+    const fox = await collect(engine, { ...ask(FOX, { backend: "paint" }), alone });
+    assert.equal(outputOf(fox), "from paint");
+    assert.equal(eventOf(fox, "decision")?.decision.task, "image-gen");
+    assert.deepEqual(
+      calls.map((call) => [call.backend, call.input.images]),
+      [
+        ["opus", false],
+        ["paint", true],
+      ],
+    );
+  }
+});
+
+test("a picked model that hits its limit hands over to one that does the same kind of task", async () => {
+  const limited = fails(new BackendError("rate_limit", "usage limit reached"));
+  const { engine, calls } = pickSetup({ opus: limited, paint: limited });
+  assert.equal(outputOf(await collect(engine, ask(DOCKER, { backend: "opus" }))), "from chat");
+  assert.equal(outputOf(await collect(engine, ask(FOX, { backend: "paint" }))), "from sketch");
+  assert.deepEqual(
+    calls.map((call) => call.input.images),
+    [false, false, true, true],
+  );
+});
+
+test("a picked model is still refused attachments it can't read, in a prompt or a rerun", async () => {
+  for (const alone of [false, true]) {
+    for (const backend of ["opus", "paint"]) {
+      const { engine, calls } = pickSetup();
+      const request = { ...ask(FOX, { backend }), attachments: [screenshot], alone };
+      const events = await collect(engine, request);
+      assert.match(
+        eventOf(events, "error")?.message ?? "",
+        new RegExp(`^${backend} cannot take this prompt: Cannot do vision$`),
+      );
+      assert.equal(calls.length, 0);
+    }
+  }
+});
+
+test("a picked model is still refused a private prompt it isn't trusted with", async () => {
+  for (const alone of [false, true]) {
+    for (const [backend, prompt] of [
+      ["sketch", FOX],
+      ["chat", DOCKER],
+    ] as const) {
+      const { engine, calls } = pickSetup();
+      const events = await collect(engine, { ...ask(prompt, { backend, private: true }), alone });
+      assert.match(eventOf(events, "error")?.message ?? "", /Not trusted with private data$/);
+      assert.equal(calls.length, 0);
+    }
+  }
+});
+
+test("a pick is still refused a task you named, and a routing-only model any prompt", async () => {
+  const { engine } = pickSetup();
+  await assert.rejects(
+    engine.route(ask(DOCKER, { backend: "opus", task: "image-gen" })),
+    /opus cannot take this prompt: Cannot do image-gen/,
+  );
+  await assert.rejects(engine.route(ask("hello", { backend: "decider" })), /Cannot do chat/);
+});
+
+test("a decision marks the models only the guessed task left out, so a rerun can offer them", async () => {
+  const { engine } = pickSetup();
+  const offTask = async (request: RunRequest) =>
+    (await engine.route(request)).excluded.filter((entry) => entry.offTask).map(({ id }) => id);
+  assert.deepEqual(await offTask(ask("hello")), ["paint", "sketch"]);
+  assert.deepEqual(await offTask(ask("hello", { private: true })), ["paint"]);
+  assert.deepEqual(await offTask(ask("hello", { task: "chat" })), []);
+  const pdf = { name: "a.pdf", mime: "application/pdf", data: "AAAA" };
+  assert.deepEqual(await offTask({ ...ask("What does this say?"), attachments: [pdf] }), []);
+});
+
+test("a picked CLI works in a folder without a code score", async () => {
+  const cli = makeBackend({ id: "cli", adapter: "claude-cli", skills: { chat: 7 } });
+  const { engine } = setup(makeConfig([cli]), {});
+  const request = { ...ask("Tidy this up", { backend: "cli" }), folder: os.tmpdir() };
+  const decision = await engine.route(request);
+  assert.deepEqual([decision.backend, decision.task], ["cli", "code"]);
+});
+
+test("a picked chat model its provider lists is asked for an image only when you name that task", async () => {
+  const listed = makeBackend({ id: "listed", skills: {}, fromProvider: true });
+  const { engine, calls } = setup(makeConfig([listed]), { listed: replies("ok") });
+  await collect(engine, ask(DOCKER, { backend: "listed" }));
+  await collect(engine, ask(FOX, { backend: "listed", task: "image-gen" }));
+  assert.deepEqual(
+    calls.map((call) => call.input.images),
+    [false, true],
+  );
+});
+
 /** A build's later turn: two earlier messages, then the fix it is asked for. */
 const fixRound = (folder: string, thread: RunRequest["thread"]): RunRequest => ({
   messages: [
