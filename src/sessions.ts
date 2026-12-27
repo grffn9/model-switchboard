@@ -273,7 +273,7 @@ export class SessionStore {
         });
         session.status = "failed";
         session.unread = true;
-        this.save(session);
+        this.trySave(session);
       }
       this.sessions.set(session.id, session);
     }
@@ -288,10 +288,11 @@ export class SessionStore {
   }
 
   /**
-   * Saves a session with a run under way. A failed save, such as on a full disk, doesn't cost you
-   * the run: it stays in memory, and is saved with the session's next change.
+   * Saves a session at startup or with a run under way. A failed save, such as on a full disk,
+   * doesn't stop the dashboard from starting or cost you the run: the change stays in memory, and
+   * is saved with the session's next one.
    */
-  private saveRun(session: Session): void {
+  private trySave(session: Session): void {
     try {
       this.save(session);
     } catch (error) {
@@ -414,14 +415,19 @@ export class SessionStore {
   seal(id: string, reason: string): void {
     const session = this.sessions.get(id);
     if (!session) return;
-    this.keys.delete(id);
-    this.checks.delete(id);
-    this.threads.delete(id);
+    this.endHold(session, reason);
+    this.save(session);
+  }
+
+  /** Seals the session in memory and forgets its CLI sessions. The caller saves it. */
+  private endHold(session: Session, reason: string): void {
+    this.keys.delete(session.id);
+    this.checks.delete(session.id);
+    this.threads.delete(session.id);
     session.held = reason;
     session.sealed = true;
     const kept = session.cliSessions ?? [];
     delete session.cliSessions;
-    this.save(session);
     for (const { backend, id: cliSession } of kept) {
       const forgot = (this.engine.forgetCliSession?.(backend, cliSession) ?? Promise.resolve())
         .catch(() => {})
@@ -438,7 +444,8 @@ export class SessionStore {
   sealOrphans(owned: (id: string) => boolean): void {
     for (const session of this.sessions.values()) {
       if (!session.held || session.sealed || owned(session.id)) continue;
-      this.seal(session.id, session.held);
+      this.endHold(session, session.held);
+      this.trySave(session);
     }
   }
 
@@ -529,7 +536,7 @@ export class SessionStore {
     // A prompt to an archived session brings it back to the main list.
     session.archived = false;
     session.updatedAt = this.now();
-    this.saveRun(session);
+    this.trySave(session);
 
     const run: ActiveRun = {
       events: [],
@@ -579,7 +586,7 @@ export class SessionStore {
             const kept = (session.cliSessions ??= []);
             if (!kept.some((entry) => entry.backend === event.backend && entry.id === event.id)) {
               kept.push({ backend: event.backend, id: event.id });
-              this.saveRun(session);
+              this.trySave(session);
             }
             break;
           }
@@ -648,7 +655,7 @@ export class SessionStore {
     session.status = reply.error ? "failed" : "idle";
     session.unread = true;
     session.updatedAt = this.now();
-    this.saveRun(session);
+    this.trySave(session);
     this.runs.delete(session.id);
     run.done = true;
     for (const wake of run.wake) wake();

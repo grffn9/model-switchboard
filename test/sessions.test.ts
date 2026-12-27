@@ -12,6 +12,7 @@ import {
 import os from "node:os";
 import path from "node:path";
 import { after, test } from "node:test";
+import { inspect } from "node:util";
 import { rerunState } from "../public/override.js";
 import { Engine, RequestError } from "../src/engine.ts";
 import { SessionError, SessionStore } from "../src/sessions.ts";
@@ -284,6 +285,50 @@ test("sessions are saved, and a run cut off by a restart is marked stopped", asy
   assert.equal(cut.status, "failed");
   assert.match(cut.messages.at(-1)?.error ?? "", /restart/);
   assert.ok(cut.messages.every((message) => message.failed));
+});
+
+test("a session cut off by a restart that can't be saved is logged, and every session loads", (t) => {
+  const dir = tempDir("switchboard-sessions-");
+  const { store: first } = setup({}, dir);
+  const session = first.create(null);
+  const cutOff = ["cut-a", "cut-b", "cut-c"];
+  for (const id of cutOff) {
+    const messages = [{ role: "user", content: "long secret job" }];
+    const saved = JSON.stringify({ ...first.get(session.id), id, status: "running", messages });
+    writeFileSync(path.join(dir, `${id}.json`), saved);
+  }
+  const unblock = blockSaves(dir, "cut-b");
+
+  const logged = t.mock.method(console, "error", () => {});
+  const { store } = setup({}, dir);
+  assert.deepEqual(
+    store
+      .list()
+      .map(({ id }) => id)
+      .sort(),
+    [session.id, ...cutOff].sort(),
+  );
+  for (const id of cutOff) {
+    const cut = store.get(id);
+    assert.equal(cut.status, "failed");
+    assert.equal(cut.unread, true);
+    assert.equal(cut.messages.length, 2);
+    assert.match(cut.messages.at(-1)?.error ?? "", /restart/);
+    assert.ok(cut.messages.every((message) => message.failed));
+  }
+  // It names the one session that wasn't saved, and never what was said in it.
+  assert.equal(logged.mock.callCount(), 1);
+  const line = inspect(logged.mock.calls[0]?.arguments);
+  assert.match(line, /Could not save session cut-b/);
+  assert.doesNotMatch(line, /secret/);
+
+  // Its next change saves it as it now stands.
+  unblock();
+  store.markSeen("cut-b");
+  const reopened = setup({}, dir).store.get("cut-b");
+  assert.equal(reopened.status, "failed");
+  assert.equal(reopened.messages.length, 2);
+  assert.equal(logged.mock.callCount(), 1);
 });
 
 test("a prompt that can't be saved still runs once, and is saved with the next change", async () => {
@@ -1238,6 +1283,46 @@ test("at startup, a hold no build will seal is sealed, and one a build still owe
   assert.equal(third.store.reserved(finished), null);
   assert.throws(() => third.store.send(over.id, { text: "x" }), /read-only/);
   third.store.remove(over.id);
+});
+
+test("at startup, a hold that can't be saved as sealed is logged, and every hold is let go", async (t) => {
+  const dir = tempDir("switchboard-sessions-");
+  const first = threadSetup(dir);
+  const folders = ["a", "b", "c"].map((name) => tempDir(`switchboard-${name}-`));
+  const held: string[] = [];
+  for (const folder of folders) {
+    const { id } = first.store.create(folder);
+    const key = first.store.hold(id, "The build is over, so this session is read-only.");
+    first.store.send(id, { text: "long secret job", carryOn: true }, key);
+    await first.store.idle();
+    held.push(id);
+  }
+  const unblock = blockSaves(dir, held[1]!);
+
+  const logged = t.mock.method(console, "error", () => {});
+  const second = threadSetup(dir);
+  second.store.sealOrphans(() => false);
+  await second.store.idle();
+  for (const [index, id] of held.entries()) {
+    assert.equal(second.store.reserved(folders[index]!), null);
+    assert.equal(second.store.get(id).sealed, true);
+    assert.throws(() => second.store.send(id, { text: "x" }), /read-only/);
+  }
+  // The CLI sessions its turns kept are deleted too, whether or not it was saved.
+  assert.deepEqual(second.forgotten.map(([, id]) => id).sort(), ["s1", "s2", "s3"]);
+  assert.equal(logged.mock.callCount(), 1);
+  const line = inspect(logged.mock.calls[0]?.arguments);
+  assert.ok(line.includes(`Could not save session ${held[1]}`), line);
+  assert.doesNotMatch(line, /secret/);
+
+  // The next start finds it still held on disk, and seals it for good.
+  unblock();
+  const third = threadSetup(dir);
+  assert.match(third.store.reserved(folders[1]!) ?? "", /holds this folder/);
+  third.store.sealOrphans(() => false);
+  await third.store.idle();
+  assert.equal(threadSetup(dir).store.reserved(folders[1]!), null);
+  assert.equal(logged.mock.callCount(), 1);
 });
 
 test("a held session's folder is reserved: no other session can start or run in it until it's sealed", async () => {
