@@ -7,6 +7,7 @@ import {
   canHandle,
   canWorkInFolder,
   classify,
+  classifyAsText,
   DECISION_SHORTLIST,
   earlierDigest,
   estimateComplexity,
@@ -31,6 +32,78 @@ test("classify recognizes common task types", () => {
   assert.equal(classify("Generate an image of a red fox"), "image-gen");
   assert.equal(classify("hello there"), "chat");
   assert.equal(classify("what is this?", ["vision"]), "vision");
+});
+
+test("a prompt that only mentions an image isn't guessed as image generation", () => {
+  const prompts = [
+    "How do I make a Docker image smaller?",
+    "Create a function that resizes an image in Python",
+    "Make the icon in my navbar line up with the text",
+    "Design a database schema for a photo sharing app",
+    "Create a Docker image for my Node app",
+    "Create an image from this Dockerfile",
+    "Make a photo app",
+    "Design a photo-sharing app",
+    "Create a logo upload endpoint",
+    "Create an icon button",
+    "Create an image gallery in React",
+    "Create image.png from the data",
+    "Create a table with an image column",
+    "Create a blog post about a photo",
+    "Make an image responsive",
+    "Make my logo smaller on mobile",
+    "Make sure each icon is aligned",
+    "Render the image in the header",
+    "Render an image with React",
+    "Draw the image on the canvas",
+    "Generate alt text for this image",
+    "Generate an image in Python with Pillow",
+    "Write a script to generate an image of a graph",
+    "My app should generate an image but it crashes",
+    "When I create an image it fails with a 403",
+    "How do I create a logo for my bakery?",
+  ];
+  assert.deepEqual(
+    prompts.filter((prompt) => classify(prompt) === "image-gen"),
+    [],
+  );
+  assert.equal(classify("Create a function that resizes an image in Python"), "code");
+  assert.equal(classify("How do I make a Docker image smaller?"), "chat");
+});
+
+test("a prompt that asks for an image is guessed as image generation", () => {
+  const prompts = [
+    "Draw a logo for a bakery",
+    "Draw me a picture of a cat",
+    "Draw the logo for my bakery",
+    "Draw a cat in the style of a vintage poster",
+    "Make a picture of a sunset",
+    "Make me a logo",
+    "Make my bakery a logo",
+    "Make a birthday poster",
+    "Generate an image of a python snake coiled on a rock",
+    "Generate a photo-realistic image of a city at night",
+    "Create an image: a red fox in snow",
+    "Create a black and white photo of a lighthouse",
+    "Create an illustration showing a robot writing code",
+    "Create a poster for our React conference",
+    "Design a flat, modern logo for my startup",
+    "Design a logo for a photo sharing app",
+    "Design an icon set for a weather app",
+    "Can you make an icon of a coffee cup?",
+    "I want you to draw a picture my daughter will like",
+    "How are you? Draw a logo for a bakery",
+  ];
+  assert.deepEqual(
+    prompts.filter((prompt) => classify(prompt) !== "image-gen"),
+    [],
+  );
+});
+
+test("classifyAsText guesses a task for an image request as if no image were asked for", () => {
+  assert.equal(classifyAsText("Draw a logo for a bakery"), "chat");
+  assert.equal(classifyAsText("Draw a logo for a bakery", ["vision"]), "vision");
+  assert.equal(classifyAsText("Draw a logo for my SQL course"), "code");
 });
 
 test("inputModes maps attachments to required capabilities", () => {

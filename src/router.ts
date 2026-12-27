@@ -20,10 +20,6 @@ import type {
 
 const TASK_RULES: [Task, RegExp][] = [
   [
-    "image-gen",
-    /\b(generate|create|draw|make|render|design)\b[^.\n]{0,40}\b(image|picture|illustration|logo|icon|photo|poster)\b/i,
-  ],
-  [
     "code",
     /```|\b(code|function|class|bug|debug|refactor|stack trace|compile|typescript|javascript|python|rust|golang|sql|regex|api endpoint|unit test|pull request)\b/i,
   ],
@@ -34,6 +30,87 @@ const TASK_RULES: [Task, RegExp][] = [
   ],
   ["writing", /\b(write|draft|rewrite|essay|email|cover letter|blog post|story)\b/i],
 ];
+
+/** Joins alternatives, so the longer lists below can be read as words. */
+const anyOf = (words: string) => `(?:${words.trim().split(/\s+/).join("|")})`;
+
+const IMAGE = "(?:image|picture|illustration|logo|icon|photo|poster)\\b";
+
+/**
+ * What can stand between the verb and the image: "me", "a", "flat, modern", "in the style of a".
+ * The words left out start on something else ("a function that…") or name another kind of image.
+ */
+const BEFORE_IMAGE =
+  "(?:(?:for (?:me|us)|in the style of|(?!" +
+  anyOf(`that which who to for in on of with without from by at into about using when if so where
+    how is are sure called named containing including showing displaying
+    component function endpoint route column table variable schema
+    docker container oci podman kubernetes base disk iso vm system boot bootable firmware backup mirror`) +
+  "\\b)[\\w'’-]+),?\\s+){0,7}";
+
+/** "Make the icon…" is about an icon that exists, unlike "Make the bakery a logo". */
+const EXISTING_IMAGE =
+  "(?!\\s+(?:the|this|that|these|those|my|your|our|its|each|every|all|any)\\s+" +
+  "(?:(?!an?\\b)[\\w'’-]+\\s+){0,5}" +
+  IMAGE +
+  ")";
+
+/**
+ * What can follow the image itself. Any other word means it only describes something else, as in
+ * "image gallery" and "photo sharing app", or says what to do to it, as in "image smaller".
+ */
+const AFTER_IMAGE =
+  "(?:\\s+(?:art|artwork|collage|concept|design|mockup|pack|set|sketch))?" +
+  '(?=\\s*(?:$|[\\n,;:!?()"“”—–]|\\.(?!\\w)|\\s-\\s|\\d)|\\s+' +
+  anyOf(`of for with without in on at from to by as like about under around inside based inspired
+    using that which where who when while so and or but then please i we you my our called named
+    titled showing depicting featuring containing representing illustrating explaining capturing
+    combining advertising announcing celebrating promoting inviting saying reading`) +
+  "\\b)";
+
+const IMAGE_REQUEST = new RegExp(
+  `\\b(?:generate|create|design|draw|(?:make|render)${EXISTING_IMAGE})\\s+` +
+    `${BEFORE_IMAGE}${IMAGE}${AFTER_IMAGE}`,
+  "gi",
+);
+
+/** The start of a sentence that asks about making images, or has a program do it. */
+const NOT_ASKED_FOR = new RegExp(
+  "\\b(?:how(?!\\s+about)|why(?!\\s+don)|what|when|whenever|does|did|doesn['’]t|didn['’]t|can['’]t|cannot|won['’]t|not|never)\\b|" +
+    "\\b(?:function|script|code|program|app|tool|bot|button|class|component|endpoint|api|command|method|" +
+    "query|library|package|model|prompt|test)s?\\s+(?:to|that|which|can|could|should|must|will|would)\\b",
+  "i",
+);
+
+/** The rest of a sentence that has the image made by code, or from something only code reads. */
+const MADE_BY_CODE = new RegExp(
+  "\\b(?:in|with|using|via)\\s+(?:(?:plain|pure|vanilla)\\s+)?" +
+    anyOf(`python javascript js typescript react vue svelte css html tailwind node(?:\\.?js)? php java
+      kotlin swift(?:ui)? flutter rust golang c\\+\\+ c# matplotlib numpy opencv pillow pil imagemagick
+      ffmpeg three\\.js webgl latex tikz mermaid docker podman packer`) +
+    "(?![\\w-])|\\bon\\s+(?:the|my|html|an\\s+html)\\s+canvas\\b|" +
+    "\\b(?:in|on|onto|to|with|using|via|from|of|as)\\s+(?:(?:an?|the|this|my|html)\\s+){0,2}" +
+    anyOf(`svg dockerfile docker\\s+hub base64 buffer bytes? byte\\s+array blob hard\\s+drive disk
+      canvas\\s+(?:element|api|context) sd\\s+card partition`) +
+    "(?![\\w-])",
+  "i",
+);
+
+/** How far around a match to look for the rest of its sentence. */
+const SENTENCE_CHARS = 200;
+
+/** Whether the text asks for an image to be made, rather than only mentioning one. */
+function asksForImage(text: string): boolean {
+  for (const { index, 0: match } of text.matchAll(IMAGE_REQUEST)) {
+    const end = index + match.length;
+    const before = text.slice(Math.max(0, index - SENTENCE_CHARS), index);
+    const after = text.slice(end, end + SENTENCE_CHARS);
+    const opening = before.split(/[.,;:!?\n]/).at(-1) ?? "";
+    const rest = after.split(/[;!?\n]|\.(?!\w)/)[0] ?? "";
+    if (!NOT_ASKED_FOR.test(opening) && !MADE_BY_CODE.test(rest)) return true;
+  }
+  return false;
+}
 
 const HARD_WORK =
   /\b(architect\w*|system design|prove|optimi[sz]e|migrate|refactor|security|concurren\w*|distributed|end[- ]to[- ]end|production)\b/i;
@@ -59,6 +136,11 @@ export function inputModes(attachments: Attachment[]): InputMode[] {
 }
 
 export function classify(text: string, modes: InputMode[] = []): Task {
+  return asksForImage(text) ? "image-gen" : classifyAsText(text, modes);
+}
+
+/** The task a prompt looks like when no image is to be made. */
+export function classifyAsText(text: string, modes: InputMode[] = []): Task {
   for (const [task, pattern] of TASK_RULES) {
     if (pattern.test(text)) return task;
   }
