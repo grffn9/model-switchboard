@@ -145,7 +145,11 @@ Then set `CLAUDE_PRO_CONFIG_DIR` in `.env` to that folder's full path, such as `
 npm start
 ```
 
-The dashboard opens at <http://localhost:4319> in your default browser, unless a tab you left open from last time reconnects within about 2 seconds. To stop that, set `SWITCHBOARD_OPEN_BROWSER=false` in `.env`. `npm run dev` restarts on every change, so it never opens a browser, and neither does Linux with no display, such as a VPS. If the update you started changed the page itself, a tab left open says so and offers a **Reload**; it never reloads by itself, and asks first if you have typed or attached something. Example prompts:
+The dashboard opens at <http://localhost:4319> in your default browser, unless a tab you left open from last time reconnects within about 2 seconds. To stop that, set `SWITCHBOARD_OPEN_BROWSER=false` in `.env`. `npm run dev` restarts on every change, so it never opens a browser, and neither does Linux with no display, such as a VPS. If the update you started changed the page itself, a tab left open says so and offers a **Reload**; it never reloads by itself, and asks first if you have typed or attached something.
+
+Only one dashboard runs on a `data` folder at a time, since a second would hand back builds the first is still running. Starting another stops before it changes anything and says where the first one is, whatever port you give it. A git worktree has a `data` folder of its own, so a dashboard there can run beside it on another `SWITCHBOARD_PORT`. Nothing needs clearing up after a crash.
+
+Example prompts:
 
 ```text
 Write a Python function that reverses a string.
