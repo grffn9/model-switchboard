@@ -2269,6 +2269,51 @@ test("a finished app's charter can still be read once merging its branch has del
   assert.equal((await orchestrator.charter("trip-sharing")).charter, git.charter());
 });
 
+test("an app clears only its own leftover checkouts, not those of an app whose id starts the same", async () => {
+  const at = clock.now.toString(36);
+  const jobs = ["charter", "setup", "check"];
+  const leftBy = (id: string) => jobs.map((job) => `${id}-${job}-${at}`);
+  const others = [
+    // Apps whose ids are this one's and more, or end in it.
+    ...["-check", "-setup", "-charter", "-2"].flatMap((more) => leftBy(`trip-sharing${more}`)),
+    ...leftBy("my-trip-sharing"),
+    // Autopilot's builds, in repos named like this app and a job.
+    ...jobs.flatMap((job) => [`trip-sharing-${job}-12-${at}`, `trip-sharing-${job}-12-${at}-2`]),
+    // Not named by the dashboard at all.
+    "trip-sharing-check-backup",
+    "trip-sharing-setup-",
+  ];
+  const { deps, git, startInYours } = setup({ models: { plans: [plan("Share a trip")] } });
+  for (const folder of [...others, ...leftBy("trip-sharing")]) {
+    mkdirSync(path.join(deps.worktrees, folder), { recursive: true });
+    writeFileSync(path.join(deps.worktrees, folder, "work.txt"), "not committed");
+  }
+  clock.now += 1000;
+  const app = await startInYours();
+  assert.equal(app.step, "done", app.note);
+  const made = git.ran(/^git worktree add --detach/).map(({ args }) => args.at(-2) ?? "");
+  for (const job of jobs) {
+    assert.ok(made.some((tree) => path.basename(tree).startsWith(`trip-sharing-${job}-`)));
+  }
+  // Its own are gone, and everyone else's are as they were.
+  assert.deepEqual(readdirSync(deps.worktrees).sort(), others.sort());
+  for (const folder of others) assert.ok(existsSync(path.join(deps.worktrees, folder, "work.txt")));
+});
+
+test("an app whose id ends in a job's name clears its own leftover checkouts", async () => {
+  const at = clock.now.toString(36);
+  const { deps, start } = setup();
+  const other = `trip-check-${at}`;
+  for (const folder of [other, `trip-check-check-${at}`]) {
+    mkdirSync(path.join(deps.worktrees, folder), { recursive: true });
+  }
+  clock.now += 1000;
+  const app = await start("Trip check");
+  assert.equal(app.id, "trip-check");
+  assert.equal(app.step, "done", app.note);
+  assert.deepEqual(readdirSync(deps.worktrees), [other]);
+});
+
 test("the planner isn't told a new app was there before", async () => {
   const { asked, start } = setup({
     models: { plans: [plan("Add stops")] },
