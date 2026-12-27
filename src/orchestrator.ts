@@ -427,6 +427,24 @@ function goalLines(goals: AppGoal[]): string {
     .join("\n");
 }
 
+/** What a throwaway checkout is for. A job has no hyphen, or its folder could pass for another's. */
+type ScratchJob = "charter" | "check" | "setup";
+
+/** The folder name of an app's throwaway checkout for a job, made at `now`. */
+function scratchName(id: string, job: ScratchJob, now: number): string {
+  return `${id}-${job}-${now.toString(36)}`;
+}
+
+/**
+ * Whether scratchName gave a folder its name, for exactly this app and job. An app's id may end in
+ * a job's name, and builds have folders here too, so all that follows the id and the job must be
+ * the time: 8 characters or more since 1972.
+ */
+function isScratchOf(name: string, id: string, job: ScratchJob): boolean {
+  const stem = `${id}-${job}-`;
+  return name.startsWith(stem) && /^[0-9a-z]{8,}$/.test(name.slice(stem.length));
+}
+
 /** How a check failed, in a few words. */
 /** The branch an app's setup is pushed to, for its pull request. */
 function setupBranch(app: App): string {
@@ -2127,15 +2145,15 @@ export class Orchestrator {
   }
 
   /** A detached checkout of the branch the app is built on, under the worktrees folder, for one job. */
-  private async scratchTree(app: App, job: string): Promise<string> {
+  private async scratchTree(app: App, job: ScratchJob): Promise<string> {
     mkdirSync(this.deps.worktrees, { recursive: true });
     // Ones a shutdown left behind go first, node_modules and all.
     for (const entry of readdirSync(this.deps.worktrees)) {
-      if (entry.startsWith(`${app.id}-${job}-`)) {
+      if (isScratchOf(entry, app.id, job)) {
         await this.dropTree(app, path.join(this.deps.worktrees, entry));
       }
     }
-    const tree = path.join(this.deps.worktrees, `${app.id}-${job}-${this.now().toString(36)}`);
+    const tree = path.join(this.deps.worktrees, scratchName(app.id, job, this.now()));
     await this.git(["worktree", "prune"], app.folder);
     await this.git(["worktree", "add", "--detach", tree, `origin/${app.base}`], app.folder);
     return tree;
