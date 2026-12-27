@@ -30,6 +30,21 @@ async function until(met: () => boolean | Promise<boolean>, what: string): Promi
   }
 }
 
+/** What `wait` resolves to, or a failure that says what didn't happen in time. */
+async function inTime<T>(wait: Promise<T>, what: string, log: () => string = () => ""): Promise<T> {
+  const limit = new AbortController();
+  const late = sleep(30_000, null, { signal: limit.signal }).then(
+    () => assert.fail(`Timed out waiting until ${what}\n${log()}`),
+    () => assert.fail("It was in time"),
+  );
+  try {
+    return await Promise.race([wait, late]);
+  } finally {
+    late.catch(() => {});
+    limit.abort();
+  }
+}
+
 /** Another process that tries to take the folder. `said` is "held", or why it couldn't. */
 async function otherProcess(t: TestContext, folder: string, port: number, waitMs = 0) {
   const script = `
@@ -42,19 +57,25 @@ async function otherProcess(t: TestContext, folder: string, port: number, waitMs
       console.log(error.message);
     }`;
   const child = spawn(process.execPath, ["--input-type=module", "-e", script], {
-    stdio: ["ignore", "pipe", "ignore"],
+    stdio: ["ignore", "pipe", "pipe"],
   });
+  let errors = "";
+  child.stderr.on("data", (chunk) => (errors += String(chunk)));
   const ended = once(child, "exit");
   t.after(async () => {
     child.kill("SIGKILL");
-    await ended;
+    await inTime(ended, "the other process ends");
   });
-  const [line] = (await once(child.stdout, "data")) as [Buffer];
+  const [line] = (await inTime(
+    once(child.stdout, "data"),
+    "the other process says how it went",
+    () => errors,
+  )) as [Buffer];
   return {
     said: String(line).trim(),
     async crash() {
       child.kill("SIGKILL");
-      await ended;
+      await inTime(ended, "the other process ends");
     },
   };
 }
@@ -175,31 +196,36 @@ function startDashboard(t: TestContext, dir: string, port: number) {
   let log = "";
   app.stdout?.on("data", (chunk) => (log += String(chunk)));
   app.stderr?.on("data", (chunk) => (log += String(chunk)));
-  const ready = once(app, "message");
-  const ended = once(app, "close");
+  const said = () => log;
+  const ready = once(app, "message").then(([message]) => (message as { ready: string }).ready);
+  // Not "close", which also waits for whatever the dashboard started that has its output open.
+  const exited = once(app, "exit").then(([code]) => code as number | null);
   t.after(async () => {
     app.kill("SIGKILL");
-    await ended;
+    await inTime(exited, "a dashboard ends", said);
+    app.stdout?.destroy();
+    app.stderr?.destroy();
   });
-  const inTime = () =>
-    sleep(30_000, null, { ref: false }).then(() => assert.fail(`Nothing happened:\n${log}`));
   return {
     app,
-    ended,
+    ended: () => inTime(exited, "a dashboard ends", said),
     /** Its address once it is up. */
     ready: () =>
-      Promise.race([
-        ready.then(([message]) => (message as { ready: string }).ready),
-        ended.then(() => assert.fail(`It ended:\n${log}`)),
-        inTime(),
-      ]),
+      inTime(
+        Promise.race([ready, exited.then(() => assert.fail(`It ended:\n${log}`))]),
+        "a dashboard is up",
+        said,
+      ),
     /** What it logged and its exit code, once it gives up. */
-    refused: () =>
-      Promise.race([
-        ended.then(([code]) => ({ code: code as number, log })),
-        ready.then(() => assert.fail(`It started:\n${log}`)),
-        inTime(),
-      ]),
+    async refused() {
+      const code = await inTime(
+        Promise.race([exited, ready.then(() => assert.fail(`It started:\n${log}`))]),
+        "a second dashboard gives up",
+        said,
+      );
+      await until(() => log.includes("\n"), "it has said why");
+      return { code, log };
+    },
   };
 }
 
@@ -320,11 +346,11 @@ test("a second dashboard stops before it touches the first one's live work", asy
   // Once it has crashed, the next start does recover what it left, and stops cleanly.
   writeFileSync(autopilotFile, JSON.stringify({ builds: [] }));
   first.app.kill("SIGKILL");
-  await first.ended;
+  await first.ended();
   const next = startDashboard(t, dir, port);
   await next.ready();
   assert.equal(status(), "failed");
   next.app.send("stop");
-  await next.ended;
+  await next.ended();
   assert.equal(existsSync(path.join(data, "dashboard.json")), false);
 });
