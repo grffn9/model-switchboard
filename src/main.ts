@@ -25,6 +25,7 @@ import {
   USER_ROOT,
   usageDbPath,
 } from "./config.ts";
+import { holdDataFolder } from "./data-lock.ts";
 import { Engine } from "./engine.ts";
 import { EnvFile } from "./env-file.ts";
 import { findMcpServers } from "./found-servers.ts";
@@ -64,6 +65,10 @@ async function main(): Promise<void> {
   if (!Number.isInteger(port) || port < 1 || port > 65535) {
     throw new ConfigError("SWITCHBOARD_PORT must be a port number");
   }
+
+  // Before anything there is read: loading it treats another dashboard's live work as cut short.
+  const release = await holdDataFolder(path.join(USER_ROOT, "data"), port);
+  process.once("exit", release);
 
   const usageDb = usageDbPath();
   const ledger = new UsageLedger(usageDb);
