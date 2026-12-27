@@ -238,7 +238,7 @@ function fakeGitHub(options: GitHubOptions = {}) {
       failure.times -= 1;
       throw new ExecError(`${file} ${args[0]} failed: refused`, "refused");
     }
-    const [first, second] = args;
+    const [first, second] = args[0] === "-c" ? args.slice(2) : args;
     if (file === "gh") {
       if (first === "repo") {
         return JSON.stringify({ nameWithOwner: "me/app", defaultBranchRef: { name: "main" } });
@@ -583,7 +583,7 @@ test("a ready issue with a goal becomes a pull request that meets it, built in i
   // Nothing ran in the repo's own checkout but fetches, branch lookups and worktree bookkeeping.
   for (const call of github.calls.filter((entry) => entry.file === "git" && entry.cwd === repo)) {
     assert.ok(
-      ["fetch", "worktree", "show-ref"].includes(call.args[0] as string),
+      ["fetch", "worktree", "show-ref"].includes(call.args.at(call.args[0] === "-c" ? 2 : 0) ?? ""),
       call.args.join(" "),
     );
   }
@@ -1399,7 +1399,7 @@ test("a build the dashboard stopped in the middle of goes back to you after a re
   assert.ok(!build?.stopped, "a restart isn't a stop by hand");
   assert.equal(raised[0]?.key, "autopilot:me/app#7:1");
   assert.match(raised[0]?.alert.message ?? "", /^The dashboard restarted while it was building\./);
-  assert.equal(github.ran(/^git worktree remove/)[0]?.args.at(-1), worktree);
+  assert.equal(github.ran(/^git .*worktree remove/)[0]?.args.at(-1), worktree);
   assert.match(github.comments[0]?.body ?? "", /local branch `switchboard\/7-old-work`/);
   assert.deepEqual([...(github.labels.get(7) ?? [])], [LABELS.needsYou.name]);
   const saved = JSON.parse(readFileSync(file, "utf8")) as { builds: Build[] };
@@ -1693,7 +1693,7 @@ test("a worktree whose changes can't be committed is kept, never force-removed",
       statuses: ["?? half-done.ts\n"],
       failures: [
         { pattern: /^git commit/, times: 9 },
-        { pattern: /^git worktree remove/, times: 9 },
+        { pattern: /^git .*worktree remove/, times: 9 },
       ],
     },
   });
@@ -1710,8 +1710,8 @@ test("a worktree whose changes can't be committed is kept, never force-removed",
     ),
   );
   assert.deepEqual(
-    github.ran(/^git worktree remove/).map((call) => call.args),
-    [["worktree", "remove", kept]],
+    github.ran(/^git .*worktree remove/).map((call) => call.args),
+    [["-c", "status.showUntrackedFiles=normal", "worktree", "remove", kept]],
   );
   assert.equal(existsSync(kept), true);
   assert.match(sessions.list()[0]?.held ?? "", /Its worktree is kept at/);
@@ -3094,7 +3094,7 @@ test("a goal met against an old base takes in the new one, and is checked again 
   const { github, sessions, agentCalls, reviewCalls, checked, run } = setup(baseMoves(1));
   const build = await run();
   assert.equal(build.state, "merged");
-  assert.equal(github.ran(/^git merge --no-edit origin\/main$/).length, 1);
+  assert.equal(github.ran(/^git merge --ff --no-edit origin\/main$/).length, 1);
   assert.deepEqual(checked, ["npm test", "npm test"], "the checks run on both together");
   // Its own change came out the same, so the verdict on it stands and no agent is needed.
   assert.equal(reviewCalls().length, 1);
@@ -3161,7 +3161,7 @@ test("a change that came out different once the base went in is judged again", a
 test("an agent resolves what conflicts with the new base, in the session it built in", async () => {
   const { deps, github, sessions, agentCalls, run } = setup(baseMoves(1));
   deps.exec = async (file, args, options) => {
-    if (file === "git" && args[0] === "merge" && args[1] === "--no-edit") {
+    if (file === "git" && args[0] === "merge" && args.includes("--no-edit")) {
       throw new ExecError("git merge failed: CONFLICT", "CONFLICT");
     }
     return github.exec(file, args, options);
@@ -3298,7 +3298,7 @@ test("a carried-on branch takes the base in first, or the agent is told to", asy
     await run();
     deps.exec = async (file, args, options) => {
       if (file === "git" && args[0] === "show-ref" && args[3] === `refs/heads/${branch}`) return "";
-      if (conflict && file === "git" && args[0] === "merge" && args[1] === "--no-edit") {
+      if (conflict && file === "git" && args[0] === "merge" && args.includes("--no-edit")) {
         throw new ExecError("git merge failed: CONFLICT", "CONFLICT");
       }
       return github.exec(file, args, options);
@@ -3309,7 +3309,7 @@ test("a carried-on branch takes the base in first, or the agent is told to", asy
     return { github, prompt: lastPrompt(agentCalls()[1]!.input) };
   };
   const clean = await carryOn(false);
-  assert.equal(clean.github.ran(/^git merge --no-edit origin\/main$/).length, 1);
+  assert.equal(clean.github.ran(/^git merge --ff --no-edit origin\/main$/).length, 1);
   assert.doesNotMatch(clean.prompt, /behind main/);
   const conflicted = await carryOn(true);
   assert.equal(conflicted.github.ran(/^git merge --abort$/).length, 1);
@@ -3521,6 +3521,100 @@ test("commits added while Copilot's review is waited for that conflict go to the
   keptYours(yours);
 });
 
+test("with status.showUntrackedFiles=no, new files the agent left are committed, and ignored ones go with the worktree", async () => {
+  const all = onRealGit({}, (_turn, worktree) => {
+    writes(worktree, ".gitignore", "node_modules/\n");
+    writes(worktree, "theme.txt", "dark\n");
+    mkdirSync(path.join(worktree, "node_modules"));
+    writes(worktree, path.join("node_modules", "dep.js"), "// a dependency\n");
+  });
+  all.git(all.repo, "config", "status.showUntrackedFiles", "no");
+  const build = await all.run();
+  assert.equal(build.state, "merged", build.note);
+  assert.equal(all.pushed("theme.txt"), "dark\n");
+  assert.deepEqual(all.checkedWith, [[".gitignore", "theme.txt"]]);
+  assert.ok(build.worktree);
+  assert.equal(existsSync(build.worktree), false, "ignored files don't keep the worktree");
+});
+
+test("with status.showUntrackedFiles=no, a worktree with new files that couldn't be committed is kept", async () => {
+  const all = onRealGit({}, (_turn, worktree) => writes(worktree, "theme.txt", "dark\n"));
+  all.git(all.repo, "config", "status.showUntrackedFiles", "no");
+  const { exec } = all.deps;
+  all.deps.exec = async (file, args, options) => {
+    if (file === "git" && args[0] === "commit") throw new ExecError("git commit failed", "refused");
+    return exec(file, args, options);
+  };
+  const build = await all.run();
+  assert.equal(build.state, "needs-you");
+  assert.match(build.note, /Its worktree is kept at/);
+  assert.equal(readFileSync(path.join(build.worktree, "theme.txt"), "utf8"), "dark\n");
+});
+
+test("with status.showUntrackedFiles=no, a new file the checks leave still goes back to the agent", async () => {
+  const all = onRealGit({}, (turn, worktree) => {
+    if (turn === 1) return writes(worktree, "theme.txt", "dark\n");
+    writes(worktree, ".gitignore", "report.txt\n");
+  });
+  all.git(all.repo, "config", "status.showUntrackedFiles", "no");
+  const { runCheck } = all.deps;
+  all.deps.runCheck = (command, cwd, signal) => {
+    writes(cwd, "report.txt", "1 passing\n");
+    return runCheck(command, cwd, signal);
+  };
+  const build = await all.run();
+  assert.equal(build.state, "merged", build.note);
+  assert.equal(all.agentCalls().length, 2);
+  assert.match(
+    lastPrompt(all.agentCalls()[1]!.input),
+    /^Running the checks changed or added these files: report\.txt\./,
+  );
+});
+
+for (const [setting, value] of [
+  ["merge.ff", "only"],
+  ["merge.ff", "false"],
+] as const) {
+  test(`with ${setting}=${value}, a carried-on build takes in what merges cleanly, and only a real conflict goes to the agent`, async () => {
+    const carryOn = async (file: string) => {
+      const all = onRealGit({ reviews: ["I can't tell.", "VERDICT: MET"] }, (turn, worktree) => {
+        if (turn === 1) return writes(worktree, "theme.txt", "dark\n");
+        assert.throws(() => all.git(worktree, "merge", "--ff", `origin/${all.branch}`));
+        writes(worktree, "theme.txt", "both\n");
+        all.git(worktree, "commit", "--quiet", "-am", "Merge");
+      });
+      const { git, repo, branch } = all;
+      git(repo, "config", setting, value);
+      await all.run();
+      // The branch here, the one on GitHub and main each get a commit the others lack.
+      const yours = all.youPush("theme.txt", "yours\n");
+      git(repo, "checkout", "--quiet", branch);
+      writes(repo, file, "local\n");
+      git(repo, "add", "--all");
+      git(repo, "commit", "--quiet", "-m", "Local");
+      git(repo, "checkout", "--quiet", "main");
+      writes(repo, "main.txt", "main\n");
+      git(repo, "add", "--all");
+      git(repo, "commit", "--quiet", "-m", "Main");
+      git(repo, "push", "--quiet", "origin", "main");
+      const build = await all.again();
+      assert.equal(build.state, "merged", build.note);
+      all.keptYours(yours);
+      assert.equal(all.pushed("main.txt"), "main\n");
+      return all;
+    };
+    const clean = await carryOn("local.txt");
+    assert.equal(clean.pushed("local.txt"), "local\n");
+    assert.equal(clean.pushed("theme.txt"), "yours\n");
+    for (const call of clean.agentCalls()) assert.doesNotMatch(lastPrompt(call.input), /conflict/);
+    const conflicted = await carryOn("theme.txt");
+    assert.equal(conflicted.agentCalls().length, 2);
+    const prompt = lastPrompt(conflicted.agentCalls()[1]!.input);
+    assert.match(prompt, /merging them in conflicts/);
+    assert.doesNotMatch(prompt, /behind main/, "main merged cleanly");
+  });
+}
+
 /** A pretend GitHub that refuses a push lacking commits you added to the build's branch. */
 function yourCommits(options: Setup) {
   const branch = "switchboard/12-add-dark-mode";
@@ -3542,7 +3636,7 @@ function yourCommits(options: Setup) {
       if (remote.ahead) throw new ExecError("git push failed: rejected", "rejected");
       remote.exists = true;
     }
-    if (line === `git merge --no-edit origin/${branch}`) {
+    if (line === `git merge --ff --no-edit origin/${branch}`) {
       if (remote.conflicts) throw new ExecError("git merge failed: CONFLICT", "CONFLICT");
       remote.ahead = false;
     }
@@ -3563,7 +3657,7 @@ test("commits added while Copilot finds nothing to fix are checked before the me
   whileItWaits(deps, () => (remote.ahead = true));
   const build = await run();
   assert.equal(build.state, "merged", build.note);
-  assert.equal(github.ran(new RegExp(`^git merge --no-edit origin/${branch}$`)).length, 1);
+  assert.equal(github.ran(new RegExp(`^git merge --ff --no-edit origin/${branch}$`)).length, 1);
   assert.deepEqual(checked, ["npm test", "npm test"]);
   assert.equal(agentCalls().length, 1);
   assert.equal(github.ran(/^git push/).length, 2);
@@ -4293,7 +4387,7 @@ test("a worktree git fails partway through making is removed, or said to be kept
     const { deps, github, worktrees, run } = setup();
     deps.exec = async (file, args, options) => {
       const line = `${file} ${args.slice(0, 2).join(" ")}`;
-      if (line === "git worktree remove" && !removable) {
+      if (args.includes("remove") && !removable) {
         throw new ExecError("git worktree failed: locked", "locked");
       }
       const out = await github.exec(file, args, options);

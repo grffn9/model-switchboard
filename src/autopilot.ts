@@ -2783,7 +2783,9 @@ export class Autopilot {
       this.live();
       const failed = checks.find((check) => check.status === "failed");
       // A check that rewrites or adds files would leave the PR different from what was checked.
-      const changed = failed ? "" : await this.git(["status", "--porcelain"], worktree);
+      const changed = failed
+        ? ""
+        : await this.git(["status", "--porcelain", "--untracked-files=normal"], worktree);
       if (failed || changed.trim()) {
         if (round < fixRounds) {
           prompt = failed ? fixChecksPrompt(failed) : fixChangedFilesPrompt(changed);
@@ -3435,7 +3437,8 @@ export class Autopilot {
     const pushed = await this.refExists(worktree, `refs/remotes/origin/${own}`);
     for (const branch of [...(pushed ? [own] : []), ...(base ? [base] : [])]) {
       try {
-        await this.git(["merge", "--no-edit", `origin/${branch}`], worktree);
+        // --ff, so a merge.ff setting of yours can't refuse a merge that has no conflicts.
+        await this.git(["merge", "--ff", "--no-edit", `origin/${branch}`], worktree);
       } catch {
         await this.git(["merge", "--abort"], worktree).catch(() => "");
         conflicts.push(branch);
@@ -3859,7 +3862,9 @@ export class Autopilot {
   }
 
   private async commitLeftovers(worktree: string, text: string): Promise<void> {
-    if (!(await this.git(["status", "--porcelain"], worktree)).trim()) return;
+    // Asks for untracked files, so a status.showUntrackedFiles setting of yours can't hide new ones.
+    const left = await this.git(["status", "--porcelain", "--untracked-files=normal"], worktree);
+    if (!left.trim()) return;
     await this.git(["add", "--all"], worktree);
     await this.git(["commit", "-m", text], worktree);
   }
@@ -3917,14 +3922,18 @@ export class Autopilot {
 
   /**
    * Removes a worktree, which also deletes its ignored files such as node_modules. Git refuses
-   * while it holds changes that aren't committed, and those are kept rather than lost.
+   * while it holds changes that aren't committed, and those are kept rather than lost. It looks
+   * for them with a git status of its own, where your status.showUntrackedFiles could hide new files.
    */
   private async removeWorktree(
     folder: string,
     worktree: string,
   ): Promise<"removed" | "kept" | "stopped"> {
     try {
-      await this.git(["worktree", "remove", worktree], folder);
+      await this.git(
+        ["-c", "status.showUntrackedFiles=normal", "worktree", "remove", worktree],
+        folder,
+      );
       return "removed";
     } catch (error) {
       if (this.stopping) return "stopped";
