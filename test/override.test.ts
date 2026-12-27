@@ -40,6 +40,22 @@ test("only the models that could take the prompt are offered, grouped by account
   assert.deepEqual(groups[0]?.options[0]?.efforts, ["low", "medium", "high"]);
 });
 
+test("a model only the guessed task left out is offered too, and one out for another reason isn't", () => {
+  const routed = {
+    ...decision("sonnet-api", "high", ["sonnet-api"]),
+    excluded: [{ id: "opus", offTask: true }, { id: "haiku" }, { id: "paused" }],
+  };
+  const groups = rerunGroups(routed, backends, accounts);
+  assert.deepEqual(
+    groups.map((group) => [group.label, group.options.map((option) => option.id)]),
+    [
+      ["Claude", ["opus"]],
+      ["Claude API", ["sonnet-api"]],
+    ],
+  );
+  assert.equal(rerunDefaults(routed, groups).backend, "sonnet-api");
+});
+
 test("before the backend list loads, the decision's own candidates are offered", () => {
   const groups = rerunGroups(decision("opus", null, ["opus", "sonnet-api"]), [], []);
   assert.deepEqual(
