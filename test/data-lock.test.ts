@@ -205,8 +205,13 @@ function startDashboard(t: TestContext, dir: string, port: number) {
 
 test("a second dashboard stops before it touches the first one's live work", async (t) => {
   const dir = await tempDir(t);
-  // A model that never answers, so the session it is asked in keeps running.
-  const model = http.createServer(() => {});
+  // A model server that is up but never answers a prompt, so the session it is asked in keeps
+  // running.
+  let prompts = 0;
+  const model = http.createServer((req, res) => {
+    if (req.method === "POST") prompts++;
+    else res.setHeader("content-type", "application/json").end('{"data":[{"id":"m"}]}');
+  });
   model.listen(0, "127.0.0.1");
   await once(model, "listening");
   t.after(() => {
@@ -250,7 +255,8 @@ test("a second dashboard stops before it touches the first one's live work", asy
   const data = path.join(dir, "user", "data");
   const sessionFile = path.join(data, "sessions", `${id}.json`);
   const status = () => (JSON.parse(readFileSync(sessionFile, "utf8")) as { status: string }).status;
-  await until(() => status() === "running", "the session runs");
+  await until(() => prompts > 0, "the model is asked");
+  assert.equal(status(), "running");
 
   // A build as the first one saves it while its agent works, with changes not committed yet.
   const worktree = path.join(data, "worktrees", "me-app-7-x");
