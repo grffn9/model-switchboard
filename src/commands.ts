@@ -45,6 +45,13 @@ function lastLines(text: string, count = 3): string {
   return text.trim().split(/\r?\n/).slice(-count).join(" ").slice(-500);
 }
 
+/** The git command in `args`, such as "worktree", after any `-c name=value` settings before it. */
+function gitCommand(args: string[]): string {
+  let at = 0;
+  while (args[at] === "-c") at += 2;
+  return args[at] ?? "";
+}
+
 export const execText: Exec = (
   file,
   args,
@@ -69,7 +76,8 @@ export const execText: Exec = (
         const why = timedOut
           ? `timed out after ${duration(timeoutMs)}`
           : `failed: ${lastLines(output)}`;
-        reject(new ExecError(`${file} ${args[0] ?? ""} ${why}`, output));
+        const command = file === "git" ? gitCommand(args) : (args[0] ?? "");
+        reject(new ExecError(`${file} ${command} ${why}`, output));
       },
     );
     const timer = setTimeout(() => {
@@ -106,7 +114,7 @@ const SHARED = new Set(["fetch", "push", "worktree"]);
 export function gitInTurn(exec: Exec): Exec {
   let last: Promise<unknown> = Promise.resolve();
   return (file, args, options) => {
-    if (file !== "git" || !SHARED.has(args[0] ?? "")) return exec(file, args, options);
+    if (file !== "git" || !SHARED.has(gitCommand(args))) return exec(file, args, options);
     const mine = last.then(() => exec(file, args, options));
     last = mine.catch(() => {});
     return mine;

@@ -3,7 +3,7 @@
 // count is tested in paste.test.ts.
 
 import assert from "node:assert/strict";
-import { test, type TestContext } from "node:test";
+import { mock, test, type TestContext } from "node:test";
 import type { McpPrompt } from "../src/mcp.ts";
 import type { Session } from "../src/sessions.ts";
 import type { Attachment, Decision } from "../src/types.ts";
@@ -396,6 +396,29 @@ const chips = (page: Dashboard) => page.all("#files .file-chip");
 const chipNames = (page: Dashboard) =>
   chips(page).map((chip) => page.get(".file-name", chip).textContent);
 
+const filesNote = (page: Dashboard) => {
+  const note = page.get("#files-note");
+  assert.equal(note.hidden, !note.textContent);
+  return note.textContent;
+};
+const openRow = async (page: Dashboard, id: string) => {
+  page.get(`[data-id="${id}"] .session-row`).click();
+  await page.settled();
+};
+const openNewChat = async (page: Dashboard) => {
+  page.get("#new-session").click();
+  await page.settled();
+};
+const attachFile = async (page: Dashboard, name: string) => {
+  pickFiles(page, [png(name, name)]);
+  await page.settled();
+};
+/** The names of the files each message to a session went with. */
+const sentFiles = (page: Dashboard, id: string) =>
+  page
+    .posted(`/api/sessions/${id}/messages`)
+    .map((message) => (message as SentMessage).attachments.map(({ name }) => name));
+
 const waysToAttach = [
   { how: "picked", attach: pickFiles },
   { how: "pasted", attach: pasteFiles },
@@ -566,7 +589,7 @@ for (const { how, attach } of waysToAttach) {
   });
 }
 
-test("a pasted file read only after you open a folder session isn't attached there", async (t) => {
+test("a pasted file read only after you open a folder session stays with the chat it was pasted in", async (t) => {
   const sessions = [makeSession(), makeSession({ id: "s2", title: "Site", folder: SITE })];
   const page = await openToSend(t, { sessions, hash: "s1" });
   const startReading = holdReading(page);
@@ -576,9 +599,237 @@ test("a pasted file read only after you open a folder session isn't attached the
   startReading();
   await page.settled();
 
-  assert.equal(composerStatus(page), "Agents in a folder cannot read attachments");
   assert.deepEqual(chipNames(page), []);
+  assert.equal(filesNote(page), "Still attached in Sort a list, not here: after.png.");
+  await openRow(page, "s1");
+  assert.deepEqual(chipNames(page), ["after.png"]);
+  assert.equal(filesNote(page), "");
 });
+
+/** A new chat with a prompt and a file, beside a chat (s2) and a session in a folder (s3). */
+async function openWithFile(
+  t: TestContext,
+  { routes, ...options }: Pick<DashboardOptions, "routes"> & { pageVersion?: string } = {},
+) {
+  const sessions = [
+    makeSession({ id: "s2", title: "Other" }),
+    makeSession({ id: "s3", title: "Site", folder: SITE }),
+  ];
+  const page = await openToSend(t, {
+    sessions,
+    ...options,
+    routes: {
+      "POST /api/sessions": (body) => {
+        const session = makeSession({ folder: (body as { folder: string | null }).folder });
+        sessions.push(session);
+        return session;
+      },
+      "POST /api/sessions/s2/messages": () => ({ ok: true }),
+      "POST /api/sessions/s3/messages": () => ({ ok: true }),
+      "DELETE /api/sessions/s2": () => {
+        sessions.splice(0, 1);
+        return { ok: true };
+      },
+      "POST /api/sessions/delete": () => {
+        sessions.splice(0, 1);
+        return { ok: true };
+      },
+      ...routes,
+    },
+  });
+  promptBox(page).value = "What is this?";
+  await attachFile(page, "one.png");
+  return page;
+}
+
+const IN_NEW = "Still attached in New session, not here: one.png.";
+const NOT_SENT = "Not sent, as agents in a folder cannot read attachments: one.png.";
+
+for (const { what, id } of [
+  { what: "a folder session", id: "s3" },
+  { what: "another chat", id: "s2" },
+]) {
+  test(`a new chat's files wait while you look at ${what}, and go when you return and send`, async (t) => {
+    const page = await openWithFile(t);
+    await openRow(page, id);
+    assert.deepEqual(chipNames(page), []);
+    assert.equal(filesNote(page), IN_NEW);
+
+    await openNewChat(page);
+    assert.deepEqual(chipNames(page), ["one.png"]);
+    assert.equal(filesNote(page), "");
+    assert.equal(promptBox(page).value, "What is this?");
+
+    await send(page);
+    assert.deepEqual(sentFiles(page, "s1"), [["one.png"]]);
+    await openNewChat(page);
+    assert.deepEqual(chipNames(page), [], "a second new chat starts without them");
+    assert.equal(filesNote(page), "");
+  });
+
+  test(`a prompt sent in ${what} takes none of a new chat's files`, async (t) => {
+    const page = await openWithFile(t);
+    await openRow(page, id);
+    await send(page, "Fix the header");
+    assert.deepEqual(sentFiles(page, id), [[]]);
+
+    await openNewChat(page);
+    assert.deepEqual(chipNames(page), ["one.png"], "they still wait there");
+  });
+}
+
+test("a folder session takes no files from the moment you open it", async (t) => {
+  const loaded = Promise.withResolvers<unknown>();
+  const page = await openWithFile(t, {
+    routes: { "GET /api/sessions/s3": () => loaded.promise },
+  });
+  await openRow(page, "s3");
+  assert.equal(attachButton(page).disabled, true);
+  pasteFiles(page, [png("two.png", "2")]);
+  await page.settled();
+  assert.deepEqual(chipNames(page), []);
+  assert.equal(composerStatus(page), "Agents in a folder cannot read attachments");
+  loaded.resolve(makeSession({ id: "s3", title: "Site", folder: SITE }));
+  await page.settled();
+});
+
+test("a reload asks first when only a chat that isn't open has a file attached", async (t) => {
+  const sessions = [makeSession({ id: "s2", title: "Other" })];
+  const page = await openWithFile(t, {
+    pageVersion: "v1",
+    routes: { "GET /api/sessions": () => ({ sessions, pageVersion: "v2" }) },
+  });
+  promptBox(page).value = "";
+  await openRow(page, "s2");
+  page.get("#update-reload").click();
+  assert.equal(page.asked.length, 1);
+});
+
+test("files attached in each session stay with it", async (t) => {
+  const page = await openWithFile(t);
+  await openRow(page, "s2");
+  await attachFile(page, "two.png");
+  assert.deepEqual(chipNames(page), ["two.png"]);
+  await openRow(page, "s3");
+  assert.equal(filesNote(page), `${IN_NEW} Still attached in Other, not here: two.png.`);
+
+  await openRow(page, "s2");
+  await send(page, "And this?");
+  assert.deepEqual(sentFiles(page, "s2"), [["two.png"]]);
+  assert.deepEqual(chipNames(page), []);
+  assert.equal(filesNote(page), IN_NEW);
+});
+
+test("picking a folder for a new chat says its files won't be sent, and sends none", async (t) => {
+  const page = await openWithFile(t);
+  await openDialog(page, "#folder");
+  dialogButton(page, "#folder-dialog", "site").click();
+  assert.deepEqual(chipNames(page), []);
+  assert.equal(filesNote(page), NOT_SENT);
+
+  await send(page);
+  assert.deepEqual(sentFiles(page, "s1"), [[]]);
+  assert.equal(filesNote(page), "");
+  await openNewChat(page);
+  assert.deepEqual(chipNames(page), [], "they don't turn up in the next chat");
+});
+
+test("a new chat's files are back once it is out of the folder", async (t) => {
+  const page = await openWithFile(t);
+  await openDialog(page, "#folder");
+  dialogButton(page, "#folder-dialog", "site").click();
+  await openNewChat(page);
+  assert.deepEqual(chipNames(page), ["one.png"]);
+  assert.equal(filesNote(page), "");
+});
+
+test("a file read only after you leave a new chat is there when you return", async (t) => {
+  const page = await openWithFile(t);
+  const startReading = holdReading(page);
+  pasteFiles(page, [png("two.png", "2")]);
+  await openRow(page, "s2");
+  startReading();
+  await page.settled();
+  assert.deepEqual(chipNames(page), []);
+  assert.equal(filesNote(page), "Still attached in New session, not here: one.png, two.png.");
+  await openNewChat(page);
+  assert.deepEqual(chipNames(page), ["one.png", "two.png"]);
+});
+
+test("a second new chat opened while the first is sent has none of its files", async (t) => {
+  const answer = Promise.withResolvers<unknown>();
+  const page = await openWithFile(t, {
+    routes: { "POST /api/sessions/s1/messages": () => answer.promise },
+  });
+  await send(page);
+  await openNewChat(page);
+  assert.deepEqual(chipNames(page), []);
+  assert.equal(filesNote(page), "", "files on their way aren't waiting");
+  await attachFile(page, "two.png");
+  answer.resolve(Response.json({ error: "Attachment too large" }, { status: 413 }));
+  await page.settled();
+
+  assert.deepEqual(chipNames(page), ["two.png"]);
+  mock.timers.tick(3_000);
+  await page.settled();
+  assert.equal(filesNote(page), "Still attached in Sort a list, not here: one.png.");
+  await openRow(page, "s1");
+  assert.deepEqual(chipNames(page), ["one.png"], "the prompt that failed keeps its file");
+});
+
+test("files are named when their session can't be made and a second new chat took its place", async (t) => {
+  const created = Promise.withResolvers<unknown>();
+  const page = await openWithFile(t, { routes: { "POST /api/sessions": () => created.promise } });
+  await send(page);
+  await openNewChat(page);
+  created.resolve(Response.json({ error: "Restarting" }, { status: 503 }));
+  await page.settled();
+  assert.deepEqual(chipNames(page), []);
+  assert.equal(
+    composerStatus(page),
+    "Your prompt in another session wasn't sent: Restarting. Attach its files again: one.png",
+  );
+});
+
+test("files stay with a new chat whose session can't be made while you look at another", async (t) => {
+  const created = Promise.withResolvers<unknown>();
+  const page = await openWithFile(t, { routes: { "POST /api/sessions": () => created.promise } });
+  await send(page);
+  await openRow(page, "s2");
+  created.resolve(Response.json({ error: "Restarting" }, { status: 503 }));
+  await page.settled();
+  assert.equal(filesNote(page), IN_NEW);
+  await openNewChat(page);
+  assert.deepEqual(chipNames(page), ["one.png"]);
+});
+
+for (const { how, remove } of [
+  {
+    how: "on its own",
+    remove: (page: Dashboard) => page.get('[data-id="s2"] .session-delete').click(),
+  },
+  {
+    how: "with Select",
+    remove: (page: Dashboard) => {
+      page.get("#select-sessions").click();
+      page.get('[data-id="s2"] .session-row').click();
+      page.get("#delete-selected").click();
+    },
+  },
+]) {
+  test(`deleting a session ${how} removes its files, says so, and leaves a new chat's`, async (t) => {
+    const page = await openWithFile(t);
+    page.confirmAnswer = true;
+    await openRow(page, "s2");
+    await attachFile(page, "two.png");
+    remove(page);
+    await page.settled();
+
+    assert.equal(composerStatus(page), "Unsent files were removed too: two.png");
+    assert.deepEqual(chipNames(page), ["one.png"]);
+    assert.equal(filesNote(page), "");
+  });
+}
 
 test("a prompt goes as it was when you sent it, whatever changes while its session is made", async (t) => {
   const created = Promise.withResolvers<unknown>();
