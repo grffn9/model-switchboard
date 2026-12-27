@@ -928,6 +928,40 @@ test("a rerun on a model that can't read the attachments says so, and never runs
   assert.ok(calls.every((call) => call.backend !== "text"));
 });
 
+test("a rerun runs a model only the guessed task left out, and asks an image model to draw", async () => {
+  const backends = [
+    makeBackend({ id: "chat", skills: { chat: 9 } }),
+    makeBackend({ id: "paint", skills: { "image-gen": 9 } }),
+  ];
+  const { adapters, calls } = scriptedAdapters({
+    chat: replies("from chat"),
+    paint: replies("from paint"),
+  });
+  const engine = new Engine({
+    config: makeConfig(backends),
+    ledger: new UsageLedger(":memory:"),
+    adapters,
+    env: {},
+  });
+  const store = new SessionStore(engine, null);
+  const session = store.create(null);
+  store.send(session.id, { text: "Draw a red fox in watercolor" });
+  await store.idle();
+  for (const backend of ["paint", "chat"]) {
+    store.rerun(session.id, { backend });
+    await store.idle();
+  }
+  assert.deepEqual(
+    calls.map((call) => [call.backend, call.input.images]),
+    [
+      ["chat", false],
+      ["paint", true],
+      ["chat", false],
+    ],
+  );
+  assert.equal(store.get(session.id).messages.at(-1)?.content, "from chat");
+});
+
 test("attachments stay out of the session file, so after a restart a rerun is refused", async () => {
   const dir = tempDir("switchboard-sessions-");
   const { store, engine, calls } = visionSetup({ dir });

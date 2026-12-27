@@ -25,6 +25,7 @@ const ATTACHMENTS_NOTE =
  * @property {string} backend
  * @property {string | null} effort
  * @property {{ id: string, label: string, account: string }[]} candidates
+ * @property {{ id: string, offTask?: boolean }[]} [excluded]
  */
 
 /**
@@ -46,15 +47,17 @@ export function rerunState(session) {
 }
 
 /**
- * The models a prompt can be rerun on: the ones the router found able to take it, grouped by
- * account in config order. Until the backend list loads, the decision's own candidates are used.
+ * The models a prompt can be rerun on: the ones the router found able to take it, and those only
+ * its guess at the task left out, grouped by account in config order. Until the backend list
+ * loads, the decision's own candidates are used.
  * @param {RoutedDecision} decision
  * @param {{ id: string, label: string, account: string, efforts: string[] }[]} backends
  * @param {{ id: string, label: string }[]} accounts
  * @returns {RerunGroup[]}
  */
 export function rerunGroups(decision, backends, accounts) {
-  const eligible = new Set(decision.candidates.map((candidate) => candidate.id));
+  const offTask = (decision.excluded ?? []).filter((entry) => entry.offTask);
+  const eligible = new Set([...decision.candidates, ...offTask].map((entry) => entry.id));
   const known = backends.filter((backend) => eligible.has(backend.id));
   const models = known.length
     ? known

@@ -379,7 +379,13 @@ export interface Decision {
   privateReasons: string[];
   fallbacks: string[];
   candidates: Candidate[];
-  excluded: { id: string; label: string; reason: string }[];
+  excluded: {
+    id: string;
+    label: string;
+    reason: string;
+    /** Only the guess at the task rules it out, so it still takes the prompt when you pick it. */
+    offTask?: boolean;
+  }[];
 }
 
 export type RunEvent =

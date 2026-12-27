@@ -8,6 +8,7 @@ import {
   canWorkInFolder,
   classify,
   classifyAsText,
+  classifyFor,
   DECISION_SHORTLIST,
   earlierDigest,
   estimateComplexity,
@@ -104,6 +105,24 @@ test("classifyAsText guesses a task for an image request as if no image were ask
   assert.equal(classifyAsText("Draw a logo for a bakery"), "chat");
   assert.equal(classifyAsText("Draw a logo for a bakery", ["vision"]), "vision");
   assert.equal(classifyAsText("Draw a logo for my SQL course"), "code");
+});
+
+test("classifyFor keeps the guess a picked model can do, or takes the likeliest task it can", () => {
+  const writer = makeBackend({ id: "writer" });
+  const painter = makeBackend({ id: "painter", skills: { "image-gen": 9 } });
+  const both = makeBackend({ id: "both", skills: { chat: 7, "image-gen": 5 } });
+  const listed = makeBackend({ id: "listed", skills: {}, fromProvider: true });
+  const draw = "Write a Python function to create an image";
+  assert.equal(classifyFor(writer, "Fix this bug"), "code");
+  assert.equal(classifyFor(writer, "Generate an image of a red fox"), "chat");
+  assert.equal(classifyFor(writer, draw), "code");
+  assert.equal(classifyFor(listed, draw), "code");
+  assert.equal(classifyFor(both, draw), "chat");
+  assert.equal(classifyFor(both, "Generate an image of a red fox"), "image-gen");
+  assert.equal(classifyFor(painter, "Fix this bug"), "image-gen");
+  assert.equal(classifyFor(painter, "hello there"), "image-gen");
+  // With no scores at all there is nothing it can do, so the guess stands.
+  assert.equal(classifyFor(makeBackend({ id: "decider", skills: {} }), "hello there"), "chat");
 });
 
 test("inputModes maps attachments to required capabilities", () => {
