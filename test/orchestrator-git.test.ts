@@ -513,6 +513,7 @@ function lockedRepair(
       },
       exec: async (command, args, options) => {
         if (command === "git") return execText(command, args, { ...options, env });
+        if (args[0] === "repo") return JSON.stringify({ nameWithOwner: `me/${name}` });
         return args[1] === "view" ? JSON.stringify({ body: "Stops exist.", state: "OPEN" }) : "";
       },
       runCheck: async () => ({ ok: false, code: 1, output: "1 failing" }),
@@ -745,6 +746,35 @@ test("against real git, a setup whose commits conflict with GitHub's says so and
   });
   assert.equal(settled.acceptance, ACCEPTANCE, settled.note);
   assert.equal(setup.onMain("CHARTER.md"), "# Yours\n");
+});
+
+test("against real git, a setup's new files are committed with status.showUntrackedFiles=no", async () => {
+  const setup = lockedRepair(
+    "setup-untracked",
+    [
+      (folder) => {
+        writeFileSync(path.join(folder, ".gitignore"), "ignored.js\n");
+        writeFileSync(path.join(folder, "loose.js"), "// loose\n");
+        writeFileSync(path.join(folder, "ignored.js"), "// ignored\n");
+        return "Set up.";
+      },
+    ],
+    { ...NEW_APP, step: "create" },
+  );
+  git(setup.folder, "config", "status.showUntrackedFiles", "no");
+  // As a new app's charter is: in the folder, and not in git yet.
+  writeFileSync(path.join(setup.folder, "NEW.md"), "# New\n");
+
+  const app = await setup.run();
+  assert.equal(app.acceptance, ACCEPTANCE, app.note);
+  assert.equal(setup.onMain("loose.js"), "// loose\n");
+  assert.ok(!setup.filesOnMain().includes("ignored.js"));
+  assert.deepEqual(git(setup.folder, "log", "--format=%s").trim().split("\n"), [
+    "Finish the setup",
+    "Add the charter",
+    "The app",
+  ]);
+  assert.equal(git(setup.folder, "show", "--name-only", "--format=", "HEAD~1").trim(), "NEW.md");
 });
 
 test("against real git, a merge you're partway through in a setup's checkout is left alone", async () => {

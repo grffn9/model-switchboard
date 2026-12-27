@@ -2187,7 +2187,12 @@ export class Orchestrator {
     const { folder } = app;
     mkdirSync(folder, { recursive: true });
     if (!existsSync(path.join(folder, ".git"))) await this.git(["init", "-b", "main"], folder);
-    if ((await this.git(["status", "--porcelain"], folder)).trim()) {
+    // Asks for untracked files, so a setting of yours can't hide the charter, which is new.
+    const uncommitted = await this.git(
+      ["status", "--porcelain", "--untracked-files=normal"],
+      folder,
+    );
+    if (uncommitted.trim()) {
       await this.git(["add", "--all"], folder);
       await this.git(["commit", "-m", "Add the charter"], folder);
     }
@@ -3517,7 +3522,9 @@ export class Orchestrator {
   }
 
   private async commitLeftovers(folder: string, text: string): Promise<void> {
-    if (!(await this.git(["status", "--porcelain"], folder)).trim()) return;
+    // Asks for untracked files, so a status.showUntrackedFiles setting of yours can't hide new ones.
+    const left = await this.git(["status", "--porcelain", "--untracked-files=normal"], folder);
+    if (!left.trim()) return;
     await this.git(["add", "--all"], folder);
     await this.git(["commit", "-m", text], folder);
   }
