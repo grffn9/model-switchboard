@@ -520,6 +520,33 @@ test("git commands that lock what worktrees share run in turn, and others as the
   assert.ok(log.indexOf("start gh fetch") < log.indexOf("end git fetch"));
 });
 
+test("a git command with a -c setting before it runs in turn, and fails, under its own name", async () => {
+  const log: string[] = [];
+  const exec = gitInTurn(async (_file, args) => {
+    log.push(`start ${args.at(-1)}`);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    log.push(`end ${args.at(-1)}`);
+    return "";
+  });
+  const setting = ["-c", "status.showUntrackedFiles=normal"];
+  await Promise.all([
+    exec("git", ["fetch"], { cwd: dir }),
+    exec("git", [...setting, "worktree", "remove"], { cwd: dir }),
+    exec("git", [...setting, "status"], { cwd: dir }),
+  ]);
+  assert.ok(log.indexOf("start remove") > log.indexOf("end fetch"));
+  assert.ok(log.indexOf("start status") < log.indexOf("end fetch"));
+  await assert.rejects(
+    execText("git", [...setting, "worktree", "remove", "nowhere"], { cwd: dir }),
+    /^ExecError: git worktree failed: /,
+  );
+  // Another program's -c is its own, such as a shell's.
+  await assert.rejects(
+    execText(process.execPath, ["-c", "no-such-script.js"], { cwd: dir }),
+    / -c failed: /,
+  );
+});
+
 test("a secret is taken out of what gh and git publish, and out of nothing else", async () => {
   const secret = "Ab3dEf6hIj9kLm2nOp5q";
   const calls: { file: string; args: string[]; input?: string }[] = [];
