@@ -55,7 +55,7 @@ const END_MS = 10_000;
 
 async function main(): Promise<void> {
   restoreFirstVariable();
-  // Before anything else is started, so no MCP server, CLI or check started from here can see where alerts go.
+  // Next, so no MCP server, CLI or check started from here can see where alerts go.
   const alerts = new Alerts({
     channel: takeAlertChannel(process.env),
     file: path.join(USER_ROOT, "data", "alerts.json"),
