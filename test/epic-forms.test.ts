@@ -533,6 +533,77 @@ test("a charter that changes elsewhere leaves an edit under way alone", async (t
   );
 });
 
+/** A dashboard with Trips open and waiting for an answer, and another app, Costs, in the panel. */
+function openAsking(t: TestContext) {
+  const question = {
+    id: "currency",
+    text: "Which currency are costs shown in?",
+    kind: "charter" as const,
+    blocking: true,
+    issue: null,
+    answered: false,
+    askedAt: 0,
+    advice: null,
+  };
+  const apps = [
+    makeApp({ step: "build", questions: [question] }),
+    makeApp({ id: "costs", name: "Costs", folder: "/apps/costs", step: "build" }),
+  ];
+  const routes = { "GET /api/apps/costs/charter": () => ({ charter: "Adds up.", waiting: false }) };
+  return openStarted(t, routes, { apps, charter: CHARTER });
+}
+
+const answerBox = (page: Dashboard) => page.get<HTMLTextAreaElement>("#epic .app-answer");
+
+async function openFromPanel(page: Dashboard, selector: string): Promise<void> {
+  page.get(selector).click();
+  await page.settled();
+}
+
+test("opening another epic asks before an unsent answer is lost, and Cancel keeps it", async (t) => {
+  const page = await openAsking(t);
+  type(page, answerBox(page), "Euros");
+  for (const selector of ['#apps [aria-label="Open Costs"]', "#new-epic"]) {
+    page.asked.length = 0;
+    await openFromPanel(page, selector);
+    assert.deepEqual(page.asked, ["Leave without sending your answer?"]);
+    assert.equal(heading(page), "Trips");
+    assert.equal(answerBox(page).value, "Euros", "Cancel keeps the text");
+  }
+
+  page.asked.length = 0;
+  await press(page, "Close");
+  await openFromPanel(page, '#apps [aria-label="Open Trips"]');
+  assert.deepEqual(page.asked, [], "closing the page and coming back to it loses nothing");
+  assert.equal(answerBox(page).value, "Euros");
+
+  page.confirmAnswer = true;
+  await openFromPanel(page, '#apps [aria-label="Open Costs"]');
+  assert.equal(page.asked.length, 1);
+  assert.equal(heading(page), "Costs", "OK leaves");
+});
+
+test("opening another epic asks nothing when the page's answer box is empty", async (t) => {
+  const page = await openAsking(t);
+  type(page, answerBox(page), "  \n");
+  // The panel stays when the page changes, so what's typed there isn't lost.
+  const inPanel = page.get<HTMLTextAreaElement>("#apps .app-answer");
+  type(page, inPanel, "Euros");
+  await openFromPanel(page, '#apps [aria-label="Open Costs"]');
+  assert.deepEqual(page.asked, []);
+  assert.equal(heading(page), "Costs");
+  assert.equal(page.get<HTMLTextAreaElement>("#apps .app-answer").value, "Euros");
+});
+
+test("opening another epic still asks about a charter edit", async (t) => {
+  const page = await openAsking(t);
+  await press(page, "Edit");
+  type(page, editBox(page), "Plans long trips.");
+  await openFromPanel(page, "#new-epic");
+  assert.deepEqual(page.asked, ["Leave without saving your changes?"]);
+  assert.equal(editBox(page).value, "Plans long trips.");
+});
+
 test("the Apps panel says when saved apps were left out, with apps listed or none", async (t) => {
   let damage: AppsView["damage"] = { lost: 1, unkept: true, kept: null };
   const saved: Saved = { apps: [], charter: CHARTER };
