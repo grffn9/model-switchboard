@@ -140,7 +140,7 @@ test("ordinary files save, whatever other lines they hold", () => {
     ["  KEY = old", "KEY=new"],
     ["export\tKEY=old", "KEY=new"],
     ["# KEY=", "KEY=new"],
-  ]) {
+  ] as const) {
     assert.equal(setEnvLine(`${line}\n${others}`, "KEY", "new"), `${saved}\n${others}`, line);
     assert.equal(setEnvLine(`${others}${line}\n`, "KEY", "new"), `${others}${saved}\n`, line);
   }
