@@ -428,6 +428,52 @@ for (const key of ["Enter", "Escape"]) {
   });
 }
 
+test("the arrow keys, Home and End move between the items of a session's menu", async (t) => {
+  const page = await openDashboard(t, { status, sessions: threeSessions() });
+  const menu = rightClick(page, "s2");
+  assertFocused(page, menuItem(page, menu, "Rename"), "the menu opens on its first item");
+
+  const moves = [
+    ["ArrowDown", "Archive"],
+    ["ArrowDown", "Delete"],
+    ["ArrowDown", "Rename"],
+    ["ArrowUp", "Delete"],
+    ["ArrowUp", "Archive"],
+    ["Home", "Rename"],
+    ["End", "Delete"],
+  ] as const;
+  for (const [key, label] of moves) {
+    page.press(page.document.activeElement as HTMLElement, key);
+    assertFocused(page, menuItem(page, menu, label), `${key} moves to ${label}`);
+  }
+  assert.ok(menu.matches(":popover-open"), "moving leaves the menu open");
+});
+
+test("the keys in a running session's menu skip the items it can't use", async (t) => {
+  const sessions = [
+    makeSession("s1", "Sort a list"),
+    makeSession("s2", "Plan a trip", { status: "running" }),
+  ];
+  const page = await openDashboard(t, { status, sessions });
+  const menu = rightClick(page, "s2");
+  const rename = menuItem(page, menu, "Rename");
+  for (const key of ["ArrowDown", "ArrowUp", "End", "Home"]) {
+    page.press(rename, key);
+    assertFocused(page, rename, `${key} stays on the one enabled item`);
+  }
+});
+
+for (const key of ["Escape", "Tab"]) {
+  test(`${key} closes a session's menu and returns to the session`, async (t) => {
+    const page = await openDashboard(t, { status, sessions: threeSessions() });
+    const menu = rightClick(page, "s2");
+    page.press(page.document.activeElement as HTMLElement, "ArrowDown");
+    page.press(page.document.activeElement as HTMLElement, key);
+    assert.equal(menu.matches(":popover-open"), false, "the menu is closed");
+    assertFocused(page, row(page, "s2"), "focus is back on the session");
+  });
+}
+
 test("Archive and Restore in the right-click menu post to the session it was opened on", async (t) => {
   const sessions = threeSessions();
   const archive = (archived: boolean) => () => {
