@@ -84,6 +84,37 @@ export function guardFileDrops(target, onMiss) {
   target.addEventListener("drop", guard);
 }
 
+/** The most the server takes in one request, the same as `MAX_BODY_BYTES` in src/server.ts. */
+export const MAX_REQUEST_BYTES = 32 * 1024 * 1024;
+
+/** What fits, said in the size of the files themselves: base64 makes them a third larger. */
+export const SIZE_NOTE = "A prompt and its files can be about 24 MB in all.";
+
+/**
+ * Whether files are too large to go in one prompt, going by their sizes, so none has to be read
+ * first. `attached` are those already attached.
+ * @param {{ data: string }[]} attached
+ * @param {{ size: number }[]} files
+ */
+export function filesTooLarge(attached, files) {
+  let size = 0;
+  for (const { data } of attached) size += data.length;
+  for (const file of files) size += Math.ceil(file.size / 3) * 4;
+  return size > MAX_REQUEST_BYTES;
+}
+
+/**
+ * Whether a prompt with its files is more than the server takes in one request.
+ * @param {{ text: string, attachments: { name: string, mime: string, data: string }[], hints?: object }} message
+ */
+export function messageTooLarge(message) {
+  // Base64 goes into JSON as it is, a byte a character, so only the rest has to be written out.
+  const attachments = message.attachments.map((file) => ({ ...file, data: "" }));
+  let size = new TextEncoder().encode(JSON.stringify({ ...message, attachments })).length;
+  for (const { data } of message.attachments) size += data.length;
+  return size > MAX_REQUEST_BYTES;
+}
+
 /** Image types every current browser can draw, so their thumbnails never show as broken. */
 const DRAWABLE = new Set([
   "image/apng",

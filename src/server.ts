@@ -16,7 +16,21 @@ import type { SessionStore } from "./sessions.ts";
 import type { SetupService } from "./setup.ts";
 import type { Attachment, RunHints, RunRequest } from "./types.ts";
 
-const MAX_BODY_BYTES = 32 * 1024 * 1024;
+/** The most one request may hold. `MAX_REQUEST_BYTES` in public/paste.js is the same, for the page. */
+export const MAX_BODY_BYTES = 32 * 1024 * 1024;
+
+/** How much of a request body is kept, and how much more is read once it proves too large. */
+export interface BodyLimits {
+  maxBytes: number;
+  drainBytes: number;
+  drainMs: number;
+}
+
+const BODY_LIMITS: BodyLimits = {
+  maxBytes: MAX_BODY_BYTES,
+  drainBytes: 256 * 1024 * 1024,
+  drainMs: 10_000,
+};
 const LOOPBACK = new Set(["localhost", "127.0.0.1", "[::1]"]);
 const STATIC_FILES: Record<string, [string, string]> = {
   "/": ["index.html", "text/html; charset=utf-8"],
@@ -72,15 +86,17 @@ export function isAllowedRequest(host?: string, origin?: string): boolean {
   }
 }
 
-async function readJson(req: IncomingMessage): Promise<Record<string, unknown>> {
+async function readBody(req: IncomingMessage, maxBytes: number): Promise<Record<string, unknown>> {
   if (!req.headers["content-type"]?.toLowerCase().startsWith("application/json")) {
     throw new HttpError(415, "Content-Type must be application/json");
   }
   const chunks: Buffer[] = [];
   let size = 0;
-  for await (const chunk of req as AsyncIterable<Buffer>) {
+  // Leaving a plain loop over the request early would close its connection, before the 413 is read.
+  const body = req.iterator({ destroyOnReturn: false }) as AsyncIterable<Buffer>;
+  for await (const chunk of body) {
     size += chunk.length;
-    if (size > MAX_BODY_BYTES) throw new HttpError(413, "Request is too large");
+    if (size > maxBytes) throw new HttpError(413, "Request is too large");
     chunks.push(chunk);
   }
   try {
@@ -90,6 +106,24 @@ async function readJson(req: IncomingMessage): Promise<Record<string, unknown>> 
   } catch {
     throw new HttpError(400, "Body must be a JSON object");
   }
+}
+
+/**
+ * Reads the rest of a refused body and throws it away. Closing with some of it unread resets the
+ * connection, which can lose the reply. Past either limit it closes anyway, so that a body with no
+ * end can't keep the server busy.
+ */
+function discardRest(req: IncomingMessage, { drainBytes, drainMs }: BodyLimits): void {
+  const close = () => req.socket.destroy();
+  // Left to run out if the client leaves first, when there is nothing more to close.
+  const timer = setTimeout(close, drainMs).unref();
+  let size = 0;
+  req.on("data", (chunk: Buffer) => {
+    size += chunk.length;
+    if (size > drainBytes) close();
+  });
+  req.on("end", () => clearTimeout(timer));
+  req.resume();
 }
 
 function sendJson(res: ServerResponse, status: number, body: unknown): void {
@@ -208,6 +242,8 @@ export interface ServerExtras {
   >;
   /** Holds the runs started with POST /api/run, each until it has ended. */
   runs?: Set<Promise<void>>;
+  /** Smaller limits on request bodies, for tests. */
+  bodyLimits?: BodyLimits;
   /** Builds whole apps from a charter you write. */
   apps?: Pick<
     Orchestrator,
@@ -244,8 +280,10 @@ export function createServer(
     setup,
     autopilot,
     runs = new Set(),
+    bodyLimits = BODY_LIMITS,
     apps,
   } = extras;
+  const readJson = (req: IncomingMessage) => readBody(req, bodyLimits.maxBytes);
   const versionAtStart = pageVersion(publicDir);
   /**
    * The version of the page files, for an open page to compare with its own. Null once they have
@@ -477,7 +515,8 @@ export function createServer(
     if (!isAllowedRequest(req.headers.host, req.headers.origin)) {
       throw new HttpError(403, "Only local requests are allowed");
     }
-    const parsed = new URL(req.url ?? "/", "http://localhost");
+    const parsed = URL.parse(req.url ?? "/", "http://localhost");
+    if (!parsed) throw new HttpError(400, "The address of this request is not valid");
     const url = parsed.pathname;
     const key = `${req.method} ${url}`;
 
@@ -578,6 +617,7 @@ export function createServer(
             : 500;
       const message = error instanceof Error ? error.message : "Server error";
       sendJson(res, status, { error: message });
+      if (status === 413) discardRest(req, bodyLimits);
     });
   });
 }
