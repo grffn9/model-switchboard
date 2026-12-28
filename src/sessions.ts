@@ -671,13 +671,27 @@ export class SessionStore {
     const run = this.runs.get(id);
     if (!run) return;
     let index = Math.max(0, from);
-    while (!signal?.aborted) {
-      while (index < run.events.length) yield run.events[index++] as RunEvent;
-      if (run.done) return;
-      await new Promise<void>((resolve) => {
-        run.wake.add(resolve);
-        signal?.addEventListener("abort", () => resolve(), { once: true });
-      });
+    let wake = () => {};
+    // One listener for the whole run, since a long one can wait for thousands of events.
+    const onAbort = () => wake();
+    signal?.addEventListener("abort", onAbort, { once: true });
+    try {
+      // Nothing runs between these checks and the wait, so no event or abort is missed there.
+      while (!signal?.aborted) {
+        if (index < run.events.length) {
+          yield run.events[index++] as RunEvent;
+        } else if (run.done) {
+          return;
+        } else {
+          await new Promise<void>((resolve) => {
+            wake = resolve;
+            run.wake.add(resolve);
+          });
+        }
+      }
+    } finally {
+      signal?.removeEventListener("abort", onAbort);
+      run.wake.delete(wake);
     }
   }
 
