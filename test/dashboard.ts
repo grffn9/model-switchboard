@@ -74,6 +74,11 @@ export class RunStream {
   end(): void {
     this.controller.close();
   }
+
+  /** Breaks the connection, as a server that stops does. */
+  fail(): void {
+    this.controller.error(new Error("network error"));
+  }
 }
 
 export interface DashboardOptions {
@@ -297,6 +302,9 @@ export async function openDashboard(t: TestContext, options: DashboardOptions): 
     // A pair: this FileReader reads only this File, not Node's.
     File: window.File,
     FileReader: window.FileReader,
+    // On the window's own timers, which settled() waits for.
+    requestAnimationFrame: window.requestAnimationFrame.bind(window),
+    cancelAnimationFrame: window.cancelAnimationFrame.bind(window),
   };
   const before = Object.keys(globals).map(
     (name) => [name, Object.getOwnPropertyDescriptor(globalThis, name)] as const,
