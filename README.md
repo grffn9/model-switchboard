@@ -67,7 +67,7 @@ The first time it opens, the dashboard shows setup:
 
 3. **Finish** opens the dashboard with every linked model in the Model menu.
 
-**Setup** in the top bar opens the same screens whenever you want to add a key, an account or an MCP server. You can still edit `.env` by hand instead; a backend with a missing key or CLI shows as unavailable and is never routed to.
+**Setup** in the top bar opens the same screens whenever you want to add a key, an account or an MCP server. You can still edit `.env` by hand instead, and one saved with a byte order mark works too, with a line in the log naming the variable it hid; a backend with a missing key or CLI shows as unavailable and is never routed to.
 
 Gemini models with no free tier, image generation included, use their own `GEMINI_PAID_API_KEY` from a Google Cloud project with billing on, so a free-tier key never hits a paid-only model. Gemini Helium is on both keys, since only the paid tier takes private prompts.
 
@@ -249,7 +249,7 @@ Builds go through autopilot, so its pause and caps apply, the one on builds a da
 
 ## Configure
 
-Setup saves your instructions, the MCP servers you added and whether setup is done to `data/settings.json` (`SWITCHBOARD_SETTINGS` moves it). API keys never go there, only to `.env`. Environment variables you give an MCP server are saved with it in that file, which on macOS and Linux only you can read; the dashboard shows their names, never their values, and hides arguments that may be a password or token. If you edit the file by hand and a server entry can't be used, the log says which one and why, and the entry stays in the file for you to fix.
+Setup saves your instructions, the MCP servers you added and whether setup is done to `data/settings.json` (`SWITCHBOARD_SETTINGS` moves it). API keys never go there, only to `.env`. Environment variables you give an MCP server are saved with it in that file, which on macOS and Linux only you can read; the dashboard shows their names, never their values, and hides arguments that may be a password or token. If you edit the file by hand and a server entry can't be used, the log says which one and why, and the entry stays in the file for you to fix. If the whole file can't be read as settings, the log says so and the app opens as on a first run; the next save keeps the original beside it as `settings.json.damaged-<time>`.
 
 Everything else personal is in [`config/switchboard.yaml`](config/switchboard.yaml):
 
