@@ -1314,6 +1314,86 @@ test("router numbers may be quoted, at the edge of their range, or left out", ()
   }
 });
 
+/** Every number autopilot and apps read: its default, range, and how the parsed config holds it. */
+const SECTION_NUMBERS = [
+  ["autopilot", "pollMinutes", "from 1 to 1440", "pollMs", 5 * 60_000],
+  ["autopilot", "maxRunning", "from 1 to 10", "maxRunning", 1],
+  ["autopilot", "maxPerDay", "from 1 to 100", "maxPerDay", 5],
+  ["autopilot", "fixRounds", "from 0 to 5", "fixRounds", 2],
+  ["autopilot", "askMinutes", "from 1 to 30", "askMinutes", 3],
+  ["apps", "maxGoals", "from 1 to 500", "maxGoals", 40],
+  ["apps", "goalTries", "from 1 to 10", "goalTries", 3],
+  ["apps", "planAhead", "from 0 to 20", "planAhead", 3],
+] as const;
+
+function sectionNumber(section: string, field: string, value: string): string {
+  return `
+${section}:
+  ${field}: ${value}
+accounts: { a: { label: A } }
+backends:
+  - { id: b, account: a, adapter: agy, model: m, skills: { chat: 5 } }
+`;
+}
+
+test("a blank autopilot or apps number means its default, and a quoted one is read", () => {
+  for (const [section, field, , key, fallback] of SECTION_NUMBERS) {
+    const read = (value: string): unknown => {
+      const parsed = parseConfig(sectionNumber(section, field, value), {})[section];
+      return (parsed as unknown as Record<string, unknown>)[key];
+    };
+    for (const blank of ["", "null", "~"]) {
+      assert.equal(read(blank), fallback, `${section}.${field}: ${blank}`);
+    }
+    assert.equal(read('"4"'), field === "pollMinutes" ? 4 * 60_000 : 4, `${section}.${field}`);
+  }
+});
+
+test("autopilot and apps numbers that aren't numbers are rejected by name", () => {
+  for (const [section, field, range] of SECTION_NUMBERS) {
+    const message = `Invalid config: ${section}.${field} must be a whole number ${range}`;
+    for (const bad of ["true", "false", "lots", '""', '" "', "[]", "[2]", ".nan", ".inf"]) {
+      assert.throws(
+        () => parseConfig(sectionNumber(section, field, bad), {}),
+        (error) => error instanceof ConfigError && error.message === message,
+        `${section}.${field}: ${bad}`,
+      );
+    }
+  }
+});
+
+test("a blank skill score is the same as leaving the task out, and only numbers are scores", () => {
+  const source = (score: string) => `
+accounts: { a: { label: A } }
+backends:
+  - id: b
+    account: a
+    adapter: agy
+    model: m
+    skills:
+      chat: 5
+      code: ${score}
+`;
+  const skills = (score: string) => parseConfig(source(score), {}).backends[0]?.skills;
+  for (const blank of ["", "null", "~"]) assert.deepEqual(skills(blank), { chat: 5 }, blank);
+  for (const [score, code] of [
+    ["0", 0],
+    ["10", 10],
+    ['"7.5"', 7.5],
+  ] as const) {
+    assert.deepEqual(skills(score), { chat: 5, code }, score);
+  }
+  for (const bad of ["true", "false", "good", '""', "[]", "[2]", ".nan", "-1", "10.5"]) {
+    assert.throws(
+      () => skills(bad),
+      (error) =>
+        error instanceof ConfigError &&
+        error.message === "Invalid config: backend b.skills.code must be a number from 0 to 10",
+      bad,
+    );
+  }
+});
+
 test("autoMerge is refused for a worktree of Model Switchboard's own repo too", async () => {
   const base = realpathSync(mkdtempSync(path.join(os.tmpdir(), "own-repo-")));
   const main = path.join(base, "model-switchboard");
