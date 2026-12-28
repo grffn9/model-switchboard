@@ -40,12 +40,43 @@ function statOf(file: string) {
   }
 }
 
-/** Splits an argument string on spaces, keeping "quoted" or 'quoted' parts together. */
+/** A quoted part, at the place a search starts from. */
+const QUOTED = /"([^"]*)"|'([^']*)'/y;
+
+/**
+ * Splits an argument string on spaces, keeping "quoted" or 'quoted' parts together without their
+ * quotes. A part is quoted only at the start of an argument, after an = as in --root="C:\My Files",
+ * or straight after another quoted part. Any other quote is kept, as in it's or {"a":1}, and so is
+ * every backslash. `commandLine` in public/setup.js writes arguments that this reads back.
+ */
 export function splitArgs(text: string): string[] {
   const args: string[] = [];
-  for (const match of text.matchAll(/"([^"]*)"|'([^']*)'|(\S+)/g)) {
-    args.push(match[1] ?? match[2] ?? match[3] ?? "");
+  let arg: string | null = null;
+  let canQuote = true;
+  // Quotes after a bracket or a kept quote belong to a value such as JSON.
+  let literal = false;
+  let at = 0;
+  while (at < text.length) {
+    QUOTED.lastIndex = at;
+    const quoted = canQuote ? QUOTED.exec(text) : null;
+    if (quoted) {
+      arg = (arg ?? "") + (quoted[1] ?? quoted[2] ?? "");
+      at = QUOTED.lastIndex;
+      continue;
+    }
+    const char = text.charAt(at++);
+    if (/\s/.test(char)) {
+      if (arg !== null) args.push(arg);
+      arg = null;
+      canQuote = true;
+      literal = false;
+    } else {
+      arg = (arg ?? "") + char;
+      literal ||= /["'[\]{}()]/.test(char);
+      canQuote = char === "=" && !literal;
+    }
   }
+  if (arg !== null) args.push(arg);
   return args;
 }
 

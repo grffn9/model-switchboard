@@ -5,6 +5,7 @@ import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { after, afterEach, before, test } from "node:test";
+import { commandLine } from "../public/setup.js";
 import { parseConfig } from "../src/config.ts";
 import { Engine } from "../src/engine.ts";
 import { EnvFile } from "../src/env-file.ts";
@@ -13,7 +14,7 @@ import { shownArgs } from "../src/mcp-secrets.ts";
 import { McpHub } from "../src/mcp.ts";
 import { createServer } from "../src/server.ts";
 import { SettingsStore } from "../src/settings.ts";
-import { mcpServerFromLocation, SetupService } from "../src/setup.ts";
+import { mcpServerFromLocation, SetupService, splitArgs } from "../src/setup.ts";
 import type { SetupView } from "../src/setup.ts";
 import type { Config, RunRequest } from "../src/types.ts";
 import { BackendError, LocalServers, UsageLedger } from "model-backends";
@@ -99,6 +100,61 @@ test("a command's location runs it with the arguments given, quotes respected", 
       args: ["-y", "@modelcontextprotocol/server-filesystem", "C:\\My Notes"],
     },
   );
+});
+
+test("splitArgs keeps a quoted value together inside an argument", () => {
+  const cases: [string, string[]][] = [
+    [String.raw`--root="C:\My Files"`, [String.raw`--root=C:\My Files`]],
+    [String.raw`--root='C:\My Files\' --fast`, ["--root=C:\\My Files\\", "--fast"]],
+    [
+      String.raw`--mount type=bind,source="C:\My Files",target=/data`,
+      ["--mount", String.raw`type=bind,source=C:\My Files,target=/data`],
+    ],
+    [String.raw`"C:\My Files"\notes`, [String.raw`C:\My Files\notes`]],
+    ['--name="" -v', ["--name=", "-v"]],
+  ];
+  for (const [text, args] of cases) assert.deepEqual(splitArgs(text), args, text);
+});
+
+test("splitArgs reads arguments quoted as a whole, and empty ones", () => {
+  assert.deepEqual(splitArgs(String.raw`"C:\My Files" 'two words' "--root=a b"`), [
+    String.raw`C:\My Files`,
+    "two words",
+    "--root=a b",
+  ]);
+  assert.deepEqual(splitArgs(`a "" '' b`), ["a", "", "", "b"]);
+  assert.deepEqual(splitArgs("  a \t b  "), ["a", "b"]);
+  assert.deepEqual(splitArgs("  "), []);
+});
+
+test("splitArgs keeps quotes that don't group anything", () => {
+  const cases: [string, string[]][] = [
+    ["it's", ["it's"]],
+    ["it's Sam's --name=it's", ["it's", "Sam's", "--name=it's"]],
+    ['--root="C:\\My Files', ['--root="C:\\My', "Files"]],
+    ['{"a":"b"} --config={"a":"x=","b":"y"}', ['{"a":"b"}', '--config={"a":"x=","b":"y"}']],
+    ['--filter=[name="x"]', ['--filter=[name="x"]']],
+    [`--config='{"a": 1}'`, ['--config={"a": 1}']],
+  ];
+  for (const [text, args] of cases) assert.deepEqual(splitArgs(text), args, text);
+});
+
+test("a server's arguments as the page shows them split back into the same list", () => {
+  const args = [
+    "--fast",
+    "",
+    String.raw`C:\My Files` + "\\",
+    String.raw`--root=C:\My Files`,
+    String.raw`C:\Tools\new`,
+    "it's",
+    "it's two",
+    '{"a": 1}',
+    '--say="hi"',
+    `both "it's" and 'that'`,
+    `"'`,
+    '""',
+  ];
+  assert.deepEqual(splitArgs(commandLine({ command: "npx", args })), ["npx", ...args]);
 });
 
 test("a bad name or a missing file is refused with a clear message", () => {
