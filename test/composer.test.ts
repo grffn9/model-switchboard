@@ -1,6 +1,7 @@
 // Runs public/app.js on public/index.html, to check what the composer sends: the folder and the
-// library prompt picked in their dialogs, and attached files. Which pasted and dropped files
-// count is tested in paste.test.ts.
+// library prompt picked in their dialogs, and attached files. Also checks which clicks on Send,
+// once it reads Stop, stop the run. Which pasted and dropped files count is tested in
+// paste.test.ts.
 
 import assert from "node:assert/strict";
 import { mock, test, type TestContext } from "node:test";
@@ -12,6 +13,7 @@ import {
   type Dashboard,
   type DashboardOptions,
   openDashboard,
+  RunStream,
   type Status,
   type StatusBackend,
 } from "./dashboard.ts";
@@ -1183,4 +1185,79 @@ test("a session made after you open the epic page leaves the epic in the address
   assert.equal(page.get("#epic").hidden, false);
   assert.equal(page.window.location.hash, "", "a draft epic has no address");
   assert.equal(sentMessage(page).text, "Fix the header");
+});
+
+/** A new chat with a prompt in the box. Sending it starts a run that goes on until it is stopped. */
+async function openToRun(t: TestContext) {
+  const run = new RunStream();
+  const session = makeSession();
+  const page = await openToSend(t, {
+    routes: {
+      // A copy, as the page would get over the network.
+      "GET /api/sessions/s1": () => structuredClone(session),
+      "GET /api/sessions/s1/events": run.route,
+      "POST /api/sessions/s1/messages": () => {
+        session.status = "running";
+        return { ok: true };
+      },
+      "POST /api/sessions/s1/stop": () => {
+        session.status = "idle";
+        run.end();
+        return { ok: true };
+      },
+    },
+  });
+  promptBox(page).value = "Fix the header";
+  const button = page.get<HTMLButtonElement>("#send");
+  /**
+   * Clicks Send as a browser would. `detail` is its count of clicks in a row, 0 from the keyboard,
+   * and `at` is when the click was made, in milliseconds.
+   */
+  const click = async (detail: number, at: number) => {
+    const event = new page.window.MouseEvent("click", { bubbles: true, cancelable: true, detail });
+    Object.defineProperty(event, "timeStamp", { value: at });
+    button.dispatchEvent(event as unknown as Event);
+    await page.settled();
+  };
+  const stops = () => page.posted("/api/sessions/s1/stop").length;
+  return { page, button, click, stops };
+}
+
+for (const { what, detail, after } of [
+  { what: "a double-click", detail: 2, after: 200 },
+  { what: "a slow double-click", detail: 2, after: 900 },
+  { what: "a quick second click the browser counts as a new one", detail: 1, after: 200 },
+]) {
+  test(`${what} on Send sends one prompt and leaves it running`, async (t) => {
+    const { page, button, click, stops } = await openToRun(t);
+    await click(1, 10_000);
+    assert.equal(button.textContent, "Stop", "the run has started by the second click");
+    await click(detail, 10_000 + after);
+
+    assert.equal(sentMessage(page).text, "Fix the header");
+    assert.equal(stops(), 0);
+    assert.equal(button.textContent, "Stop");
+
+    await click(1, 12_000);
+    assert.equal(stops(), 1, "a separate click still stops it");
+    assert.equal(button.textContent, "Send");
+  });
+}
+
+test("the keyboard stops a run, even right after a click on Send", async (t) => {
+  const { button, click, stops } = await openToRun(t);
+  await click(1, 10_000);
+  // Browsers turn Enter and Space on a focused button into a click with a count of 0.
+  await click(0, 10_100);
+  assert.equal(stops(), 1);
+  assert.equal(button.textContent, "Send");
+});
+
+test("a click on Stop right after sending with Enter stops the run", async (t) => {
+  const { page, button, click, stops } = await openToRun(t);
+  page.press(promptBox(page), "Enter");
+  await page.settled();
+  assert.equal(button.textContent, "Stop");
+  await click(1, 100);
+  assert.equal(stops(), 1);
 });
