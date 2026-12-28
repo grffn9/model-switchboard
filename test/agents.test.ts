@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
 import { after, test } from "node:test";
 import { UsageLedger } from "model-backends";
-import { askable, askModels, nullable, objectSchema } from "../src/agents.ts";
+import { askable, askModels, jsonIn, nullable, objectSchema } from "../src/agents.ts";
+import { parseAdvice } from "../src/advice.ts";
 import { Engine } from "../src/engine.ts";
+import { parsePlan, parseRewrite } from "../src/orchestrator.ts";
 import { BackendError } from "../src/types.ts";
 import { makeAccount, makeBackend, makeConfig, scriptedAdapters } from "./helpers.ts";
 import type { Script } from "./helpers.ts";
@@ -438,4 +440,82 @@ test("with no model free, the reason names who may not judge and what keeps the 
   });
   assert.ok("why" in answer);
   assert.equal(answer.blocked, true, "no model could be asked, so asking again waits");
+});
+
+test("the first JSON object in a reply is found among other text and braces", () => {
+  const met = { met: true };
+  for (const reply of [
+    '{"met":true}\nI checked the {id} route.',
+    'I checked the {id} route, and { "id" } too.\n{"met":true}',
+    'A lone { or } is fine: {"met":true} } {',
+    'The template {{"met":true}} renders.',
+    '{ "met" : true } and then {"met": false}',
+    '```ts\nconst { id } = params;\n```\n{"met":true}',
+    '```json\n{"met":true}\n// the {id} route\n```\nDone with {id}.',
+  ]) {
+    assert.deepEqual(jsonIn(reply), met, reply);
+  }
+  assert.deepEqual(jsonIn("Nothing: {}"), {});
+  for (const reply of ["", "no braces", "} {", "{id}", '{"met"}', '{"met":tru}', "[1, 2]"]) {
+    assert.equal(jsonIn(reply), null, reply);
+  }
+});
+
+test("braces and quotes inside JSON strings don't end the object", () => {
+  for (const value of [
+    { why: "the } closes, the { opens" },
+    { why: 'say "}" or \\', then: { more: "}}" } },
+    { "a } key": 1, 'a " key {': [{ b: "{" }] },
+  ]) {
+    assert.deepEqual(jsonIn("Use {id}. " + JSON.stringify(value) + " See {id}."), value);
+  }
+});
+
+test("a broken or cut-off object gives nothing, not a piece of it", () => {
+  const cut = '{"goals": [{"title": "A", "goal": "G"}, {"title": "B", "goal": "H"}';
+  assert.equal(jsonIn(cut), null);
+  assert.equal(parsePlan(cut), null);
+  assert.equal(
+    parsePlan('{"goals": [{"title": "A", "goal": "G"}}, {"title": "B", "goal": "H"}]}'),
+    null,
+  );
+  assert.equal(parsePlan('[{"title": "A", "goal": "G"}, {"title": "B", "goal": "H"}]'), null);
+  assert.equal(parsePlan('{"title": "A", "goal": "G"}\n{"title": "B", "goal": '), null);
+});
+
+test("a stray object isn't taken for the answer, and two answers are none", () => {
+  const plan = '{"goals": [{"title": "T", "goal": "G"}]}';
+  const advice = {
+    decision: "Which?",
+    options: [
+      { label: "A", detail: "a" },
+      { label: "B", detail: "b" },
+    ],
+    recommended: 1,
+    why: "It fits.",
+  };
+  for (const stray of ["{} ", 'It returns {"id": 1}. ', '```json\n{"id": 1}\n```\n']) {
+    assert.equal(parsePlan(stray + plan + " " + stray)?.goals.length, 1, stray);
+    assert.deepEqual(parseRewrite(stray + '{"goal": "G"}'), { goal: "G" }, stray);
+    assert.deepEqual(parseRewrite(stray + '{"question": "Q?"}'), { question: "Q?" }, stray);
+    assert.deepEqual(parseAdvice(stray + JSON.stringify(advice)), advice, stray);
+  }
+  assert.equal(parseRewrite('As asked, {"goal": "..."}: {"goal": "G"}'), null);
+  assert.equal(parsePlan('{"goals": []} is wrong. ' + plan), null);
+});
+
+test("a long reply with many braces stays fast", () => {
+  const many = (part: string) => part.repeat(100_000);
+  const started = performance.now();
+  for (const part of ["{", "{ ", "{id} ", '{"', '{"id"} ', '{\\"', '"{', "{}}"]) {
+    jsonIn(many(part), "met");
+    jsonIn(many(part));
+  }
+  assert.equal(jsonIn(many('{"a":')), null);
+  assert.equal(jsonIn(many('{"a":') + "1" + many("}"), "met"), null);
+  assert.equal(jsonIn(many('{"a":1} '), "met"), null);
+  assert.deepEqual(jsonIn(many("{") + '{"met":true}' + many("}")), { met: true });
+  assert.deepEqual(jsonIn(many("{id} ") + '{"met":true}' + many(" {id}")), { met: true });
+  const took = performance.now() - started;
+  assert.ok(took < 5_000, `took ${Math.round(took)} ms`);
 });

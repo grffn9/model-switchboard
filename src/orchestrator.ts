@@ -910,7 +910,7 @@ export function startFiles(files: StartFile[], tree: string): StartFile[] {
  * an empty list that nothing can start yet. A goal on its own, outside a list, counts too.
  */
 export function parsePlan(text: string): Plan | null {
-  const data = jsonIn(text);
+  const data = jsonIn(text, "goals", "queue", "questions", "goal", "queued");
   if (!data) return null;
   const questions = Array.isArray(data.questions)
     ? data.questions.filter((entry): entry is string => typeof entry === "string" && !!entry.trim())
@@ -982,7 +982,7 @@ export const REWRITE_SCHEMA = objectSchema({
 
 /** The rewritten goal, or the question for you, or null when the reply has neither. */
 export function parseRewrite(text: string): Rewrite | null {
-  const data = jsonIn(text);
+  const data = jsonIn(text, "goal", "question");
   if (typeof data?.goal === "string" && data.goal.trim()) {
     const size = goalSize(data.size);
     return { goal: data.goal.trim(), ...(size && { size }) };

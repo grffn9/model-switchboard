@@ -341,25 +341,69 @@ export async function runAgentTurn(
   };
 }
 
+/** Where a JSON object starts: a brace with a quoted key and a colon after it, or an empty one. */
+const OBJECT_START = /\{\s*(?:\}|"[^"\\]*(?:\\.[^"\\]*)*"\s*:)/g;
+
+/** The index just past the brace that closes the one at start, or -1 when none does. */
+function closingBrace(text: string, start: number): number {
+  let depth = 0;
+  let quoted = false;
+  for (let at = start; at < text.length; at++) {
+    const char = text[at];
+    if (quoted) {
+      if (char === "\\") at++;
+      else if (char === '"') quoted = false;
+    } else if (char === '"') quoted = true;
+    else if (char === "{") depth++;
+    else if (char === "}" && --depth === 0) return at + 1;
+  }
+  return -1;
+}
+
+/**
+ * The JSON objects in a text, in order, without those inside another. Braces around anything else,
+ * such as {id}, are passed over. An object that is broken or cut off is null and ends the list, so
+ * a piece of it is never taken for the whole and each character is read only a few times.
+ */
+function* objectsIn(text: string): Generator<Record<string, unknown> | null> {
+  const starts = new RegExp(OBJECT_START);
+  for (let match = starts.exec(text); match; match = starts.exec(text)) {
+    const end = closingBrace(text, match.index);
+    let value: Record<string, unknown> | null = null;
+    try {
+      if (end !== -1) value = JSON.parse(text.slice(match.index, end)) as Record<string, unknown>;
+    } catch {
+      // Not JSON after all.
+    }
+    yield value;
+    if (!value) return;
+    starts.lastIndex = end;
+  }
+}
+
 /**
  * The first JSON object in a model's reply, such as one in a ```json fence, or null when there is
- * none that parses.
+ * none that parses. Text and braces may stand before and after it.
+ *
+ * With keys, it is the one object that has any of them, so a stray {} is passed over. When several
+ * do, such as an example and then the answer, or a broken object is among them, nothing says which
+ * is meant, so it is null and the caller can ask again.
  */
-export function jsonIn(text: string): Record<string, unknown> | null {
+export function jsonIn(text: string, ...keys: string[]): Record<string, unknown> | null {
   const fenced = /```(?:json)?\s*\n([\s\S]*?)\n\s*```/i.exec(text)?.[1];
   for (const candidate of [fenced, text]) {
     if (!candidate) continue;
-    const start = candidate.indexOf("{");
-    const end = candidate.lastIndexOf("}");
-    if (start === -1 || end <= start) continue;
-    try {
-      const value: unknown = JSON.parse(candidate.slice(start, end + 1));
-      if (value && typeof value === "object" && !Array.isArray(value)) {
-        return value as Record<string, unknown>;
+    let found: Record<string, unknown> | null = null;
+    for (const value of objectsIn(candidate)) {
+      if (value && !keys.length) return value;
+      if (value && !keys.some((key) => Object.hasOwn(value, key))) continue;
+      if (!value || found) {
+        found = null;
+        break;
       }
-    } catch {
-      // Not JSON: try the next place.
+      found = value;
     }
+    if (found) return found;
   }
   return null;
 }
