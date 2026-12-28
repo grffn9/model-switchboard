@@ -30,6 +30,7 @@ import {
   goalHash,
   goalOf,
   goalQuestion,
+  headingLevels,
   lockedTestReport,
   LABELS,
   lockedChanges,
@@ -4325,6 +4326,45 @@ test("a long goal full of marks is read quickly", () => {
   const started = performance.now();
   for (const goal of goals) assert.equal(goalOf(`## Goal\n${goal}`), goal.trim());
   assert.equal(goalOf(`## Goal\nShip it. ${"<!-- a".repeat(long)}`), "Ship it.");
+  assert.ok(performance.now() - started < 2_000);
+});
+
+test("a heading's level and title leave out its closing marks and outer spaces", () => {
+  const reads = (line: string, level: number, title: string) =>
+    assert.deepEqual(headingLevels([line]), [{ level, title }], JSON.stringify(line));
+  reads("# Goal", 1, "Goal");
+  reads("   ###### \t Done  when \t ", 6, "Done  when");
+  reads("## Goal ##", 2, "Goal");
+  reads("## Goal ######## \t", 2, "Goal");
+  reads("## Goal##", 2, "Goal");
+  reads("## C# and F# notes", 2, "C# and F# notes");
+  reads("## Goal ## ##", 2, "Goal ##");
+  reads("## ", 2, "");
+  reads("## ##", 2, "");
+  reads("## Goal\r", 2, "Goal");
+  // Not headings: no space after the marks, too many marks, too far in, or a line break inside.
+  for (const line of ["##", "##Goal", "####### Goal", "    # Goal", "Goal #", "# a\rb"]) {
+    reads(line, 0, "");
+  }
+});
+
+test("a heading with a long run of spaces or marks is read quickly", () => {
+  const long = 10_000;
+  const titles = [
+    `a${" ".repeat(long)}b`,
+    `a${"\t ".repeat(long)}b`,
+    `a${"#".repeat(long)}b`,
+    `a${" #".repeat(long)} b`,
+    `a${" ".repeat(long)}#${" ".repeat(long)}b`,
+  ];
+  // Each takes well under a millisecond. The limit is for a busy machine: reading a heading in
+  // time that grows with the cube of its spaces takes minutes.
+  const started = performance.now();
+  for (const title of titles) {
+    const line = `##${" ".repeat(long)}${title}${" ".repeat(long)}##${" ".repeat(long)}`;
+    assert.deepEqual(headingLevels([line]), [{ level: 2, title }]);
+  }
+  assert.equal(goalOf(`## Goal${" ".repeat(long)}##\nShip it.`), "Ship it.");
   assert.ok(performance.now() - started < 2_000);
 });
 
