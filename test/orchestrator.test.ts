@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import {
   chmodSync,
   existsSync,
@@ -179,7 +180,7 @@ interface GitOptions {
   revs?: string;
   /** The pull request's state on GitHub before anything merges it. */
   prState?: string;
-  /** The files on the main branch, one per line. */
+  /** The files on the main branch, each ended by a NUL. */
   files?: string;
   /** The branches on GitHub, as `git for-each-ref` lists them. */
   heads?: string;
@@ -240,7 +241,7 @@ function fakeGit(options: GitOptions = {}) {
         rmSync(args.at(-1) as string, { recursive: true, force: true });
       }
       if (first === "ls-files" || first === "ls-tree") {
-        return options.files ?? "CHARTER.md\npackage.json\n";
+        return options.files ?? "CHARTER.md\0package.json\0";
       }
       if (first === "status" && args.includes("--untracked-files=no")) {
         return options.changed?.shift() ?? "";
@@ -305,6 +306,29 @@ function fakeGit(options: GitOptions = {}) {
   const ran = (pattern: RegExp) =>
     calls.filter((call) => pattern.test(`${call.file} ${call.args.join(" ")}`));
   return { exec, calls, issues, ran, charter: () => charter };
+}
+
+/**
+ * An `exec` that answers git calls matching `pattern` from a real repo holding `files`, and leaves
+ * the rest to `exec`. The files are in its commit but not in its folder, so no file system gets to
+ * change their names, and `git status` says they're deleted.
+ */
+function withRealFiles(exec: Exec, files: string[], pattern: RegExp): Exec {
+  const repo = tempDir("apps-names-");
+  const git = (...args: string[]) =>
+    execFileSync("git", args, { cwd: repo, encoding: "utf8", input: "" });
+  git("init", "--quiet");
+  // Git's default, whatever your own settings are.
+  git("config", "core.quotePath", "true");
+  git("config", "user.name", "test");
+  git("config", "user.email", "test@example.com");
+  const blob = git("hash-object", "-w", "--stdin").trim();
+  for (const file of files) git("update-index", "--add", "--cacheinfo", `100644,${blob},${file}`);
+  const commit = git("commit-tree", git("write-tree").trim(), "-m", "Files").trim();
+  git("update-ref", "HEAD", commit);
+  git("update-ref", "refs/remotes/origin/main", commit);
+  return async (file, args, options) =>
+    file === "git" && pattern.test(args.join(" ")) ? git(...args) : exec(file, args, options);
 }
 
 type Outcome = Partial<Build> | null;
@@ -1873,7 +1897,7 @@ test("replies that fit the schemas, with null for what isn't given, are read as 
 });
 
 test("a goal's files keep only paths on the base branch and new files a build may add", () => {
-  const tree = "README.md\nsrc/app.ts\nacceptance/stops.test.ts\n";
+  const tree = "README.md\0src/app.ts\0acceptance/stops.test.ts\0";
   assert.deepEqual(
     startFiles(
       [
@@ -1902,7 +1926,7 @@ test("a goal's files keep only paths on the base branch and new files a build ma
 test("the planner names the files each goal starts from, and the issue lists the ones that exist", async () => {
   const { orchestrator, deps, asked, git, settle } = setup({
     atOnce: 2,
-    git: { files: "CHARTER.md\npackage.json\nsrc/app.ts\n" },
+    git: { files: "CHARTER.md\0package.json\0src/app.ts\0" },
     models: {
       plans: [
         JSON.stringify({
@@ -1949,6 +1973,41 @@ test("the planner names the files each goal starts from, and the issue lists the
   );
   end(1);
   assert.equal((await settle()).step, "done");
+});
+
+test("files with non-ASCII names keep them in the planner's list, the issue and the app check", async () => {
+  const { deps, git, asked, start } = setup({
+    models: {
+      plans: [
+        JSON.stringify({
+          title: "Add stops",
+          goal: "Stops exist.",
+          files: ["src/café.ts", "src/日本語 🎉.ts", "src/größe.ts"],
+        }),
+      ],
+    },
+    checks: { [ACCEPTANCE]: failing("1 failing: add a stop") },
+  });
+  const files = ["src/app.ts", "src/café.ts", "src/日本語 🎉.ts"];
+  deps.exec = withRealFiles(git.exec, files, /^ls-/);
+  const app = await start();
+  assert.equal(app.step, "done", app.note);
+
+  for (const kind of ["plan", "judge"]) {
+    const text = asked.find((entry) => entry.kind === kind)?.text ?? "";
+    assert.ok(text.includes(`The files in the repo:\n\n${files.join("\n")}`), text);
+  }
+  // The one that isn't in the repo is still left out.
+  assert.match(
+    git.issues.get(1)?.body ?? "",
+    /## Start here\n\n.*\n\n- `src\/café\.ts`\n- `src\/日本語 🎉\.ts`\n$/,
+  );
+});
+
+test("a line break in a file's name can't add a line to the files models see", () => {
+  const files = "src/a\nb.ts\0src/c.ts\0";
+  const text = appCheckPrompt({ charter: CHARTER, goals: [], output: "", files });
+  assert.ok(text.endsWith("The files in the repo:\n\nsrc/a%0Ab.ts\nsrc/c.ts"), text);
 });
 
 const ADVICE = {
@@ -2784,11 +2843,25 @@ test("a setup of your repo whose checks change what's checked out goes back to t
       .map((entry) => entry.content);
 
   // Files the repo holds: the first check changes one, until the agent commits it.
-  const files = setup({ git: { changed: [" M package-lock.json\n"] } });
+  const files = setup({ git: { changed: [" M package-lock.json\0"] } });
   assert.equal((await files.startInYours()).step, "done");
   assert.match(told(files)[1] ?? "", /^`npm ci` changed files that are in the repo\. Fix it/);
   assert.match(told(files)[1] ?? "", / M package-lock\.json$/m);
   assert.equal(files.checked.filter((command) => command === "npm ci").length, 3);
+
+  // Their names reach the agent as they are, also when they aren't ASCII.
+  const named = setup();
+  const real = withRealFiles(named.git.exec, ["café.lock", "naïve.lock"], /^status .*=no$/);
+  let first = true;
+  named.deps.exec = (file, args, options) => {
+    if (!first || !args.includes("--untracked-files=no")) {
+      return named.git.exec(file, args, options);
+    }
+    first = false;
+    return real(file, args, options);
+  };
+  assert.equal((await named.startInYours()).step, "done");
+  assert.match(told(named)[1] ?? "", /It changed:\n\n D café\.lock\n D naïve\.lock$/m);
 
   // The commit: a check commits every time it runs, so the setup is never merged.
   const moving = setup();
@@ -3030,7 +3103,7 @@ test("a model writes a draft's charter, then changes it as asked", async () => {
 test("a charter for a repo you have is written from what the repo says about itself", async () => {
   const { orchestrator, git, asked, askedWith, yours, settle } = setup({
     models: { charters: [WRITTEN] },
-    git: { files: "README.md\nsrc/app.ts\n" },
+    git: { files: "README.md\0src/app.ts\0" },
   });
   mkdirSync(path.join(yours, ".git"), { recursive: true });
   await orchestrator.create({ name: "Sharing", charter: "", folder: yours, draft: true });
@@ -3044,6 +3117,20 @@ test("a charter for a repo you have is written from what the repo says about its
   assert.match(text, /Its files:\n\nREADME\.md\nsrc\/app\.ts/);
   assert.doesNotMatch(text, /AGENTS\.md:/, "only files that are there are read");
   assert.equal(git.ran(/^git (push|commit|worktree)/).length, 0);
+});
+
+test("a charter for a repo you have is written from its files' real names", async () => {
+  const { orchestrator, deps, git, asked, yours, settle } = setup({
+    models: { charters: [WRITTEN] },
+  });
+  deps.exec = withRealFiles(git.exec, ["README.md", "src/café.ts"], /^ls-/);
+  mkdirSync(path.join(yours, ".git"), { recursive: true });
+  await orchestrator.create({ name: "Sharing", charter: "", folder: yours, draft: true });
+  orchestrator.writeCharter("sharing", "Let people share a trip.");
+  await settle();
+  const text = asked[0]?.text ?? "";
+  assert.match(text, /README\.md:\n\nThis is origin\/main:README\.md/);
+  assert.match(text, /Its files:\n\nREADME\.md\nsrc\/café\.ts/);
 });
 
 test("a slow git doesn't hold up other requests while an app's repo is looked up", async () => {
