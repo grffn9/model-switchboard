@@ -8,6 +8,7 @@ import { ExecError, execText, shellCheck } from "./commands.ts";
 import type { Exec, RunCheck } from "./commands.ts";
 import type { AutopilotView } from "./autopilot.ts";
 import { REPO_ROOT } from "./config.ts";
+import { restoreFirstVariable } from "./env-file.ts";
 import type { SessionSummary } from "./sessions.ts";
 
 /**
@@ -486,6 +487,7 @@ export async function main(argv: string[], env = process.env): Promise<number> {
     console.error(USAGE);
     return 2;
   }
+  restoreFirstVariable(env);
   const port = Number(env.SWITCHBOARD_PORT || 4319);
   if (!Number.isInteger(port) || port < 1 || port > 65535) {
     console.error("SWITCHBOARD_PORT must be a port number");

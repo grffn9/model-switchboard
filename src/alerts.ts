@@ -13,6 +13,7 @@ import {
 import path from "node:path";
 import { REPO_ROOT } from "./config.ts";
 import type { Engine } from "./engine.ts";
+import { restoreFirstVariable } from "./env-file.ts";
 
 /**
  * Tells you when a dashboard left running on its own needs you: autopilot handed an issue back,
@@ -839,6 +840,7 @@ export async function main(
     log(USAGE);
     return 2;
   }
+  restoreFirstVariable(env, log);
   let channel: AlertChannel | null;
   try {
     channel = alertChannel(env);

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import {
   mkdirSync,
   mkdtempSync,
@@ -12,7 +13,7 @@ import os from "node:os";
 import path from "node:path";
 import { parseEnv } from "node:util";
 import { afterEach, test } from "node:test";
-import { EnvFile, formatEnvValue, setEnvLine } from "../src/env-file.ts";
+import { EnvFile, formatEnvValue, restoreFirstVariable, setEnvLine } from "../src/env-file.ts";
 
 const folders: string[] = [];
 afterEach(() => {
@@ -264,4 +265,75 @@ test("a key the shell sets empty hides the one in .env", () => {
   const { envFile } = started(file, { KEY: "" });
   assert.equal(envFile.source("KEY"), null);
   assert.equal(envFile.shellWins("KEY"), "now");
+});
+
+const BOM = "\uFEFF";
+
+test("the variable a byte order mark hid gets its name back, and the log says which, not its value", () => {
+  for (const line of ["KEY=made-up-key", "export KEY=made-up-key", "  KEY = made-up-key"]) {
+    const env = parseEnv(`${BOM}${line}\nOTHER=2\n`);
+    const lines: string[] = [];
+    restoreFirstVariable(env, (text) => lines.push(text));
+    assert.deepEqual({ ...env }, { KEY: "made-up-key", OTHER: "2" }, line);
+    assert.equal(lines.length, 1);
+    assert.match(lines[0] as string, /byte order mark, which hid KEY /);
+    assert.doesNotMatch(lines[0] as string, /made-up-key/);
+  }
+});
+
+test("a value set elsewhere wins over the hidden one, and the marked name goes either way", () => {
+  const lines: string[] = [];
+  const log = (text: string) => lines.push(text);
+  for (const [env, left] of [
+    [{ [`${BOM}KEY`]: "hidden", KEY: "in-shell" }, { KEY: "in-shell" }],
+    [{ [`${BOM}KEY`]: "hidden", KEY: "" }, { KEY: "" }],
+    [{ [`${BOM}# KEY`]: "commented out", OTHER: "2" }, { OTHER: "2" }],
+    [{ KEY: "1" }, { KEY: "1" }],
+  ] as [Record<string, string>, Record<string, string>][]) {
+    restoreFirstVariable(env, log);
+    assert.deepEqual(env, left);
+  }
+  assert.deepEqual(lines, []);
+});
+
+test("a .env with a byte order mark shows its first key as saved, and a save drops the mark", () => {
+  const file = path.join(tempFolder(), ".env");
+  writeFileSync(file, `${BOM}KEY=in-file\r\nOTHER=2\r\n`);
+  const env = parseEnv(readFileSync(file, "utf8"));
+  restoreFirstVariable(env, () => {});
+  const envFile = new EnvFile(file, env);
+  assert.equal(envFile.source("KEY"), "file");
+  assert.equal(envFile.shellWins("KEY"), null);
+  envFile.set("OTHER", "3");
+  assert.equal(readFileSync(file, "utf8"), "KEY=in-file\r\nOTHER=3\r\n");
+});
+
+test("each program that Node gives .env to uses a first variable behind a byte order mark", () => {
+  const folder = tempFolder();
+  const missing = path.join(folder, "missing");
+  // Each run stops on a bad value before it starts anything. The dashboard's port is bad as well,
+  // so it stops even when its config's path is lost.
+  for (const [script, args, name, value, expected] of [
+    ["main.ts", [], "SWITCHBOARD_CONFIG", missing, /missing/],
+    ["deploy.ts", ["--", "made-up"], "SWITCHBOARD_PORT", "nope", /must be a port number/],
+    ["effort-report.ts", [], "SWITCHBOARD_DB", missing, /No usage database at .*missing/],
+    ["alerts.ts", ["failed", "made-up"], "SWITCHBOARD_ALERT_URL", "nope", /ALERT_URL isn't a URL/],
+  ] as [string, string[], string, string, RegExp][]) {
+    const file = path.join(folder, `${script}.env`);
+    writeFileSync(file, `${BOM}${name}=${value}\n`);
+    const env = Object.fromEntries(
+      Object.entries(process.env).filter(([key]) => !key.startsWith("SWITCHBOARD_")),
+    );
+    if (script === "main.ts") env.SWITCHBOARD_PORT = "nope";
+    const program = path.join(import.meta.dirname, "..", "src", script);
+    const { status, stdout, stderr } = spawnSync(
+      process.execPath,
+      [`--env-file=${file}`, program, ...args],
+      { cwd: folder, env, encoding: "utf8", timeout: 60_000 },
+    );
+    const output = stdout + stderr;
+    assert.match(output, expected, script);
+    assert.match(output, new RegExp(`byte order mark, which hid ${name} `), script);
+    assert.ok(status, `${script} fails`);
+  }
 });
