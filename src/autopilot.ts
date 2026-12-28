@@ -523,7 +523,7 @@ function quoted(commands: string[]): string {
   return commands.map((command) => `\`${command}\``).join(", ");
 }
 
-const HEADING = /^ {0,3}(#{1,6})\s+(.*?)\s*#*\s*$/;
+const HEADING_START = /^ {0,3}(#{1,6})\s+/;
 /** Starts a code fence. With a backtick later on its line, backticks are inline code instead. */
 const FENCE_START = /^ {0,3}(`{3,}(?=[^`]*$)|~{3,})/;
 const FENCE_END = /^ {0,3}(`{3,}|~{3,})[ \t]*$/;
@@ -599,16 +599,29 @@ function shownLines(lines: string[]): ShownLine[] {
   });
 }
 
+/** A line's heading level and title, or null, in time that grows only with the line's length. */
+function headingOf(line: string): { level: number; title: string } | null {
+  const start = HEADING_START.exec(line);
+  if (!start) return null;
+  // The lookbehind tries each run of # marks once, not again from each mark in it.
+  const title = line
+    .slice(start[0].length)
+    .trimEnd()
+    .replace(/(?<!#)#+$/, "")
+    .trimEnd();
+  // A line break JavaScript knows but the lines weren't split at, such as a lone \r.
+  if (/[\n\r\u2028\u2029]/.test(title)) return null;
+  return { level: (start[1] as string).length, title };
+}
+
 /**
  * Each line's heading level and title, or level 0 for a line that isn't a heading. Lines inside
  * code fences or HTML comments don't count, since they show as code or not at all.
  */
 export function headingLevels(lines: string[]): { level: number; title: string }[] {
   return shownLines(lines).map(({ text, code, comment }) => {
-    const heading = code || comment ? null : HEADING.exec(text);
-    return heading
-      ? { level: (heading[1] as string).length, title: heading[2] as string }
-      : { level: 0, title: "" };
+    const heading = code || comment ? null : headingOf(text);
+    return heading ?? { level: 0, title: "" };
   });
 }
 
