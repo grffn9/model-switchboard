@@ -958,10 +958,24 @@ export function createEpics({
     $("epic").scrollTop = 0;
   }
 
+  /** Whether an answer box in the panel or on the page holds text you haven't sent. */
+  const answerTyped = (place) =>
+    [...place.querySelectorAll(".app-answer")].some((box) => box.value.trim());
+
+  /**
+   * What to ask before another page takes this one's place, or null when nothing would be lost.
+   * The panel's answer boxes stay as they are, so they don't count.
+   */
+  function leaveQuestion() {
+    if (page.dirty()) return "Leave without saving your changes?";
+    return answerTyped($("epic")) ? "Leave without sending your answer?" : null;
+  }
+
   function open(id) {
     if (id !== null && !find(id)) return;
     const leaving = page !== null && page.id !== id;
-    const stay = leaving && page.dirty() && !confirm("Leave without saving your changes?");
+    const question = leaving ? leaveQuestion() : null;
+    const stay = question !== null && !confirm(question);
     if (!page || (leaving && !stay)) build(id);
     $("epic").hidden = false;
     $("chat").hidden = true;
@@ -987,10 +1001,6 @@ export function createEpics({
    * Whether the page or an answer box, there or in the panel, holds text you typed and haven't
    * saved or sent, also while it's hidden.
    */
-  const dirty = () =>
-    (page?.dirty() ?? false) ||
-    [$("apps"), $("epic")].some((place) =>
-      [...place.querySelectorAll(".app-answer")].some((box) => box.value.trim()),
-    );
+  const dirty = () => (page?.dirty() ?? false) || [$("apps"), $("epic")].some(answerTyped);
   return { refresh, open, hide, shown, dirty };
 }

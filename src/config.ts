@@ -79,9 +79,11 @@ function parseSkills(value: unknown, where: string): Partial<Record<Task, number
   const skills: Partial<Record<Task, number>> = {};
   for (const [task, score] of Object.entries(asRecord(value, where))) {
     if (!TASKS.includes(task as Task)) throw new ConfigError(`${where} has unknown task ${task}`);
-    const number = Number(score);
+    const number = numeric(score);
+    // Blank is the same as left out: the backend can't do that task.
+    if (number === undefined) continue;
     if (!Number.isFinite(number) || number < 0 || number > 10) {
-      throw new ConfigError(`${where}.${task} must be between 0 and 10`);
+      throw new ConfigError(`${where}.${task} must be a number from 0 to 10`);
     }
     skills[task as Task] = number;
   }
@@ -257,14 +259,14 @@ function parseWithoutGit(source: string, env: Env, base: string): Config {
     router: {
       decisionBackends,
       decisionTimeoutMs: count(
-        numeric(router.decisionTimeoutMs),
+        router.decisionTimeoutMs,
         "router.decisionTimeoutMs",
         30_000,
         1,
         MAX_TIMER_MS,
       ),
       reserve: amount(router.reserve, "router.reserve", 0.05, 0, 1),
-      maxFallbacks: count(numeric(router.maxFallbacks), "router.maxFallbacks", 3, 0),
+      maxFallbacks: count(router.maxFallbacks, "router.maxFallbacks", 3, 0),
     },
     accounts,
     creditAccounts: parseCreditAccounts(root, accounts),
@@ -324,7 +326,7 @@ function amount(
   return number;
 }
 
-/** A whole number from `min` to `max`, or `fallback` when the config leaves it out. */
+/** A whole number from `min` to `max`, or `fallback` when the config leaves it out or blank. */
 function count(
   value: unknown,
   where: string,
@@ -332,8 +334,7 @@ function count(
   min: number,
   max = Infinity,
 ): number {
-  if (value === undefined) return fallback;
-  const number = Number(value);
+  const number = numeric(value) ?? fallback;
   if (!Number.isInteger(number) || number < min || number > max) {
     throw new ConfigError(`${where} must be a whole number${range(min, max)}`);
   }

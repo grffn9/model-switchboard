@@ -167,7 +167,7 @@ accounts:
   #   label: Ollama (this computer)
   #   kind: free
 
-# skills: 0-10 starting estimates per task. A task left out means the backend cannot do it.
+# skills: 0-10 starting estimates per task. A task left out or blank means the backend cannot do it.
 #   With ARTIFICIAL_ANALYSIS_API_KEY set, the decision model also reads each model's measured
 #   Intelligence Index, and a measured speed replaces speed below.
 # speed: 0-10 estimate, used only for models Artificial Analysis doesn't list.
