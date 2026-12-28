@@ -180,6 +180,55 @@ test("the add form sends its variables, and clears them once the server is added
   assert.equal(page.get("#mcp-env-rows").children.length, 0);
 });
 
+test("what you type for the next server while one is being added stays in the form", async (t) => {
+  const answers: ((view: SetupView) => void)[] = [];
+  const page = await openDashboard(t, {
+    status,
+    routes: {
+      "GET /api/setup": () => view({}),
+      "POST /api/setup/mcp": () => new Promise<SetupView>((resolve) => answers.push(resolve)),
+    },
+  });
+  page.get("#open-setup").click();
+  await page.settled();
+  const field = (selector: string) => page.get<HTMLInputElement>(selector);
+  const variable = (row: number, part: "name" | "value") =>
+    field(`[aria-label="Variable ${row} ${part}"]`);
+  field("#mcp-name").value = "gh";
+  field("#mcp-location").value = "npx";
+  field("#mcp-args").value = "--fast";
+  for (const row of [1, 2, 3]) {
+    page.get("#mcp-env-add").click();
+    variable(row, "name").value = `TOKEN_${row}`;
+    variable(row, "value").value = `secret ${row}`;
+  }
+  page.get("#setup-mcp-form button[type=submit]").click();
+  await page.settled();
+  const connecting = page.get("#setup-mcp-status");
+  assert.equal(connecting.textContent, "Connecting…");
+
+  // The second and third variables each have one part changed, and a fourth is new.
+  field("#mcp-name").value = "notes";
+  variable(2, "name").value = "NOTES_TOKEN";
+  variable(3, "value").value = "notes secret";
+  page.get("#mcp-env-add").click();
+  const added = variable(4, "name");
+  answers[0]?.(view({ mcpServers: [connected("gh")] }));
+  await page.settled();
+
+  assert.equal(connecting.textContent, "gh: Connected, 2 prompts", "the server sent is named");
+  assert.equal(field("#mcp-name").value, "notes");
+  assert.equal(field("#mcp-location").value, "");
+  assert.equal(field("#mcp-args").value, "");
+  assert.equal(page.get("#mcp-env-rows").children.length, 3, "only the unchanged variable goes");
+  assert.equal(variable(1, "name").value, "NOTES_TOKEN");
+  assert.equal(variable(1, "value").value, "", "the last server's secret isn't left behind");
+  assert.equal(variable(2, "name").value, "");
+  assert.equal(variable(2, "value").value, "notes secret");
+  assertFocused(page, added, "you keep your place in the variable you just added");
+  assert.equal(added.getAttribute("aria-label"), "Variable 3 name");
+});
+
 test("a server that is connecting shows its result in Setup by itself, and nothing else moves", async (t) => {
   const pending = { ...connected("slow"), connected: false, connecting: true, promptCount: 0 };
   const live = { ...status, mcp: [pending] };
