@@ -12,8 +12,9 @@ import type { McpServerConfig } from "./types.ts";
 const MAX_RETRY_MS = 60_000;
 
 /**
- * The longest a message that names a library prompt waits for servers still connecting: enough for
- * a slow start, short enough that a server that never answers doesn't hold every message.
+ * The longest a message that names a library prompt waits for servers still connecting, and then
+ * for the prompt's text: enough for a slow start, short enough that a server that never answers
+ * doesn't hold every message.
  */
 const PROMPT_WAIT_MS = 15_000;
 
@@ -124,6 +125,20 @@ async function promptsOf(client: Client, signal?: AbortSignal): Promise<Prompt[]
     if (cursor !== undefined) asked.add(cursor);
   } while (cursor !== undefined);
   return prompts;
+}
+
+/** Aborts after `ms`, or when `signal` does. Call `end` once nothing waits on it any more. */
+function waitLimit(ms: number, signal?: AbortSignal) {
+  const waited = new AbortController();
+  const stop = () => waited.abort();
+  const timer = setTimeout(stop, ms);
+  if (signal?.aborted) stop();
+  else signal?.addEventListener("abort", stop, { once: true });
+  const end = () => {
+    clearTimeout(timer);
+    signal?.removeEventListener("abort", stop);
+  };
+  return { signal: waited.signal, end };
 }
 
 /** Connects to MCP servers over stdio and exposes their prompts for injection. */
@@ -336,10 +351,12 @@ export class McpHub {
     return results.flat();
   }
 
+  /** A prompt's text. It waits for the server up to `promptWaitMs`, or until `signal` aborts. */
   async renderPrompt(
     server: string,
     name: string,
     args: Record<string, string> = {},
+    signal?: AbortSignal,
   ): Promise<string> {
     const connection = this.connections.find((entry) => entry.config.name === server);
     if (!connection) throw new Error(`Unknown MCP server: ${server}`);
@@ -347,11 +364,20 @@ export class McpHub {
       const state = connection.connecting ? "still connecting" : "not connected";
       throw new Error(`MCP server ${server} is ${state}`);
     }
+    const limit = waitLimit(this.promptWaitMs, signal);
     const result = await connection.client
-      .getPrompt({ name, arguments: args })
+      .getPrompt({ name, arguments: args }, { signal: limit.signal })
       .catch((error: unknown) => {
+        if (signal?.aborted) throw new Error("Cancelled");
+        if (limit.signal.aborted) {
+          const seconds = this.promptWaitMs / 1000;
+          throw new Error(
+            `MCP server ${server} didn't return the prompt ${name} within ${seconds} seconds`,
+          );
+        }
         throw new Error(errorText(error, connection.config, "Could not read the prompt"));
-      });
+      })
+      .finally(limit.end);
     return result.messages
       .map((message) => (message.content.type === "text" ? message.content.text : ""))
       .filter(Boolean)
@@ -362,7 +388,8 @@ export class McpHub {
    * Expands a library prompt named at the start of a message, either as `/prompt-name key=value
    * more text` or in words, as in "Load the implement feature prompt. Implement …". Returns null
    * if the message names no prompt in the library. A server still connecting may have the prompt,
-   * so a message that seems to name one waits for it (see findSoon), or until `signal` aborts.
+   * so a message that seems to name one waits for it (see findSoon), or until `signal` aborts. It
+   * throws if the prompt is found but its text can't be read.
    */
   async expand(input: string, signal?: AbortSignal): Promise<SlashExpansion | null> {
     return input.startsWith("/")
@@ -382,15 +409,9 @@ export class McpHub {
     signal?: AbortSignal,
   ): Promise<T | null> {
     const { promise: over, resolve } = Promise.withResolvers<void>();
-    const waited = new AbortController();
-    const stop = () => {
-      waited.abort();
-      resolve();
-    };
+    const waited = waitLimit(this.promptWaitMs, signal);
+    waited.signal.addEventListener("abort", () => resolve(), { once: true });
     let prompts: McpPrompt[] = [];
-    const timer = setTimeout(stop, this.promptWaitMs);
-    if (signal?.aborted) stop();
-    else signal?.addEventListener("abort", stop, { once: true });
     try {
       for (;;) {
         // Before the prompts are read, so a server that connects meanwhile is looked at again.
@@ -405,8 +426,7 @@ export class McpHub {
         await Promise.race([over, ...pending.map(({ settled }) => settled)]);
       }
     } finally {
-      clearTimeout(timer);
-      signal?.removeEventListener("abort", stop);
+      waited.end();
     }
   }
 
@@ -426,7 +446,7 @@ export class McpHub {
     );
     if (!prompt) return null;
     const { args, remainder } = parseSlashArgs(rest);
-    return this.build(prompt, args, remainder);
+    return this.build(prompt, args, remainder, signal);
   }
 
   /**
@@ -459,15 +479,16 @@ export class McpHub {
       signal,
     );
     if (!found) return null;
-    return this.build(found.prompt, {}, found.rest.replace(PHRASE_TAIL, "").trim());
+    return this.build(found.prompt, {}, found.rest.replace(PHRASE_TAIL, "").trim(), signal);
   }
 
   private async build(
     prompt: McpPrompt,
     args: Record<string, string>,
     request: string,
+    signal?: AbortSignal,
   ): Promise<SlashExpansion> {
-    const rendered = await this.renderPrompt(prompt.server, prompt.name, args);
+    const rendered = await this.renderPrompt(prompt.server, prompt.name, args, signal);
     return {
       text: request ? `${rendered}\n\n${request}` : rendered,
       name: prompt.name,

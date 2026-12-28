@@ -357,6 +357,16 @@ test("an inserted library prompt lands in the composer, and is sent with its nam
   assert.deepEqual(hints.library, { name: "review", text: REVIEW_TEXT });
 });
 
+test("a library prompt whose text can't be read says why in the dialog", async (t) => {
+  const error = "MCP server library didn't return the prompt review within 15 seconds";
+  const page = await openToSend(t, {
+    routes: { "POST /api/mcp/render": () => Response.json({ error }, { status: 500 }) },
+  });
+  await insertReview(page);
+  assert.equal(page.get("#prompt-dialog[open] #prompt-description").textContent, error);
+  assert.equal(promptBox(page).value, "");
+});
+
 test("a library prompt edited before sending goes without its name", async (t) => {
   const page = await openToSend(t);
   await insertReview(page);
