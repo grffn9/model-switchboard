@@ -40,6 +40,16 @@ export function creditUse(
 }
 
 /**
+ * Whether a limit's window has reset since it was read, so its numbers say nothing about the new
+ * window. One read after the reset time it came with counts as current: the provider was asked
+ * then, and still gave those numbers.
+ */
+export function hasReset(limit: LimitUsage, checkedAt: number | null, now: number): boolean {
+  if (limit.resetsAt === null || limit.resetsAt > now) return false;
+  return checkedAt !== null && checkedAt < limit.resetsAt;
+}
+
+/**
  * When a used-up plan has quota again: once its last used-up window resets, or Infinity when the
  * provider gave no reset time, so that only a new reading can tell.
  */

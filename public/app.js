@@ -27,6 +27,7 @@ import {
   limitModelName,
   modelsPausedUntil,
   readyGroups,
+  resetNote,
   stopNote,
   usageGroups,
 } from "./limits.js";
@@ -365,14 +366,19 @@ function limitAmount(limit) {
   return `${formatAmount(limit.used, limit.metric)} / ${formatAmount(limit.limit, limit.metric)}${unit}`;
 }
 
-/** A limit on one model says which, such as "GPT-5.3-Codex-Spark · 5-hour limit". */
+/** Names a provider's limit. One on a single model says which, such as "Spark · 5-hour limit". */
+function providerLimitName(limit, model) {
+  const length = PROVIDER_WINDOWS[limit.window] ?? formatWindow(limit.window);
+  return model ? `${model} · ${length}` : length;
+}
+
+/** What a limit is, whose it is, and when it resets if the provider says. */
 function limitWindow(limit, account, model) {
   if (limit.window === "balance") return creditBalanceLabel(account);
   if (account.source !== "provider") {
     return `${formatWindow(limit.window)}, your ${limit.metric === "usd" ? "budget" : "limit"}`;
   }
-  const length = PROVIDER_WINDOWS[limit.window] ?? formatWindow(limit.window);
-  const name = model ? `${model} · ${length}` : length;
+  const name = providerLimitName(limit, model);
   return limit.resetsAt ? `${name}, resets in ${formatTime(limit.resetsAt)}` : name;
 }
 
@@ -522,6 +528,10 @@ function accountRow(account, status) {
     if (note) line.append(el("div", "limit-note", note));
     row.append(line);
   }
+  const reset = resetNote(account, (limit) =>
+    providerLimitName(limit, limitModelName(limit, status.backends, account.id)),
+  );
+  if (reset) row.append(el("div", "cooldown", reset));
   const spending = creditNote(account);
   if (spending) row.append(el("div", "cooldown", spending));
   if (account.cooldownUntil) {

@@ -60,6 +60,7 @@ function account(id: string, label: string): Status["accounts"][number] {
     liveError: null,
     liveRetryAt: null,
     plan: null,
+    resetLimits: [],
     credits: "off",
     stop: null,
     planBackAt: null,
@@ -764,6 +765,33 @@ test("the Codex card says when routing spends credits, showing only the balance 
   assert.equal(off?.label, "Limit reached");
   assert.match(off?.text ?? "", /Credit balance, not used for routing/);
   assert.doesNotMatch(off?.text ?? "", /spend credits/);
+});
+
+test("a card has no numbers for a limit that reset since the last read, and says so", async (t) => {
+  const limit = (window: "5h" | "week", used: number, resetsAt: number) => ({
+    window,
+    metric: "percent" as const,
+    used,
+    limit: 100,
+    remaining: (100 - used) / 100,
+    resetsAt,
+  });
+  const claude: Status["accounts"][number] = {
+    ...account("claude", "Claude"),
+    liveSource: "claude",
+    source: "provider",
+    checkedAt: Date.now() - 6 * 60_000,
+    liveError: "Claude returned HTTP 500",
+    headroom: 0.6,
+    limits: [limit("week", 40, Date.now() + 24 * 60 * 60_000)],
+    resetLimits: [limit("5h", 100, Date.now() - 60_000)],
+  };
+  const page = await openDashboard(t, { status: { ...status, accounts: [claude] } });
+  const text = page.get("#usage .account").textContent ?? "";
+  assert.match(text, /Available/);
+  assert.match(text, /40% usedWeekly limit, resets in 24 h/);
+  assert.match(text, /Reset since the last read, so no numbers until the next one: 5-hour limit\./);
+  assert.doesNotMatch(text, /100%/);
 });
 
 test("a Codex card says why the account is stopped while its usage can't be read", async (t) => {

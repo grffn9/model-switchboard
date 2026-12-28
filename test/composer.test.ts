@@ -58,6 +58,7 @@ const status: Status = {
       liveError: null,
       liveRetryAt: null,
       plan: null,
+      resetLimits: [],
       credits: "off",
       stop: null,
       planBackAt: null,

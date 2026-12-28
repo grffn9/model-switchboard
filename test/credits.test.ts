@@ -405,6 +405,80 @@ test("a plan that resets while Codex can't be read is trusted for an hour from t
   }
 });
 
+const MINUTE = 60_000;
+
+/** A Codex account read once with these limits, whose reads fail from then on. */
+async function readOnce(limits: LimitUsage[], spendCredits = false) {
+  const made = creditSetup(limits, { spendCredits });
+  await made.engine.refreshUsage();
+  made.codex.read = unreadable;
+  return made;
+}
+
+test("a used-up plan is used again as soon as it resets, though reads fail and its old numbers are kept", async () => {
+  const reset = NOW + 5 * MINUTE;
+  for (const spendCredits of [false, true]) {
+    const used = { ...percent("5h", 100), resetsAt: reset };
+    const made = await readOnce([used, balance(0)], spendCredits);
+    made.clock.now = reset - 1;
+    await assertHardStop(made, "before the reset");
+
+    made.clock.now = reset;
+    const { account, best } = await made.codexStatus();
+    assert.equal(account.liveError, "OpenAI returned HTTP 500");
+    assert.equal(best.ready, true);
+    assert.equal(best.reason, null);
+    assert.notEqual(account.credits, "spending", "the plan pays again");
+    const decision = await made.engine.route(ask("Fix this bug"));
+    assert.equal(decision.backend, "best");
+    // Nothing has been read since the reset, so no figure is claimed for it.
+    const candidate = decision.candidates.find((entry) => entry.id === "best");
+    assert.equal(candidate?.quotaKnown, false);
+    assert.deepEqual(account.limits, [balance(0)]);
+    assert.deepEqual(account.resetLimits, [used]);
+  }
+});
+
+test("a plan with another window still used up stays skipped after one of them resets", async () => {
+  const reset = NOW + 5 * MINUTE;
+  const fiveHour = { ...percent("5h", 100), resetsAt: reset };
+  for (const resetsAt of [NOW + 24 * HOUR, null]) {
+    const made = await readOnce([fiveHour, { ...percent("week", 100), resetsAt }]);
+    made.clock.now = reset + 1;
+    await assertHardStop(made, `the week resets at ${resetsAt}`);
+  }
+});
+
+test("after a reset, the windows that didn't reset still say what's left", async () => {
+  const reset = NOW + 5 * MINUTE;
+  const week = { ...percent("week", 40), resetsAt: NOW + 24 * HOUR };
+  const made = await readOnce([{ ...percent("5h", 100), resetsAt: reset }, week]);
+  made.clock.now = reset + 1;
+  assert.deepEqual((await made.codexStatus()).account.limits, [week]);
+  const decision = await made.engine.route(ask("Fix this bug"));
+  const best = decision.candidates.find((candidate) => candidate.id === "best");
+  assert.equal(best?.quotaKnown, true);
+  assert.equal(best?.headroom, 0.6);
+});
+
+test("a plan read as used up after its reset time is still skipped", async () => {
+  // The provider was asked after the time it gave, so its answer isn't an old one.
+  const made = creditSetup([{ ...percent("5h", 100), resetsAt: NOW - 1 }], {
+    spendCredits: false,
+  });
+  await assertHardStop(made);
+});
+
+test("a model whose own limit resets is used again while reads fail", async () => {
+  const reset = NOW + 5 * MINUTE;
+  const own = { ...percent("5h", 100, "test-model"), resetsAt: reset };
+  const made = await readOnce([percent("week", 40), own]);
+  made.clock.now = reset - 1;
+  assert.equal((await made.codexStatus()).best.reason, "Usage limit for test-model reached");
+  made.clock.now = reset;
+  assert.equal((await made.codexStatus()).best.ready, true);
+});
+
 test("a fallback whose reading got old during a long run is read again before it's skipped", async () => {
   for (const readable of [true, false]) {
     const made = creditSetup([percent("5h", 10), balance(12.5)], {

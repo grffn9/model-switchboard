@@ -12,6 +12,7 @@ import {
   limitModelName,
   modelsPausedUntil,
   readyGroups,
+  resetNote,
   stopNote,
   usageGroups,
 } from "../public/limits.js";
@@ -209,6 +210,17 @@ test("an account stopped on an older reading says when its plan was used up and 
     "Its plan was used up when last read, so it's not used until that resets in 3 h or a read shows usage left.",
   );
   assert.equal(stopNote({ ...usedUp, stop: null }), null);
+});
+
+test("limits that reset since the last read are named as having no numbers", () => {
+  const nameLimit = (entry: { window: string }) => entry.window;
+  const resetLimits = [{ window: "5h" }, { window: "week" }];
+  assert.equal(
+    resetNote({ resetLimits }, nameLimit),
+    "Reset since the last read, so no numbers until the next one: 5h, week.",
+  );
+  assert.equal(resetNote({ resetLimits: [] }, nameLimit), null);
+  assert.equal(resetNote({}, nameLimit), null);
 });
 
 test("a credit balance is labelled by what routing does with it", () => {
