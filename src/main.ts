@@ -27,7 +27,7 @@ import {
 } from "./config.ts";
 import { holdDataFolder } from "./data-lock.ts";
 import { Engine } from "./engine.ts";
-import { EnvFile } from "./env-file.ts";
+import { EnvFile, restoreFirstVariable } from "./env-file.ts";
 import { findMcpServers } from "./found-servers.ts";
 import { PriceList } from "./pricing.ts";
 import { UsedUpPlans } from "./used-up-plans.ts";
@@ -54,7 +54,8 @@ const refreshPath = pathRefresher();
 const END_MS = 10_000;
 
 async function main(): Promise<void> {
-  // First, so no MCP server, CLI or check started from here can see where alerts go.
+  restoreFirstVariable();
+  // Next, so no MCP server, CLI or check started from here can see where alerts go.
   const alerts = new Alerts({
     channel: takeAlertChannel(process.env),
     file: path.join(USER_ROOT, "data", "alerts.json"),

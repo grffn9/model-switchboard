@@ -2434,8 +2434,21 @@ $("composer").addEventListener("submit", (event) => {
   event.preventDefault();
   send();
 });
-$("send").addEventListener("click", () => {
-  if (state.activeStatus === "running") stopRun();
+/** The usual system limit between the clicks of a double-click, in milliseconds. */
+const DOUBLE_CLICK_MS = 500;
+/** When Send was last clicked, on the clock of event.timeStamp. */
+let sendClickedAt = -Infinity;
+// Send turns into Stop under the pointer, so the rest of a double-click on it must not stop the run
+// it just started. `detail` counts clicks in a row by the system's own limit, however slow, but
+// starts again if the pointer moved, and on some touch screens. It is 0 from the keyboard.
+$("send").addEventListener("click", (event) => {
+  if (state.activeStatus !== "running") {
+    sendClickedAt = event.timeStamp;
+    return;
+  }
+  const soon = event.timeStamp - sendClickedAt < DOUBLE_CLICK_MS;
+  if (event.detail > 1 || (event.detail === 1 && soon)) return;
+  stopRun();
 });
 $("prompt").addEventListener("keydown", (event) => {
   if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {

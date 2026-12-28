@@ -3,6 +3,35 @@ import { parseEnv } from "node:util";
 
 type Env = Record<string, string | undefined>;
 
+/** The byte order mark some Windows editors and PowerShell's `-Encoding utf8` start a file with. */
+const BOM = "\uFEFF";
+/** The name Node's --env-file gives the variable after a byte order mark. */
+const MARKED = new RegExp(`^${BOM}\\s*(?:export\\s+)?([A-Za-z_][A-Za-z0-9_]*)$`);
+
+/**
+ * Node's --env-file keeps a byte order mark as part of the first variable's name, so nothing finds
+ * it. This gives that variable its own name back, unless something else already sets it, and logs
+ * the name, never the value. The marked name always goes: withoutSecrets doesn't know some of them,
+ * such as a marked COPILOT_GITHUB_TOKEN, and would pass them to a CLI. Call it before anything
+ * reads the environment.
+ */
+export function restoreFirstVariable(
+  env: Env = process.env,
+  log: (line: string) => void = console.error,
+): void {
+  for (const marked of Object.keys(env).filter((key) => key.startsWith(BOM))) {
+    const name = MARKED.exec(marked)?.[1];
+    const value = env[marked];
+    delete env[marked];
+    if (name === undefined || env[name] !== undefined) continue;
+    env[name] = value;
+    log(
+      `.env starts with a byte order mark, which hid ${name} from Node. It's used anyway; save ` +
+        "the file as UTF-8 without a BOM to stop this message.",
+    );
+  }
+}
+
 /** Characters that never need quoting in a .env value. */
 const PLAIN = /^[\w.\-/:@+=,~%]*$/;
 
@@ -112,10 +141,14 @@ export class EnvFile {
     }
   }
 
-  /** The file's text, or null when there is no file. Any other problem is thrown. */
+  /**
+   * The file's text without a byte order mark, so a save drops the mark too, or null when there is
+   * no file. Any other problem is thrown.
+   */
   private read(): string | null {
     try {
-      return readFileSync(this.file, "utf8");
+      const text = readFileSync(this.file, "utf8");
+      return text.startsWith(BOM) ? text.slice(BOM.length) : text;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
       const reason = error instanceof Error ? error.message : String(error);

@@ -5,6 +5,7 @@ import { EFFORTS } from "model-backends";
 import type { CallEffort, Effort } from "model-backends";
 import { usageDbPath } from "./config.ts";
 import { TOKENS } from "./effort.ts";
+import { restoreFirstVariable } from "./env-file.ts";
 
 /**
  * Compares what calls wrote and how long they took at each effort level, to check the fixed
@@ -233,6 +234,7 @@ export function formatReport({ total, left, groups, weights }: EffortReport): st
 }
 
 if (import.meta.main) {
+  restoreFirstVariable();
   const given = process.argv[2];
   try {
     const file = given ? path.resolve(given) : usageDbPath();
