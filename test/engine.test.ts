@@ -1500,6 +1500,71 @@ test("a model Codex does not support for the sign-in is skipped on later prompts
   assert.equal(calls.filter((call) => call.backend === "best").length, 1);
 });
 
+/** A Claude API 404 as its SDK words it: the status, then the reply's JSON. */
+const claudeNotFound = (message: string) =>
+  `404 {"type":"error","error":{"type":"not_found_error","message":"${message}"},"request_id":"req_1"}`;
+
+/** Runs two prompts, the first model failing with `message`, on an account with a third model. */
+async function failTwice(message: string) {
+  let now = NOW;
+  const { adapters, calls } = scriptedAdapters({
+    best: fails(new BackendError("unavailable", message)),
+    next: replies("rescued"),
+  });
+  const best = makeBackend({ id: "best", skills: { code: 10 } });
+  const engine = new Engine({
+    config: makeConfig([
+      best,
+      { ...best, id: "sibling", skills: { code: 1 } },
+      makeBackend({ id: "next", skills: { code: 6 } }),
+    ]),
+    ledger: new UsageLedger(":memory:"),
+    adapters,
+    env: {},
+    now: () => now,
+  });
+  for (let prompt = 0; prompt < 2; prompt++) {
+    assert.equal(outputOf(await collect(engine, ask("Fix this bug"))), "rescued");
+  }
+  return {
+    calls: calls.filter((call) => call.backend === "best").length,
+    /** Whether a model can take prompts this long after the failure. */
+    ready: (id: string, afterMs = 0) => {
+      now = NOW + afterMs;
+      return engine.status().backends.find((backend) => backend.id === id)?.ready;
+    },
+  };
+}
+
+const CLAUDE_MODEL_MISSING = {
+  "the Claude API": claudeNotFound("model: test-model"),
+  "the Claude API over plain HTTP": `HTTP ${claudeNotFound("model: test-model").replace(" ", ": ")}`,
+  "Claude Code passing on the API's reply": `claude exited with 1: API Error: ${claudeNotFound("model: test-model")}`,
+  "Claude Code":
+    "claude exited with 1: There's an issue with the selected model (test-model). It may not exist or you may not have access to it. Run /model to pick a different model.",
+};
+
+for (const [source, message] of Object.entries(CLAUDE_MODEL_MISSING)) {
+  test(`a model ${source} says doesn't exist is skipped for 6 hours, alone`, async () => {
+    const { calls, ready } = await failTwice(message);
+    assert.equal(calls, 1);
+    assert.equal(ready("best", 6 * 60 * 60_000 - 1), false);
+    assert.equal(ready("sibling"), true, "the account's other model carries on");
+    assert.equal(ready("best", 6 * 60 * 60_000), true);
+  });
+}
+
+test("a not_found_error about something other than the model doesn't skip it", async () => {
+  for (const detail of ["The requested resource could not be found.", "File not found: file_1"]) {
+    const reply = claudeNotFound(detail);
+    for (const message of [reply, `HTTP ${reply.replace(" ", ": ")}`]) {
+      const { calls, ready } = await failTwice(message);
+      assert.equal(calls, 2, message);
+      assert.equal(ready("best"), true, message);
+    }
+  }
+});
+
 test("bad requests return a clear error", async () => {
   const { engine } = setup(makeConfig(twoBackends()), {});
   const events = await collect(engine, { messages: [] });
