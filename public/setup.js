@@ -601,23 +601,34 @@ export function createSetup({ api, el, onChange }) {
   $("setup-mcp-form").addEventListener("submit", async (event) => {
     event.preventDefault();
     const status = $("setup-mcp-status");
+    // You can type the next server while this one connects, so what was sent is kept to compare.
+    const sent = [...event.target.querySelectorAll("input")].map((field) => [field, field.value]);
+    const sentRows = [...$("mcp-env-rows").children];
+    const name = $("mcp-name").value;
     status.textContent = "Connecting…";
     try {
       render(
         await api("/api/setup/mcp", {
-          name: $("mcp-name").value,
+          name,
           location: $("mcp-location").value,
           args: $("mcp-args").value,
-          env: [...$("mcp-env-rows").children].map(({ children: [name, value] }) => ({
+          env: sentRows.map(({ children: [name, value] }) => ({
             name: name.value,
             value: value.value,
           })),
         }),
       );
-      const added = view.mcpServers.find((server) => server.name === $("mcp-name").value.trim());
+      const added = view.mcpServers.find((server) => server.name === name.trim());
       status.textContent = added ? `${added.name}: ${serverState(added).text}` : "";
-      event.target.reset();
-      $("mcp-env-rows").replaceChildren();
+      const cleared = new Set(
+        sent.filter(([field, value]) => field.value === value).map(([field]) => field),
+      );
+      for (const field of cleared) field.value = "";
+      // A variable's row goes too, unless you changed its name or value or added it since.
+      for (const row of sentRows) {
+        if ([...row.querySelectorAll("input")].every((field) => cleared.has(field))) row.remove();
+      }
+      labelEnvRows();
     } catch (error) {
       status.textContent = error.message;
     }
