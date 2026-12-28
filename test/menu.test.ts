@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { menuPosition, sessionMenuItems } from "../public/menu.js";
+import { menuPosition, nextMenuItem, sessionMenuItems } from "../public/menu.js";
 
 const menu = { width: 160, height: 40 };
 const view = { width: 800, height: 600 };
@@ -56,4 +56,18 @@ test("a running session can be renamed, but not archived or deleted until it is 
       note: "Stop this session to archive or delete it.",
     },
   ]);
+});
+
+test("the arrow keys move through a menu and wrap round, and Home and End go to its ends", () => {
+  const from = (key: string) => [0, 1, 2].map((index) => nextMenuItem(key, index, 3));
+  assert.deepEqual(from("ArrowDown"), [1, 2, 0]);
+  assert.deepEqual(from("ArrowUp"), [2, 0, 1]);
+  assert.deepEqual(from("Home"), [0, 0, 0]);
+  assert.deepEqual(from("End"), [2, 2, 2]);
+  assert.deepEqual(from("Enter"), [null, null, null]);
+});
+
+test("with no menu item focused, Arrow Down goes to the first and Arrow Up to the last", () => {
+  assert.equal(nextMenuItem("ArrowDown", -1, 3), 0);
+  assert.equal(nextMenuItem("ArrowUp", -1, 3), 2);
 });

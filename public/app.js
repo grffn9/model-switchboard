@@ -31,7 +31,7 @@ import {
   usageGroups,
 } from "./limits.js";
 import { parseMarkdown } from "./markdown.js";
-import { menuPosition, sessionMenuItems } from "./menu.js";
+import { menuPosition, nextMenuItem, sessionMenuItems } from "./menu.js";
 import { rerunDefaults, rerunGroups, rerunState } from "./override.js";
 import {
   carriesFiles,
@@ -2576,9 +2576,16 @@ $("thread").addEventListener("click", (event) => {
 });
 // The menu closes itself on a click elsewhere. Escape and Tab are handled here to refocus the row.
 $("session-menu").addEventListener("keydown", (event) => {
-  if (event.key !== "Escape" && event.key !== "Tab") return;
+  if (event.key === "Escape" || event.key === "Tab") {
+    event.preventDefault();
+    closeSessionMenu(true);
+    return;
+  }
+  const items = [...$("session-menu").querySelectorAll(".menu-item:not(:disabled)")];
+  const next = nextMenuItem(event.key, items.indexOf(document.activeElement), items.length);
+  if (next === null) return;
   event.preventDefault();
-  closeSessionMenu(true);
+  items[next]?.focus();
 });
 $("session-menu").addEventListener("toggle", (event) => {
   if (event.newState !== "closed") return;
