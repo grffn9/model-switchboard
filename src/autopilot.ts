@@ -1993,6 +1993,10 @@ export class Autopilot {
         "open",
         "--json",
         "number,title,body,url",
+        // gh lists the newest first, so past the limit the oldest would never be seen. A list by
+        // label is a search already, so this only orders it: the filters above still apply.
+        "--search",
+        "sort:created-asc",
         "--limit",
         "50",
       ],
