@@ -82,9 +82,24 @@ const CLI_RATE_LIMIT_COOLDOWN_MS = 60 * 60_000;
 const AUTH_COOLDOWN_MS = 60 * 60_000;
 const AUTH_REASON = "Sign-in or API key rejected";
 const MODEL_BLOCK_MS = 6 * 60 * 60_000;
-/** Includes Codex's "model is not supported when using Codex with a ChatGPT account". */
-const MODEL_MISSING =
-  /model\b.*\b(?:not available|not found|does not exist|not supported)|HTTP 404/i;
+/**
+ * A provider that doesn't have the model. Besides the usual wordings, that covers:
+ * - Codex's "model is not supported when using Codex with a ChatGPT account"
+ * - the Claude API's not_found_error, whose message is then only "model: {name}"
+ * - Claude Code's "There's an issue with the selected model ({name}). It may not exist or ..."
+ * Any other HTTP 404 counts too, except a not_found_error about something else, such as a file.
+ */
+const MODEL_MISSING = new RegExp(
+  [
+    /model\b.*\b(?:not available|not found|does not exist|not supported)/,
+    /\bnot_found_error\W+(?:message\W+)?model:/,
+    /issue with the selected model\b.*\bmay not exist/,
+    /HTTP 404(?![\s\S]*\bnot_found_error\b)/,
+  ]
+    .map((wording) => wording.source)
+    .join("|"),
+  "i",
+);
 /**
  * A limit on one model, as in Codex's "You've hit your usage limit for {model}. Switch to another
  * model now". Codex uses the name "codex" for the plan's own limit, which covers every model.
