@@ -524,35 +524,91 @@ function quoted(commands: string[]): string {
 }
 
 const HEADING = /^ {0,3}(#{1,6})\s+(.*?)\s*#*\s*$/;
-const FENCE = /^ {0,3}(`{3,}|~{3,})/;
+/** Starts a code fence. With a backtick later on its line, backticks are inline code instead. */
+const FENCE_START = /^ {0,3}(`{3,}(?=[^`]*$)|~{3,})/;
+const FENCE_END = /^ {0,3}(`{3,}|~{3,})[ \t]*$/;
+
+/** Where the inline code opened by `length` backticks before `from` ends, or -1 if it doesn't. */
+function codeEnd(line: string, from: number, length: number): number {
+  const runs = /`+/g;
+  runs.lastIndex = from;
+  for (let run = runs.exec(line); run; run = runs.exec(line)) {
+    if (run[0].length === length) return runs.lastIndex;
+  }
+  return -1;
+}
+
+/**
+ * A line outside code fences without its HTML comments, and whether one is still open at its end.
+ * `comment` says whether one was open at its start. Comment marks in inline code are text.
+ */
+function withoutComments(line: string, comment: boolean): { text: string; comment: boolean } {
+  const marks = /\\.|`+|<!--/g;
+  // Lengths of backtick runs with no match in the rest of the line, so each is looked for once.
+  const unmatched = new Set<number>();
+  let text = "";
+  let kept = 0;
+  if (comment) {
+    const end = line.indexOf("-->");
+    if (end === -1) return { text, comment };
+    kept = marks.lastIndex = end + 3;
+  }
+  for (let mark = marks.exec(line); mark; mark = marks.exec(line)) {
+    const found = mark[0];
+    if (found === "<!--") {
+      text += line.slice(kept, mark.index);
+      const end = line.indexOf("-->", marks.lastIndex);
+      if (end === -1) return { text, comment: true };
+      kept = marks.lastIndex = end + 3;
+    } else if (found.startsWith("`") && !unmatched.has(found.length)) {
+      const end = codeEnd(line, marks.lastIndex, found.length);
+      if (end === -1) unmatched.add(found.length);
+      else marks.lastIndex = end;
+    }
+  }
+  return { text: text + line.slice(kept), comment: false };
+}
+
+/** A line of Markdown as it shows. */
+interface ShownLine {
+  /** What it says, without HTML comments. */
+  text: string;
+  /** Whether it belongs to a code fence. */
+  code: boolean;
+  /** Whether it starts inside an HTML comment. */
+  comment: boolean;
+}
+
+/** Each line as it shows, with code fences kept whole and HTML comments left out. */
+function shownLines(lines: string[]): ShownLine[] {
+  let fence: string | null = null;
+  let comment = false;
+  return lines.map((line) => {
+    if (fence !== null) {
+      if (FENCE_END.exec(line)?.[1]?.startsWith(fence)) fence = null;
+      return { text: line, code: true, comment: false };
+    }
+    if (!comment) {
+      fence = FENCE_START.exec(line)?.[1] ?? null;
+      if (fence !== null) return { text: line, code: true, comment: false };
+    }
+    const shown = withoutComments(line, comment);
+    const before = comment;
+    comment = shown.comment;
+    return { text: shown.text, code: false, comment: before };
+  });
+}
 
 /**
  * Each line's heading level and title, or level 0 for a line that isn't a heading. Lines inside
  * code fences or HTML comments don't count, since they show as code or not at all.
  */
 export function headingLevels(lines: string[]): { level: number; title: string }[] {
-  const none = { level: 0, title: "" };
-  let fence: string | null = null;
-  let comment = false;
-  return lines.map((line) => {
-    if (comment) {
-      if (line.includes("-->")) comment = false;
-      return none;
-    }
-    const marks = FENCE.exec(line)?.[1];
-    if (marks && (fence === null || marks.startsWith(fence))) {
-      fence = fence === null ? marks : null;
-      return none;
-    }
-    if (fence !== null) return none;
-    let visible = line.replace(/<!--.*?-->/g, "");
-    const opens = visible.indexOf("<!--");
-    if (opens !== -1) {
-      comment = true;
-      visible = visible.slice(0, opens);
-    }
-    const heading = HEADING.exec(visible);
-    return heading ? { level: (heading[1] as string).length, title: heading[2] as string } : none;
+  return shownLines(lines).map(({ text, code, comment }) => {
+    const heading = code || comment ? null : HEADING.exec(text);
+    return heading
+      ? { level: (heading[1] as string).length, title: heading[2] as string }
+      : { level: 0, title: "" };
   });
 }
 
@@ -568,15 +624,17 @@ interface GoalSection {
 /** Every Goal section in the issue's lines. */
 function goalSections(lines: string[]): GoalSection[] {
   const sections: GoalSection[] = [];
+  const shown = shownLines(lines);
   const close = (start: number, level: number, end: number) =>
     sections.push({
       start,
       end,
       level,
-      text: lines
+      // A comment's line breaks go with it.
+      text: shown
         .slice(start + 1, end)
-        .join("\n")
-        .replace(/<!--[\s\S]*?(-->|$)/g, "")
+        .map(({ text, comment }) => (comment ? text : `\n${text}`))
+        .join("")
         .trim(),
     });
   let open: { start: number; level: number } | null = null;

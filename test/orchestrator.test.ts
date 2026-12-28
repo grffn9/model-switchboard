@@ -2030,6 +2030,11 @@ test("your answers are added to the charter under one Decisions heading", () => 
     withDecisions("## Decisions\n\n## Next\n", [{ question: "Q?", answer: "A." }]),
     "## Decisions\n\n- **Q?** A.\n\n## Next\n",
   );
+  // A one-line snippet in triple backticks doesn't hide the Decisions heading after it.
+  assert.equal(
+    withDecisions("```npm test```\n\n## Decisions\n- a\n", [{ question: "Q?", answer: "A." }]),
+    "```npm test```\n\n## Decisions\n- a\n- **Q?** A.\n",
+  );
   // A heading inside a code fence in Decisions is part of the section, not its end.
   const fenced = "## Decisions\n- **Web?** Yes.\n```md\n## Summary\n```\n\n## Next\n";
   assert.equal(
@@ -3109,6 +3114,8 @@ test("a model's charter is taken without a fence or title, and only if it says w
   assert.equal(parseCharter(`# Trips\n\n${WRITTEN}\n`), WRITTEN);
   assert.equal(parseCharter(`\`\`\`markdown\n${WRITTEN}\n\`\`\``), WRITTEN);
   assert.equal(parseCharter("A planner."), null);
+  const snippet = "Run this:\n```npm test```\n\n## Done when\n- It passes.";
+  assert.equal(parseCharter(snippet), snippet);
   assert.equal(parseCharter("```\n## Done when\n``` is how it starts"), null);
   assert.equal(parseCharter(`${WRITTEN}${"x".repeat(50_000)}`), null);
 });
