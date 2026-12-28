@@ -1,10 +1,17 @@
+/** Slack, GitLab and npm forms skip stand-ins of one case, such as glpat-your-token-goes-here. */
 const PATTERNS: [string, RegExp][] = [
-  ["private key", /-----BEGIN [A-Z ]*PRIVATE KEY-----/],
+  ["private key", /-----BEGIN [A-Z ]*PRIVATE KEY(?: BLOCK)?-----/],
   ["API key", /\b(?:sk|rk|pk)-[A-Za-z0-9_-]{20,}\b/],
   ["API key", /\b[sr]k_(?:live|test)_[A-Za-z0-9]{16,}/],
   ["Google API key", /\bAIza[0-9A-Za-z_-]{30,}\b/],
   ["AWS key", /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/],
   ["GitHub token", /\b(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,})\b/],
+  ["Slack token", /\b(?:xox[a-z]|xapp)-(?!(?:[a-z-]{16}|[A-Z-]{16}))[A-Za-z0-9%-]{16}/],
+  [
+    "GitLab token",
+    /\bgl(?:pat|oas|dt|rt|rtr|cbt|ptt|ft|imt|agent|wt|soat|ffct)-(?!(?:[a-z_-]{20}|[A-Z_-]{20}))[A-Za-z0-9_-]{20}/,
+  ],
+  ["npm token", /\bnpm_(?!(?:[a-z]{36}|[A-Z]{36}))[A-Za-z0-9]{36}/],
   ["access token", /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/],
   ["SSN", /\b\d{3}-\d{2}-\d{4}\b/],
 ];
@@ -103,6 +110,30 @@ function hasPassword(text: string): boolean {
   return false;
 }
 
+/**
+ * "Bearer" and the value after it. The first group is set when an Authorization header name comes
+ * just before, quoted or not. The value and the character after it are a bounded lookahead, so a
+ * long line of these stays linear and none hides the next.
+ */
+const BEARER =
+  /(?:(authorization)[\s"'`\\\]:=,>]{1,10}|(?<![a-z]))bearer:?[^\S\r\n]+(?=([\w.~+/-]{1,200}={0,2})(.?))/gi;
+
+/** Words in a stand-in such as YourAccessTokenHere, checked only when a value is all letters. */
+const STAND_IN = /token|key|secret|auth|credential|your|^(.)\1*$/i;
+
+/** After an Authorization header a short value counts; elsewhere "bearer" may be prose. */
+function hasBearerToken(text: string): boolean {
+  for (const [, header, raw, next] of text.matchAll(BEARER)) {
+    // Shortened, as in "Bearer abc123...", or code, as in "Bearer oauth2.token()".
+    if (/\.\.$/.test(raw!) || /[…([{$]/.test(next!)) continue;
+    const value = raw!.replace(/\.$/, "");
+    if (CODE.some((pattern) => pattern.test(value))) continue;
+    if (/\d/.test(value) && value.length >= (header ? 8 : 16)) return true;
+    if (header && /^[a-z]{16,}$/i.test(value) && !STAND_IN.test(value)) return true;
+  }
+  return false;
+}
+
 function passesLuhn(digits: string): boolean {
   let sum = 0;
   let double = false;
@@ -128,6 +159,7 @@ function hasCardNumber(text: string): boolean {
 /** Returns labels only, so matched secrets are never logged or shown back. */
 export function detectSensitive(text: string): string[] {
   const reasons = PATTERNS.filter(([, pattern]) => pattern.test(text)).map(([label]) => label);
+  if (hasBearerToken(text)) reasons.push("access token");
   if (hasPassword(text)) reasons.push("password");
   if (hasCardNumber(text)) reasons.push("card number");
   return [...new Set(reasons)];
