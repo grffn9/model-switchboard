@@ -603,3 +603,33 @@ test("a stuck server doesn't hide the prompts of one that answers", async () => 
     await hub.close();
   }
 });
+
+const noText = { name: "stuck", command: "node", args: [pagedFixture, "no-text"] };
+
+test("a server that lists a prompt but never returns its text ends in an error at the limit", async (t) => {
+  // Long enough for the list, which the same limit covers, to arrive on a slow computer.
+  const { hub, all } = connecting(t, [noText], 3000);
+  await all;
+  const late = /^Error: MCP server stuck didn't return the prompt first-page within 3 seconds$/;
+  await Promise.all([
+    assert.rejects(hub.expand("/first-page hi"), late),
+    assert.rejects(hub.expand("Load the first page prompt. Hi"), late),
+    assert.rejects(hub.renderPrompt("stuck", "first-page"), late),
+  ]);
+});
+
+test("Stop ends the wait for a prompt's text, and isn't the server's error", async (t) => {
+  const { hub, all } = connecting(t, [noText], 60_000);
+  await all;
+  const reading = t.mock.method(hub, "renderPrompt");
+  const stop = new AbortController();
+  const stopped = assert.rejects(hub.expand("/first-page hi", stop.signal), /^Error: Cancelled$/);
+  await until(() => reading.mock.callCount() === 1, "the prompt's text is asked for");
+  stop.abort();
+  await stopped;
+  const before = AbortSignal.abort();
+  await assert.rejects(hub.renderPrompt("stuck", "first-page", {}, before), /^Error: Cancelled$/);
+  assert.deepEqual(hub.status(), [
+    { name: "stuck", connected: true, connecting: false, promptCount: 2, error: null },
+  ]);
+});

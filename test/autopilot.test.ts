@@ -4263,6 +4263,50 @@ test("headings in HTML comments aren't goals, and a goal nests under its heading
   assert.equal(nestHeadings("## Done when", 6), "**Done when**");
 });
 
+test("comment marks in code stay in the goal, and real comments don't", () => {
+  const kept = (goal: string) => assert.equal(goalOf(`## Goal\n${goal}\n## Next\nN.`), goal);
+  kept("Strip an unclosed `<!--` mark.\n\nDone when:\n- It's gone.");
+  kept("Keep `<!-- a -->` and ``a ` <!-- b``.\nMore.");
+  kept("```html\n<!-- a -->\n<!-- open\n```\nMore.");
+  kept("~~~\n<!--\n```\n~~~\nMore.");
+  kept("An escaped \\<!-- mark.\nMore.");
+  const goal = (text: string) => goalOf(`## Goal\n${text}`);
+  assert.equal(goal("A `b` <!-- c `d` -->E `<!--` <!-- f -->g."), "A `b` E `<!--` g.");
+  assert.equal(goal("A <!-- b\n```\n## c\n--> d <!-- e\nf -->g."), "A  d g.");
+  assert.equal(goal("A lone ` mark <!-- b -->c."), "A lone ` mark c.");
+  assert.equal(goal("An escaped \\` mark <!-- ` -->c."), "An escaped \\` mark c.");
+  assert.equal(goalOf("## Goal <!-- a\nb -->\nShip it."), "Ship it.");
+  // A mark in code before the Goal heading doesn't hide it, nor one in the goal the next heading.
+  const body = "Strip `<!--`.\n\n## Goal\nOld `<!--`.\n\n## Notes\nN.";
+  assert.equal(withoutGoal(body), "Strip `<!--`.\n\n## Notes\nN.");
+  assert.equal(replaceGoal(body, "New."), "Strip `<!--`.\n\n## Goal\n\nNew.\n\n## Notes\nN.");
+});
+
+test("a one-line snippet in triple backticks doesn't hide the headings after it", () => {
+  const body = "```npm test```\n\n## Goal\nOld.";
+  assert.equal(goalOf(body), "Old.");
+  assert.equal(replaceGoal(body, "New."), "```npm test```\n\n## Goal\n\nNew.\n");
+  // A tilde fence may have backticks after its marks.
+  assert.equal(goalOf("~~~ `a`\n## Goal\nNot this.\n~~~\n## Goal\nThis."), "This.");
+  // Only spaces may follow the marks that end a fence.
+  assert.equal(goalOf("```\n``` a\n## Goal\nNot this.\n```` \t\n## Goal\nThis."), "This.");
+});
+
+test("a long goal full of marks is read quickly", () => {
+  const long = 20_000;
+  const goals = [
+    "`".repeat(long * 3) + "a`",
+    "```" + " ".repeat(long * 3) + "a",
+    "<!-".repeat(long),
+    "` `` ".repeat(long / 2),
+    Array.from({ length: 300 }, (_, index) => "`".repeat(index + 1)).join(" "),
+  ];
+  const started = performance.now();
+  for (const goal of goals) assert.equal(goalOf(`## Goal\n${goal}`), goal.trim());
+  assert.equal(goalOf(`## Goal\nShip it. ${"<!-- a".repeat(long)}`), "Ship it.");
+  assert.ok(performance.now() - started < 2_000);
+});
+
 test("the helpers name the files a check changed", () => {
   assert.deepEqual(changedFiles("?? a.json\n M src/b.ts\r\nR  old.ts -> new.ts\n"), [
     "a.json",

@@ -440,7 +440,7 @@ function lineAt(/** @type {string[]} */ lines, /** @type {number} */ i) {
 class Source {
   /** @type {Map<number, number[]> | null} Where each length of backtick run starts, in order. */
   #backticks = null;
-  /** @type {Map<string, Set<number>>} By opening run, the places no closing run follows. */
+  /** @type {Map<string, Set<number>>} By state of the search, the places no closing run follows. */
   #unclosed = new Map();
   /** @type {Map<number, number>} The `]` for each `[` searched from or past, or -1. */
   #brackets = new Map();
@@ -477,10 +477,10 @@ class Source {
     return starts[low] ?? -1;
   }
 
-  /** The places already known to have no closing run after them, for an opening run. */
-  unclosed(/** @type {string} */ run) {
-    const places = this.#unclosed.get(run) ?? new Set();
-    this.#unclosed.set(run, places);
+  /** The places already known to have no closing run after them, for a search in some state. */
+  unclosed(/** @type {string} */ state) {
+    const places = this.#unclosed.get(state) ?? new Set();
+    this.#unclosed.set(state, places);
     return places;
   }
 
@@ -685,10 +685,32 @@ function codeSpan(source, i) {
   return { node: /** @type {Inline} */ ({ type: "code", text: code }), end: close + size };
 }
 
+/** Whether the run of `char` at `i` can open emphasis: text follows it, and no `_` in a word. */
+function canOpen(
+  /** @type {string} */ text,
+  /** @type {number} */ i,
+  /** @type {number} */ size,
+  /** @type {string} */ char,
+) {
+  const after = text.charAt(i + size);
+  return after !== "" && !/\s/.test(after) && !(char === "_" && WORD.test(text.charAt(i - 1)));
+}
+
+/** Whether the run of `char` at `i` can close emphasis: text precedes it, and no `_` in a word. */
+function canClose(
+  /** @type {string} */ text,
+  /** @type {number} */ i,
+  /** @type {number} */ size,
+  /** @type {string} */ char,
+) {
+  return !/\s/.test(text.charAt(i - 1)) && !(char === "_" && WORD.test(text.charAt(i + size)));
+}
+
 /**
  * `*em*`, `_em_`, `**strong**`, `***both***` or `~~deleted~~`: an opening run with text right
  * after it, closed by a run of the same length with text right before it. Underscores inside a
- * word, as in snake_case, aren't emphasis.
+ * word, as in snake_case, aren't emphasis. Bold and italic can also share a run of three where
+ * they end together, as in `**a *b***`, or start together, as in `***a* b**`.
  * @param {Source} source
  * @param {number} i
  * @param {boolean} links
@@ -699,38 +721,75 @@ function parseEmphasis(source, i, links) {
   const char = text.charAt(i);
   const size = runLength(text, i, char);
   if (size > 3 || (char === "~" && size !== 2)) return null;
-  const after = text.charAt(i + size);
-  if (!after || /\s/.test(after)) return null;
-  if (char === "_" && WORD.test(text.charAt(i - 1))) return null;
-  const unclosed = source.unclosed(char.repeat(size));
+  if (!canOpen(text, i, size, char)) return null;
+  const begin = i + size;
+  /** How much of the opening run is still to close. */
+  let left = size;
+  /** The run that closed the first part of an opening run of three. */
+  let split = null;
+  /** The lengths of the runs opened since and not closed, outermost first, each at most once. */
+  let inner = "";
+  // Whether a closing run follows a place depends only on the place and these, so what one
+  // search finds holds for every later one that gets there with the same.
+  const unclosed = () => source.unclosed(`${char}${size} ${left} ${inner}`);
+  let known = unclosed();
+  /** @type {[places: Set<number>, place: number][]} */
   const passed = [];
-  let j = i + size;
+  /** Emphasis whose text ends at `to`, closed by a run that ends at `end`. */
+  const close = (/** @type {number} */ to, /** @type {number} */ end) => {
+    if (!split) {
+      return { node: wrapEmphasis(char, size, parseInline(text.slice(begin, to), links)), end };
+    }
+    const first = parseInline(text.slice(begin, split.at), links);
+    const rest = parseInline(text.slice(split.at + split.length, to), links);
+    const children = [wrapEmphasis(char, split.length, first), ...rest];
+    return { node: wrapEmphasis(char, left, children), end };
+  };
+  let j = begin;
   while (j < text.length) {
     const here = text.charAt(j);
     if (here === "\\" || here === "`" || here === char) {
-      if (unclosed.has(j)) break;
-      passed.push(j);
+      if (known.has(j)) break;
+      passed.push([known, j]);
     }
     if (here === "\\") {
       j += 2;
     } else if (here === "`") {
       const run = runLength(text, j, "`");
-      const close = source.backticks(run, j + run);
-      j = (close < 0 ? j : close) + run;
+      const end = source.backticks(run, j + run);
+      j = (end < 0 ? j : end) + run;
     } else if (here === char) {
       const length = runLength(text, j, char);
-      const closes =
-        length === size &&
-        !/\s/.test(text.charAt(j - 1)) &&
-        !(char === "_" && WORD.test(text.charAt(j + length)));
-      if (closes) {
-        const children = parseInline(text.slice(i + size, j), links);
-        return { node: wrapEmphasis(char, size, children), end: j + length };
+      const closes = length <= 3 && canClose(text, j, length, char);
+      const opened = inner.indexOf(String(length));
+      if (closes && opened >= 0) {
+        inner = inner.slice(0, opened);
+      } else if (closes && length === left) {
+        return close(j, j + length);
+      } else if (closes && length === 3 && inner.includes(String(3 - left))) {
+        // The run closes the inner emphasis, whose part of it stays in the text, and then this.
+        return close(j + 3 - left, j + 3);
+      } else if (closes && length === size) {
+        split = null;
+        return close(j, j + length);
+      } else if (closes && left === 3) {
+        split = { at: j, length };
+        left -= length;
+        inner = "";
+      } else if (
+        char !== "~" &&
+        length <= 3 &&
+        length !== size &&
+        opened < 0 &&
+        canOpen(text, j, length, char)
+      ) {
+        inner += length;
       }
+      known = unclosed();
       j += length;
     } else j++;
   }
-  for (const place of passed) unclosed.add(place);
+  for (const [places, place] of passed) places.add(place);
   return null;
 }
 

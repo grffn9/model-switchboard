@@ -3,7 +3,10 @@ import { test } from "node:test";
 import {
   carriesFiles,
   droppedFiles,
+  filesTooLarge,
   guardFileDrops,
+  MAX_REQUEST_BYTES,
+  messageTooLarge,
   pastedImages,
   thumbnailSource,
 } from "../public/paste.js";
@@ -166,4 +169,35 @@ test("attachments a browser cannot draw as an image get no thumbnail", () => {
   assert.equal(thumbnailSource({ name: "scan.tiff", mime: "image/tiff", data: "SUkq" }), null);
   assert.equal(thumbnailSource({ name: "photo.heic", mime: "image/heic", data: "AAAA" }), null);
   assert.equal(thumbnailSource({ name: "empty.png", mime: "image/png", data: "" }), null);
+});
+
+test("files are too large by what they come to as base64, counting those already attached", () => {
+  // The largest file whose base64 fits, as every 3 bytes become 4 characters.
+  const most = (MAX_REQUEST_BYTES / 4) * 3;
+  assert.equal(filesTooLarge([], []), false);
+  assert.equal(filesTooLarge([], [{ size: most }]), false);
+  assert.equal(filesTooLarge([], [{ size: most + 1 }]), true);
+  assert.equal(filesTooLarge([], [{ size: most / 2 }, { size: most / 2 }]), false);
+  assert.equal(filesTooLarge([], [{ size: most / 2 }, { size: most / 2 + 1 }]), true);
+  assert.equal(filesTooLarge([{ data: "AAAA" }], [{ size: most - 3 }]), false);
+  assert.equal(filesTooLarge([{ data: "AAAA" }], [{ size: most - 2 }]), true);
+});
+
+test("a message is too large by the bytes of the JSON it is sent as", () => {
+  const message = (text: string, room = 0) => {
+    const file = { name: "naïve.png", mime: "image/png", data: "" };
+    const rest = { text, attachments: [file, { ...file }], hints: { effort: "auto" } };
+    const used = Buffer.byteLength(JSON.stringify(rest));
+    const [first, second] = rest.attachments;
+    assert.ok(first && second);
+    first.data = "A".repeat(1000);
+    second.data = "A".repeat(MAX_REQUEST_BYTES - used - 1000 - room);
+    return rest;
+  };
+  for (const text of ["What changed?", 'Quotes " and\nlines, and é']) {
+    const full = message(text);
+    assert.equal(Buffer.byteLength(JSON.stringify(full)), MAX_REQUEST_BYTES);
+    assert.equal(messageTooLarge(full), false);
+    assert.equal(messageTooLarge(message(text, -1)), true);
+  }
 });

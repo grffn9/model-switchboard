@@ -357,6 +357,16 @@ test("an inserted library prompt lands in the composer, and is sent with its nam
   assert.deepEqual(hints.library, { name: "review", text: REVIEW_TEXT });
 });
 
+test("a library prompt whose text can't be read says why in the dialog", async (t) => {
+  const error = "MCP server library didn't return the prompt review within 15 seconds";
+  const page = await openToSend(t, {
+    routes: { "POST /api/mcp/render": () => Response.json({ error }, { status: 500 }) },
+  });
+  await insertReview(page);
+  assert.equal(page.get("#prompt-dialog[open] #prompt-description").textContent, error);
+  assert.equal(promptBox(page).value, "");
+});
+
 test("a library prompt edited before sending goes without its name", async (t) => {
   const page = await openToSend(t);
   await insertReview(page);
@@ -445,6 +455,60 @@ for (const { how, attach } of waysToAttach) {
     assert.deepEqual(chipNames(page), [], "the next prompt starts without them");
   });
 }
+
+const TOO_LARGE = "A prompt and its files can be about 24 MB in all.";
+const large = (name: string, mib: number) =>
+  new File([new Uint8Array(mib * 1024 * 1024)], name, { type: "image/png" });
+
+for (const { how, attach } of waysToAttach) {
+  test(`${how} files too large to send together aren't attached, and the composer says so`, async (t) => {
+    const page = await openToSend(t);
+    await attachFile(page, "small.png");
+    // Under the limit as files, over it once encoded.
+    attach(page, [large("one.png", 13), large("two.png", 13)]);
+    await page.settled();
+    assert.equal(composerStatus(page), `Not attached: one.png, two.png. ${TOO_LARGE}`);
+    assert.deepEqual(chipNames(page), ["small.png"], "what was attached before stays");
+
+    await send(page, "What changed?");
+    assert.deepEqual(sentFiles(page, "s1"), [["small.png"]]);
+  });
+}
+
+test("a file that would take those attached before it past the limit isn't attached", async (t) => {
+  const page = await openToSend(t);
+  for (const name of ["one.png", "two.png"]) {
+    pickFiles(page, [large(name, 13)]);
+    await page.settled();
+  }
+  assert.equal(composerStatus(page), `Not attached: two.png. ${TOO_LARGE}`);
+  assert.deepEqual(chipNames(page), ["one.png"]);
+});
+
+test("a large file can be attached for the next prompt while another is being sent", async (t) => {
+  const { page, finish } = await openToWait(t);
+  pickFiles(page, [large("one.png", 13)]);
+  await page.settled();
+  await send(page, "What changed?");
+  pickFiles(page, [large("two.png", 13)]);
+  await page.settled();
+  await finish();
+  assert.deepEqual(chipNames(page), ["two.png"]);
+});
+
+test("a prompt too large to send is refused before anything is sent, and stays", async (t) => {
+  const page = await openToSend(t);
+  // Two bytes a character, so it is over the limit in bytes only.
+  const text = "é".repeat(17 * 1024 * 1024);
+  await send(page, text);
+  assert.equal(composerStatus(page), `Too large to send. ${TOO_LARGE}`);
+  assert.deepEqual(page.posted("/api/sessions"), [], "no empty session is left behind");
+  assert.equal(promptBox(page).value.length, text.length);
+
+  await send(page, "What changed?");
+  assert.equal(sentMessage(page).text, "What changed?");
+  assert.equal(composerStatus(page), "");
+});
 
 test("each pasted screenshot gets a name of its own", async (t) => {
   const page = await openToSend(t);

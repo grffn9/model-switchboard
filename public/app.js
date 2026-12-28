@@ -31,13 +31,16 @@ import {
   usageGroups,
 } from "./limits.js";
 import { parseMarkdown } from "./markdown.js";
-import { menuPosition, sessionMenuItems } from "./menu.js";
+import { menuPosition, nextMenuItem, sessionMenuItems } from "./menu.js";
 import { rerunDefaults, rerunGroups, rerunState } from "./override.js";
 import {
   carriesFiles,
   droppedFiles,
+  filesTooLarge,
   guardFileDrops,
+  messageTooLarge,
   pastedImages,
+  SIZE_NOTE,
   thumbnailSource,
 } from "./paste.js";
 import { EFFORT_LABELS, addToReply, callEffortText, emptyReply, replyMeta } from "./reply.js";
@@ -1730,6 +1733,10 @@ async function send() {
     private: $("private").checked,
     ...(library && { library }),
   };
+  if (messageTooLarge({ text, attachments: files, hints })) {
+    $("composer-status").textContent = `Too large to send. ${SIZE_NOTE}`;
+    return;
+  }
   // The session it goes to, null until a new chat has been made one.
   let id = state.activeId;
   const chat = newChats;
@@ -2469,6 +2476,11 @@ async function attachFiles(files) {
   if ($("attach").disabled) return refuse();
   // They belong to the chat open now, though you may open another before they are read.
   const basket = openBasket();
+  // Files on their way with a prompt leave room for these, which go with the next one.
+  if (filesTooLarge(basket.sending ? [] : basket.files, files)) {
+    $("composer-status").textContent = `Not attached: ${fileNames(files)}. ${SIZE_NOTE}`;
+    return;
+  }
   try {
     const added = await Promise.all(files.map(readFile));
     // Its prompt was sent meanwhile, to a folder picked since.
@@ -2564,9 +2576,16 @@ $("thread").addEventListener("click", (event) => {
 });
 // The menu closes itself on a click elsewhere. Escape and Tab are handled here to refocus the row.
 $("session-menu").addEventListener("keydown", (event) => {
-  if (event.key !== "Escape" && event.key !== "Tab") return;
+  if (event.key === "Escape" || event.key === "Tab") {
+    event.preventDefault();
+    closeSessionMenu(true);
+    return;
+  }
+  const items = [...$("session-menu").querySelectorAll(".menu-item:not(:disabled)")];
+  const next = nextMenuItem(event.key, items.indexOf(document.activeElement), items.length);
+  if (next === null) return;
   event.preventDefault();
-  closeSessionMenu(true);
+  items[next]?.focus();
 });
 $("session-menu").addEventListener("toggle", (event) => {
   if (event.newState !== "closed") return;

@@ -182,7 +182,7 @@ export const HANDBACK_ADVICE_SCHEMA = adviceSchema({
 
 /** The choice a model laid out, or null when the reply isn't one: fewer than two options, say. */
 export function parseAdvice(text: string): Omit<QuestionAdvice, "by"> | null {
-  const data = jsonIn(text);
+  const data = jsonIn(text, "options");
   if (!data) return null;
   const decision = oneLine(data.decision, ADVICE_LIMITS.decision);
   const why = oneLine(data.why, ADVICE_LIMITS.why);

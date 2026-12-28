@@ -506,6 +506,22 @@ export function startInBackground(root: string): void {
   child.unref();
 }
 
+/** Names of keys, tokens, passwords and the like, and which Anthropic account is used. */
+const SECRET = /(?:^|_)(?:API_?KEY|KEY|TOKEN|SECRET|PASSWORD|CREDENTIALS?)(?:_|$)|^ANTHROPIC_/i;
+/** On Wayland this lets the browser come to the front. It's no sign-in token. */
+const ACTIVATION = "XDG_ACTIVATION_TOKEN";
+
+/**
+ * The environment without keys set in your shell, which a browser would otherwise keep. The rest of
+ * the app has launcherEnv in src/open-browser.ts for this, which can't be imported here. This one
+ * goes by broader names, since updates don't replace this file when there's a new kind of key.
+ */
+export function browserEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  return Object.fromEntries(
+    Object.entries(env).filter(([name]) => name === ACTIVATION || !SECRET.test(name)),
+  );
+}
+
 /** Opens an address or a file in the default browser. */
 function show(target: string): void {
   const [command, args] =
@@ -516,6 +532,7 @@ function show(target: string): void {
           ["cmd", ["/c", "start", "", target]]
         : ["xdg-open", [target]];
   const child = spawn(command as string, args as string[], {
+    env: browserEnv(process.env),
     detached: true,
     stdio: "ignore",
     windowsHide: true,

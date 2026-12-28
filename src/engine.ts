@@ -12,10 +12,10 @@ import {
   modelHeadroom,
   windowStart,
 } from "model-backends";
-import type { CallRecord, LiveUsage, LocalServers, TokenUsage, UsageLedger } from "model-backends";
+import type { LiveUsage, LocalServers, TokenUsage, UsageLedger } from "model-backends";
 import { credentialInUse } from "./claude-credentials.ts";
 import { callCost, callsSince, costGap, isBilled } from "./costs.ts";
-import type { CostGaps } from "./costs.ts";
+import type { CostGaps, GapCall, GapReader } from "./costs.ts";
 import { creditUse, hasCredits, planBackAt, READING_TRUST_MS } from "./credits.ts";
 import { chooseEffort } from "./effort.ts";
 import { LOCAL_MODEL_RECHECK_MS, missingLocalModel } from "./local-models.ts";
@@ -82,9 +82,24 @@ const CLI_RATE_LIMIT_COOLDOWN_MS = 60 * 60_000;
 const AUTH_COOLDOWN_MS = 60 * 60_000;
 const AUTH_REASON = "Sign-in or API key rejected";
 const MODEL_BLOCK_MS = 6 * 60 * 60_000;
-/** Includes Codex's "model is not supported when using Codex with a ChatGPT account". */
-const MODEL_MISSING =
-  /model\b.*\b(?:not available|not found|does not exist|not supported)|HTTP 404/i;
+/**
+ * A provider that doesn't have the model. Besides the usual wordings, that covers:
+ * - Codex's "model is not supported when using Codex with a ChatGPT account"
+ * - the Claude API's not_found_error, whose message is then only "model: {name}"
+ * - Claude Code's "There's an issue with the selected model ({name}). It may not exist or ..."
+ * Any other HTTP 404 counts too, except a not_found_error about something else, such as a file.
+ */
+const MODEL_MISSING = new RegExp(
+  [
+    /model\b.*\b(?:not available|not found|does not exist|not supported)/,
+    /\bnot_found_error\W+(?:message\W+)?model:/,
+    /issue with the selected model\b.*\bmay not exist/,
+    /HTTP 404(?![\s\S]*\bnot_found_error\b)/,
+  ]
+    .map((wording) => wording.source)
+    .join("|"),
+  "i",
+);
 /**
  * A limit on one model, as in Codex's "You've hit your usage limit for {model}. Switch to another
  * model now". Codex uses the name "codex" for the plan's own limit, which covers every model.
@@ -118,6 +133,8 @@ export class RequestError extends Error {}
 export interface EngineDeps {
   config: Config;
   ledger: UsageLedger;
+  /** Finds calls with no full cost in the ledger's file. Without it, the ledger is read through. */
+  gapReader?: Pick<GapReader, "since">;
   adapters: Record<string, RoutedAdapter>;
   mcp?: McpHub;
   liveUsage?: LiveUsage;
@@ -746,7 +763,7 @@ export class Engine {
   }
 
   /** What the ledger lacks for a billed call; see costGap. Null for calls that cost nothing. */
-  private unreported(call: CallRecord): keyof CostGaps | null {
+  private unreported(call: GapCall): keyof CostGaps | null {
     const backend = this.byId.get(call.backend);
     // A backend no longer in the config can't show its price, so it counts as billed.
     if (backend && !isBilled(backend, this.account(backend))) return null;
@@ -762,9 +779,11 @@ export class Engine {
     const budgets = account.limits.filter((rule) => rule.usd !== undefined);
     if (!budgets.length || usage.source !== "config") return gaps;
     const starts = budgets.map((rule) => windowStart(rule.window, now));
-    const cut = callsSince(this.deps.ledger, Math.min(...starts))
-      .filter((call) => call.account === account.id)
-      .map((call) => ({ ts: call.ts, gap: this.unreported(call) }));
+    const since = Math.min(...starts);
+    const calls: GapCall[] =
+      this.deps.gapReader?.since(account.id, since) ??
+      callsSince(this.deps.ledger, since).filter((call) => call.account === account.id);
+    const cut = calls.map((call) => ({ ts: call.ts, gap: this.unreported(call) }));
     budgets.forEach((rule, index) => {
       const inWindow = cut.filter((call) => call.ts >= (starts[index] as number));
       gaps[rule.window] = {
@@ -1471,7 +1490,11 @@ export class Engine {
       if (prepared.injected) yield { type: "injected", text: prepared.lastText };
       decision = await this.decide(prepared, signal);
     } catch (error) {
-      yield { type: "error", message: error instanceof Error ? error.message : "Routing failed" };
+      if (signal.aborted) yield { type: "error", message: "Cancelled", kind: "cancelled" };
+      else {
+        const message = error instanceof Error ? error.message : "Routing failed";
+        yield { type: "error", message };
+      }
       return;
     }
     yield { type: "decision", decision };

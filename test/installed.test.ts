@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
-import { execFileSync, spawn, spawnSync } from "node:child_process";
+import childProcess, { execFileSync, spawn, spawnSync } from "node:child_process";
+import type { ChildProcess, SpawnOptions } from "node:child_process";
 import { createHash } from "node:crypto";
-import { once } from "node:events";
+import { EventEmitter, once } from "node:events";
 import fs, {
   chmodSync,
   closeSync,
@@ -28,8 +29,10 @@ import { pathToFileURL } from "node:url";
 import { defaultRoot, install, placeFiles, systemEntries } from "../src/installed/install.ts";
 import { takeInstallRoot } from "../src/installed/root.ts";
 import {
+  browserEnv,
   installPaths,
   nodeName,
+  open,
   problemPage,
   readCurrent,
   run,
@@ -47,6 +50,7 @@ import {
   updatesOn,
 } from "../src/installed/update.ts";
 import { pathRefresher, userPath } from "../src/installed/user-path.ts";
+import { launcherEnv } from "../src/open-browser.ts";
 import { freePort } from "./helpers.ts";
 
 /**
@@ -142,6 +146,93 @@ test("stopping what isn't running works, and nothing is ready", async (t) => {
   const root = tempRoot(t);
   assert.equal(await stop(root), true);
   assert.equal(await whenReady(root, 100), null);
+});
+
+test("opening it gives the dashboard your shell's API keys, and the browser none", async (t) => {
+  const root = tempRoot(t);
+  const paths = installPaths(root);
+  const folder = addVersion(
+    root,
+    "1.0.0",
+    `import { writeFileSync } from "node:fs";
+writeFileSync("key", process.env.SWITCHBOARD_TEST_API_KEY ?? "");
+${READY}`,
+  );
+  writeCurrent(paths.current, current("1.0.0"));
+  // As the installer does it, so this also fails if the supervisor needs a file it can't reach.
+  copyFileSync(process.execPath, paths.node);
+  chmodSync(paths.node, 0o755);
+  copyFileSync(
+    path.join(import.meta.dirname, "..", "src", "installed", "supervisor.ts"),
+    paths.supervisor,
+  );
+  stops.set(root, async () => {
+    await stop(root);
+  });
+
+  process.env.SWITCHBOARD_TEST_API_KEY = "secret";
+  process.env.SWITCHBOARD_TEST_PLAIN = "plain";
+  const browsers: { args: string[]; options: SpawnOptions }[] = [];
+  const real = childProcess.spawn;
+  t.mock.method(childProcess, "spawn", (command: string, args: string[], options: SpawnOptions) => {
+    if (command === paths.node) return real(command, args, options);
+    browsers.push({ args, options });
+    return Object.assign(new EventEmitter(), { unref() {} }) as unknown as ChildProcess;
+  });
+  syncBuiltinESMExports();
+  try {
+    assert.equal(await open(root, SLOW_START_MS), true);
+  } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+    delete process.env.SWITCHBOARD_TEST_API_KEY;
+    delete process.env.SWITCHBOARD_TEST_PLAIN;
+  }
+  assert.equal(readFileSync(path.join(folder, "key"), "utf8"), "secret");
+  assert.equal(browsers.length, 1);
+  assert.equal(browsers[0]?.args.at(-1), "http://localhost:5");
+  // Without an environment of its own it would get this process's.
+  assert.ok(browsers[0]?.options.env, "the browser gets the whole environment");
+  assert.equal(browsers[0].options.env.SWITCHBOARD_TEST_API_KEY, undefined);
+  assert.equal(browsers[0].options.env.SWITCHBOARD_TEST_PLAIN, "plain");
+});
+
+test("the installed copy keeps from the browser all that the dashboard does", () => {
+  const example = readFileSync(path.join(import.meta.dirname, "..", ".env.example"), "utf8");
+  const lines = example.matchAll(/^(?:# )?([A-Z][A-Z0-9_]*)=/gm);
+  const names = [...lines].map((match) => match[1] ?? "");
+  assert.ok(names.includes("OPENAI_API_KEY"));
+  const secrets = [
+    "gemini_api_key",
+    "ANTHROPIC_AUTH_TOKEN",
+    "ANTHROPIC_PROFILE",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "CODEX_ACCESS_TOKEN",
+    "COPILOT_GITHUB_TOKEN",
+    "GH_TOKEN",
+    "GITHUB_TOKEN",
+  ];
+  const env = Object.fromEntries([...names, ...secrets].map((name) => [name, "x"]));
+  const dashboard = launcherEnv(env);
+  for (const name of Object.keys(browserEnv(env))) {
+    assert.ok(name in dashboard, `the browser gets ${name}`);
+  }
+  for (const name of secrets) assert.equal(name in browserEnv(env), false, name);
+});
+
+test("a browser still gets what it needs to open", () => {
+  const env = {
+    Path: "C:\\Windows",
+    HOME: "/home/me",
+    DISPLAY: ":0",
+    XAUTHORITY: "/run/user/1/xauth",
+    WAYLAND_DISPLAY: "wayland-0",
+    XDG_ACTIVATION_TOKEN: "x",
+    XDG_RUNTIME_DIR: "/run/user/1",
+    DBUS_SESSION_BUS_ADDRESS: "unix:path=/run/user/1/bus",
+    KEYBOARD: "us",
+  };
+  assert.deepEqual(browserEnv(env), env);
 });
 
 test("a dashboard that crashes is started again", async (t) => {

@@ -401,9 +401,22 @@ function tail(text: string, max: number): string {
   return text.length > max ? `…${text.slice(-max)}` : text;
 }
 
+/**
+ * What git lists with `-z`, which ends each entry with a NUL. Without it, git quotes and escapes
+ * names with non-ASCII characters, so they no longer match the files they name.
+ */
+function gitList(listed: string): string[] {
+  return listed.split("\0").filter(Boolean);
+}
+
+/** What git lists with `-z`, one entry per line, with a line break in a name escaped. */
+function gitLines(listed: string): string[] {
+  return gitList(listed).map((entry) => entry.replace(/\p{Cc}/gu, encodeURIComponent));
+}
+
 /** The repo's files, one per line, cut to a length a prompt can take. */
 function fileList(names: string): string {
-  const files = names.split(/\r?\n/).filter(Boolean);
+  const files = gitLines(names);
   if (!files.length) return "(none yet)";
   const shown = files.slice(0, MAX_FILES).join("\n");
   return files.length > MAX_FILES ? `${shown}\n… and ${files.length - MAX_FILES} more` : shown;
@@ -652,6 +665,7 @@ export function planPrompt(input: {
   charter: string;
   goals: AppGoal[];
   findings: string | null;
+  /** The files on the base branch, as git lists them with `-z`. */
   files: string;
   /** Questions already put to the author and not answered yet, so they aren't asked again. */
   waiting?: string[];
@@ -892,12 +906,12 @@ function plannedFiles(listed: unknown): StartFile[] {
 }
 
 /**
- * The files a goal's issue lists: those on the base branch, whose files `tree` names one per line,
- * and new ones a build may add, outside the locked folders. One marked new that is there already
- * is listed as it is.
+ * The files a goal's issue lists: those on the base branch, whose files `tree` names as git lists
+ * them with `-z`, and new ones a build may add, outside the locked folders. One marked new that is
+ * there already is listed as it is.
  */
 export function startFiles(files: StartFile[], tree: string): StartFile[] {
-  const there = new Set(tree.split(/\r?\n/).filter(Boolean));
+  const there = new Set(gitList(tree));
   return files.flatMap((file) => {
     if (there.has(file.path)) return [{ path: file.path, new: false }];
     const locked = [LOCKED, LOCKED_SETUP].some((folder) => file.path.startsWith(folder));
@@ -910,7 +924,7 @@ export function startFiles(files: StartFile[], tree: string): StartFile[] {
  * an empty list that nothing can start yet. A goal on its own, outside a list, counts too.
  */
 export function parsePlan(text: string): Plan | null {
-  const data = jsonIn(text);
+  const data = jsonIn(text, "goals", "queue", "questions", "goal", "queued");
   if (!data) return null;
   const questions = Array.isArray(data.questions)
     ? data.questions.filter((entry): entry is string => typeof entry === "string" && !!entry.trim())
@@ -982,7 +996,7 @@ export const REWRITE_SCHEMA = objectSchema({
 
 /** The rewritten goal, or the question for you, or null when the reply has neither. */
 export function parseRewrite(text: string): Rewrite | null {
-  const data = jsonIn(text);
+  const data = jsonIn(text, "goal", "question");
   if (typeof data?.goal === "string" && data.goal.trim()) {
     const size = goalSize(data.size);
     return { goal: data.goal.trim(), ...(size && { size }) };
@@ -998,6 +1012,7 @@ export function appCheckPrompt(input: {
   charter: string;
   goals: AppGoal[];
   output: string;
+  /** The files in the repo, as git lists them with `-z`. */
   files: string;
 }): string {
   return [
@@ -1575,8 +1590,11 @@ export class Orchestrator {
   private async repoNotes(app: App): Promise<string> {
     const { base } = await this.githubRepo(app.folder);
     if (!this.busyIn(app.folder)) await this.git(["fetch", "origin", "--prune"], app.folder);
-    const names = await this.git(["ls-tree", "-r", "--name-only", `origin/${base}`], app.folder);
-    const listed = new Set(names.split(/\r?\n/));
+    const names = await this.git(
+      ["ls-tree", "-r", "-z", "--name-only", `origin/${base}`],
+      app.folder,
+    );
+    const listed = new Set(gitList(names));
     const parts: string[] = [];
     for (const name of REPO_NOTES.filter((entry) => listed.has(entry))) {
       const text = await this.git(["show", `origin/${base}:${name}`], app.folder);
@@ -2674,11 +2692,15 @@ export class Orchestrator {
             detail: `It was at ${sha} and is now at ${now}. Checks mustn't commit, check out, reset or rebase.`,
           };
         }
-        const changed = await this.git(["status", "--porcelain", "--untracked-files=no"], tree);
-        if (changed.trim()) {
+        // With -z, a rename would list its old name as an entry of its own, so it's two changes.
+        const changed = await this.git(
+          ["status", "--porcelain", "-z", "--no-renames", "--untracked-files=no"],
+          tree,
+        );
+        if (changed) {
           return {
             why: `\`${command}\` changed files that are in the repo`,
-            detail: `Running the checks must leave nothing to commit. It changed:\n\n${changed.trimEnd()}`,
+            detail: `Running the checks must leave nothing to commit. It changed:\n\n${gitLines(changed).join("\n")}`,
           };
         }
       }
@@ -2977,7 +2999,7 @@ export class Orchestrator {
         });
         return;
       }
-      const files = await this.git(["ls-files"], tree);
+      const files = await this.git(["ls-files", "-z"], tree);
       const answer = await askModels(
         this.deps.engine,
         appCheckPrompt({ charter: await this.charterText(app), goals: app.goals, output, files }),
@@ -3073,7 +3095,7 @@ export class Orchestrator {
     const charter = await this.charterText(app);
     const queued = ahead > 0 ? (app.queue?.goals ?? []) : [];
     const files = await this.git(
-      ["ls-tree", "-r", "--name-only", `origin/${app.base}`],
+      ["ls-tree", "-r", "-z", "--name-only", `origin/${app.base}`],
       app.folder,
     );
     let why = queued.length ? this.replanWhy(app, charter) : null;

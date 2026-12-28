@@ -15,6 +15,7 @@ export default tseslint.config(
         File: "readonly",
         FileReader: "readonly",
         TextDecoder: "readonly",
+        TextEncoder: "readonly",
         AbortController: "readonly",
         console: "readonly",
         setInterval: "readonly",
