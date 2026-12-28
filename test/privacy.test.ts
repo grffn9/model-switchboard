@@ -170,6 +170,89 @@ test("leaves URLs without a real password alone", () => {
   for (const text of urls) assert.deepEqual(detectSensitive(text), [], text);
 });
 
+// Joined from parts so the source never holds a whole token for a secret scanner to find.
+const token = (...parts: string[]) => parts.join("");
+const FAKE = "FAKEfake0".repeat(5);
+
+test("flags Slack, GitLab and npm tokens on their own", () => {
+  const tokens: [string, string][] = [
+    ["Slack token", token("xo", "xb-", "0000000000-0000000000-", FAKE)],
+    ["Slack token", token("xo", "xp-", "0000000000-0000000000-", FAKE)],
+    ["Slack token", token("xo", "xe.xo", "xp-", "1-", FAKE)],
+    ["Slack token", token("xo", "xd-", "FAKE%2Bfake%2F", FAKE)],
+    ["Slack token", token("xa", "pp-", "1-A0000000000-0000000000-", FAKE)],
+    ["GitLab token", token("gl", "pat-", FAKE.slice(0, 20))],
+    ["GitLab token", token("gl", "pat-", FAKE.slice(0, 27), ".01.", FAKE.slice(0, 9))],
+    ["GitLab token", token("gl", "rt-", "t1_", FAKE.slice(0, 20))],
+    ["GitLab token", token("gl", "dt-", "-", FAKE.slice(0, 19))],
+    ["npm token", token("np", "m_", FAKE.slice(0, 36))],
+  ];
+  for (const [label, value] of tokens) {
+    for (const text of [value, `why does ${value} fail?`, `"${value}"`, `a\n${value}\nb`]) {
+      assert.deepEqual(detectSensitive(text), [label], text);
+    }
+  }
+});
+
+test("flags bearer tokens", () => {
+  const pasted = [
+    "Authorization: Bearer fakevalue1",
+    "authorization: bearer fakevalue1",
+    "Authorization: Bearer fakeFAKEfakeFAKEfake",
+    'curl -H "Authorization: Bearer fakevalue1" https://example.com',
+    '{"Authorization": "Bearer fakevalue1"}',
+    String.raw`"{\"Authorization\":\"Bearer fakevalue1\"}"`,
+    'headers.set("Authorization", "Bearer fakevalue1")',
+    'headers["Authorization"] = "Bearer fakevalue1"',
+    `Bearer ${FAKE}`,
+    `Bearer: ${FAKE}`,
+    `Use Bearer ${FAKE}.`,
+    `Bearer ${FAKE.repeat(20)}`,
+    "Bearer 00000000-fake-0000-fake-000000000000",
+    // The first is only a mention; the second is a value.
+    "Bearer authorization: Bearer fakevalue1",
+    `Bearer Bearer ${FAKE}`,
+  ];
+  for (const text of pasted) assert.deepEqual(detectSensitive(text), ["access token"], text);
+});
+
+test("flags PGP private keys but not public ones or messages", () => {
+  const block = (kind: string) => `-----BEGIN PGP ${kind}-----\n\nfake\n-----END PGP ${kind}-----`;
+  assert.deepEqual(detectSensitive(block("PRIVATE KEY BLOCK")), ["private key"]);
+  for (const kind of ["PUBLIC KEY BLOCK", "MESSAGE", "SIGNATURE"]) {
+    assert.deepEqual(detectSensitive(block(kind)), [], kind);
+  }
+});
+
+test("leaves text and code that only mention these tokens alone", () => {
+  const mentions = [
+    "The bearer of news arrived",
+    "Pay the bearer 5000 on demand",
+    "Is bearer authentication safe with OAuth2?",
+    "Bearer bonds, 1982-2010",
+    "a forbearer 0000000000000000fake",
+    "Authorization: Bearer <token>",
+    "Authorization: Bearer $TOKEN1",
+    "Authorization: Bearer ${accessToken1}",
+    "Authorization: Bearer {{access_token1}}",
+    "Authorization: Bearer YOUR_ACCESS_TOKEN",
+    "Authorization: Bearer YourAccessTokenHere",
+    "Authorization: Bearer xxxxxxxxxxxxxxxxxxxx",
+    "Authorization: Bearer abcd1234...",
+    "Authorization: Bearer authentication is required",
+    "Authorization: Bearer\n12345678 rows",
+    'headers: { Authorization: "Bearer " + token1 }',
+    'WWW-Authenticate: Bearer realm="example", error="invalid_token"',
+    "Slack tokens start with xoxb- or xapp-, GitLab's with glpat- and npm's with npm_",
+    "xoxb-your-slack-bot-token",
+    "glpat-your-token-goes-here-please",
+    `glpat-${"x".repeat(20)}`,
+    `npm_${"x".repeat(36)}`,
+    "npm_config_registry and npm_package_version1",
+  ];
+  for (const text of mentions) assert.deepEqual(detectSensitive(text), [], text);
+});
+
 test("labels never include the matched text", () => {
   const text = `DB_PASSWORD=fakevalue1 {"client_secret": "fakevalue2"} ${"sk_live_"}${"FAKE".repeat(6)}`;
   assert.deepEqual(detectSensitive(text), ["API key", "password"]);
@@ -195,6 +278,17 @@ test("checks long prompts in linear time", () => {
     "://a:b",
     ":",
     "a@",
+    "-----BEGIN PGP ",
+    "xoxb-",
+    "xoxb-xxxx",
+    "glpat-",
+    "npm_",
+    "npm_xxxx",
+    "bearer ",
+    "bearer a",
+    "authorization",
+    "authorization: ",
+    "authorization: bearer ",
   ];
   for (const part of texts) {
     const text = part.repeat(Math.ceil(size / part.length));
@@ -206,6 +300,11 @@ test("checks long prompts in linear time", () => {
   const start = performance.now();
   detectSensitive(`password${" ".repeat(size)}password:${"\n".repeat(size)}`);
   assert.ok(performance.now() - start < 2_000, "whitespace");
+  for (const gap of [" ", "a", "="]) {
+    const bearerStart = performance.now();
+    detectSensitive(`authorization: bearer ${gap.repeat(size)}`);
+    assert.ok(performance.now() - bearerStart < 2_000, `one long bearer value of "${gap}"`);
+  }
   for (const part of ["a", ":", "@", "a@"]) {
     const urlStart = performance.now();
     detectSensitive(`://a:${part.repeat(size)}`);
