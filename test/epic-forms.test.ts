@@ -3,7 +3,7 @@
 
 import assert from "node:assert/strict";
 import { mock, test, type TestContext } from "node:test";
-import type { AppEntry, AppsView } from "../src/orchestrator.ts";
+import type { AppEntry, AppQuestion, AppsView } from "../src/orchestrator.ts";
 import {
   assertFocused,
   type Dashboard,
@@ -603,6 +603,138 @@ test("opening another epic still asks about a charter edit", async (t) => {
   assert.deepEqual(page.asked, ["Leave without saving your changes?"]);
   assert.equal(editBox(page).value, "Plans long trips.");
 });
+
+/** A question for you, laid out as options with "Yes" recommended unless `advice` says otherwise. */
+function makeQuestion(id: string, overrides: Partial<AppQuestion> = {}): AppQuestion {
+  return {
+    id,
+    text: `What about ${id}?`,
+    kind: "charter",
+    blocking: true,
+    issue: null,
+    answered: false,
+    askedAt: 0,
+    advice: {
+      decision: `Whether to have ${id}`,
+      options: [
+        { label: "Yes", detail: "" },
+        { label: "No", detail: "" },
+      ],
+      recommended: 0,
+      why: "Travelers ask for it.",
+      by: "Claude",
+    },
+    ...overrides,
+  };
+}
+
+/** Trips open and asking these questions, beside another app. Each answer waits for `reply`. */
+async function openAnswering(
+  t: TestContext,
+  questions: AppQuestion[],
+  reply: () => Promise<unknown> | undefined = () => undefined,
+) {
+  const costs = makeApp({ id: "costs", name: "Costs", folder: "/apps/costs", step: "build" });
+  const saved = { apps: [makeApp({ step: "build", questions }), costs], charter: CHARTER };
+  const answer: Route = async (body) => {
+    const refused = await reply();
+    if (refused) return refused;
+    const { question } = body as { question: string };
+    questions = questions.map((q) => (q.id === question ? { ...q, answered: true } : q));
+    saved.apps = [makeApp({ step: "build", questions }), costs];
+    return view(...saved.apps);
+  };
+  return openStarted(t, { "POST /api/apps/trips/answer": answer }, saved);
+}
+
+/** The control in the panel or on the page with this key, which redraws know it by. */
+const control = (page: Dashboard, key: string) => page.get(`[data-focus="${key}"]`);
+
+/** Presses the control that has focus, as Enter does. */
+async function enter(page: Dashboard, node: HTMLElement): Promise<void> {
+  node.focus();
+  node.click();
+  await page.settled();
+}
+
+test("accepting an answer in the panel moves focus to the next question, then the app", async (t) => {
+  const page = await openAnswering(
+    t,
+    ["maps", "sharing", "photos"].map((id) => makeQuestion(id)),
+  );
+  await enter(page, control(page, "rail:q:sharing"));
+  assertFocused(page, control(page, "rail:options:photos"), "the question that took its place");
+  await enter(page, control(page, "rail:q:photos"));
+  assertFocused(page, control(page, "rail:options:maps"), "the one left");
+  await enter(page, control(page, "rail:q:maps"));
+  assertFocused(page, page.get('#apps [aria-label="Open Trips"]'), "none are left");
+  assert.equal(page.posted("/api/apps/trips/answer").length, 3);
+});
+
+for (const { where, place, last } of [
+  { where: "in the panel", place: "rail", last: "rail:open:trips" },
+  { where: "on the app's page", place: "page", last: "page:close:trips" },
+]) {
+  test(`typing an answer ${where} moves focus to the next answer box, then the app`, async (t) => {
+    const questions = ["maps", "sharing"].map((id) => makeQuestion(id, { advice: null }));
+    const page = await openAnswering(t, questions);
+    const answer = async (id: string) => {
+      const box = control(page, `${place}:a:${id}`) as HTMLTextAreaElement;
+      type(page, box, "Later");
+      await enter(page, page.get("button", box.parentElement as HTMLElement));
+    };
+    await answer("maps");
+    assertFocused(page, control(page, `${place}:a:sharing`), "the next question's box");
+    await answer("sharing");
+    assertFocused(page, control(page, last), "a control of the same app");
+    assert.deepEqual(page.posted("/api/apps/trips/answer"), [
+      { question: "maps", answer: "Later" },
+      { question: "sharing", answer: "Later" },
+    ]);
+  });
+}
+
+test("picking an option on the app's page moves focus to the next answer box", async (t) => {
+  const page = await openAnswering(t, [makeQuestion("maps"), makeQuestion("sharing")]);
+  await enter(page, page.all("#epic .app-choice button[type=submit]")[0] as HTMLElement);
+  assertFocused(page, control(page, "page:a:sharing"), "Enter there can't send an answer");
+});
+
+for (const { to, selector } of [
+  { to: "the message box", selector: "#prompt" },
+  { to: "another app", selector: '#apps [aria-label="Open Costs"]' },
+]) {
+  test(`focus you moved to ${to} while an answer was sent stays there`, async (t) => {
+    const reply = Promise.withResolvers<undefined>();
+    const page = await openAnswering(t, [makeQuestion("maps")], () => reply.promise);
+    await enter(page, control(page, "rail:q:maps"));
+    page.get(selector).focus();
+    reply.resolve(undefined);
+    await page.settled();
+    assert.equal(page.all('[data-focus="rail:q:maps"]').length, 0, "the answer went through");
+    assertFocused(page, page.get(selector), "it isn't taken from you");
+  });
+}
+
+for (const { how, advice } of [
+  { how: "accepted", advice: undefined },
+  { how: "typed", advice: null },
+]) {
+  test(`when an answer you ${how} can't be sent, focus goes back to its button`, async (t) => {
+    const reply = Promise.withResolvers<unknown>();
+    const question = makeQuestion("maps", advice === null ? { advice } : {});
+    const page = await openAnswering(t, [question], () => reply.promise);
+    const button = page.get("#apps .app-question button:not([data-focus*=options])");
+    if (advice === null) type(page, control(page, "rail:a:maps") as HTMLTextAreaElement, "Later");
+    await enter(page, button);
+    // Browsers take focus off a button that's turned off. happy-dom leaves it there.
+    button.blur();
+    reply.resolve(refuse("Restarting"));
+    await page.settled();
+    assert.match(page.get("#epic").textContent, /Restarting/);
+    assertFocused(page, button, "you can try again");
+  });
+}
 
 test("the Apps panel says when saved apps were left out, with apps listed or none", async (t) => {
   let damage: AppsView["damage"] = { lost: 1, unkept: true, kept: null };
