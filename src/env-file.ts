@@ -22,9 +22,30 @@ const lineFor = (name: string) => new RegExp(`^\\s*(?:export\\s+)?${name}\\s*=`)
 const placeholderFor = (name: string) => new RegExp(`^\\s*#\\s*${name}\\s*=`);
 
 /**
+ * Throws when an edit would do more than set `name`. Lines are edited one by one, but a quoted
+ * value can span lines, so a line that looks like a variable may be part of another one's value.
+ * The reason names nothing from the file: what parses as a name can be a piece of a secret.
+ */
+function checkOnlySets(before: string, after: string, name: string, value: string): void {
+  // The variable's own line can parse under a longer name, such as after a byte order mark.
+  const own = (key: string) =>
+    lineFor(name).test(`${key}=`) || placeholderFor(name).test(`${key}=`);
+  const old = new Map(Object.entries(parseEnv(before)));
+  const next = new Map(Object.entries(parseEnv(after)));
+  const others = [...old.keys(), ...next.keys()].filter((key) => !own(key));
+  if (next.get(name) === value && others.every((key) => old.get(key) === next.get(key))) return;
+  throw new Error(
+    `${name} wasn't saved, because the edit would change another value in .env or be lost in it. ` +
+      "Look there for a missing closing quote, a value that spans lines, or an empty value with " +
+      "a space after its =. Fix it by hand, then save again.",
+  );
+}
+
+/**
  * Sets one variable in .env text, keeping every other line and comment. The first line for the
  * name is replaced (or its commented placeholder filled in) and later duplicates are dropped, so
- * the file says one thing. A new name goes at the end.
+ * the file says one thing. A new name goes at the end. Throws when that would change another
+ * variable.
  */
 export function setEnvLine(source: string, name: string, value: string): string {
   if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) throw new Error(`Invalid variable name: ${name}`);
@@ -47,7 +68,9 @@ export function setEnvLine(source: string, name: string, value: string): string 
       if (set.test(lines[later] as string)) lines.splice(later, 1);
     }
   }
-  return lines.join(eol) + (endsWithNewline ? eol : "");
+  const next = lines.join(eol) + (endsWithNewline ? eol : "");
+  checkOnlySets(source, next, name, value);
+  return next;
 }
 
 const trimmed = (value: string | undefined) => value?.trim() ?? "";
@@ -140,7 +163,8 @@ export class EnvFile {
 
   /**
    * Saves a value, or clears it when empty. Leading and trailing spaces are dropped. Throws, with
-   * nothing changed, when the file is there but can't be read.
+   * nothing changed, when the file is there but can't be read, or when saving would change another
+   * variable in it.
    */
   set(name: string, rawValue: string): void {
     const value = rawValue.trim();

@@ -75,6 +75,79 @@ test("a value that would add another line is refused", () => {
   assert.throws(() => formatEnvValue("a'b`c"), /quote/);
 });
 
+test("a save that would edit a line inside a multi-line value is refused", () => {
+  for (const source of [
+    'NOTE="first\nKEY=inside\nlast"\nKEY=old\n',
+    'NOTE="first\nKEY=inside\nlast"\n',
+    "NOTE='first\r\n# KEY=inside\r\nlast'\r\n",
+    // NOTE reads the same after the edit, but the key would be lost inside its first value.
+    'NOTE="first\nKEY=inside\nlast"\nNOTE=x\n',
+    // The rest of the key's own old value would turn into variables.
+    'KEY="first\nOTHER=inside\nlast"\n',
+  ]) {
+    assert.throws(() => setEnvLine(source, "KEY", "new"), /KEY wasn't saved/, source);
+  }
+});
+
+test("a multi-line value elsewhere in the file is kept", () => {
+  const note = 'NOTE="first\nOTHER=inside\nlast"\n';
+  assert.equal(setEnvLine(`${note}KEY=old\n`, "KEY", "it's new"), `${note}KEY=\`it's new\`\n`);
+  assert.equal(setEnvLine(note, "KEY", "new"), `${note}KEY=new\n`);
+});
+
+test("a save that would close an earlier missing quote is refused, and one that wouldn't is made", () => {
+  const source = "A='open\nB=2\nKEY=old\n";
+  assert.throws(() => setEnvLine(source, "KEY", "two words"), /missing closing quote/);
+  assert.equal(setEnvLine(source, "KEY", "plain"), "A='open\nB=2\nKEY=plain\n");
+  // The missing quote is on the key's own line, so replacing the line mends the file.
+  assert.equal(setEnvLine("KEY='open\nB=2\n", "KEY", "two words"), "KEY='two words'\nB=2\n");
+});
+
+test("an empty value with a space after it, which Node reads on into the next line, is refused", (t) => {
+  if (parseEnv("A= \nB=2\n").B === "2") return t.skip("this Node reads it as empty");
+  assert.throws(() => setEnvLine("A= \nKEY=old\n", "KEY", "new"), /space after its =/);
+  assert.throws(() => setEnvLine("KEY= \nB=2\n", "KEY", "new"), /space after its =/);
+  assert.equal(setEnvLine("KEY= # mine\nB=2\n", "KEY", "new"), "KEY=new\nB=2\n");
+});
+
+test("a refused save says nothing from the file and leaves it and the environment alone", () => {
+  const folder = tempFolder();
+  const file = path.join(folder, ".env");
+  // Once the opening line goes, a line of the old secret would parse as a variable's name.
+  const source = 'KEY="-----BEGIN\nc2VjcmV0==\n-----END"\nOTHER=hidden\n';
+  writeFileSync(file, source);
+  const env: Record<string, string | undefined> = { KEY: "old", OTHER: "hidden" };
+  const envFile = new EnvFile(file, env);
+  for (const value of ["sk-new", ""]) {
+    assert.throws(
+      () => envFile.set("KEY", value),
+      (error: Error) => {
+        assert.match(error.message, /^KEY wasn't saved/);
+        assert.doesNotMatch(error.message, /c2Vj|BEGIN|OTHER|hidden|sk-new/);
+        return true;
+      },
+    );
+  }
+  assert.equal(readFileSync(file, "utf8"), source);
+  assert.deepEqual(env, { KEY: "old", OTHER: "hidden" });
+  assert.deepEqual(readdirSync(folder), [".env"]);
+});
+
+test("ordinary files save, whatever other lines they hold", () => {
+  const others = "A=don't\nB= spaced \nC='x y' # note\nnot a variable\nD=\nD=2\n";
+  for (const [line, saved] of [
+    ["KEY=old", "KEY=new"],
+    ["  KEY = old", "KEY=new"],
+    ["export\tKEY=old", "KEY=new"],
+    ["# KEY=", "KEY=new"],
+  ] as const) {
+    assert.equal(setEnvLine(`${line}\n${others}`, "KEY", "new"), `${saved}\n${others}`, line);
+    assert.equal(setEnvLine(`${others}${line}\n`, "KEY", "new"), `${others}${saved}\n`, line);
+  }
+  // The line a byte order mark is stuck to is still the key's own.
+  assert.equal(setEnvLine(`\uFEFFKEY=old\n${others}`, "KEY", "new"), `KEY=new\n${others}`);
+});
+
 test("EnvFile writes the file, applies the value to the environment and reports where it came from", () => {
   const folder = tempFolder();
   const file = path.join(folder, ".env");
