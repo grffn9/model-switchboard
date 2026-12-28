@@ -2432,6 +2432,8 @@ function selectPrompt(prompt) {
     args.append(label);
   }
   renderPromptList();
+  // The list was redrawn, so focus goes to what's next: the first field, or Insert.
+  $("prompt-form").querySelector("input, button").focus();
 }
 
 async function openPrompts() {

@@ -340,6 +340,25 @@ async function insertReview(page: Dashboard) {
   await page.settled();
 }
 
+test("picking a library prompt moves focus to its first field, or Insert when it has none", async (t) => {
+  const paths = { name: "paths", description: "", required: false };
+  const prompts = [
+    { ...REVIEW, arguments: [...REVIEW.arguments, paths] },
+    { ...REVIEW, name: "plan", arguments: [] },
+  ];
+  const page = await openToSend(t, { routes: { "GET /api/mcp/prompts": () => ({ prompts }) } });
+  await openDialog(page, "#open-prompts");
+  const pick = (name: string) => {
+    const button = dialogButton(page, "#prompt-dialog", name);
+    button.focus();
+    button.click();
+  };
+  pick("review");
+  assertFocused(page, page.get('#prompt-args input[name="focus"]'), "you can fill it in");
+  pick("plan");
+  assertFocused(page, dialogButton(page, "#prompt-dialog", "Insert"), "there's nothing to fill in");
+});
+
 test("an inserted library prompt lands in the composer, and is sent with its name", async (t) => {
   const page = await openToSend(t);
   await insertReview(page);
