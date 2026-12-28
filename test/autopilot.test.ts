@@ -30,6 +30,7 @@ import {
   goalHash,
   goalOf,
   goalQuestion,
+  headingLevels,
   lockedTestReport,
   LABELS,
   lockedChanges,
@@ -246,7 +247,12 @@ function fakeGitHub(options: GitHubOptions = {}) {
       if (first === "label" && second === "list") return "[]";
       if (first === "label") return "";
       if (first === "issue" && second === "list") {
-        return JSON.stringify(issues.filter((issue) => labels.get(issue.number)?.has(READY)));
+        // As gh does: newest first unless the search sorts them, and no more than the limit.
+        const oldestFirst = args[args.indexOf("--search") + 1] === "sort:created-asc";
+        const ready = issues
+          .filter((issue) => labels.get(issue.number)?.has(READY))
+          .sort((a, b) => (oldestFirst ? a.number - b.number : b.number - a.number));
+        return JSON.stringify(ready.slice(0, Number(args[args.indexOf("--limit") + 1])));
       }
       if (first === "api" && second === "user") return "me\n";
       // The path asked for, after any flags, and without its query.
@@ -2014,6 +2020,22 @@ test("a build stopped with no pull request carries on from its branch when label
   const [, add] = github.ran(/^git worktree add/);
   assert.equal(add?.args.includes("-b"), false);
   assert.equal(add?.args[3], branch);
+});
+
+test("with more issues ready than one list holds, the oldest is built first", async () => {
+  const issues = Array.from({ length: 60 }, (_, index) => ({
+    number: index + 1,
+    title: "Add dark mode",
+    body: `## Goal\n\n${GOAL}\n`,
+    url: `https://x/${index + 1}`,
+  }));
+  const { github, run } = setup({ github: { issues }, config: { maxPerDay: 1 } });
+  const build = await run();
+  assert.equal(build.issue, 1);
+  // The order is added to the filters, which still ask only for open issues labelled ready.
+  const [list] = github.ran(/^gh issue list/);
+  assert.equal(list?.args[list.args.indexOf("--label") + 1], READY);
+  assert.equal(list?.args[list.args.indexOf("--state") + 1], "open");
 });
 
 test("an issue that lost its ready label since the list was read isn't started", async () => {
@@ -4304,6 +4326,45 @@ test("a long goal full of marks is read quickly", () => {
   const started = performance.now();
   for (const goal of goals) assert.equal(goalOf(`## Goal\n${goal}`), goal.trim());
   assert.equal(goalOf(`## Goal\nShip it. ${"<!-- a".repeat(long)}`), "Ship it.");
+  assert.ok(performance.now() - started < 2_000);
+});
+
+test("a heading's level and title leave out its closing marks and outer spaces", () => {
+  const reads = (line: string, level: number, title: string) =>
+    assert.deepEqual(headingLevels([line]), [{ level, title }], JSON.stringify(line));
+  reads("# Goal", 1, "Goal");
+  reads("   ###### \t Done  when \t ", 6, "Done  when");
+  reads("## Goal ##", 2, "Goal");
+  reads("## Goal ######## \t", 2, "Goal");
+  reads("## Goal##", 2, "Goal");
+  reads("## C# and F# notes", 2, "C# and F# notes");
+  reads("## Goal ## ##", 2, "Goal ##");
+  reads("## ", 2, "");
+  reads("## ##", 2, "");
+  reads("## Goal\r", 2, "Goal");
+  // Not headings: no space after the marks, too many marks, too far in, or a line break inside.
+  for (const line of ["##", "##Goal", "####### Goal", "    # Goal", "Goal #", "# a\rb"]) {
+    reads(line, 0, "");
+  }
+});
+
+test("a heading with a long run of spaces or marks is read quickly", () => {
+  const long = 10_000;
+  const titles = [
+    `a${" ".repeat(long)}b`,
+    `a${"\t ".repeat(long)}b`,
+    `a${"#".repeat(long)}b`,
+    `a${" #".repeat(long)} b`,
+    `a${" ".repeat(long)}#${" ".repeat(long)}b`,
+  ];
+  // Each takes well under a millisecond. The limit is for a busy machine: reading a heading in
+  // time that grows with the cube of its spaces takes minutes.
+  const started = performance.now();
+  for (const title of titles) {
+    const line = `##${" ".repeat(long)}${title}${" ".repeat(long)}##${" ".repeat(long)}`;
+    assert.deepEqual(headingLevels([line]), [{ level: 2, title }]);
+  }
+  assert.equal(goalOf(`## Goal${" ".repeat(long)}##\nShip it.`), "Ship it.");
   assert.ok(performance.now() - started < 2_000);
 });
 

@@ -128,19 +128,30 @@ export function createEpics({
         ?.focus({ preventScroll: !focus });
   }
 
-  /** A button that calls the server and shows what comes back. `place` is "rail" or "page". */
-  function action(place, text, label, key, call, className = "quiet mini") {
+  /** Whether focus is on no control, as when the one that had it was turned off or taken away. */
+  const focusLost = () => [null, document.body].includes(document.activeElement);
+
+  /**
+   * A button that calls the server and shows what comes back. `place` is "rail" or "page".
+   * `refocus` moves focus on when the button goes with what it did.
+   */
+  function action(place, text, label, key, call, refocus = () => {}) {
     const focus = `${place}:${key}`;
-    const node = button(text, className, async () => {
+    const node = button(text, "quiet mini", async () => {
       // Disabling a button moves focus off it, so the redraw is told where focus was.
       node.disabled = true;
       clearError();
       try {
-        render(await call(), focus);
+        const next = await call();
+        // If you've moved to another control meanwhile, focus stays there.
+        const stay = focusLost() || document.activeElement === node;
+        render(next, stay ? focus : null);
+        refocus();
       } catch (error) {
         showError(error);
       } finally {
         node.disabled = false;
+        if (focusLost()) node.focus();
       }
     });
     node.dataset.focus = focus;
@@ -148,18 +159,40 @@ export function createEpics({
     return node;
   }
 
-  /** Sends a form's answer, with its button off while it goes. `text` reads the answer. */
-  function onAnswer(form, send, text, answer) {
+  /**
+   * After an answer took its question away, and focus with it, moves focus to a control near it: the
+   * next question's, or the one that opens or closes the app. Never to one that sends an answer, so
+   * a second press of Enter can't give one you haven't read. If you've moved on, focus stays there.
+   */
+  function focusNear(place, app, question) {
+    if (!focusLost()) return;
+    const controls = [...$(place === "rail" ? "apps" : "epic").querySelectorAll("[data-focus]")];
+    const asked = openQuestions(app);
+    const index = asked.indexOf(question);
+    const near = [...asked.slice(index + 1), ...asked.slice(0, index).toReversed()];
+    const keys = near.flatMap(({ id }) => [`${place}:options:${id}`, `${place}:a:${id}`]);
+    keys.push(`rail:open:${app.id}`, `page:close:${app.id}`);
+    const found = keys.map((key) => controls.find((node) => node.dataset.focus === key));
+    found.find(Boolean)?.focus();
+  }
+
+  /**
+   * Sends a form's answer, with its button off while it goes. `text` reads the answer, and
+   * `refocus` moves focus on once the form has gone.
+   */
+  function onAnswer(form, send, text, answer, refocus) {
     form.addEventListener("submit", async (event) => {
       event.preventDefault();
       send.disabled = true;
       clearError();
       try {
         render(await answer(text()));
+        refocus();
       } catch (error) {
         showError(error);
       } finally {
         send.disabled = false;
+        if (focusLost()) send.focus();
       }
     });
   }
@@ -187,7 +220,7 @@ export function createEpics({
    * answer, to accept in one press or open on the page; the page shows every option, with the
    * recommended one picked, a box to add to it or answer your own way, and the question as asked.
    */
-  function choiceItem(place, app, question, item, answer) {
+  function choiceItem(place, app, question, item, answer, refocus) {
     const { advice } = question;
     const recommended = advice.options[advice.recommended];
     if (place === "rail") {
@@ -197,8 +230,13 @@ export function createEpics({
       const actions = el("div", "account-actions");
       const take = `Accept the recommended answer, ${recommended.label}: ${advice.decision}`;
       actions.append(
-        action(place, "Accept", take, `q:${question.id}`, () =>
-          answer(adviceAnswer(advice, advice.recommended, "")),
+        action(
+          place,
+          "Accept",
+          take,
+          `q:${question.id}`,
+          () => answer(adviceAnswer(advice, advice.recommended, "")),
+          refocus,
         ),
       );
       const see = button("See options", "quiet mini", () => open(app.id));
@@ -270,6 +308,7 @@ export function createEpics({
         );
       },
       answer,
+      refocus,
     );
     item.append(form);
     return item;
@@ -280,12 +319,14 @@ export function createEpics({
     const control = answerControl(question.kind);
     const answer = (text) =>
       api(`/api/apps/${app.id}/answer`, { question: question.id, answer: text });
+    const refocus = () => focusNear(place, app, question);
     const state = adviceState(question);
-    if (state === "ready") return choiceItem(place, app, question, item, answer);
+    if (state === "ready") return choiceItem(place, app, question, item, answer, refocus);
     item.append(el("p", "", question.text));
     if (!control.text) {
       const label = `${control.label}: ${question.text}`;
-      item.append(action(place, control.label, label, `q:${question.id}`, () => answer("")));
+      const key = `q:${question.id}`;
+      item.append(action(place, control.label, label, key, () => answer(""), refocus));
       return item;
     }
     if (state === "waiting") {
@@ -304,7 +345,7 @@ export function createEpics({
     const send = el("button", "quiet mini", control.label);
     send.type = "submit";
     form.append(box, send);
-    onAnswer(form, send, () => box.value, answer);
+    onAnswer(form, send, () => box.value, answer, refocus);
     item.append(form);
     return item;
   }
@@ -924,7 +965,9 @@ export function createEpics({
   function appPage(app) {
     const title = heading(app.name);
     const head = el("div", "epic-head");
-    head.append(title, button("Close", "quiet", close));
+    const shut = button("Close", "quiet", close);
+    shut.dataset.focus = `page:close:${app.id}`;
+    head.append(title, shut);
     const status = statusLine("epic-status");
     const body = el("div");
     const charter = charterSection();

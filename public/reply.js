@@ -30,6 +30,36 @@ export function addToReply(reply, event) {
   return reply;
 }
 
+/** How long a draw waits when no frame comes, as in a hidden tab. */
+const NO_FRAME_MS = 250;
+
+/**
+ * Draws at most once a frame, however often it's asked to, as drawing a long reply again for every
+ * piece of it can freeze the page. A hidden tab gets no frames, so there a timer draws instead.
+ * `flush` draws at once if a draw is waiting, for when what comes next has to follow it.
+ * @param {() => void} draw
+ */
+export function oncePerFrame(draw) {
+  let waiting = false;
+  let frame = 0;
+  /** @type {ReturnType<typeof setTimeout> | undefined} */
+  let timer;
+  const flush = () => {
+    if (!waiting) return;
+    waiting = false;
+    cancelAnimationFrame(frame);
+    clearTimeout(timer);
+    draw();
+  };
+  const ask = () => {
+    if (waiting) return;
+    waiting = true;
+    frame = requestAnimationFrame(flush);
+    timer = setTimeout(flush, NO_FRAME_MS);
+  };
+  return { ask, flush };
+}
+
 /** Effort levels as a reply's line names them. */
 export const EFFORT_LABELS = {
   none: "None",

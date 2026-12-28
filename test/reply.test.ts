@@ -1,6 +1,12 @@
 import assert from "node:assert/strict";
-import { test } from "node:test";
-import { addToReply, callEffortText, emptyReply, replyMeta } from "../public/reply.js";
+import { mock, test, type TestContext } from "node:test";
+import {
+  addToReply,
+  callEffortText,
+  emptyReply,
+  oncePerFrame,
+  replyMeta,
+} from "../public/reply.js";
 import { SessionStore } from "../src/sessions.ts";
 import { Engine } from "../src/engine.ts";
 import type { RunEvent } from "../src/types.ts";
@@ -108,4 +114,69 @@ test("a recent call's effort reads as its level, or says plainly why there is no
     text: "Unknown",
     title: "Not recorded: made before efforts were kept",
   });
+});
+
+/** Something drawn once a frame, on frames that come only when the test shows one. */
+function openFrames(t: TestContext) {
+  const waiting = new Map<number, () => void>();
+  let last = 0;
+  Object.assign(globalThis, {
+    requestAnimationFrame: (draw: () => void) => {
+      waiting.set(++last, draw);
+      return last;
+    },
+    cancelAnimationFrame: (id: number) => waiting.delete(id),
+  });
+  mock.timers.enable({ apis: ["setTimeout"] });
+  t.after(() => {
+    mock.timers.reset();
+    Reflect.deleteProperty(globalThis, "requestAnimationFrame");
+    Reflect.deleteProperty(globalThis, "cancelAnimationFrame");
+  });
+  const draw = mock.fn();
+  const showFrame = () => {
+    const draws = [...waiting.values()];
+    waiting.clear();
+    for (const run of draws) run();
+  };
+  return { ...oncePerFrame(draw), waiting, showFrame, draws: () => draw.mock.callCount() };
+}
+
+test("a reply is drawn once a frame, however many pieces came since the last one", (t) => {
+  const { ask, showFrame, draws } = openFrames(t);
+  for (let i = 0; i < 100; i++) ask();
+  assert.equal(draws(), 0);
+  showFrame();
+  assert.equal(draws(), 1);
+  // Nothing new came, and the timer behind that frame is off.
+  showFrame();
+  mock.timers.tick(10_000);
+  assert.equal(draws(), 1);
+  ask();
+  showFrame();
+  assert.equal(draws(), 2);
+});
+
+test("a tab that gets no frames still draws, and doesn't pile up frames to draw later", (t) => {
+  const { ask, waiting, draws } = openFrames(t);
+  for (let i = 1; i <= 3; i++) {
+    ask();
+    ask();
+    mock.timers.tick(10_000);
+    assert.equal(draws(), i);
+  }
+  assert.equal(waiting.size, 0);
+});
+
+test("a waiting draw can be done at once, and then isn't done again", (t) => {
+  const { ask, flush, showFrame, draws } = openFrames(t);
+  flush();
+  assert.equal(draws(), 0);
+  ask();
+  flush();
+  assert.equal(draws(), 1);
+  flush();
+  showFrame();
+  mock.timers.tick(10_000);
+  assert.equal(draws(), 1);
 });

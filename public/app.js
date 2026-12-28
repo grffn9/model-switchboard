@@ -43,7 +43,14 @@ import {
   SIZE_NOTE,
   thumbnailSource,
 } from "./paste.js";
-import { EFFORT_LABELS, addToReply, callEffortText, emptyReply, replyMeta } from "./reply.js";
+import {
+  EFFORT_LABELS,
+  addToReply,
+  callEffortText,
+  emptyReply,
+  oncePerFrame,
+  replyMeta,
+} from "./reply.js";
 import { tokensBlock } from "./tokens.js";
 import { createTabs } from "./tabs.js";
 import { createSetup, isPickable, modelOptionsKey, serverState } from "./setup.js";
@@ -1465,15 +1472,20 @@ function foldReplaced(node, message) {
 /**
  * A reply drawn from a run's events as they arrive. While a model works, the status line counts
  * up how long it has been working; an agent's steps appear as it takes them. Call stop() when
- * the run ends or the page stops following it.
+ * the run ends or the page stops following it: it draws any text still waiting for a frame.
  */
 function liveReply(userNode) {
   const reply = drawFollowing(() => addMessage("assistant", "", "Routing…"));
   let content = emptyReply();
   let timer = null;
+  const drawing = oncePerFrame(() => {
+    // Once another session or a redraw has taken its place, there's nothing to draw or follow.
+    if (reply.wrapper.isConnected) drawFollowing(() => drawReply(reply.body, content));
+  });
   const stop = () => {
     clearInterval(timer);
     timer = null;
+    drawing.flush();
   };
   const wait = (label, startedAt) => {
     stop();
@@ -1516,7 +1528,7 @@ function liveReply(userNode) {
       case "text":
       case "image":
         content = addToReply(content, event);
-        drawFollowing(() => drawReply(reply.body, content));
+        drawing.ask();
         break;
       case "done":
         stop();
@@ -2420,6 +2432,8 @@ function selectPrompt(prompt) {
     args.append(label);
   }
   renderPromptList();
+  // The list was redrawn, so focus goes to what's next: the first field, or Insert.
+  $("prompt-form").querySelector("input, button").focus();
 }
 
 async function openPrompts() {

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn as nodeSpawn } from "node:child_process";
+import { getEventListeners } from "node:events";
 import {
   existsSync,
   mkdirSync,
@@ -224,6 +225,123 @@ test("a run keeps going with no one following, and can be followed from any poin
   );
   assert.deepEqual(await collect(store.follow(session.id, 0)), []);
   assert.equal(store.get(session.id).messages[1]?.content, "first second");
+});
+
+/** A session whose model writes one piece of text for each call of `write`, until `end`. */
+async function writing() {
+  let next = Promise.withResolvers<string | null>();
+  const { store } = setup({
+    api: async function* () {
+      for (;;) {
+        const text = await next.promise;
+        if (text === null) return;
+        next = Promise.withResolvers<string | null>();
+        yield { type: "text", text };
+      }
+    },
+  });
+  const { id } = store.create(null);
+  store.send(id, { text: "go" });
+  const settle = () => new Promise((resolve) => setImmediate(resolve));
+  await settle();
+  const write = (text: string) => next.resolve(text);
+  const end = async () => {
+    next.resolve(null);
+    await store.idle();
+  };
+  return { store, id, settle, write, end };
+}
+
+/** What the promise resolves to, or "waiting" if it hasn't by the end of this turn. */
+function soon<T>(promise: Promise<T>): Promise<T | "waiting"> {
+  return Promise.race([
+    promise,
+    new Promise<"waiting">((resolve) => setImmediate(() => resolve("waiting"))),
+  ]);
+}
+
+const abortListeners = (signal: AbortSignal) => getEventListeners(signal, "abort").length;
+
+test("a page following a run keeps one abort listener, gone once the run ends", async () => {
+  const { store, id, settle, write, end } = await writing();
+  const { signal } = new AbortController();
+  const seen = collect(store.follow(id, 0, signal));
+  const counts = new Set<number>();
+  for (let i = 0; i < 50; i++) {
+    await settle();
+    counts.add(abortListeners(signal));
+    write(`${i} `);
+  }
+  await settle();
+  await end();
+  const texts = (await seen).flatMap((event) => (event.type === "text" ? [event.text] : []));
+  assert.deepEqual(
+    texts,
+    Array.from({ length: 50 }, (_, i) => `${i} `),
+  );
+  assert.deepEqual([...counts], [1]);
+  assert.equal(abortListeners(signal), 0);
+});
+
+test("closing the page ends its wait at once and removes the listener", async () => {
+  const { store, id, end } = await writing();
+  const page = new AbortController();
+  const seen = collect(store.follow(id, 0, page.signal));
+  assert.equal(await soon(seen), "waiting");
+  assert.equal(abortListeners(page.signal), 1);
+  page.abort();
+  assert.notEqual(await soon(seen), "waiting");
+  assert.equal(abortListeners(page.signal), 0);
+  assert.equal(store.get(id).status, "running");
+  await end();
+});
+
+test("a page that closes while it handles an event gets no more, and doesn't wait", async () => {
+  const { store, id, end } = await writing();
+  const page = new AbortController();
+  const events = store.follow(id, 0, page.signal);
+  assert.equal((await events.next()).done, false);
+  page.abort();
+  assert.deepEqual(await soon(events.next()), { done: true, value: undefined });
+  assert.equal(abortListeners(page.signal), 0);
+  await end();
+});
+
+test("a page already closed when it starts to follow gets nothing", async () => {
+  const { store, id, end } = await writing();
+  const signal = AbortSignal.abort();
+  assert.deepEqual(await collect(store.follow(id, 0, signal)), []);
+  assert.equal(abortListeners(signal), 0);
+  await end();
+});
+
+test("a follower that leaves early removes its abort listener", async () => {
+  const { store, id, end } = await writing();
+  const { signal } = new AbortController();
+  for await (const event of store.follow(id, 0, signal)) {
+    assert.equal(event.type, "decision");
+    assert.equal(abortListeners(signal), 1);
+    break;
+  }
+  assert.equal(abortListeners(signal), 0);
+  await end();
+});
+
+test("an event that arrives just before a follower waits isn't missed", async () => {
+  const { store, id, settle, write, end } = await writing();
+  const events = store.follow(id, 0, new AbortController().signal);
+  await events.next();
+  await events.next();
+  // The follower has read every event so far, and isn't waiting yet when the next one comes.
+  write("soon");
+  await settle();
+  assert.deepEqual((await events.next()).value, { type: "text", text: "soon" });
+  // Here it starts to wait in the same turn as the next one is written.
+  const next = events.next();
+  write("now");
+  assert.deepEqual((await next).value, { type: "text", text: "now" });
+  await events.return(undefined);
+  await end();
 });
 
 test("stop ends a running session", async () => {

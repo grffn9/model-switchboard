@@ -22,6 +22,8 @@ export default tseslint.config(
         clearInterval: "readonly",
         setTimeout: "readonly",
         clearTimeout: "readonly",
+        requestAnimationFrame: "readonly",
+        cancelAnimationFrame: "readonly",
         localStorage: "readonly",
         history: "readonly",
         location: "readonly",

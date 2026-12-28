@@ -297,6 +297,135 @@ test("the routing decision shows as it is made, and the reply as it streams", as
   assert.equal(page.get("#send").textContent, "Send");
 });
 
+/** Holds the page's frames until the test shows one, as a tab in the background does. */
+function holdFrames() {
+  const waiting = new Map<number, () => void>();
+  let last = 0;
+  // openDashboard puts back what was there when the test ends.
+  Object.assign(globalThis, {
+    requestAnimationFrame: (draw: () => void) => {
+      waiting.set(++last, draw);
+      return last;
+    },
+    cancelAnimationFrame: (id: number) => waiting.delete(id),
+  });
+  return () => {
+    const draws = [...waiting.values()];
+    waiting.clear();
+    for (const draw of draws) draw();
+  };
+}
+
+/** A page on session s1, whose reply is still arriving, with its frames held. */
+async function openMidReply(t: TestContext) {
+  const run = new RunStream();
+  const session = makeSession({ messages: [question], status: "running" });
+  const other = makeSession({ id: "s2", title: "Name a boat", messages: [question, answer] });
+  const page = await openDashboard(t, {
+    status,
+    sessions: [session, other],
+    hash: "s1",
+    routes: { "GET /api/sessions/s1/events": run.route },
+  });
+  const showFrame = holdFrames();
+  const reply = page.get("#thread .message.assistant");
+  const body = page.get(".body", reply);
+  const draw = mock.method(body, "replaceChildren");
+  const say = async (...pieces: string[]) => {
+    for (const text of pieces) run.send({ type: "text", text });
+    await page.settled();
+  };
+  return { page, run, session, reply, body, showFrame, say, draws: () => draw.mock.callCount() };
+}
+
+const stats = { usd: 0, latencyMs: 1_500, inputTokens: 9, outputTokens: 42, estimated: false };
+
+test("the past pieces of a reply still arriving are drawn in one go", async (t) => {
+  const { body, showFrame, say, draws } = await openMidReply(t);
+  await say(...Array.from({ length: 500 }, (_, i) => `word${i} `), "**end**");
+  assert.equal(draws(), 0);
+  showFrame();
+  assert.equal(draws(), 1);
+  assert.match(body.textContent ?? "", /^word0 word1 .* word499 end$/);
+
+  await say(" more");
+  showFrame();
+  assert.equal(draws(), 2);
+  assert.match(body.textContent ?? "", /end more$/);
+});
+
+test("a reply still appears in a hidden tab, which gets no frames", async (t) => {
+  const { body, say } = await openMidReply(t);
+  await say("Use ", "`sort()`.");
+  mock.timers.tick(1_000);
+  assert.equal(body.textContent, "Use sort().");
+});
+
+test("a reply's last text is drawn before the reply is marked done", async (t) => {
+  const { page, run, reply, body, showFrame, say, draws } = await openMidReply(t);
+  await say("Use ", "`sort()`.");
+  run.send({ type: "done", backend: "opus", label: "Opus", ...stats });
+  await page.settled();
+  assert.equal(body.textContent, "Use sort().");
+  assert.equal(page.get(".foot", reply).textContent, "1.5s, 42 tokens out");
+  showFrame();
+  assert.equal(draws(), 1);
+});
+
+test("a reply that fails keeps its last text above the reason", async (t) => {
+  const { page, run, reply, body, showFrame, say } = await openMidReply(t);
+  await say("Use ");
+  run.send({ type: "error", message: "Out of quota", kind: "rate_limit" });
+  await page.settled();
+  showFrame();
+  mock.timers.tick(1_000);
+  assert.equal(page.get(".meta", reply).textContent, "Not completed");
+  const parts = Array.from(body.children, (part) => part.textContent);
+  assert.deepEqual(parts, ["Use", "Out of quota"]);
+});
+
+test("a reply that restarts on another model drops the first one's text for good", async (t) => {
+  const { page, run, body, showFrame, say } = await openMidReply(t);
+  await say("Use ");
+  run.send({ type: "fallback", from: "Opus", reason: "Out of quota", restart: true });
+  await page.settled();
+  assert.equal(body.textContent, "");
+  showFrame();
+  mock.timers.tick(1_000);
+  assert.equal(body.textContent, "");
+  await say("Call ", "`sorted()`.");
+  showFrame();
+  assert.equal(body.textContent, "Call sorted().");
+});
+
+test("a reply cut off when the connection drops keeps the text that arrived", async (t) => {
+  const { page, run, body, say } = await openMidReply(t);
+  await say("Use ", "`sort()`.");
+  run.fail();
+  await page.settled();
+  assert.equal(body.textContent, "Use sort().");
+});
+
+test("text waiting to be drawn never reaches the session you open next", async (t) => {
+  const { page, reply, showFrame, say } = await openMidReply(t);
+  await say("Meant for the first session");
+  const rows = page.all("#session-list .session-title");
+  const row = rows.find((title) => title.textContent === "Name a boat");
+  assert.ok(row);
+  row.click();
+  await page.settled();
+  const thread = page.get("#thread");
+  const shown = thread.innerHTML;
+  assert.match(shown, /Use sort\(\)\./);
+  const scroll = mock.fn();
+  Object.defineProperty(thread, "scrollTop", { get: () => 0, set: scroll });
+  showFrame();
+  mock.timers.tick(1_000);
+  assert.equal(thread.innerHTML, shown);
+  assert.equal(scroll.mock.callCount(), 0);
+  assert.equal(reply.isConnected, false);
+});
+
 test("an all-backends-failed error shows each failure on its own line, live and reopened", async (t) => {
   const { page, run, session } = await openToSend(t);
   promptBox(page).value = "Sort a list";
