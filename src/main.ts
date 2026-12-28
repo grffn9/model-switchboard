@@ -25,6 +25,7 @@ import {
   USER_ROOT,
   usageDbPath,
 } from "./config.ts";
+import { GapReader } from "./costs.ts";
 import { holdDataFolder } from "./data-lock.ts";
 import { Engine } from "./engine.ts";
 import { EnvFile, restoreFirstVariable } from "./env-file.ts";
@@ -74,6 +75,7 @@ async function main(): Promise<void> {
   const usageDb = usageDbPath();
   const ledger = new UsageLedger(usageDb);
   importCallEfforts(usageDb);
+  const gapReader = new GapReader(usageDb);
   // What setup saved: whether it is done, your instructions and the MCP servers you added.
   const settings = new SettingsStore(
     path.resolve(USER_ROOT, process.env.SWITCHBOARD_SETTINGS || "data/settings.json"),
@@ -95,6 +97,7 @@ async function main(): Promise<void> {
   const engine = new Engine({
     config,
     ledger,
+    gapReader,
     adapters: appAdapters(),
     mcp,
     liveUsage,
@@ -254,6 +257,7 @@ async function main(): Promise<void> {
         ])
       : null;
     void Promise.allSettled([mcp.close(), ended]).then(() => {
+      gapReader.close();
       ledger.close();
       process.exit(0);
     });

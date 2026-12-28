@@ -1,8 +1,23 @@
+import { DatabaseSync } from "node:sqlite";
+import type { StatementSync } from "node:sqlite";
 import type { CallRecord, TokenUsage, UsageLedger } from "model-backends";
 import type { Account, FailureKind, RoutedBackend } from "./types.ts";
 
 /** Failures that stop a call already running, which the provider may still bill. */
 export const CUT_OFF: FailureKind[] = ["cancelled", "timeout"];
+
+/** Every status that costGap can find a gap for. */
+const GAP_STATUSES: string[] = ["partial", ...CUT_OFF];
+
+/** How long to wait for another process that is writing to the same file. */
+const BUSY_MS = 5_000;
+
+/** What a call's cost gap goes by. */
+export type GapCall = Pick<CallRecord, "ts" | "backend" | "status" | "estimated">;
+
+interface GapRow extends Omit<GapCall, "estimated"> {
+  estimated: number;
+}
 
 /** Calls whose cost the ledger can't give in full, out of those billed against a budget. */
 export interface CostGaps {
@@ -56,13 +71,45 @@ export function callCost(
 }
 
 /** What is missing from a billed call's recorded cost, or null when all of it is known. */
-export function costGap(call: CallRecord): keyof CostGaps | null {
+export function costGap(call: Pick<GapCall, "status" | "estimated">): keyof CostGaps | null {
   if (CUT_OFF.some((kind) => kind === call.status)) return "unknown";
   if (call.status !== "partial") return null;
   return call.estimated ? "unknown" : "partial";
 }
 
-/** Every call the ledger has recorded since a time, newest first. */
+/**
+ * Reads the calls that may lack a cost straight from the usage database, by its index on account
+ * and time. The ledger reads back only its latest calls, whoever made them, so finding one
+ * account's calls through it means reading every account's. Open it once the ledger has made or
+ * upgraded the file; it only reads.
+ */
+export class GapReader {
+  private readonly db: DatabaseSync;
+  private readonly query: StatementSync;
+
+  constructor(file: string) {
+    this.db = new DatabaseSync(file, { readOnly: true, timeout: BUSY_MS });
+    this.query = this.db.prepare(
+      `SELECT ts, backend, status, estimated FROM calls
+       WHERE account = ? AND ts >= ? AND status IN (${GAP_STATUSES.map(() => "?").join(", ")})`,
+    );
+  }
+
+  /** An account's calls since a time whose status can leave a gap. */
+  since(account: string, since: number): GapCall[] {
+    const rows = this.query.all(account, since, ...GAP_STATUSES) as unknown as GapRow[];
+    return rows.map((row) => ({ ...row, estimated: row.estimated === 1 }));
+  }
+
+  close(): void {
+    this.db.close();
+  }
+}
+
+/**
+ * Every call the ledger has recorded since a time, newest first. It reads them all, so it is only
+ * for a ledger with no file for a GapReader, such as one in memory.
+ */
 export function callsSince(ledger: UsageLedger, since: number): CallRecord[] {
   // The ledger reads back only its latest calls, so read further until they reach that time.
   for (let size = 500; ; size *= 4) {
