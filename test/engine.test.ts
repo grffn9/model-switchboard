@@ -1010,6 +1010,25 @@ test("a library prompt asked for in words is injected before routing", async () 
   assert.equal(calls[0]?.input.messages.at(-1)?.content, "Review this code\n\nCheck auth.ts");
 });
 
+test("Stop while a library prompt is read cancels the run, but a failed read is an error", async () => {
+  const stop = new AbortController();
+  const mcp = {
+    expand: async (text: string) => {
+      if (text.startsWith("/stopped")) stop.abort();
+      throw new Error("The server didn't answer");
+    },
+    status: () => [],
+  } as unknown as McpHub;
+  const { engine, calls } = setup(makeConfig(twoBackends()), { best: replies("done") }, mcp);
+  assert.deepEqual(await collect(engine, ask("/review")), [
+    { type: "error", message: "The server didn't answer" },
+  ]);
+  const events: RunEvent[] = [];
+  for await (const event of engine.run(ask("/stopped"), stop.signal)) events.push(event);
+  assert.deepEqual(events, [{ type: "error", message: "Cancelled", kind: "cancelled" }]);
+  assert.equal(calls.length, 0);
+});
+
 /** Backends plus a decision model that fails, so its calls show what it was sent. */
 function withJev() {
   const backends = [

@@ -1490,7 +1490,11 @@ export class Engine {
       if (prepared.injected) yield { type: "injected", text: prepared.lastText };
       decision = await this.decide(prepared, signal);
     } catch (error) {
-      yield { type: "error", message: error instanceof Error ? error.message : "Routing failed" };
+      if (signal.aborted) yield { type: "error", message: "Cancelled", kind: "cancelled" };
+      else {
+        const message = error instanceof Error ? error.message : "Routing failed";
+        yield { type: "error", message };
+      }
       return;
     }
     yield { type: "decision", decision };
