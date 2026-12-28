@@ -125,6 +125,48 @@ test("settings that are JSON but not an object count as damaged", (t) => {
   }
 });
 
+test("a settings file with a byte order mark is read as usual, and nothing is lost by a save", (t) => {
+  const logged = t.mock.method(console, "error", () => {});
+  const file = settingsFile();
+  const saved = { setupComplete: true, instructions: "Be brief.", mcpServers: [good] };
+  // An entry that can't be used is read from the text again when it's written back.
+  const text = JSON.stringify({ ...saved, mcpServers: [good, { name: "broken" }] });
+  handEdit(file, `\uFEFF${text}`);
+  const store = new SettingsStore(file);
+  assert.deepEqual(store.get(), saved);
+  store.update({ instructions: "Be kind." });
+  assert.deepEqual(others(file), [], "it doesn't count as damaged");
+  assert.deepEqual(JSON.parse(readFileSync(file, "utf8")), {
+    setupComplete: true,
+    instructions: "Be kind.",
+    mcpServers: [good, { name: "broken" }],
+  });
+  const output = logged.mock.calls.flatMap((call) => call.arguments).join(" ");
+  assert.doesNotMatch(output, /valid settings/);
+});
+
+test("a damaged settings file is logged when it's read, once, with nothing from it", (t) => {
+  const logged = t.mock.method(console, "error", () => {});
+  const file = settingsFile();
+  const store = new SettingsStore(file);
+  store.get();
+  assert.equal(logged.mock.callCount(), 0, "a missing file is a first run, not a problem");
+  handEdit(file, "made-up-token }");
+  store.get();
+  store.get();
+  assert.equal(logged.mock.callCount(), 1);
+  const line = String(logged.mock.calls[0]?.arguments[0]);
+  assert.ok(line.includes(file));
+  assert.match(line, /isn't valid settings/);
+  assert.doesNotMatch(line, /made-up-token/);
+
+  handEdit(file, "{}");
+  store.get();
+  handEdit(file, "[]");
+  store.get();
+  assert.equal(logged.mock.callCount(), 2, "one that comes back is logged again");
+});
+
 test("a settings file that can't be read opens setup, and saving is refused and leaves it alone", () => {
   const file = settingsFile();
   // A folder in its place can't be read as a file on any OS.

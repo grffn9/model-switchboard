@@ -87,7 +87,8 @@ export class SettingsStore {
   private read(): Read {
     let text: string;
     try {
-      text = readFileSync(this.file, "utf8");
+      // Without the byte order mark some Windows editors put first.
+      text = readFileSync(this.file, "utf8").replace(/^\uFEFF/, "");
     } catch (error) {
       const missing = (error as NodeJS.ErrnoException).code === "ENOENT";
       return missing ? { state: "missing" } : { state: "unreadable", error };
@@ -106,6 +107,12 @@ export class SettingsStore {
   get(): Settings {
     const read = this.read();
     if (read.state === "ok") this.logUnusable(read.raw.mcpServers ?? []);
+    // Never the parse error, which quotes the file and so could print a token.
+    else if (read.state === "damaged") {
+      this.logOnce(
+        `${this.file} isn't valid settings, so none of it is used and setup starts over. Fix it there, or save in setup, which keeps the original beside it.`,
+      );
+    }
     return this.settingsFrom(read);
   }
 
@@ -123,6 +130,11 @@ export class SettingsStore {
         message = `Some MCP servers in ${this.file} can't be used until they're fixed there: ${problems.join(", ")}`;
       }
     }
+    this.logOnce(message);
+  }
+
+  /** Logs a problem unless it was the last one logged. An empty message means there is none now. */
+  private logOnce(message: string): void {
     if (message && message !== this.logged) console.error(message);
     this.logged = message;
   }
