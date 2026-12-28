@@ -380,10 +380,8 @@ test("a reply that fails keeps its last text above the reason", async (t) => {
   showFrame();
   mock.timers.tick(1_000);
   assert.equal(page.get(".meta", reply).textContent, "Not completed");
-  assert.deepEqual(
-    Array.from(body.children, (part) => part.textContent),
-    ["Use", "Out of quota"],
-  );
+  const parts = Array.from(body.children, (part) => part.textContent);
+  assert.deepEqual(parts, ["Use", "Out of quota"]);
 });
 
 test("a reply that restarts on another model drops the first one's text for good", async (t) => {
@@ -411,7 +409,8 @@ test("a reply cut off when the connection drops keeps the text that arrived", as
 test("text waiting to be drawn never reaches the session you open next", async (t) => {
   const { page, reply, showFrame, say } = await openMidReply(t);
   await say("Meant for the first session");
-  const row = page.all("#session-list .session-title").find((el) => el.textContent === "Name a boat");
+  const rows = page.all("#session-list .session-title");
+  const row = rows.find((title) => title.textContent === "Name a boat");
   assert.ok(row);
   row.click();
   await page.settled();
