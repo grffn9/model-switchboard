@@ -101,11 +101,24 @@ export function baseName(file) {
 }
 
 /**
+ * Quotes a part that has spaces or quotes, or is empty, so the form's Arguments box reads it back
+ * as the same one argument. A backslash can't escape a quote there, so double quotes inside the
+ * part go in single quotes.
+ * @param {string} part
+ * @returns {string}
+ */
+function quote(part) {
+  if (part && !/[\s"']/.test(part)) return part;
+  if (!part.includes('"')) return `"${part}"`;
+  if (!part.includes("'")) return `'${part}'`;
+  return part.replace(/"+|[^"]+/g, (run) => (run.startsWith('"') ? `'${run}'` : `"${run}"`));
+}
+
+/**
  * @param {{ command: string, args: string[] }} server
  * @returns {string}
  */
 export function commandLine(server) {
-  const quote = (part) => (/\s/.test(part) ? `"${part}"` : part);
   return [server.command, ...server.args].map(quote).join(" ");
 }
 
