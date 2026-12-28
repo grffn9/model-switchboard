@@ -40,6 +40,38 @@ const VALUE_OPTIONS = new Set([
   "--namespace",
   "--config-env",
 ]);
+/**
+ * The options of a command that runs another one. Single letters are short options, which can be
+ * grouped (`-nu name`) or carry their value (`-uname`).
+ */
+type Wrapper = {
+  /** Options that take a value. */
+  values: Set<string>;
+  /** Of those, the ones that set the folder the command runs in. */
+  dir?: Set<string>;
+  /** Options that move the command to a folder the hook can't know. */
+  elsewhere?: Set<string>;
+  /** Options that mean no command is run, as in `command -v git`. */
+  noRun?: Set<string>;
+};
+const optionSet = (list: string) => new Set(list.split(" "));
+const WRAPPERS = new Map<string, Wrapper>([
+  ["env", { values: optionSet("u unset C chdir"), dir: optionSet("C chdir") }],
+  ["time", { values: optionSet("f format o output"), noRun: optionSet("V version help") }],
+  ["command", { values: new Set(), noRun: optionSet("v V") }],
+  [
+    "sudo",
+    {
+      values: optionSet(
+        "a c C close-from D chdir g group h host p prompt r role R chroot t type " +
+          "T command-timeout u user U other-user",
+      ),
+      dir: optionSet("D chdir"),
+      elsewhere: optionSet("i login R chroot"),
+      noRun: optionSet("e edit help K remove-timestamp l list v validate V version"),
+    },
+  ],
+]);
 
 function samePath(a: string, b: string): boolean {
   const norm = (p: string) => {
@@ -104,21 +136,33 @@ function commitDir(from: string | undefined, args: Word[], shell: Shell): string
   return undefined;
 }
 
-/** The command `env` with these arguments runs, and the folder it runs in. */
-function envCommand(from: string | undefined, args: Word[], shell: Shell) {
+/** The command a wrapper such as `env` or `sudo` runs, and its folder. No words if it runs none. */
+function wrappedCommand(
+  wrapper: Wrapper,
+  from: string | undefined,
+  args: Word[],
+  shell: Shell,
+): { dir: string | undefined; words: Word[] } {
   let dir = from;
+  let elsewhere = false;
   let i = 0;
-  for (; args[i]?.text.startsWith("-"); i++) {
-    const { text, dynamic } = args[i] as Word;
-    if (text === "-u" || text === "--unset") i++;
-    else if (text === "-C" || text === "--chdir") {
-      const value = args[++i];
-      dir = value && resolveDir(from, value, shell);
-    } else if (text.startsWith("--chdir=")) {
-      dir = resolveDir(from, { text: text.slice("--chdir=".length), dynamic }, shell);
+  while (args[i]?.text.startsWith("-")) {
+    const { text, dynamic } = args[i++] as Word;
+    if (text === "--") break;
+    const long = /^--([^=]+)(?:=(.*))?$/s.exec(text);
+    const names = long ? [long[1] ?? ""] : [...text.slice(1)];
+    for (const [n, name] of names.entries()) {
+      if (wrapper.noRun?.has(name)) return { dir, words: [] };
+      if (wrapper.elsewhere?.has(name)) elsewhere = true;
+      if (!wrapper.values.has(name)) continue;
+      // The value is the rest of this word, or else the next word.
+      const attached = long ? long[2] : text.slice(n + 2) || undefined;
+      const value = attached === undefined ? args[i++] : { text: attached, dynamic };
+      if (wrapper.dir?.has(name)) dir = value && resolveDir(from, value, shell);
+      break;
     }
   }
-  return { dir, words: args.slice(i) };
+  return { dir: elsewhere ? undefined : dir, words: args.slice(i) };
 }
 
 /** The script `bash` or `sh` with these arguments gets from `-c`, if it's literal. */
@@ -147,7 +191,7 @@ function dropInlineText(command: string, shell: Shell): string {
 /**
  * The folders the `git commit`s in this shell command run in, following each `cd` and `pushd`
  * before them. This reads just enough shell to find commands: quotes, escapes, comments,
- * subshells, and commands run through `env` or `bash -c`.
+ * subshells, and commands run through `env`, `time`, `command`, `sudo` or `bash -c`.
  * Commits in a folder it can't work out, such as after `cd $DIR`, are left out.
  */
 export function gitCommitDirs(
@@ -174,13 +218,16 @@ export function gitCommitDirs(
       .replace(/^.*[\\/]/, "")
       .replace(/\.exe$/i, "")
       .toLowerCase();
+    const wrapper = WRAPPERS.get(program);
 
     if (program === "git") {
       const target = commitDir(place.dir, args, shell);
       if (target !== undefined) found.push(target);
-    } else if (program === "env") {
-      const inner = envCommand(place.dir, args, shell);
-      run(inner.words, { dir: inner.dir, stack: [] });
+    } else if (wrapper) {
+      const inner = wrappedCommand(wrapper, place.dir, args, shell);
+      // Bash's own `time` and `command` run a `cd` in this shell; the rest start a new process.
+      const sameShell = isBash && (name === "time" || name === "command");
+      run(inner.words, sameShell ? place : { dir: inner.dir, stack: [] });
     } else if (program === "bash" || program === "sh") {
       const script = inlineScript(args);
       if (script !== undefined) found.push(...gitCommitDirs(script, place.dir));
