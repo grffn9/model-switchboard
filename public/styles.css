@@ -1429,6 +1429,23 @@ h1 {
   cursor: pointer;
 }
 
+.controls .check:has(input:disabled) {
+  cursor: default;
+}
+
+/* Why the next prompt is private. Always on the page, as a live region has to be there before
+   its text to be read out, and takes no room while empty. */
+.private-note {
+  margin: 0;
+  padding: 0 var(--space-2);
+  font-size: var(--text-meta);
+  overflow-wrap: anywhere;
+}
+
+.private-note:not(:empty) {
+  margin-top: var(--space-1);
+}
+
 /* Right rail: why a model was picked, work in progress, usage, and what is connected. */
 
 .rail {

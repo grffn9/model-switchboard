@@ -107,6 +107,8 @@ const state = {
   /** Following the open session's run. Aborting it leaves the run going on the server. */
   follow: null,
   sending: false,
+  /** Whether you had ticked Private before a session kept private took the box over, or null. */
+  ownPrivate: null,
   /** The hold message the composer shows, so it can be cleared when the hold ends. */
   shownHold: "",
   folders: { roots: [], folders: [], recent: [] },
@@ -743,14 +745,53 @@ function renderBackends(status) {
   }
 }
 
-/** In a folder only the CLI backends have tools, so the others cannot be picked. */
+/** Why the open session's next prompt is private whatever you tick, as the server says, or null. */
+function keptPrivate() {
+  const session = state.session?.id === state.activeId ? state.session : null;
+  // A session autopilot holds takes no prompt from you.
+  return session && !session.held ? (session.keptPrivate ?? null) : null;
+}
+
+/** Your own choice in the Private box, which shows as ticked in a session kept private. */
+function privateChoice() {
+  return state.ownPrivate ?? $("private").checked;
+}
+
+/** Says beforehand that the next prompt will be private, and why, with the box ticked and fixed. */
+function renderPrivate() {
+  const kept = keptPrivate();
+  const own = privateChoice();
+  state.ownPrivate = kept ? own : null;
+  $("private").checked = kept ? true : own;
+  $("private").disabled = Boolean(kept);
+  let text = "";
+  if (kept) {
+    const holds = [];
+    if (kept.marked) holds.push("a prompt sent as Private");
+    if (kept.reasons.length) {
+      holds.push(`text that looks sensitive (${kept.reasons.join(", ")})`);
+    }
+    text =
+      `Your next prompt will be private: this session's history goes with it, and holds ` +
+      `${holds.join(" and ")}. Models not trusted with private data can't be picked.`;
+  }
+  const note = $("private-note");
+  // Written only when it changes, so a redraw isn't read out again.
+  if (note.textContent !== text) note.textContent = text;
+}
+
+/**
+ * In a folder only the CLI backends have tools, and a session kept private stays on trusted
+ * models, so the others cannot be picked.
+ */
 function applyModelFilter() {
   const select = $("backend");
   const agentOnly = Boolean(state.activeFolder);
+  const trustedOnly = Boolean(keptPrivate());
   for (const option of select.querySelectorAll("option")) {
     if (option.value === "auto") continue;
     const backend = state.backends.find((entry) => entry.id === option.value);
-    option.disabled = agentOnly && !backend?.agent;
+    option.disabled = (agentOnly && !backend?.agent) || (trustedOnly && backend?.trust !== "high");
   }
   if (select.selectedOptions[0]?.disabled) {
     select.value = "auto";
@@ -1617,6 +1658,7 @@ function renderFolder() {
     ? "Agents in a folder cannot read attachments"
     : "Attach files, or paste or drop them into the message";
   renderFiles();
+  renderPrivate();
   applyModelFilter();
 }
 
@@ -1742,7 +1784,7 @@ async function send() {
     priority: $("priority").value,
     backend: $("backend").value,
     effort: $("effort").value,
-    private: $("private").checked,
+    private: privateChoice(),
     ...(library && { library }),
   };
   if (messageTooLarge({ text, attachments: files, hints })) {
@@ -1816,7 +1858,7 @@ async function rerun(backend, effort) {
         backend,
         effort,
         priority: $("priority").value,
-        private: $("private").checked,
+        private: privateChoice(),
       },
     });
     refreshSessions();
