@@ -77,6 +77,50 @@ test("emphasis nests, and code inside bold stays code", () => {
   ]);
 });
 
+test("bold and italic that end together, start together or both nest", () => {
+  const cases: [text: string, ...nodes: unknown[]][] = [
+    ["**Always use *fast***", strong(t("Always use "), em(t("fast")))],
+    ["*see **this***", em(t("see "), strong(t("this")))],
+    ["***Note:* read this**", strong(em(t("Note:")), t(" read this"))],
+    ["***Note:** read this*", em(strong(t("Note:")), t(" read this"))],
+    ["***a* b *c***", strong(em(t("a")), t(" b "), em(t("c")))],
+    ["***a** b *c* d*", em(strong(t("a")), t(" b "), em(t("c")), t(" d"))],
+    ["__a _b___", strong(t("a "), em(t("b")))],
+  ];
+  for (const [text, ...nodes] of cases) {
+    assert.deepEqual(inline(text), nodes, text);
+    // Emphasis later in the line isn't drawn into it.
+    assert.deepEqual(inline(`${text} or **b** *i*`), [
+      ...nodes,
+      t(" or "),
+      strong(t("b")),
+      t(" "),
+      em(t("i")),
+    ]);
+  }
+});
+
+test("a run of three still closes a run of three, whatever is between them", () => {
+  assert.deepEqual(inline("***both***"), [strong(em(t("both")))]);
+  assert.deepEqual(inline("***a *b* c***"), [strong(em(t("a "), em(t("b")), t(" c")))]);
+  assert.deepEqual(inline("***a* b***"), [strong(em(t("a* b")))]);
+  assert.deepEqual(inline("**a *x ***b*** c**"), [strong(t("a *x "), strong(em(t("b"))), t(" c"))]);
+});
+
+test("unmatched asterisks around text stay as written", () => {
+  for (const text of ["**a***", "***a**", "***a* b", "*a *b**", "**a *b", "x****", "****a****"]) {
+    assert.deepEqual(inline(text), [t(text)], text);
+  }
+  assert.deepEqual(inline("**a \\*b***"), [t("**a *b***")]);
+});
+
+test("HTML inside bold and italic that end together is still text", () => {
+  assert.deepEqual(inline("**<b>a</b> *<img src=x onerror=alert(1)>***"), [
+    strong(t("<b>a</b> "), em(t("<img src=x onerror=alert(1)>"))),
+  ]);
+  assert.deepEqual(inline("**a *[b](javascript:alert(1))***"), [strong(t("a "), em(t("b")))]);
+});
+
 test("asterisks and underscores that aren't emphasis stay as written", () => {
   assert.deepEqual(inline("2 * 3 * 4 and snake_case_name and **unclosed"), [
     t("2 * 3 * 4 and snake_case_name and **unclosed"),
@@ -308,6 +352,11 @@ const SLOW_INPUTS: Record<string, (size: number) => string> = {
   "one long backtick run in a bracket": (size) => `[${"`".repeat(size)}`,
   "unclosed emphasis": repeated("*a "),
   "unclosed emphasis of every kind": repeated("*a **b _c ~~d "),
+  "one long run of asterisks": (size) => `a ${"*".repeat(size)}`,
+  "a long run of asterisks inside bold": (size) => `**a *b ${"*".repeat(size)}c***`,
+  "unclosed bold and italic in turn": repeated("***a **b *c "),
+  "bold italic with only its first part closed": repeated("***a* "),
+  "bold and italic that end together": repeated("**a *b*** "),
   "unclosed brackets": repeated("[a "),
   "unclosed links": repeated("[a]("),
   "unclosed links before spaces": (size) => "[a](".repeat(size / 8) + " ".repeat(size / 2),
