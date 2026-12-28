@@ -12,10 +12,10 @@ import {
   modelHeadroom,
   windowStart,
 } from "model-backends";
-import type { CallRecord, LiveUsage, LocalServers, TokenUsage, UsageLedger } from "model-backends";
+import type { LiveUsage, LocalServers, TokenUsage, UsageLedger } from "model-backends";
 import { credentialInUse } from "./claude-credentials.ts";
 import { callCost, callsSince, costGap, isBilled } from "./costs.ts";
-import type { CostGaps } from "./costs.ts";
+import type { CostGaps, GapCall, GapReader } from "./costs.ts";
 import { creditUse, hasCredits, planBackAt, READING_TRUST_MS } from "./credits.ts";
 import { chooseEffort } from "./effort.ts";
 import { LOCAL_MODEL_RECHECK_MS, missingLocalModel } from "./local-models.ts";
@@ -118,6 +118,8 @@ export class RequestError extends Error {}
 export interface EngineDeps {
   config: Config;
   ledger: UsageLedger;
+  /** Finds calls with no full cost in the ledger's file. Without it, the ledger is read through. */
+  gapReader?: Pick<GapReader, "since">;
   adapters: Record<string, RoutedAdapter>;
   mcp?: McpHub;
   liveUsage?: LiveUsage;
@@ -746,7 +748,7 @@ export class Engine {
   }
 
   /** What the ledger lacks for a billed call; see costGap. Null for calls that cost nothing. */
-  private unreported(call: CallRecord): keyof CostGaps | null {
+  private unreported(call: GapCall): keyof CostGaps | null {
     const backend = this.byId.get(call.backend);
     // A backend no longer in the config can't show its price, so it counts as billed.
     if (backend && !isBilled(backend, this.account(backend))) return null;
@@ -762,9 +764,11 @@ export class Engine {
     const budgets = account.limits.filter((rule) => rule.usd !== undefined);
     if (!budgets.length || usage.source !== "config") return gaps;
     const starts = budgets.map((rule) => windowStart(rule.window, now));
-    const cut = callsSince(this.deps.ledger, Math.min(...starts))
-      .filter((call) => call.account === account.id)
-      .map((call) => ({ ts: call.ts, gap: this.unreported(call) }));
+    const since = Math.min(...starts);
+    const calls: GapCall[] =
+      this.deps.gapReader?.since(account.id, since) ??
+      callsSince(this.deps.ledger, since).filter((call) => call.account === account.id);
+    const cut = calls.map((call) => ({ ts: call.ts, gap: this.unreported(call) }));
     budgets.forEach((rule, index) => {
       const inWindow = cut.filter((call) => call.ts >= (starts[index] as number));
       gaps[rule.window] = {
