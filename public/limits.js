@@ -110,6 +110,17 @@ export function creditBalanceLabel(account) {
     : "Credit balance, used once the plan runs out";
 }
 
+/**
+ * Says which limits have no numbers because they reset after the last read, or null when none did.
+ * @param {{ resetLimits?: object[] }} account
+ * @param {(limit: any) => string} nameLimit
+ */
+export function resetNote(account, nameLimit) {
+  if (!account.resetLimits?.length) return null;
+  const names = account.resetLimits.map(nameLimit).join(", ");
+  return `Reset since the last read, so no numbers until the next one: ${names}.`;
+}
+
 /** Says that prompts sent to the account spend credits, or null when none can right now. */
 export function creditNote(account) {
   if (account.credits !== "spending" || account.cooldownUntil) return null;

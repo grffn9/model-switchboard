@@ -227,6 +227,78 @@ test("a commit after env is checked", () => {
   assert.deepEqual(gitCommitDirs("env A=1 echo git commit", cwd), []);
 });
 
+test("time, command and sudo don't hide a commit in the main checkout", () => {
+  for (const command of [
+    "time git commit -m x",
+    "time -p git commit -m x",
+    "command git commit -m x",
+    "command -p git commit -m x",
+    "sudo git commit -m x",
+    "sudo -u name git commit -m x",
+  ]) {
+    assert.match(blockReason(bash(main, command)) ?? "", /main checkout/, command);
+    assert.equal(blockReason(bash(worktree, command)), undefined, command);
+  }
+  assert.ok(blockReason(powershell(main, "sudo git commit -m x")));
+  assert.equal(blockReason(powershell(worktree, "sudo git commit -m x")), undefined);
+});
+
+test("a commit after time, command or sudo with options is checked", () => {
+  const cwd = path.resolve("/work");
+  const sub = path.resolve(cwd, "sub");
+  for (const command of [
+    "time -- git commit",
+    "/usr/bin/time -v -o out.txt --format=%e git commit",
+    "time { git commit; }",
+    "time ! git commit",
+    "if time git commit; then echo ok; fi",
+    "command -- git commit",
+    "sudo -uname git commit",
+    "sudo -nu name -g staff git commit",
+    "sudo --user=name --group staff git commit",
+    "sudo -E -- git commit",
+    "sudo A=1 git commit",
+    "time sudo -u name env B=2 command -p git commit",
+    "sudo bash -c 'git commit'",
+  ]) {
+    assert.deepEqual(gitCommitDirs(command, cwd), [cwd], command);
+  }
+  assert.deepEqual(gitCommitDirs("sudo -D sub git commit; git commit", cwd), [sub, cwd]);
+  assert.deepEqual(gitCommitDirs("sudo --chdir=sub git commit", cwd), [sub]);
+  assert.deepEqual(gitCommitDirs("sudo -D $DIR git commit", cwd), []);
+  // A login shell starts in the user's home folder, and a chroot has its own folders.
+  assert.deepEqual(gitCommitDirs("sudo -iu name git commit", cwd), []);
+  assert.deepEqual(gitCommitDirs("sudo -R jail git commit", cwd), []);
+});
+
+test("a cd after time or command moves the shell, but not after sudo", () => {
+  const cwd = path.resolve("/work");
+  const sub = path.resolve(cwd, "sub");
+  assert.deepEqual(gitCommitDirs("time cd sub; git commit", cwd), [sub]);
+  assert.deepEqual(gitCommitDirs("command cd sub && git commit", cwd), [sub]);
+  assert.deepEqual(gitCommitDirs("command pushd sub; popd; git commit", cwd), [cwd]);
+  assert.deepEqual(gitCommitDirs("sudo cd sub; git commit", cwd), [cwd]);
+});
+
+test("commands that only mention time, command, sudo or git commit are allowed", () => {
+  for (const command of [
+    "command -v git",
+    "command -v git commit",
+    "command -pV git commit",
+    "command",
+    "time",
+    "time git status",
+    "sudo -u git commit",
+    "sudo -l git commit",
+    "sudo --edit git commit",
+    "echo sudo git commit",
+    "time echo git commit",
+    "git log --grep 'sudo git commit'",
+  ]) {
+    assert.equal(blockReason(bash(main, command)), undefined, command);
+  }
+});
+
 test("a commit after a Bash keyword or brace is checked", () => {
   const cwd = path.resolve("/work");
   const sub = path.resolve(cwd, "sub");

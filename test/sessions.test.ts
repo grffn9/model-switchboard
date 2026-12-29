@@ -972,11 +972,44 @@ test("a private prompt that failed isn't sent again, so what follows is routed f
   store.send(session.id, { text: "hello", hints: { private: true, backend: "api" } });
   await store.idle();
   assert.equal(store.get(session.id).messages[0]?.failed, true);
+  assert.equal(store.get(session.id).keptPrivate, undefined);
 
   store.send(session.id, { text: "next", hints: { backend: "open" } });
   await store.idle();
   assert.equal(calls.at(-1)?.backend, "open");
   assert.deepEqual(calls.at(-1)?.input.messages, [{ role: "user", content: "next" }]);
+});
+
+test("a session says when its history makes the next prompt private", async () => {
+  const dir = tempDir("kept-private-");
+  const { store } = setup({ api: replies("ok"), cli: replies("ok") }, dir);
+  const session = store.create(null);
+  assert.equal(store.get(session.id).keptPrivate, undefined, "a new session");
+  store.send(session.id, { text: "hello" });
+  await store.idle();
+  assert.equal(store.get(session.id).keptPrivate, undefined, "nothing private in it");
+
+  store.send(session.id, { text: "hello", hints: { private: true } });
+  await store.idle();
+  store.send(session.id, { text: "next" });
+  await store.idle();
+  assert.deepEqual(store.get(session.id).keptPrivate, { marked: true, reasons: [] });
+  const saved = readFileSync(path.join(dir, `${session.id}.json`), "utf8");
+  assert.doesNotMatch(saved, /keptPrivate/);
+});
+
+test("a session says so for text the engine finds sensitive, as it routes on that too", async () => {
+  const { store } = overrideSetup();
+  const session = store.create(null);
+  store.send(session.id, { text: "My SSN is 123-45-6789" });
+  await store.idle();
+  assert.deepEqual(store.get(session.id).keptPrivate, { marked: false, reasons: ["SSN"] });
+
+  store.send(session.id, { text: "next", hints: { backend: "open" } });
+  await store.idle();
+  const after = store.get(session.id);
+  assert.match(after.messages.at(-1)?.error ?? "", /Not trusted with private data/);
+  assert.deepEqual(after.keptPrivate, { marked: false, reasons: ["SSN"] });
 });
 
 test("rerun is refused with nothing to rerun, while running or without a model", async () => {

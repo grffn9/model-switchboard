@@ -16,7 +16,7 @@ import type { LiveUsage, LocalServers, TokenUsage, UsageLedger } from "model-bac
 import { credentialInUse } from "./claude-credentials.ts";
 import { callCost, callsSince, costGap, isBilled } from "./costs.ts";
 import type { CostGaps, GapCall, GapReader } from "./costs.ts";
-import { creditUse, hasCredits, planBackAt, READING_TRUST_MS } from "./credits.ts";
+import { creditUse, hasCredits, hasReset, planBackAt, READING_TRUST_MS } from "./credits.ts";
 import { chooseEffort } from "./effort.ts";
 import { LOCAL_MODEL_RECHECK_MS, missingLocalModel } from "./local-models.ts";
 import type { McpHub } from "./mcp.ts";
@@ -500,11 +500,16 @@ export class Engine {
   /**
    * Whether a backend's quota is known: a limit covers it, or its provider says it has none.
    * Otherwise it counts as available, but nothing is known, as for an Antigravity model whose
-   * group agy doesn't list.
+   * group agy doesn't list, or a plan whose windows have all reset since the last read. A credit
+   * balance says nothing about such a plan.
    */
   private quotaKnown(backend: RoutedBackend, usage: AccountUsage): boolean {
+    const covers = (limit: LimitUsage) => !limit.model || limitCoversModel(limit, backend.model);
+    if (usage.resetLimits.some(covers)) {
+      return usage.limits.some((limit) => limit.window !== "balance" && covers(limit));
+    }
     if (!usage.limits.length) return usage.source === "provider";
-    return usage.limits.some((limit) => !limit.model || limitCoversModel(limit, backend.model));
+    return usage.limits.some(covers);
   }
 
   /**
@@ -523,6 +528,7 @@ export class Engine {
   /**
    * An account's usage. The provider's own numbers win when they can be read; otherwise the
    * ledger checks calls made here against any caps set in the config. Cooldowns apply either way.
+   * A window that has reset since it was read no longer holds the account back.
    * An account that may not spend credits is stopped until its first reading, and again once the
    * last one is too old to trust, since its plan may be used up and nothing here would show it.
    */
@@ -548,20 +554,28 @@ export class Engine {
         ...ledger,
         ...base,
         source: "config",
+        resetLimits: [],
         credits: optedIn ? "standby" : "off",
         stop: usedUp ? "used-up" : unread ? "unread" : stale ? "stale" : null,
         planBackAt: usedUp && Number.isFinite(backAt) ? backAt : null,
         ...((usedUp || unread || stale) && { headroom: 0 }),
       };
     }
+    const isReset = (limit: LimitUsage) => hasReset(limit, live.checkedAt, now);
+    const limits = this.usedLimits(account, live.limits);
+    // Only for the headroom: a reset window stays a plan window, and holds nothing back.
+    const counted = live.limits.map((limit) =>
+      isReset(limit) ? { ...limit, remaining: 1 } : limit,
+    );
     return {
       ...ledger,
       ...base,
       source: "provider",
-      limits: this.usedLimits(account, live.limits),
+      limits: limits.filter((limit) => !isReset(limit)),
+      resetLimits: limits.filter(isReset),
       stop: null,
       planBackAt: null,
-      ...creditUse(live.limits, optedIn, live.error !== null),
+      ...creditUse(counted, optedIn, live.error !== null),
     };
   }
 

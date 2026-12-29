@@ -58,6 +58,7 @@ const status: Status = {
       liveError: null,
       liveRetryAt: null,
       plan: null,
+      resetLimits: [],
       credits: "off",
       stop: null,
       planBackAt: null,
@@ -1343,4 +1344,74 @@ test("a click on Stop right after sending with Enter stops the run", async (t) =
   assert.equal(button.textContent, "Stop");
   await click(1, 100);
   assert.equal(stops(), 1);
+});
+
+const privateNote = (page: Dashboard) => page.get("#private-note").textContent;
+
+/** The models in the Model menu that can't be picked. */
+const refusedModels = (page: Dashboard) =>
+  page.all<HTMLOptionElement>("#backend option:disabled").map((option) => option.value);
+
+/** Session s1, kept private as given, beside s2, which isn't, with one model not trusted. */
+function openKeptPrivate(t: TestContext, overrides: Partial<Session>, hash = "s1") {
+  const untrusted: StatusBackend = { ...backend("open", true), trust: "low" };
+  return openToSend(t, {
+    status: { ...status, backends: [...status.backends, untrusted] },
+    sessions: [makeSession(overrides), makeSession({ id: "s2" })],
+    hash,
+  });
+}
+
+test("a session with a private prompt says the next one will be private, and why", async (t) => {
+  const page = await openKeptPrivate(t, { keptPrivate: { marked: true, reasons: [] } });
+
+  assert.match(privateNote(page) ?? "", /next prompt will be private.*a prompt sent as Private\./);
+  assert.equal(page.get("#private-note").getAttribute("role"), "status");
+  assert.equal(privateBox(page).getAttribute("aria-describedby"), "private-note");
+  assert.ok(privateBox(page).checked && privateBox(page).disabled, "the box is ticked and fixed");
+  assert.deepEqual(refusedModels(page), ["open"]);
+
+  await send(page, "next");
+  assert.equal(sentMessage(page).hints.private, false, "the server is told what you ticked");
+});
+
+test("the note names what looks sensitive in the session", async (t) => {
+  const keptPrivate = { marked: true, reasons: ["API key", "SSN"] };
+  const page = await openKeptPrivate(t, { keptPrivate });
+  assert.match(
+    privateNote(page) ?? "",
+    /a prompt sent as Private and text that looks sensitive \(API key, SSN\)\./,
+  );
+});
+
+for (const ticked of [false, true]) {
+  test(`leaving a session kept private puts Private back ${ticked ? "on" : "off"}`, async (t) => {
+    const page = await openKeptPrivate(t, { keptPrivate: { marked: true, reasons: [] } }, "s2");
+    const looksAsBefore = () => {
+      assert.equal(privateNote(page), "");
+      assert.equal(privateBox(page).checked, ticked);
+      assert.equal(privateBox(page).disabled, false);
+      assert.deepEqual(refusedModels(page), []);
+    };
+    privateBox(page).checked = ticked;
+    looksAsBefore();
+    page.pick(routingOptions(page).backend, "open");
+
+    page.get('[data-id="s1"] .session-row').click();
+    await page.settled();
+    assert.ok(privateBox(page).checked && privateBox(page).disabled);
+    assert.equal(routingOptions(page).backend.value, "auto", "that model isn't trusted here");
+
+    page.get("#new-session").click();
+    await page.settled();
+    looksAsBefore();
+  });
+}
+
+test("a session autopilot holds says nothing of a next prompt, as it takes none", async (t) => {
+  const page = await openKeptPrivate(t, {
+    held: "Autopilot is building here.",
+    keptPrivate: { marked: true, reasons: [] },
+  });
+  assert.equal(privateNote(page), "");
 });

@@ -7,6 +7,7 @@ import type {
   Effort,
   FailureKind,
   GenerateInput,
+  LimitUsage,
   OutputEvent,
   StepEvent,
 } from "model-backends";
@@ -331,6 +332,11 @@ export interface AccountUsage extends AccountHeadroom {
    * when it hasn't said, or there is no recent reading.
    */
   plan: string | null;
+  /**
+   * The provider's limits that have reset since they were read. They are left out of limits, since
+   * nothing says how much of the new window is used; the account counts as available on them.
+   */
+  resetLimits: LimitUsage[];
   credits: CreditUse;
   /**
    * Why an account with no recent reading is stopped, so routing it can't spend credits: its plan
