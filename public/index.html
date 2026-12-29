@@ -273,10 +273,11 @@
               </select>
             </label>
             <label class="check" title="Only send this prompt to trusted backends">
-              <input id="private" type="checkbox" />
+              <input id="private" type="checkbox" aria-describedby="private-note" />
               Private
             </label>
           </div>
+          <p id="private-note" class="private-note muted" role="status"></p>
         </form>
       </section>
 

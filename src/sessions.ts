@@ -11,6 +11,7 @@ import {
 import path from "node:path";
 import { checkFolder, RequestError } from "./engine.ts";
 import type { Engine } from "./engine.ts";
+import { detectSensitive } from "./privacy.ts";
 import type {
   Attachment,
   CallTag,
@@ -99,8 +100,21 @@ export interface SessionSummary {
   attachmentsKept?: true;
 }
 
+/** Why a session's next prompt is private whatever its own box says. At least one is set. */
+export interface KeptPrivate {
+  /** An earlier prompt was sent as Private. */
+  marked: boolean;
+  /** What the history looks like it holds, such as "API key". Labels only, never the text. */
+  reasons: string[];
+}
+
 export interface Session extends SessionSummary {
   messages: StoredMessage[];
+  /**
+   * Its history makes the next prompt private. Worked out when asked for, never saved; absent
+   * when that prompt's own box and text decide.
+   */
+  keptPrivate?: KeptPrivate;
   /** The latest routing decision, for the side panel. */
   decision: Decision | null;
   /** You named it, so its first prompt no longer titles it. */
@@ -205,6 +219,15 @@ function history(messages: StoredMessage[]): ChatMessage[] {
 /** Whether what the model sees has a prompt sent as Private, which its own box no longer says. */
 function hasPrivate(messages: StoredMessage[]): boolean {
   return messages.some(({ failed, superseded, private: own }) => own && !failed && !superseded);
+}
+
+/** What the engine will find in the history sent with the next prompt, so the page can say first. */
+function keptPrivate(messages: StoredMessage[]): KeptPrivate | null {
+  const marked = hasPrivate(messages);
+  // Joined as Engine.decide() joins them, so both find the same.
+  const text = history(messages).map((message) => message.content);
+  const reasons = detectSensitive(text.join("\n"));
+  return marked || reasons.length ? { marked, reasons } : null;
 }
 
 /**
@@ -336,7 +359,9 @@ export class SessionStore {
   }
 
   get(id: string): Session {
-    return this.withKept(structuredClone(this.find(id)));
+    const session = this.withKept(structuredClone(this.find(id)));
+    const kept = keptPrivate(session.messages);
+    return kept ? { ...session, keptPrivate: kept } : session;
   }
 
   /**
