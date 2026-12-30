@@ -4,6 +4,8 @@
  * session draw the same thing: the text, then the images in the order they arrived.
  */
 
+import { plainText } from "./markdown.js";
+
 /** @typedef {{ mime: string, data: string }} ReplyImage */
 /** @typedef {{ text: string, images: ReplyImage[] }} ReplyContent */
 
@@ -83,6 +85,25 @@ export function replyMeta(label, effort, reason) {
   if (!effort) return label;
   const why = reason ? ` (${reason})` : "";
   return `${label} · ${EFFORT_LABELS[effort] ?? effort} effort${why}`;
+}
+
+/**
+ * What a screen reader is told when a reply ends: all of its words, or why it isn't complete. The
+ * part of an incomplete reply that did arrive is left in the conversation, not read out.
+ * @param {{ content?: string, label?: string, error?: string, images?: ReplyImage[] }} message
+ */
+export function replyAnnouncement({ content = "", label, error, images = [] }) {
+  if (error) return `Reply not completed: ${error}`;
+  let text = content;
+  try {
+    text = plainText(content);
+  } catch {
+    // Shown as plain text too when it can't be drawn as Markdown.
+  }
+  const count = images.length;
+  const pictures = count ? `${count} image${count === 1 ? "" : "s"}` : "";
+  const said = [text.trim(), pictures].filter(Boolean).join("\n") || "no text";
+  return `${label ?? "The model"} replied: ${said}`;
 }
 
 /**

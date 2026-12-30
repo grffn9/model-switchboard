@@ -27,5 +27,6 @@ These are references for the design language only. Don't copy their logos, names
 - **Meters.** Show the real number beside every bar, and make the fill the exact value. Never show a guessed figure (see `AGENTS.md`).
 - **Placement.** A setting sits with what it changes: routing controls are under the message they route. The rail has four tabs (Routing, Automation, Usage, System); put a new panel in one of those rather than adding a tab. Anything in a hidden tab that needs the user must mark its tab with `flag` from [`public/tabs.js`](public/tabs.js).
 - **States.** Lists and panels need an empty, loading and error state, written as a plain sentence in `--ink-muted`.
+- **Screen readers.** Never put text that streams or ticks inside a live region (`aria-live`, `role="status"`), and don't count on `aria-busy` to hush one. Say what happened once, when it's done, in a small `role="status"` that is on the page from the start, as `#reply-status` does for a finished reply.
 - **Responsive.** Check every screen at phone width (the layout stacks below 900px) and keep touch targets at least 36px, 44px for primary controls, as the `pointer: coarse` rules do.
 - **Motion.** Only short fades (`--duration`) and the running-session pulse. Anything new must stop under `prefers-reduced-motion`.

@@ -1377,6 +1377,21 @@ h1 {
 }
 
 /* Why a session is read-only, and where to go instead, is shown whole on a line of its own. */
+/* Changes every second, so it's kept out of the status line, which is read out when it changes. */
+#composer-elapsed {
+  font-size: var(--text-meta);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+#composer-elapsed:not(:empty) {
+  flex: 1;
+}
+
+#composer-status:has(+ #composer-elapsed:not(:empty)) {
+  flex: 0 1 auto;
+}
+
 .composer-actions:has(#composer-status.held) {
   flex-wrap: wrap;
 }

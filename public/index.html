@@ -190,7 +190,7 @@
       </nav>
 
       <section id="chat" class="chat" aria-label="Conversation">
-        <div id="thread" class="thread" aria-live="polite">
+        <div id="thread" class="thread">
           <div id="empty" class="empty">
             <h2>What are you working on?</h2>
             <p>Each prompt goes to the best model with quota left.</p>
@@ -216,6 +216,9 @@
             </ul>
           </div>
         </div>
+
+        <!-- Reads a finished reply out once. The thread itself is redrawn as a reply streams. -->
+        <p id="reply-status" class="visually-hidden" role="status" aria-live="polite"></p>
 
         <form id="composer" class="composer">
           <div class="folder-row">
@@ -247,6 +250,7 @@
               <button id="attach-button" type="button" class="quiet">Attach</button>
               <input id="attach" type="file" multiple hidden />
               <span id="composer-status" class="muted" role="status"></span>
+              <span id="composer-elapsed" class="muted"></span>
               <button id="send" type="submit">Send</button>
             </div>
           </div>

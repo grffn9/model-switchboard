@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { parseMarkdown } from "../public/markdown.js";
+import { parseMarkdown, plainText } from "../public/markdown.js";
 
 const t = (text: string) => ({ type: "text", text });
 const br = { type: "break" };
@@ -431,5 +431,32 @@ test("headings and line breaks drop only the spaces, tabs and closing #s at thei
       heading(1, t("c")),
       p(t("d  e"), br, t("f"), br, t("g")),
     ],
+  );
+});
+
+test("a reply's plain text keeps its words and drops the Markdown", () => {
+  const reply = [
+    "# Sorting",
+    "Use [`sort()`](https://example.com) or  \n**sorted**.",
+    "3. Copy\n4. Sort\n   - fast",
+    "> Quoted",
+    "```js\na.sort();\n```",
+    "---",
+    "| Name | Speed |\n| --- | --- |\n| Quick | *n log n* |",
+  ].join("\n\n");
+  assert.equal(
+    plainText(reply),
+    [
+      "Sorting",
+      "Use sort() or",
+      "sorted.",
+      "3. Copy",
+      "4. Sort",
+      "fast",
+      "Quoted",
+      "a.sort();",
+      "Name, Speed",
+      "Quick, n log n",
+    ].join("\n"),
   );
 });
