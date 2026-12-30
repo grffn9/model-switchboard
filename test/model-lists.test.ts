@@ -343,6 +343,103 @@ test("a model configured with :latest matches a list that leaves the tag out", (
   assert.equal(backends.length, 1);
 });
 
+/** Applies a Claude API list of `listed` ids to a config that runs `configured`. */
+function claudeLists(configured: string[], listed: string[]) {
+  const { backends, unlisted } = applyModelLists(
+    configured.map((model) =>
+      makeBackend({
+        id: `config:${model}`,
+        label: `Claude API · ${model}`,
+        account: "claude-api",
+        adapter: "anthropic",
+        model,
+      }),
+    ),
+    accounts("claude-api"),
+    () => listed.map((id) => ({ id, label: id, efforts: [], chat: true })),
+    () => true,
+  );
+  return {
+    added: backends.filter((backend) => backend.fromProvider).map((backend) => backend.model),
+    unlisted: [...unlisted.keys()],
+  };
+}
+
+test("a dated id and its undated name are one model, whichever the list or config has", () => {
+  const name = "claude-haiku-4-5";
+  const dated = "claude-haiku-4-5-20251001";
+  const neither = { added: [], unlisted: [] };
+  assert.deepEqual(claudeLists([name], [dated]), neither);
+  assert.deepEqual(claudeLists([dated], [name]), neither);
+  for (const both of [
+    [name, dated],
+    [dated, name],
+  ]) {
+    assert.deepEqual(claudeLists([name], both), neither);
+    assert.deepEqual(claudeLists([dated], both), neither);
+    // Listed under both names and not in the config, it's still added once.
+    assert.deepEqual(claudeLists(["claude-opus-5-6"], ["claude-opus-5-6", ...both]), {
+      added: [both[0]],
+      unlisted: [],
+    });
+  }
+});
+
+test("an undated name stands for the newest date listed, and an older date is its own model", () => {
+  const older = "claude-sonnet-9-20270101";
+  const newer = "claude-sonnet-9-20270601";
+  for (const list of [
+    [older, newer],
+    [newer, older],
+    ["claude-sonnet-9", newer, older],
+  ]) {
+    assert.deepEqual(claudeLists(["claude-sonnet-9"], list), { added: [older], unlisted: [] });
+  }
+  assert.deepEqual(claudeLists([older], [newer]), {
+    added: [newer],
+    unlisted: [`config:${older}`],
+  });
+  assert.deepEqual(claudeLists([older], ["claude-sonnet-9", newer]), {
+    added: ["claude-sonnet-9"],
+    unlisted: [`config:${older}`],
+  });
+});
+
+test("only a whole date at the end of an id is left out when matching", () => {
+  for (const other of [
+    "claude-haiku-4-20251001",
+    "claude-haiku-4-5-fast-20251001",
+    "claude-haiku-4-5-20259999",
+    "claude-haiku-4-5-2025",
+    "claude-haiku-4-5-20251001-fast",
+  ]) {
+    assert.deepEqual(claudeLists(["claude-haiku-4-5"], [other]), {
+      added: [other],
+      unlisted: ["config:claude-haiku-4-5"],
+    });
+  }
+});
+
+test("a dated id the config runs undated on another account isn't added", () => {
+  const claude = (account: string, model: string) =>
+    makeBackend({ id: `${account}:${model}`, account, adapter: "anthropic", model });
+  const { backends } = applyModelLists(
+    [claude("one", "claude-opus-5-6"), claude("two", "claude-haiku-4-5")],
+    accounts("one", "two"),
+    (account) =>
+      account === "one"
+        ? ["claude-opus-5-6", "claude-haiku-4-5-20251001"].map((id) => ({
+            id,
+            label: id,
+            efforts: [],
+            chat: true,
+          }))
+        : null,
+    () => true,
+  );
+  assert.equal(backends.length, 2);
+});
+
 /** A local server's /models, answering with whatever `ids` holds when asked. */
 function fakeServer(ids: string[]) {
   const requests: { url: string; authorization: string | undefined }[] = [];
