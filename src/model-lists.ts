@@ -34,7 +34,36 @@ function requestIds(entry: RoutedBackend | ListedModel): string[] {
   return [name, ...untagged, ...entry.efforts.map((level) => name.replaceAll(EFFORT_SLOT, level))];
 }
 
-const idsOf = (entries: (RoutedBackend | ListedModel)[]) => new Set(entries.flatMap(requestIds));
+/** A snapshot date ending an id, as in claude-haiku-4-5-20251001. */
+const SNAPSHOT = /-20\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])$/;
+
+/**
+ * Gives a dated id and its undated name one id to compare by, going by a provider's list. An
+ * undated name is an alias of the newest date listed for it, so claude-haiku-4-5 is
+ * claude-haiku-4-5-20251001. Two dates are two models and never match each other. A dated id
+ * is taken for its undated name only when the list has that name and no dates for it.
+ */
+function snapshotResolver(models: ListedModel[]): (id: string) => string {
+  const listed = idsOf(models);
+  const newest = new Map<string, string>();
+  for (const id of listed) {
+    if (!SNAPSHOT.test(id)) continue;
+    const name = id.replace(SNAPSHOT, "");
+    // Only the dates differ, so the later one also sorts last.
+    if (id > (newest.get(name) ?? "")) newest.set(name, id);
+  }
+  return (id) => {
+    if (!SNAPSHOT.test(id)) return newest.get(id) ?? id;
+    const name = id.replace(SNAPSHOT, "");
+    return listed.has(name) && !newest.has(name) ? name : id;
+  };
+}
+
+const sameId = (id: string) => id;
+
+/** Every id these entries go by, each passed through `resolve`. */
+const idsOf = (entries: (RoutedBackend | ListedModel)[], resolve = sameId) =>
+  new Set(entries.flatMap(requestIds).map(resolve));
 
 /** Where two backends reach the same provider: the same adapter at the same address. */
 const providerOf = (backend: RoutedBackend) => `${backend.adapter} ${backend.baseUrl ?? ""}`;
@@ -56,7 +85,7 @@ function labelPrefix(backends: RoutedBackend[], account: Account): string {
  * the account's first listing backend, with no skill scores: you can pick it, but routing never
  * sends it a prompt until the config scores it. A model the config already runs on another
  * account of the same provider is left there, such as a paid-tier Gemini model listed to a
- * free-tier key.
+ * free-tier key. A dated id and its undated name count as one model: see `snapshotResolver`.
  *
  * `listFor` gives an account's list, or null when there is none to go by. `canList` says
  * whether a backend's adapter lists its models. `priceOf` gives a model's list price, for a
@@ -80,10 +109,11 @@ export function applyModelLists(
     const listing = own.filter(canList);
     const template = listing[0];
     if (!template) continue;
-    const listed = idsOf(models);
+    const resolve = snapshotResolver(models);
+    const listed = idsOf(models, resolve);
 
     for (const backend of listing) {
-      if (!requestIds(backend).some((id) => listed.has(id))) {
+      if (!requestIds(backend).some((id) => listed.has(resolve(id)))) {
         unlisted.set(
           backend.id,
           // A server on this computer lists only the models pulled to it.
@@ -99,16 +129,20 @@ export function applyModelLists(
       backends.filter(
         (backend) => backend.account !== account.id && providerOf(backend) === provider,
       ),
+      resolve,
     );
-    const configured = idsOf(own);
+    const configured = idsOf(own, resolve);
+    // What this account has gained, so a list with both of a model's names adds it once.
+    const gained = new Set<string>();
     const prefix = labelPrefix(own, account);
     for (const model of models) {
-      const runs = requestIds(model);
+      const runs = requestIds(model).map(resolve);
       if (!model.chat || runs.some((id) => configured.has(id) || elsewhere.has(id))) continue;
       const name = model.id.replace(`-${EFFORT_SLOT}`, "").replace(EFFORT_SLOT, "");
       const id = `${account.id}/${name.replace(LATEST, "")}`;
-      if (ids.has(id)) continue;
+      if (ids.has(id) || gained.has(resolve(model.id))) continue;
       ids.add(id);
+      gained.add(resolve(model.id));
       const price = account.kind === "api" ? priceOf(model.id) : null;
       added.push({
         ...template,
