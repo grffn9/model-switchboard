@@ -427,6 +427,138 @@ test("text waiting to be drawn never reaches the session you open next", async (
   assert.equal(reply.isConnected, false);
 });
 
+/** Every text put in the reply's status from now on, which is what a screen reader is given. */
+function listen(page: Dashboard): string[] {
+  const node = page.get("#reply-status");
+  const said: string[] = [];
+  let text = node.textContent ?? "";
+  Object.defineProperty(node, "textContent", {
+    get: () => text,
+    set: (value: string) => {
+      text = value;
+      if (value) said.push(value);
+    },
+  });
+  return said;
+}
+
+const LIVE = '[aria-live]:not([aria-live="off"]), [role="status"], [role="alert"], [role="log"]';
+
+/** What the page's live regions hold, by id. A change to one is read out. */
+const liveText = (page: Dashboard) =>
+  Object.fromEntries(page.all(LIVE).map((node) => [node.id, node.textContent]));
+
+test("a reply isn't read out piece by piece, only once when it ends", async (t) => {
+  const { page, run, session } = await openToSend(t);
+  const status = page.get("#reply-status");
+  assert.equal(status.getAttribute("role"), "status");
+  assert.equal(status.getAttribute("aria-live"), "polite");
+  assert.equal(status.textContent, "", "there and empty before anything is said");
+  const said = listen(page);
+  promptBox(page).value = "Sort a list";
+  page.get("#send").click();
+  await page.settled();
+  const startedAt = Date.now() - 65_000;
+  run.send({ type: "attempt", backend: "opus", label: "Opus", attempt: 1, startedAt });
+  await page.settled();
+  assert.equal(page.get("#thread").closest(LIVE), null);
+  assert.equal(page.all(LIVE, page.get("#thread")).length, 0);
+  assert.equal(page.get("#composer-status").textContent, "Waiting on Opus…");
+  assert.match(page.get("#composer-elapsed").textContent ?? "", /^1m \d\ds$/);
+  assert.equal(page.get("#composer-elapsed").closest(LIVE), null);
+
+  const before = liveText(page);
+  run.send({ type: "step", tool: "Read", summary: "Read sort.js" });
+  for (const text of ["Use ", "`sort()`", "."]) {
+    run.send({ type: "text", text });
+    await page.settled();
+    mock.timers.tick(1_000);
+    await page.settled();
+    assert.deepEqual(liveText(page), before);
+  }
+  assert.equal(page.get("#thread .message.assistant .body").textContent, "Use sort().");
+  assert.match(page.get("#composer-elapsed").textContent ?? "", /· 1 step$/);
+  run.send({ type: "done", backend: "opus", label: "Opus", ...stats });
+  await page.settled();
+  Object.assign(session, { status: "idle", updatedAt: 2 });
+  session.messages.push({ ...answer, content: "Use `sort()`." });
+  run.end();
+  await page.settled();
+  assert.deepEqual(said, ["Opus replied: Use sort()."]);
+  assert.equal(page.get("#composer-elapsed").textContent, "");
+
+  // A later redraw of the same session says nothing more, and the status is emptied.
+  session.updatedAt = 3;
+  mock.timers.tick(10_000);
+  await page.settled();
+  assert.equal(status.textContent, "");
+  assert.equal(said.length, 1);
+});
+
+test("a stopped or failed reply says so once, without its unfinished text", async (t) => {
+  const { page, run, session, say } = await openMidReply(t);
+  const said = listen(page);
+  await say("Use ");
+  session.status = "failed";
+  session.messages.push({ role: "assistant", content: "Use ", error: "Stopped.", failed: true });
+  run.end();
+  await page.settled();
+  assert.deepEqual(said, ["Reply not completed: Stopped."]);
+});
+
+test("a reply that ends before its session loads is still read out", async (t) => {
+  const { page, session } = await openToSend(t);
+  const said = listen(page);
+  promptBox(page).value = "Sort a list";
+  // Finished by the time the page asks for the session.
+  let status = "idle";
+  Object.defineProperty(session, "status", {
+    enumerable: true,
+    get: () => status,
+    set: () => {
+      status = "idle";
+      queueMicrotask(() => session.messages.push(answer));
+    },
+  });
+  page.get("#send").click();
+  await page.settled();
+  assert.deepEqual(said, ["Opus replied: Use sort()."]);
+});
+
+test("opening a session, or leaving one mid-reply, reads nothing out", async (t) => {
+  const { page, session, say } = await openMidReply(t);
+  const said = listen(page);
+  const open = async (title: string) => {
+    const rows = page.all("#session-list .session-title");
+    const row = rows.find((node) => node.textContent === title);
+    assert.ok(row, `${title} is in the list`);
+    row.click();
+    await page.settled();
+  };
+  await say("Use ");
+  await open("Name a boat");
+  assert.match(page.get("#thread").textContent ?? "", /Use sort\(\)\./);
+  // The first one's reply ends while you're away.
+  Object.assign(session, { status: "idle", updatedAt: 2 });
+  session.messages.push(answer);
+  await open("Sort a list");
+  assert.deepEqual(said, []);
+});
+
+test("a reply that ends while the connection is down is read out once the session reloads", async (t) => {
+  const { page, run, session, say } = await openMidReply(t);
+  const said = listen(page);
+  await say("Use ");
+  run.fail();
+  await page.settled();
+  assert.deepEqual(said, []);
+  Object.assign(session, { status: "idle", updatedAt: 2 });
+  session.messages.push(answer);
+  mock.timers.tick(60_000);
+  await page.settled();
+  assert.deepEqual(said, ["Opus replied: Use sort()."]);
+});
+
 test("an all-backends-failed error shows each failure on its own line, live and reopened", async (t) => {
   const { page, run, session } = await openToSend(t);
   promptBox(page).value = "Sort a list";

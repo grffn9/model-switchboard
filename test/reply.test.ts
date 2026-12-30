@@ -5,6 +5,7 @@ import {
   callEffortText,
   emptyReply,
   oncePerFrame,
+  replyAnnouncement,
   replyMeta,
 } from "../public/reply.js";
 import { SessionStore } from "../src/sessions.ts";
@@ -101,6 +102,19 @@ test("a reply's line names its model and effort, and why it ran at that effort w
   // With no effort setting there's no level to explain.
   assert.equal(replyMeta("Opus", null, "goal sized small"), "Opus");
   assert.equal(replyMeta("", "high"), "");
+});
+
+test("a finished reply is announced with its words, its images, or why it isn't complete", () => {
+  const images = [{ mime: "image/png", data: "one" }];
+  const said = (message: Parameters<typeof replyAnnouncement>[0]) => replyAnnouncement(message);
+  assert.equal(said({ label: "Opus", content: "Use **sort**." }), "Opus replied: Use sort.");
+  assert.equal(said({ label: "Opus", content: "Here", images }), "Opus replied: Here\n1 image");
+  assert.equal(
+    said({ content: "", images: [...images, ...images] }),
+    "The model replied: 2 images",
+  );
+  assert.equal(said({ label: "Opus" }), "Opus replied: no text");
+  assert.equal(said({ content: "Us", error: "Stopped." }), "Reply not completed: Stopped.");
 });
 
 test("a recent call's effort reads as its level, or says plainly why there is none", () => {

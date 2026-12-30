@@ -50,6 +50,7 @@ import {
   callEffortText,
   emptyReply,
   oncePerFrame,
+  replyAnnouncement,
   replyMeta,
 } from "./reply.js";
 import { tokensBlock } from "./tokens.js";
@@ -107,6 +108,8 @@ const state = {
   activeFolder: null,
   /** Following the open session's run. Aborting it leaves the run going on the server. */
   follow: null,
+  /** The session whose reply is read out when it ends, or null: the open one, while it runs. */
+  awaitedReply: null,
   sending: false,
   /** Whether you had ticked Private before a session kept private took the box over, or null. */
   ownPrivate: null,
@@ -1455,6 +1458,35 @@ function showError(node, message, hasOutput) {
   else renderText(node.body, message);
 }
 
+/** How long a finished reply stays in its status, where a screen reader can also find it. */
+const ANNOUNCED_MS = 10_000;
+/** The timer that empties the reply's status. */
+let announced;
+
+/**
+ * Has the next finished reply in this session read out, once. Null when none is awaited, as after
+ * opening a session that isn't running. Either way, what was last read out is cleared.
+ */
+function awaitReply(id) {
+  state.awaitedReply = id;
+  clearTimeout(announced);
+  $("reply-status").textContent = "";
+}
+
+/**
+ * Tells screen readers how the awaited reply ended. The thread isn't a live region, as each piece
+ * of a reply redraws it, and it isn't marked aria-busy instead because NVDA then says nothing
+ * when the reply ends: https://bugzilla.mozilla.org/show_bug.cgi?id=1682063
+ */
+function announceReply(session) {
+  awaitReply(null);
+  const message = session.messages.at(-1);
+  if (message?.role !== "assistant") return;
+  $("reply-status").textContent = replyAnnouncement(message);
+  // Emptied later, so reading through the page doesn't meet the reply twice.
+  announced = setTimeout(() => ($("reply-status").textContent = ""), ANNOUNCED_MS);
+}
+
 /** An agent's steps, between the reply's label and its answer. */
 function stepsList(node, open) {
   if (node.steps) return node.steps;
@@ -1521,8 +1553,8 @@ function foldReplaced(node, message) {
 }
 
 /**
- * A reply drawn from a run's events as they arrive. While a model works, the status line counts
- * up how long it has been working; an agent's steps appear as it takes them. Call stop() when
+ * A reply drawn from a run's events as they arrive. While a model works, a count beside the status
+ * line says how long it has been working; an agent's steps appear as it takes them. Call stop() when
  * the run ends or the page stops following it: it draws any text still waiting for a frame.
  */
 function liveReply(userNode) {
@@ -1534,17 +1566,21 @@ function liveReply(userNode) {
     if (reply.wrapper.isConnected) drawFollowing(() => drawReply(reply.body, content));
   });
   const stop = () => {
+    if (timer !== null) $("composer-elapsed").textContent = "";
     clearInterval(timer);
     timer = null;
     drawing.flush();
   };
   const wait = (label, startedAt) => {
     stop();
+    const status = $("composer-status");
+    const waiting = `Waiting on ${label}…`;
     const tick = () => {
       const steps = reply.steps?.count;
       const note = steps ? ` · ${steps} step${steps === 1 ? "" : "s"}` : "";
-      $("composer-status").textContent =
-        `Waiting on ${label}… ${elapsed(Date.now() - startedAt)}${note}`;
+      // Set only when it differs, as screen readers can read out the same words set again.
+      if (status.textContent !== waiting) status.textContent = waiting;
+      $("composer-elapsed").textContent = `${elapsed(Date.now() - startedAt)}${note}`;
     };
     tick();
     timer = setInterval(tick, 1000);
@@ -1675,6 +1711,7 @@ function renderFolder() {
 function showSession(session) {
   stopFollowing();
   const thread = $("thread");
+  const opened = state.session?.id !== session.id;
   // Redrawing the session you're reading leaves you where you were, with the same folds open.
   const place =
     state.session?.id === session.id && !following()
@@ -1704,6 +1741,9 @@ function showSession(session) {
   setBusy(session.status === "running");
   $("composer-status").textContent = "";
   renderHold();
+  if (session.status === "running") awaitReply(session.id);
+  else if (state.awaitedReply === session.id) announceReply(session);
+  else if (opened) awaitReply(null);
   if (session.status === "running") followRun(session.id, prompt);
   else if (session.unread) {
     api(`/api/sessions/${session.id}/seen`, {})
@@ -1769,6 +1809,7 @@ function newSession(folder = null) {
   state.activeId = null;
   state.activeStatus = "idle";
   state.session = null;
+  awaitReply(null);
   state.activeFolder = folder;
   if (!epics.shown()) setAddress(null);
   $("thread").replaceChildren(EMPTY.cloneNode(true));
@@ -1836,7 +1877,11 @@ async function send() {
     }
     basket.files = basket.files.filter((file) => !files.includes(file));
     refreshSessions();
-    if (!left()) await openSession(id);
+    if (!left()) {
+      // Awaited from here on, as a quick reply can end before the session loads.
+      awaitReply(id);
+      await openSession(id);
+    }
   } catch (error) {
     // No session was made, and a second new chat has taken this one's place.
     const lost = !id && state.newChat !== basket ? fileNames(basket.files) : "";
@@ -1872,7 +1917,10 @@ async function rerun(backend, effort) {
       },
     });
     refreshSessions();
-    if (!left()) await openSession(id);
+    if (!left()) {
+      awaitReply(id);
+      await openSession(id);
+    }
   } catch (error) {
     showStatusError(
       left() ? new Error(`Your rerun in another session didn't start: ${error.message}`) : error,

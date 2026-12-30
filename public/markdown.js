@@ -62,6 +62,51 @@ export function parseMarkdown(text) {
   return parseBlocks(text.replace(/\r\n?/g, "\n").split("\n"), 0).blocks;
 }
 
+/**
+ * A reply's words without its Markdown, one block to a line, for reading out.
+ * @param {string} text
+ * @returns {string}
+ */
+export function plainText(text) {
+  return parseMarkdown(text).map(blockText).filter(Boolean).join("\n");
+}
+
+/** @returns {string} */
+function blockText(/** @type {Block} */ block) {
+  switch (block.type) {
+    case "heading":
+    case "paragraph":
+      return inlineText(block.children);
+    case "code":
+      return block.text;
+    case "quote":
+      return block.children.map(blockText).join("\n");
+    case "list":
+      return block.items
+        .map((item, index) => {
+          const number = block.ordered ? `${(block.start ?? 1) + index}. ` : "";
+          return number + item.map(blockText).join("\n");
+        })
+        .join("\n");
+    case "table":
+      return [block.head, ...block.rows]
+        .map((cells) => cells.map(inlineText).join(", "))
+        .join("\n");
+    default:
+      return "";
+  }
+}
+
+/** @returns {string} */
+function inlineText(/** @type {Inline[]} */ children) {
+  return children
+    .map((node) => {
+      if (node.type === "break") return "\n";
+      return "text" in node ? node.text : inlineText(node.children);
+    })
+    .join("");
+}
+
 /** Only web and mail addresses become links; anything else, like `javascript:`, stays text. */
 function safeHref(/** @type {string} */ url) {
   return /^(?:https?:\/\/|mailto:)/i.test(url) ? url : null;
