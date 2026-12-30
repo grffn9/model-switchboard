@@ -459,7 +459,14 @@ test("a reply isn't read out piece by piece, only once when it ends", async (t) 
   page.get("#send").click();
   await page.settled();
   const startedAt = Date.now() - 65_000;
-  run.send({ type: "attempt", backend: "opus", label: "Opus", attempt: 1, startedAt });
+  run.send({
+    type: "attempt",
+    backend: "opus",
+    label: "Opus",
+    attempt: 1,
+    effort: null,
+    startedAt,
+  });
   await page.settled();
   assert.equal(page.get("#thread").closest(LIVE), null);
   assert.equal(page.all(LIVE, page.get("#thread")).length, 0);
